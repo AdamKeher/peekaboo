@@ -8,10 +8,12 @@
 #include <map>
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 
 extern char** environ; // not declared by every libc's unistd.h (macOS's is not)
 #endif
@@ -531,32 +533,32 @@ bool PipeProcess::Start(const std::vector<std::string>& args, const std::filesys
         return false;
     }
 
-    // Built before fork(): heap allocation is not async-signal-safe, and this process has threads.
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
     for (const auto& a : args)
         argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
 
-    const pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]);
-        close(fds[1]);
-        close(logFd);
-        outError = "could not fork";
-        return false;
-    }
-    if (pid == 0) {
-        // dup2 clears close-on-exec on the new descriptors.
-        if (dup2(fds[0], STDIN_FILENO) < 0 || dup2(logFd, STDOUT_FILENO) < 0 ||
-            dup2(logFd, STDERR_FILENO) < 0)
-            _exit(126);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
+    // posix_spawnp rather than fork/execvp: it reports a program that cannot be run (ENOENT,
+    // EACCES) here, as CreateProcess does on Windows. With fork/execvp the fork succeeded, the
+    // exec failed in the child, and the caller only found out when its first Write failed.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    // dup2 clears close-on-exec on the new descriptors; the originals close at exec.
+    posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, logFd, STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, logFd, STDERR_FILENO);
+    pid_t pid = 0;
+    const int spawnError = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
 
     close(fds[0]);
     close(logFd);
+    if (spawnError != 0) {
+        close(fds[1]);
+        outError = "could not start " + args[0] + " (" + std::strerror(spawnError) + ")";
+        return false;
+    }
     m_pid = pid;
     m_stdinWrite = fds[1];
     m_running = true;

@@ -25,6 +25,7 @@
 #include "../../core/RasterFrameMap.h"
 #include "../../core/WhdloadLaunch.h"
 #include "../EmulatorFilter.h"
+#include "../ExocetVideoLayers.h"
 
 // Forward declarations to avoid header includes
 struct ImGuiIO;
@@ -590,6 +591,7 @@ private:
     core::VideoCaptureCodec m_videoCodec = core::VideoCaptureCodec::Zmbv;
     bool m_videoCodecChosen = false; // until the user or a saved preference has picked one
     int m_videoQuality = -1;         // CRF; -1 takes the codec's default
+    bool m_video4K = false;          // enlarged to 3840x2160, for uploading
     std::string m_videoPath;
     std::string m_videoStatus;
     std::string m_ffmpegPath; // configured; empty looks on PATH
@@ -599,8 +601,11 @@ private:
     core::FfmpegTools m_ffmpegTools;
     bool m_ffmpegProbed = false;
     bool m_videoExocet = false; // the Exocet video rather than the frame alone; this session's
+    ExocetVideoLayers m_exocetLayers; // what it draws on and around the picture; this session's
     std::function<std::string()> m_exocetVideoUnavailable;
-    std::function<std::string(AmigaEmulator::VideoCaptureOptions&)> m_setUpExocetVideo;
+    std::function<std::string(AmigaEmulator::VideoCaptureOptions&, const ExocetVideoLayers&)>
+        m_setUpExocetVideo;
+    void DrawExocetVideoLayers(bool enabled);
     // Capture can start/resume the emulator: the recorder can't open until the first frame
     // exists, so the click sets m_gifPendingStart and recording begins once a frame is ready.
     bool m_gifPendingStart = false;
@@ -727,6 +732,7 @@ private:
 
     // Fired when a CPU breakpoint fires and the emulator auto-pauses
     std::function<void()> m_onDebugBreak;
+    bool m_lastStopWasBreak = false;
     std::function<bool()> m_debugBreakFilter;
 
     // Returns the list of open documents for the drive "Images" submenu
@@ -783,9 +789,11 @@ public:
 
     // The Exocet video, the capture window's option: why it
     // cannot be recorded now (empty: it can), and what sets a recording's options up to compose it
-    // - empty, or why it could not.
-    void SetExocetVideo(std::function<std::string()> unavailable,
-                        std::function<std::string(AmigaEmulator::VideoCaptureOptions&)> setUp)
+    // with the layers chosen - empty, or why it could not.
+    void SetExocetVideo(
+        std::function<std::string()> unavailable,
+        std::function<std::string(AmigaEmulator::VideoCaptureOptions&, const ExocetVideoLayers&)>
+            setUp)
     {
         m_exocetVideoUnavailable = std::move(unavailable);
         m_setUpExocetVideo = std::move(setUp);
@@ -801,6 +809,10 @@ public:
 
     // Called when a CPU breakpoint fires and the emulator auto-pauses.
     void SetOnDebugBreak(std::function<void()> cb) { m_onDebugBreak = std::move(cb); }
+    // Whether the stop the last m_onDebugBreak reported was a break the core raised (a
+    // breakpoint, watchpoint, exception...) rather than a run-until-frame target being reached.
+    // A hit is only counted against a breakpoint - and a one-shot only removed - for the former.
+    bool LastStopWasBreak() const { return m_lastStopWasBreak; }
     // Consulted when a debug break fires, before the emulator pauses. Returning true means
     // the break was handled without stopping (a log-mode watchpoint recorded its hit), so
     // execution continues. Returning false pauses as usual.

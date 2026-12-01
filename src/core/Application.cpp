@@ -34,6 +34,7 @@
 #include "DmsConverter.h"
 #include "EmulatorStateOps.h"
 #include "ExtAdfConverter.h"
+#include "FrameDigest.h"
 #include "HexUtil.h"
 #include "IpfConverter.h"
 #include "ScpConverter.h"
@@ -592,11 +593,12 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
                     return "Open a disk with its .exocet beside it first.";
                 return {};
             },
-            [this](AmigaEmulator::VideoCaptureOptions& options) -> std::string {
+            [this](AmigaEmulator::VideoCaptureOptions& options,
+                   const ui::ExocetVideoLayers& layers) -> std::string {
                 if (!m_exocet || !m_exocet->Pack())
                     return "there is no .exocet open";
-                auto composer =
-                    std::make_shared<ui::ExocetVideoComposer>(m_exocet.get(), m_emulatorView.get());
+                auto composer = std::make_shared<ui::ExocetVideoComposer>(
+                    m_exocet.get(), m_emulatorView.get(), layers);
                 options.composeWidth = ui::ExocetVideoComposer::kWidth;
                 options.composeHeight = ui::ExocetVideoComposer::kHeight;
                 options.compose =
@@ -3019,8 +3021,10 @@ void Application::RunFrameHarvestTelemetry()
             }
 
             // Repaint the provenance overlay from this frame's spans. Cheap no-op when the
-            // feature is off — the core reports zero spans and the texture is released.
-            if (emu->IsBlitterVisEnabled())
+            // feature is off — the core reports zero spans and the texture is released. Only for
+            // the overlay: a recording that armed the map paints its own (the Exocet video).
+            const auto& blitSettings = m_debuggerView->GetBlitOverlaySettings();
+            if (emu->IsBlitterVisEnabled() && blitSettings.enabled && blitSettings.useProvenance)
                 m_blitOverlay.UpdateProvenance(*emu);
 
             // Session-scoped, so this accumulates rather than rebuilding per frame.
@@ -7786,9 +7790,55 @@ void Application::OnPeekabooLoadRequested(const core::PeekabooLoadEvent& ev)
     StartDownloadDocument(req, src);
 }
 
+std::vector<uint32_t> Application::DropBreakpointsFromPreviousBuild(const std::string& program)
+{
+    std::vector<uint32_t> dropped;
+    uint64_t hash = 0;
+    {
+        std::ifstream in(std::filesystem::u8path(program), std::ios::binary);
+        const std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+        if (!bytes.empty())
+            hash = core::Fnv1a64(bytes.data(), bytes.size());
+    }
+    const uint64_t previous = m_lastRunProgramHash;
+    m_lastRunProgramHash = hash;
+    // The same bytes load at the same addresses, so the breakpoints still mean what they did.
+    if (previous == 0 || hash == previous)
+        return dropped;
+
+    // Where the last build's sections actually landed. Only those addresses are known to be
+    // that build's code; a breakpoint in Kickstart or in another program is left alone.
+    const auto& map = m_compiledProgram.HunkMap();
+    if (!map.IsRelocated())
+        return dropped;
+    auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    if (!bps)
+        return dropped;
+    for (const auto& b : bps->ListPcBreakpoints()) {
+        for (const auto& section : map.Sections()) {
+            if (!section.relocated || section.size == 0)
+                continue;
+            if (b.addr >= section.runtimeBase && b.addr - section.runtimeBase < section.size) {
+                dropped.push_back(b.addr);
+                break;
+            }
+        }
+    }
+    for (uint32_t addr : dropped)
+        bps->RemoveEntryAt(addr, "PC");
+    if (!dropped.empty())
+        Logger::Warn("Peekaboo run: the program changed - removed {} PC breakpoint(s) in the "
+                     "previous build's code",
+                     dropped.size());
+    return dropped;
+}
+
 void Application::OnPeekabooRunRequested(const PeekabooRunRequest& request)
 {
     Logger::Info("Peekaboo: launching compiled executable — {}", request.program);
+    // Before LoadDebugInfo replaces the section map that says where the last build lived.
+    m_compiledProgram.SetDroppedBreakpoints(DropBreakpointsFromPreviousBuild(request.program));
 
     const std::string& launchMode = m_userPrefs.Get().peekabooLaunchMode;
     bool launched = false;

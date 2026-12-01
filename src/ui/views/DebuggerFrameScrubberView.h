@@ -48,6 +48,30 @@ public:
     void Draw();
     void Clear();
 
+    // The frame's timeline drawn whole into `size` at the cursor, with nothing to click or
+    // hover: the Exocet video's strip. The heat, DMA and
+    // Idle rows each `rowH` tall - the Idle row kept even before any marker, so the strip never
+    // moves - the blit bars and copper ticks under them, and the axis's labels on the last line
+    // of `size`. Ticks and edges `lineW` wide. Leaves the view's own zoom at the whole frame.
+    void DrawWholeFrame(ImVec2 size, float rowH, float lineW);
+
+    // What the frame held, for a line of totals beside the timeline
+    struct FrameTotals
+    {
+        int blits = 0;
+        int copperBlits = 0;     // of them, started by the copper
+        uint32_t blitCycles = 0; // the bars' length: each blit's DMA cycles, in colour clocks
+        int copperInstructions = 0;
+        bool idleSeen = false;   // a Bartman idle marker has been seen, this frame or before
+        float idleCycles = 0.0f; // colour clocks inside idle regions this frame
+    };
+    FrameTotals GetFrameTotals() const;
+    // Colour clocks in the frame the timeline spans (a PAL frame's)
+    static float FrameCycles() { return kTotalSlots; }
+    // The colours a blit's bar and a copper tick are drawn in, for a legend
+    static ImU32 BlitBarColour(bool lineMode, bool fromCopper);
+    static ImU32 CopperTickColour();
+
     // Feed data each frame before Draw()
     void SetBlitRecords(const std::vector<adm::core::BlitRecord>& records);
     void SetCopperEvents(const std::vector<adm::AmigaEmulator::CopperExecEvent>& events);
@@ -492,6 +516,8 @@ private:
         float totalH = 0.0f;       // canvasH + the bottom label line
         float visibleRange = 0.0f; // CCK span currently visible
         float slotToPixel = 0.0f;  // pixels per CCK
+        float lineW = 1.0f;        // copper ticks, idle edges and the narrowest bar
+        float axisFontSize = 0.0f; // the axis's labels; 0 = the window's own, small, size
         float scrubPixelX = 0.0f;  // final on-canvas X of the scrubber marker
         bool hovered = false;
         bool active = false;
@@ -507,6 +533,9 @@ private:
 
     // Orchestrates the stages below over a freshly-built TimelineCtx.
     void DrawTimeline();
+
+    // The blit and copper bands' y-extents, under however many rows c has
+    static void LayOutBands(TimelineCtx& c);
 
     // Maps a frame ref (lRef, color clocks) to its canvas X using the ctx pan/zoom state.
     float LRefToX(const TimelineCtx& c, float l) const;

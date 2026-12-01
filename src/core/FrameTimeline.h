@@ -161,7 +161,7 @@ public:
     /// Set by session restore, which puts a whole recorded timeline back at once.
     void SetPosition(uint64_t frame) { m_position = frame; }
 
-    FrameHistoryStats Stats() const { return m_history.Stats(); }
+    FrameHistoryStats Stats() const;
     FrameThumbnailStats ThumbnailStats() const { return m_thumbs.Stats(); }
 
     /// Direct access to the recorder, for the session serializer and the range queries that
@@ -245,6 +245,15 @@ private:
     /// Rolling per-frame save-state timeline behind rewind / frame seeking. Armed only while a
     /// debugger window is open - see UpdateSettings().
     FrameHistory m_history;
+    // RecordFrame's cost to the main thread; see FrameHistoryStats::meanFrameMs.
+    std::vector<uint8_t> m_saveBuffer; // RecordFrame's save state, kept between frames
+    uint64_t m_frameSamples = 0;
+    double m_frameMsTotal = 0.0;
+    double m_frameMsMax = 0.0;
+    uint64_t m_slowFrames = 0;
+    uint64_t m_slowestFrame = 0;
+    double m_slowestSaveMs = 0.0, m_slowestEncodeMs = 0.0, m_slowestEvictMs = 0.0,
+           m_slowestThumbMs = 0.0;
     /// Periodic screen thumbnails alongside the timeline, so scrubbing shows where in the
     /// program you are. Follows the timeline's own trimming and eviction.
     FrameThumbnails m_thumbs;

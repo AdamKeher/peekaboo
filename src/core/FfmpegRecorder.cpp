@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -29,6 +30,18 @@ namespace {
 // stays within about 256 MB.
 constexpr size_t kQueueDepth = 50;
 constexpr size_t kQueueBytes = 256u << 20;
+
+// The frame enlargeTo4K fills. YouTube's bitrate follows the uploaded size: a 4K upload gets
+// VP9/AV1 at several times what 1080p gets, which is what keeps pixel edges and noise sharp.
+constexpr int k4KWidth = 3840;
+constexpr int k4KHeight = 2160;
+
+// RGB to 4:2:0 with BT.709's maths, and the file saying so. Left to itself, swscale converts with
+// BT.601 and tags nothing - and YouTube and players read an untagged HD film as BT.709, which
+// shifts the greens (measured on a capture: 26 dB decoded that way, against 35).
+constexpr const char* kToBt709 =
+    "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 
 bool IsFourTwoZero(VideoCaptureCodec codec)
 {
@@ -195,7 +208,24 @@ std::vector<std::string> FfmpegRecorder::EncodeArgs(const Config& config, int ou
                                      "-an"};
 
     std::vector<std::string> filters;
-    if (config.aspectNum > 0 && config.aspectDen > 0) {
+    int fileWidth = outWidth, fileHeight = outHeight;
+    if (config.enlargeTo4K)
+        FourKSize(outWidth, outHeight, config.aspectNum, config.aspectDen, fileWidth, fileHeight);
+    const bool enlarge = fileWidth != outWidth || fileHeight != outHeight;
+    if (enlarge) {
+        // Sharp enlargement: pixels repeated past the 4K frame, then averaged down to it, so an
+        // edge blends across at most one row or column and nothing rings. 287 lines do not go
+        // into 2160 a whole number of times; this keeps the shape without blurring. The result
+        // has square pixels at the display shape.
+        const int kx = (fileWidth + outWidth - 1) / outWidth;
+        const int ky = (fileHeight + outHeight - 1) / outHeight;
+        filters.push_back(fmt::format("scale={}:{}:flags=neighbor", outWidth * kx, outHeight * ky));
+        std::string area = fmt::format("scale={}:{}:flags=area", fileWidth, fileHeight);
+        if (IsFourTwoZero(config.codec))
+            area += std::string(":") + kToBt709; // one 4K pass, not two
+        filters.push_back(area);
+        filters.push_back("setsar=1");
+    } else if (config.aspectNum > 0 && config.aspectDen > 0) {
         // The pixel shape that shows the whole frame at the display aspect.
         long long num = static_cast<long long>(config.aspectNum) * outHeight;
         long long den = static_cast<long long>(config.aspectDen) * outWidth;
@@ -207,8 +237,10 @@ std::vector<std::string> FfmpegRecorder::EncodeArgs(const Config& config, int ou
         filters.push_back(fmt::format("setsar={}/{}", num, den));
     }
     // 4:2:0 needs even dimensions; pad rather than drop a row or column.
-    if (IsFourTwoZero(config.codec) && ((outWidth | outHeight) & 1))
+    if (IsFourTwoZero(config.codec) && ((fileWidth | fileHeight) & 1))
         filters.push_back("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+    if (IsFourTwoZero(config.codec) && !enlarge)
+        filters.push_back(std::string("scale=") + kToBt709);
     if (!filters.empty()) {
         std::string joined;
         for (const auto& f : filters)
@@ -228,11 +260,14 @@ std::vector<std::string> FfmpegRecorder::EncodeArgs(const Config& config, int ou
             args.insert(args.end(), {"-c:v", "libx265", "-preset", "veryfast", "-crf", crf,
                                      "-pix_fmt", "yuv420p", "-x265-params", "log-level=error"});
             break;
-        case VideoCaptureCodec::Ffv1:
-            // bgr0 keeps every colour exact; every frame a keyframe, for editing.
-            args.insert(args.end(), {"-c:v", "ffv1", "-level", "3", "-slices", "4", "-slicecrc",
-                                     "1", "-g", "1", "-pix_fmt", "bgr0"});
+        case VideoCaptureCodec::Ffv1: {
+            // bgr0 keeps every colour exact; every frame a keyframe, for editing. Slices are
+            // encoded in parallel: 4 manage 41 fps at 4K, short of 50, and 16 manage 71.
+            const bool big = static_cast<long long>(fileWidth) * fileHeight >= 1920LL * 1080;
+            args.insert(args.end(), {"-c:v", "ffv1", "-level", "3", "-slices", big ? "16" : "4",
+                                     "-slicecrc", "1", "-g", "1", "-pix_fmt", "bgr0"});
             break;
+        }
         default:
             break;
     }
@@ -272,6 +307,31 @@ std::vector<std::string> FfmpegRecorder::MuxArgs(const Config& config,
     }
     args.push_back(config.path);
     return args;
+}
+
+void FfmpegRecorder::FourKSize(int width, int height, int aspectNum, int aspectDen, int& outWidth,
+                               int& outHeight)
+{
+    outWidth = width;
+    outHeight = height;
+    if (width <= 0 || height <= 0)
+        return;
+    const double aspect = aspectNum > 0 && aspectDen > 0
+                              ? static_cast<double>(aspectNum) / aspectDen
+                              : static_cast<double>(width) / height;
+    const auto even = [](double v) {
+        return std::max(2, static_cast<int>(std::lround(v / 2.0)) * 2);
+    };
+    int w = k4KWidth;
+    int h = k4KHeight;
+    if (aspect >= static_cast<double>(k4KWidth) / k4KHeight)
+        h = even(k4KWidth / aspect);
+    else
+        w = even(k4KHeight * aspect);
+    if (width >= w && height >= h)
+        return; // 4K already: the Exocet video
+    outWidth = w;
+    outHeight = h;
 }
 
 // --- recording -----------------------------------------------------------------------------
@@ -321,6 +381,11 @@ bool FfmpegRecorder::Begin(const Config& config, std::string& outError)
 
     m_outWidth = config.width * config.scaleX;
     m_outHeight = config.height * config.scaleY;
+    m_fileWidth = m_outWidth;
+    m_fileHeight = m_outHeight;
+    if (config.enlargeTo4K)
+        FourKSize(m_outWidth, m_outHeight, config.aspectNum, config.aspectDen, m_fileWidth,
+                  m_fileHeight);
     m_frameBytes = CaptureFrameBytes(CaptureLayout::RgbTopDown, m_outWidth, m_outHeight);
     m_queueDepth =
         std::clamp<size_t>(kQueueBytes / std::max<size_t>(m_frameBytes, 1), 4, kQueueDepth);

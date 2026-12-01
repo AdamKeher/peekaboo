@@ -9,16 +9,28 @@
 #include <glad/glad.h>
 #include <imgui_impl_opengl3.h>
 
+#include "../core/AmigaCustom.h"
+#include "../core/BitplaneLayout.h"
+#include "../core/BlitProfiler.h"
 #include "../core/Constants.h"
 #include "../core/CopperRaster.h"
 #include "../core/ExocetSession.h"
 #include "../core/PaulaStateSnapshot.h"
+#include "../core/RasterFrameMap.h"
+#include "DisplayGeometryOverlay.h"
 #include "DmaColors.h"
 #include "DriveChips.h"
+#include "OcsColor.h"
+#include "RasterOverlaySettings.h"
+#include "views/BitplanesView.h"
+#include "views/BlitterVisOverlay.h"
+#include "views/CopperRasterOverlay.h"
+#include "views/DebuggerFrameScrubberView.h"
 #include "views/EmulatorView.h"
 #include "views/ExocetSong.h"
 #include "views/ExocetTimeline.h"
 #include "views/ExocetUi.h"
+#include "views/SpritesView.h"
 
 namespace adm::ui {
 
@@ -33,6 +45,17 @@ constexpr float kMargin = 24.0f;
 // The room for the Amiga's picture: a PAL frame (720x574 at its shape) shown twice over
 constexpr float kPictureW = 1440.0f;
 constexpr float kPictureH = 1148.0f;
+// The palette strip and the sprites' scanlines down the picture's edges: 16 lores pixels wide -
+// 32 hires, a pixel a colour register - which a normal screen's border has room for
+constexpr float kStripLores = 16.0f;
+// The bitplanes' column beside the picture, and a slot in it for each plane OCS can show
+constexpr float kBitplanesW = 260.0f;
+constexpr int kPlaneSlots = 6;
+// The frame scrubber's strip: its heat, DMA and idle rows, the blit bars and copper ticks under
+// them, and the width of a tick - two pixels, so one copper instruction survives the encoder
+constexpr float kScrubRowH = 24.0f;
+constexpr float kScrubBandsH = 84.0f;
+constexpr float kScrubLineW = 2.0f;
 
 constexpr ImVec4 kPlayTint = {0.20f, 0.75f, 0.35f, 0.38f};
 constexpr ImVec4 kPatternTint = {1.00f, 1.00f, 1.00f, 0.05f};
@@ -138,9 +161,39 @@ std::string ShortName(const std::string& name)
 
 } // namespace
 
-ExocetVideoComposer::ExocetVideoComposer(core::ExocetSession* session, EmulatorView* emulatorView)
-    : m_session(session), m_emulatorView(emulatorView), m_memory(session)
+ExocetVideoComposer::ExocetVideoComposer(core::ExocetSession* session, EmulatorView* emulatorView,
+                                         const ExocetVideoLayers& layers)
+    : m_session(session), m_emulatorView(emulatorView), m_layers(layers), m_memory(session)
 {
+    if (!emulatorView)
+        return;
+    if (m_layers.spriteBoxes || m_layers.spriteLines) {
+        m_sprites = std::make_unique<SpritesView>(emulatorView);
+        m_sprites->SetAllBBoxes(true);
+    }
+    if (m_layers.bitplanes)
+        m_bitplanes = std::make_unique<BitplanesView>(emulatorView);
+    if (m_layers.blitFill)
+        m_blitFill = std::make_unique<BlitterVisOverlay>();
+    if (m_layers.scrubber) {
+        m_scrubber = std::make_unique<DebuggerFrameScrubberView>();
+        m_scrubber->SetTopRowMode(5); // CPU headroom: the bus slots a line DMA left free
+        m_scrubber->SetTickUnit(3);   // rasterlines, as the picture beside it has them
+        m_blits = std::make_unique<core::BlitProfiler>();
+    }
+    if (m_layers.copperRaster) {
+        // As the Display window draws it by default: the copper, no DMA channels
+        const RasterSettings settings;
+        m_copperRaster = std::make_unique<CopperRasterOverlay>();
+        auto& opt = m_copperRaster->MutableOptions();
+        opt.showCopper = settings.showCopper;
+        opt.showWaitSpans = settings.showWaitSpans;
+        opt.showCopperWanted = settings.showCopperWanted;
+        opt.showBlanking = settings.showBlanking;
+        opt.showGeometryEvents = settings.showGeometryEvents;
+        opt.channelMask = settings.channelMask;
+        m_copperRaster->SetOpacity(settings.opacity);
+    }
 }
 
 ExocetVideoComposer::~ExocetVideoComposer()
@@ -163,6 +216,13 @@ ExocetVideoComposer::~ExocetVideoComposer()
         glDeleteTextures(1, &m_frame);
     if (m_dmaTexture)
         glDeleteTextures(1, &m_dmaTexture);
+    if (m_paletteTexture)
+        glDeleteTextures(1, &m_paletteTexture);
+    // The overlays leave their textures to their owner; the views free theirs as they go
+    if (m_blitFill)
+        m_blitFill->Reset();
+    if (m_copperRaster)
+        m_copperRaster->Reset();
 }
 
 bool ExocetVideoComposer::EnsureResources()
@@ -247,6 +307,10 @@ bool ExocetVideoComposer::Compose(const uint8_t* rgba, int width, int height, in
     if (!EnsureResources())
         return false;
     UploadFrame(rgba, width, height);
+    // Where Amiga coordinates land on this frame, for everything drawn on and beside it
+    AmigaEmulator* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    m_map = emu ? core::AmigaScreenMap::Build(emu->GetDisplayGeometry(), width, height)
+                : core::AmigaScreenMap{};
     TakeFrame();
 
     ContextScope scope(m_context);
@@ -316,27 +380,64 @@ void ExocetVideoComposer::DrawPanels(int width, int height, int scaleX, int scal
     ImGui::SetNextWindowSize(ImVec2(amigaW, topH));
     ImGui::SetNextWindowBgAlpha(1.0f);
     if (ImGui::Begin("Amiga", nullptr, panel)) {
-        ImGui::SetCursorPos(ImVec2(pad.x + (kPictureW - image.x) * 0.5f,
-                                   titleH + (topH - titleH - image.y) * 0.5f));
+        // On even pixels: the encoders keep colour a 2x2 block of pixels at a time, so a picture
+        // at an odd position has every pixel edge's colour smeared into its neighbour - and the
+        // palette strip's two-pixel registers each averaged with the next
+        const ImVec2 at(kMargin + pad.x + (kPictureW - image.x) * 0.5f,
+                        kMargin + titleH + (topH - titleH - image.y) * 0.5f);
+        ImGui::SetCursorScreenPos(
+            ImVec2(std::floor(at.x * 0.5f) * 2.0f, std::floor(at.y * 0.5f) * 2.0f));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerNearest, nullptr);
         ImGui::Image(static_cast<ImTextureID>(m_frame), image);
         dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear, nullptr);
+        DrawPictureLayers(dl, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
     }
     ImGui::End();
 
+    // The bitplanes, a column of their own beside the picture, the grid moved over for them
+    float gridX = kMargin * 2.0f + amigaW;
+    if (m_layers.bitplanes) {
+        // A lores pixel's width on the picture over a scanline's height, so the thumbnails take
+        // the picture's shape
+        const float shape = m_map.valid && m_map.loresTexW > 0.0f && m_map.scanTexH > 0.0f
+                                ? (image.x / m_map.loresTexW) / (image.y / m_map.scanTexH)
+                                : 1.0f;
+        ImGui::SetNextWindowPos(ImVec2(gridX, kMargin));
+        ImGui::SetNextWindowSize(ImVec2(kBitplanesW, topH));
+        ImGui::SetNextWindowBgAlpha(1.0f);
+        if (ImGui::Begin("Bitplanes", nullptr, panel))
+            DrawBitplanes(shape);
+        ImGui::End();
+        gridX += kBitplanesW + kMargin;
+    }
+
     // The grid, top right, with where the demo is in its title
-    const float gridX = kMargin * 2.0f + amigaW;
     std::string title = "Exocet Grid";
     if (block.present)
         title += fmt::format("   row {}   frame {}   {}", block.row, block.frame,
                              exo::SongTime(block.frame, m_session->Fps()));
+    // Under it, the frame scrubber's timeline of the frame, the grid shorter by it: the grid
+    // shows as many rows as it has room for, and the panels along the bottom are full already
+    const float scrubberH = m_scrubber ? titleH + pad.y * 2.0f + kScrubRowH * 3.0f + kScrubBandsH +
+                                             ImGui::GetTextLineHeightWithSpacing()
+                                       : 0.0f;
+    const float gridH = m_scrubber ? topH - scrubberH - kMargin : topH;
     ImGui::SetNextWindowPos(ImVec2(gridX, kMargin));
-    ImGui::SetNextWindowSize(ImVec2(W - gridX - kMargin, topH));
+    ImGui::SetNextWindowSize(ImVec2(W - gridX - kMargin, gridH));
     ImGui::SetNextWindowBgAlpha(1.0f);
     if (ImGui::Begin((title + "###grid").c_str(), nullptr, panel))
         DrawGrid(block);
     ImGui::End();
+
+    if (m_scrubber) {
+        ImGui::SetNextWindowPos(ImVec2(gridX, kMargin + gridH + kMargin));
+        ImGui::SetNextWindowSize(ImVec2(W - gridX - kMargin, scrubberH));
+        ImGui::SetNextWindowBgAlpha(1.0f);
+        if (ImGui::Begin((ScrubberTitle() + "###scrubber").c_str(), nullptr, panel))
+            DrawScrubber();
+        ImGui::End();
+    }
 
     // Along the bottom: the timeline; the memory's bars over the drives; Paula over the DMA
     const float bottomY = kMargin * 2.0f + topH;
@@ -399,6 +500,159 @@ void ExocetVideoComposer::DrawPanels(int width, int height, int scaleX, int scal
     if (ImGui::Begin("DMA", nullptr, panel))
         DrawDma();
     ImGui::End();
+}
+
+// The film's layers on the picture lying between imgMin and imgMax: down its edges, in the Amiga's
+// own border, the palette by scanline on the left and the sprites' scanlines on the right; over
+// it the blitter's pixels, the display geometry and the sprites' boxes, as the Display window's
+// overlays draw them. None over a Picasso96 screen, which no beam draws.
+void ExocetVideoComposer::DrawPictureLayers(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax)
+{
+    AmigaEmulator* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    if (!emu || !m_map.valid || m_map.loresTexW <= 0.0f || m_map.scanTexH <= 0.0f ||
+        emu->IsRtgDisplayActive())
+        return;
+    const ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+    dl->PushClipRect(imgMin, imgMax, true);
+
+    // Pixel for pixel, as the blitter wrote them
+    if (m_blitFill) {
+        dl->AddCallback(platform.DrawCallback_SetSamplerNearest, nullptr);
+        m_blitFill->Draw(dl, imgMin, imgMax);
+        dl->AddCallback(platform.DrawCallback_SetSamplerLinear, nullptr);
+    }
+    // The strips under the lines and boxes: the DDF start and stop and a sprite parked in the
+    // border fall on them
+    const float stripW = kStripLores * (imgMax.x - imgMin.x) / m_map.loresTexW;
+    if (m_layers.palette)
+        DrawPaletteStrip(dl, imgMin, imgMax, stripW);
+    if (m_sprites && m_layers.spriteLines)
+        DrawSpriteLines(dl, imgMin, imgMax, stripW);
+    // The copper raster over the strips, so a colour set in the border shows where it was set:
+    // the whole beam raster laid around the picture as the Display window lays it, clipped to the
+    // picture
+    if (m_copperRaster && m_copperRasterValid && m_rasterMap.imageWidthCC > 0.0f &&
+        m_rasterMap.imageHeightLines > 0.0f) {
+        const float perCC = (imgMax.x - imgMin.x) / m_rasterMap.imageWidthCC;
+        const float perLine = (imgMax.y - imgMin.y) / m_rasterMap.imageHeightLines;
+        const ImVec2 r0(imgMin.x - m_rasterMap.imageLeftCC * perCC,
+                        imgMin.y - m_rasterMap.imageTopLine * perLine);
+        const ImVec2 r1(r0.x + static_cast<float>(m_rasterMap.rasterCC) * perCC,
+                        r0.y + static_cast<float>(m_rasterMap.rasterLines) * perLine);
+        m_copperRaster->Draw(dl, r0, r1);
+    }
+    if (m_layers.geometry) {
+        core::Custom regs{};
+        if (emu->GetCustomRegisters(regs)) {
+            GeometryOverlayStyle style;
+            style.tint = false;
+            style.sizeBelow = true;
+            DrawDisplayGeometry(dl, imgMin, imgMax, regs, m_map, style);
+        }
+    }
+    if (m_sprites && m_layers.spriteBoxes)
+        m_sprites->DrawOverlay(dl, imgMin, imgMax);
+    dl->PopClipRect();
+}
+
+// COLOR00-31 as each line of the picture showed them, down its left edge: a register a column,
+// COLOR00 outermost, and a row each scanline, level with the line it was drawn on
+void ExocetVideoComposer::DrawPaletteStrip(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax,
+                                           float stripW)
+{
+    if (!m_paletteValid || !m_paletteTexture)
+        return;
+    const float scanH = (imgMax.y - imgMin.y) / m_map.scanTexH;
+    const float vbase = static_cast<float>(m_map.vbase);
+    const float first = std::max(0.0f, vbase);
+    const float last = std::min(static_cast<float>(kPaletteLines), vbase + m_map.scanTexH);
+    if (last <= first)
+        return;
+    const ImVec2 p0(imgMin.x, imgMin.y + (first - vbase) * scanH);
+    const ImVec2 p1(imgMin.x + stripW, imgMin.y + (last - vbase) * scanH);
+    const ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+    dl->AddCallback(platform.DrawCallback_SetSamplerNearest, nullptr);
+    dl->AddImage(static_cast<ImTextureID>(m_paletteTexture), p0, p1,
+                 ImVec2(0.0f, first / static_cast<float>(kPaletteLines)),
+                 ImVec2(1.0f, last / static_cast<float>(kPaletteLines)));
+    dl->AddCallback(platform.DrawCallback_SetSamplerLinear, nullptr);
+    // Its inner edge, so the strip does not run into the picture
+    dl->AddLine(ImVec2(p1.x, p0.y), p1, IM_COL32(0, 0, 0, 200), 2.0f);
+}
+
+// The scanlines each sprite covers, down the picture's right edge, as the Sprites window's
+// Scanlines panel shows them: a column a sprite, SPR0 to SPR7 left to right, in its colour, level
+// with the lines it was drawn on
+void ExocetVideoComposer::DrawSpriteLines(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax,
+                                          float stripW)
+{
+    const DecodedSprite* sprites = m_sprites->GetDecodedSprites();
+    const float x0 = imgMax.x - stripW;
+    const float scanH = (imgMax.y - imgMin.y) / m_map.scanTexH;
+    const float columnW = stripW / 8.0f;
+    dl->AddRectFilled(ImVec2(x0, imgMin.y), imgMax, IM_COL32(30, 30, 30, 255));
+    dl->AddLine(ImVec2(x0, imgMin.y), ImVec2(x0, imgMax.y), IM_COL32(0, 0, 0, 200), 2.0f);
+    for (int i = 0; i < 8; ++i) {
+        const float cx = x0 + columnW * static_cast<float>(i);
+        for (const SpriteInstance& inst : sprites[i].instances) {
+            if (inst.vstop <= inst.vstart)
+                continue;
+            const float y0 = imgMin.y + static_cast<float>(inst.vstart - m_map.vbase) * scanH;
+            const float y1 = imgMin.y + static_cast<float>(inst.vstop - m_map.vbase) * scanH;
+            dl->AddRectFilled(ImVec2(cx + 1.0f, y0), ImVec2(cx + columnW - 1.0f, y1),
+                              SpritesView::kSpriteColors[i]);
+        }
+    }
+}
+
+// The bitplanes as thumbnails, BPL1 at the top, a slot for each of the six OCS can show: white on
+// black at the picture's shape, under the address each is read from. A plane the screen does not
+// use keeps its slot, greyed and empty.
+void ExocetVideoComposer::DrawBitplanes(float shape)
+{
+    const BitplanesView::PlaneTextures planes =
+        m_bitplanes ? m_bitplanes->GetPlaneTextures() : BitplanesView::PlaneTextures{};
+    const ImGuiStyle& st = ImGui::GetStyle();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float labelH = ImGui::GetTextLineHeight() + st.ItemSpacing.y;
+    const float gap = st.ItemSpacing.y * 2.0f;
+    const float slotH = (avail.y - gap * static_cast<float>(kPlaneSlots - 1)) / kPlaneSlots;
+    const float boxH = slotH - labelH;
+    const ImU32 text = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+
+    // A plane's width over its height as the picture shows it: its pixels in lores ones, each
+    // at the picture's shape
+    const int perLores = core::ResolutionPixelsPerLores(planes.resolution);
+    const float aspect = planes.width > 0 && planes.height > 0
+                             ? static_cast<float>(planes.width) / static_cast<float>(perLores) *
+                                   shape / static_cast<float>(planes.height)
+                             : 1.25f;
+    for (int p = 0; p < kPlaneSlots; ++p) {
+        const float y = origin.y + (slotH + gap) * static_cast<float>(p);
+        const bool used = p < planes.count;
+        const std::string label = used ? fmt::format("BPL{}  ${:06X}", p + 1, planes.pointer[p])
+                                       : fmt::format("BPL{}", p + 1);
+        dl->AddText(ImVec2(origin.x, y), used ? text : dim, label.c_str());
+        const ImVec2 b0(origin.x, y + labelH);
+        const ImVec2 b1(origin.x + avail.x, y + slotH);
+        dl->AddRectFilled(b0, b1, IM_COL32(18, 18, 22, 255));
+        if (used && planes.texture[p]) {
+            float w = b1.x - b0.x;
+            float h = w / aspect;
+            if (h > boxH) {
+                h = boxH;
+                w = h * aspect;
+            }
+            const ImVec2 i0(b0.x + (b1.x - b0.x - w) * 0.5f, b0.y + (boxH - h) * 0.5f);
+            dl->AddImage(static_cast<ImTextureID>(planes.texture[p]), i0,
+                         ImVec2(i0.x + w, i0.y + h));
+        }
+        dl->AddRect(b0, b1, used ? IM_COL32(70, 70, 80, 255) : IM_COL32(45, 45, 50, 255));
+    }
+    ImGui::Dummy(avail);
 }
 
 // The grid as the Exocet Grid draws it, read-only and following the playhead: the song's order
@@ -673,6 +927,126 @@ void ExocetVideoComposer::TakeFrame()
     TakeDiskTransfers(*emu);
     TakeAudio(*emu);
     TakeDmaRecord(*emu);
+    if (m_layers.palette)
+        TakePalette(*emu);
+    // The blitter's pixels: the map asked for each frame, as the DMA record is - a core
+    // reloaded mid-film comes up without it - and the overlay faded and painted every frame,
+    // so a blit trails off over the same few frames the window's does
+    if (m_blitFill) {
+        emu->SetBlitterVisForCapture(true);
+        m_blitFill->Update(*emu);
+    }
+    if (m_scrubber || m_copperRaster)
+        TakeTimeline(*emu);
+    if (m_copperRaster)
+        TakeCopperRaster();
+}
+
+// The frame's blits, copper instructions and Bartman idle markers - what the emulator kept of the
+// frame just run, every frame of a composed film's included - for the scrubber's timeline, with
+// the DMA record TakeDmaRecord found; and the copper's for the raster
+void ExocetVideoComposer::TakeTimeline(AmigaEmulator& emu)
+{
+    if (m_copperScratch.empty())
+        m_copperScratch.resize(AmigaEmulator::kMaxCopperExecEvents);
+    const int copper = std::clamp(
+        emu.GetCopperExecEvents(m_copperScratch.data(), AmigaEmulator::kMaxCopperExecEvents), 0,
+        AmigaEmulator::kMaxCopperExecEvents);
+    m_copperEvents.assign(m_copperScratch.begin(), m_copperScratch.begin() + copper);
+    if (!m_scrubber)
+        return;
+
+    if (m_idleScratch.empty())
+        m_idleScratch.resize(AmigaEmulator::kMaxIdleEvents);
+    const int idle =
+        std::clamp(emu.GetIdleEvents(m_idleScratch.data(), AmigaEmulator::kMaxIdleEvents), 0,
+                   AmigaEmulator::kMaxIdleEvents);
+    m_idleEvents.assign(m_idleScratch.begin(), m_idleScratch.begin() + idle);
+
+    m_blits->Update(&emu);
+    m_scrubber->SetBlitRecords(m_blits->GetCurrentFrame());
+    m_scrubber->SetCopperEvents(m_copperEvents);
+    m_scrubber->SetIdleEvents(m_idleEvents);
+    m_scrubber->SetFrameStartCycle(emu.GetFrameStartCycle());
+    m_scrubber->SetDmaRecordData(m_dmaValid ? m_dmaRecords : nullptr, m_dmaHposCount,
+                                 m_dmaVposCount);
+}
+
+// The copper raster over the picture: built as the Display window's is, from the DMA record's
+// extent and the copper's instructions, laid over the beam positions the picture came from
+void ExocetVideoComposer::TakeCopperRaster()
+{
+    m_copperRasterValid = false;
+    if (!m_map.valid)
+        return;
+    namespace beam = core::constants::beam;
+    const int lines = m_dmaValid ? core::copraster::DeriveFrameHeight(m_dmaRecords, m_dmaHposCount,
+                                                                      m_dmaVposCount, 313)
+                                 : 313;
+    const int columns = m_dmaValid ? m_dmaHposCount : static_cast<int>(beam::CCKPerLine);
+    const auto map = core::RasterFrameMap::Build(m_map, columns, lines);
+    if (!map.valid)
+        return;
+    core::copraster::Input in;
+    in.records = m_dmaValid ? m_dmaRecords : nullptr;
+    in.hposCount = m_dmaValid ? m_dmaHposCount : 0;
+    in.vposCount = lines;
+    in.copperEvents = m_copperEvents.empty() ? nullptr : m_copperEvents.data();
+    in.copperEventCount = static_cast<int>(m_copperEvents.size());
+    m_copperRaster->Update(map, in);
+    m_rasterMap = map;
+    m_copperRasterValid = true;
+}
+
+// The colour registers as each scanline showed them: the frame's register writes, the copper's
+// and the CPU's, played over the palette the last frame ended on, each line sampled where the
+// beam crossed the middle of the picture - so a colour the copper sets at the end of a line for
+// the next one counts for the next one. The film's first frame starts from where it ended.
+void ExocetVideoComposer::TakePalette(AmigaEmulator& emu)
+{
+    core::Custom regs{};
+    m_paletteValid = emu.GetCustomRegisters(regs);
+    if (!m_paletteValid)
+        return;
+    core::ColourRegisters end{};
+    for (int c = 0; c < core::kColourRegisters; ++c)
+        end[static_cast<size_t>(c)] = static_cast<uint16_t>(regs.color[c] & 0x0FFF);
+    const core::ColourRegisters& start = m_paletteCarried ? m_paletteCarry : end;
+
+    // The middle of the picture, as the beam position that drew it (Denise trails the beam)
+    namespace beam = core::constants::beam;
+    int sample = static_cast<int>(beam::CCKPerAgnusLine) / 2;
+    if (m_map.valid) {
+        const float middle = static_cast<float>(m_map.hbase) + m_map.loresTexW * 0.5f;
+        sample = std::clamp(static_cast<int>(middle) / 2 + static_cast<int>(beam::DeniseLagCCK), 0,
+                            static_cast<int>(beam::CCKPerAgnusLine) - 1);
+    }
+    if (m_regWrites.empty())
+        m_regWrites.resize(AmigaEmulator::kMaxRegWriteEvents);
+    const int count = emu.GetRegWriteEvents(m_regWrites.data(), AmigaEmulator::kMaxRegWriteEvents);
+    core::PaletteByLine(start, m_regWrites.data(), count, sample, kPaletteLines, m_linePalette);
+    m_paletteCarry = end;
+    m_paletteCarried = true;
+
+    m_palettePixels.resize(static_cast<size_t>(core::kColourRegisters) * kPaletteLines);
+    for (int v = 0; v < kPaletteLines; ++v)
+        for (int c = 0; c < core::kColourRegisters; ++c)
+            m_palettePixels[static_cast<size_t>(v) * core::kColourRegisters + c] =
+                OcsColorToImU32(m_linePalette[static_cast<size_t>(v)][static_cast<size_t>(c)]);
+    if (!m_paletteTexture) {
+        glGenTextures(1, &m_paletteTexture);
+        glBindTexture(GL_TEXTURE_2D, m_paletteTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, core::kColourRegisters, kPaletteLines, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, m_palettePixels.data());
+    } else {
+        glBindTexture(GL_TEXTURE_2D, m_paletteTexture);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, core::kColourRegisters, kPaletteLines, GL_RGBA,
+                        GL_UNSIGNED_BYTE, m_palettePixels.data());
+    }
 }
 
 // The floppy transfers the frame started. The core's log is a ring of the latest, numbered;
@@ -777,6 +1151,9 @@ void ExocetVideoComposer::TakeDmaRecord(AmigaEmulator& emu)
     AmigaEmulator::DmaSlotRecord* records = nullptr;
     int hposCount = 0, vposCount = 0;
     m_dmaValid = emu.GetDmaRecord(&records, hposCount, vposCount) && records && hposCount > 0;
+    m_dmaRecords = m_dmaValid ? records : nullptr;
+    m_dmaHposCount = m_dmaValid ? hposCount : 0;
+    m_dmaVposCount = m_dmaValid ? vposCount : 0;
     if (!m_dmaValid)
         return;
     const int columns =
@@ -999,6 +1376,57 @@ void ExocetVideoComposer::DrawPaula()
 
 // The frame's DMA slots: a colour clock a column and a line a row, coloured by what had the
 // bus, beside how many slots each took
+// "Frame scrubber   12 blits, 8.3% of the frame   412 copper instructions   idle 23.4%"
+std::string ExocetVideoComposer::ScrubberTitle() const
+{
+    const auto t = m_scrubber->GetFrameTotals();
+    const float frame = DebuggerFrameScrubberView::FrameCycles();
+    std::string title = fmt::format(
+        "Frame scrubber   {} blit{}, {:.1f}% of the frame   {} copper instruction{}", t.blits,
+        t.blits == 1 ? "" : "s", 100.0f * static_cast<float>(t.blitCycles) / frame,
+        Thousands(static_cast<uint32_t>(t.copperInstructions)),
+        t.copperInstructions == 1 ? "" : "s");
+    title += t.idleSeen ? fmt::format("   idle {:.1f}%", 100.0f * t.idleCycles / frame)
+                        : std::string("   no idle markers");
+    return title;
+}
+
+// The frame scrubber's timeline of the whole frame, and in the title bar's right end what the
+// blit bars' colours mean
+void ExocetVideoComposer::DrawScrubber()
+{
+    m_scrubber->DrawWholeFrame(ImGui::GetContentRegionAvail(), kScrubRowH, kScrubLineW);
+
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float swatch = ImGui::GetTextLineHeight() * 0.7f;
+    struct Key
+    {
+        ImU32 colour;
+        const char* label;
+    };
+    const Key keys[] = {
+        {DebuggerFrameScrubberView::BlitBarColour(false, false), "CPU blit"},
+        {DebuggerFrameScrubberView::BlitBarColour(false, true), "copper blit"},
+        {DebuggerFrameScrubberView::BlitBarColour(true, false), "line"},
+    };
+    float width = 0.0f;
+    for (const Key& key : keys)
+        width += swatch + st.ItemInnerSpacing.x + ImGui::CalcTextSize(key.label).x +
+                 st.ItemSpacing.x * 2.0f;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 at = ImGui::GetWindowPos();
+    float x = at.x + ImGui::GetWindowWidth() - st.WindowPadding.x - width;
+    const float y = at.y + st.FramePadding.y;
+    const float sy = y + (ImGui::GetTextLineHeight() - swatch) * 0.5f;
+    for (const Key& key : keys) {
+        x += st.ItemSpacing.x * 2.0f;
+        dl->AddRectFilled(ImVec2(x, sy), ImVec2(x + swatch, sy + swatch), key.colour);
+        x += swatch + st.ItemInnerSpacing.x;
+        dl->AddText(ImVec2(x, y), ImGui::GetColorU32(ImGuiCol_Text), key.label);
+        x += ImGui::CalcTextSize(key.label).x;
+    }
+}
+
 void ExocetVideoComposer::DrawDma()
 {
     AmigaEmulator* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;

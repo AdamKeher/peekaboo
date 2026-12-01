@@ -56,9 +56,12 @@ class AdfWrapperTestWithCleanDisk : public ::testing::Test
 protected:
     void SetUp() override
     {
-        // Create a blank formatted disk
-        if (adm::core::AdfHandler::CreateBlank("clean_test.adf", "clean")) {
-            mounted = vol.Mount("clean_test.adf");
+        // A blank formatted disk, in this process's own temp directory (tests/main_test.cpp):
+        // a shared "clean_test.adf" in the working directory was created, written and deleted
+        // by several cases at once under ctest -j.
+        path = (std::filesystem::temp_directory_path() / "clean_test.adf").string();
+        if (adm::core::AdfHandler::CreateBlank(path, "clean")) {
+            mounted = vol.Mount(path);
         }
         vol.SetWriteProtected(false);
     }
@@ -66,10 +69,11 @@ protected:
     void TearDown() override
     {
         vol.Unmount();
-        if (std::filesystem::exists("clean_test.adf")) {
-            std::filesystem::remove("clean_test.adf");
-        }
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
     }
+
+    std::string path;
 
     adm::core::AdfHandler vol;
     bool mounted = false;

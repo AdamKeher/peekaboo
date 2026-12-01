@@ -2,6 +2,7 @@
 #include <chrono>
 #include <vector>
 
+#include "../src/core/LaunchOptions.h"
 #include "core/ArCommandInterpreter.h"
 #include "core/ArMemoryAccess.h"
 #include "core/MemoryAnnotations.h"
@@ -362,7 +363,7 @@ TEST(MemoryAnnotations, LoadsLegacyRemarkSchemaAsComment)
     // Write an old-format file (single "remark" key) to the default path, then
     // construct a fresh store so its Load() runs against it.
     {
-        std::ofstream f("memory_annotations.json");
+        std::ofstream f(adm::core::ProfilePath("memory_annotations.json"));
         f << R"([{"address": 4096, "remark": "legacy note"}])";
     }
     {

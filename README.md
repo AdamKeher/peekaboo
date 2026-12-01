@@ -6,7 +6,7 @@
 image and look inside it block by block, fix it, identify it, then boot it in the built-in
 emulator and take the running machine apart: CPU, Copper, Blitter, sprites, audio, disk DMA and
 memory, frame by frame. It is built with C++20, Dear ImGui and the PUAE (libretro-uae) emulation
-core, and runs on Windows (it also builds on macOS).
+core, and runs on Windows and on macOS (Apple Silicon).
 
 Peekaboo ships **no Kickstart ROMs, Workbench or AmigaOS disks**. Bring your own; the setup
 wizard finds them for you (see [Emulator setup](#emulator-setup)).
@@ -26,11 +26,15 @@ wizard finds them for you (see [Emulator setup](#emulator-setup)).
 
 ## Getting started
 
-1. Download the zip from [Releases](https://github.com/AdamKeher/peekaboo/releases) and unzip it
+1. Download the zip from [Releases](https://github.com/AdamKeher/peekaboo/releases) -
+   `Peekaboo-<version>-<commit>-public.zip` for Windows 10/11 (x64),
+   `Peekaboo-<version>-macos-arm64.zip` for macOS 14 or later on Apple Silicon - and unzip it
    anywhere. Everything Peekaboo needs is in that folder, including the emulator core in
    `emulation\`.
-2. Run `peekaboo.exe`. Peekaboo is not code-signed, so Windows may show a SmartScreen warning the
-   first time - see [First start on Windows](#first-start-on-windows).
+2. Run `peekaboo.exe` on Windows, or `./peekaboo` from Terminal on macOS. Peekaboo is not
+   code-signed, so the first start needs a click on Windows and one command on macOS - see
+   [First start on Windows](#first-start-on-windows) and
+   [First start on macOS](#first-start-on-macos).
 3. Pick a screen profile (Lores or Hires layouts, for smaller and larger screens), then let the
    **setup wizard** find your Kickstart ROMs and Workbench media.
 4. Drag an `.adf` (or `.dms`, `.ipf`, `.scp`, `.zip`, ...) onto the window, or use
@@ -261,12 +265,15 @@ your PC" and name an unknown publisher. Click **More info**, then **Run anyway**
 the choice for that copy. If you prefer, right-click the downloaded zip, choose *Properties*, tick
 **Unblock** and click OK before unzipping; the files inside are then not marked as downloaded.
 
-### Troubleshooting (macOS)
-If the emulator fails to start with a "Library load disallowed" error, macOS Gatekeeper is likely
-blocking the unverified core library. Remove the quarantine attribute and restart Peekaboo:
+### First start on macOS
+Peekaboo is not signed or notarised by Apple, so macOS refuses to run a downloaded copy - the
+program, or the emulator core with a "Library load disallowed" error - until the download mark is
+taken off. Do it once, for the whole folder, then start Peekaboo from Terminal:
 
 ```bash
-xattr -d com.apple.quarantine /path/to/emulation/puae_libretro.dylib
+cd Peekaboo-<version>-macos-arm64
+xattr -dr com.apple.quarantine .
+./peekaboo
 ```
 
 ## Building
@@ -302,10 +309,34 @@ The presets are `default`, `debug` and `release`. The first configure builds eve
 and can take a while; if a dependency's build runs out of memory, limit vcpkg's parallel jobs
 with `$env:VCPKG_MAX_CONCURRENCY = 4` and configure again.
 
+### Prerequisites and build (macOS)
+
+* The **Xcode Command Line Tools** (`xcode-select --install`) - Apple Clang, `make`, `perl`, and
+  the `/usr/bin/python3` glad's OpenGL loader generator runs with.
+* **CMake** 3.25 or newer and **Ninja** on your `PATH` (`brew install cmake ninja`).
+* **vcpkg**, cloned into the repository as `vcpkg/`, as on Windows:
+
+  ```bash
+  git clone https://github.com/microsoft/vcpkg.git
+  ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+  ```
+
+```bash
+cmake --preset default
+cmake --build build/default
+ctest --test-dir build/default --output-on-failure
+./build/default/peekaboo
+```
+
+The same presets apply. Built and tested on Apple Silicon (arm64). Homebrew's Python builds
+have repeatedly shipped with an XML parser that cannot load, which stops glad's generator with
+"No module named expat"; the glad overlay port in `vcpkg-overlay-ports/` tries each `python3` it
+finds and uses the first whose parser works, so no particular Python needs installing.
+
 ### The emulator core
 
 The application builds without the core but cannot emulate without it. Copy `puae_libretro.dll`
-from a release package into `emulation\`, or build it: `scripts\build_puae.ps1` (Windows, needs
+(`puae_libretro.dylib` on macOS) from a release package into `emulation\`, or build it: `scripts\build_puae.ps1` (Windows, needs
 `make` from MinGW) or `scripts/build_puae.sh` (macOS / Linux) fetches libretro-uae at its pinned
 commit, applies everything in `patches/series.txt`, builds it and copies it into `emulation` and
 the build folders. [PATCHES.md](PATCHES.md) explains the patches.

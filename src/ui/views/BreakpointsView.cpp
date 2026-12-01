@@ -2,11 +2,14 @@
 #include "../FontRoles.h"
 #include "../TableLayout.h"
 
+#include <fmt/format.h>
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <map>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include "../AddressLink.h"
 
@@ -150,9 +153,10 @@ int BreakpointsView::AllocateWatchpointSlot() const
 
 int BreakpointsView::AllocateBreakpointSlot(const std::set<int>& exclude) const
 {
-    // UAE provides BREAKPOINT_TOTAL (20) bpnode slots. Allocate top-down so explicit-node
-    // breakpoints (conditional / counted) don't collide with the plain "f <addr>" toggle path,
-    // which the core auto-allocates bottom-up.
+    // UAE provides BREAKPOINT_TOTAL (20) bpnode slots, every one of them handed out here: no
+    // PC breakpoint is set with the core's own "f <addr>" any more. Top-down, as it always was,
+    // so a node some other route left at the bottom (a raw "f <addr>" typed into UAE's console)
+    // is the last to be collided with - and RefreshFromCore adopts such nodes as entries.
     static constexpr int kBreakpointTotal = 20;
     for (int slot = kBreakpointTotal - 1; slot >= 0; --slot) {
         if (exclude.count(slot))
@@ -173,12 +177,14 @@ int BreakpointsView::AllocateBreakpointSlot(const std::set<int>& exclude) const
 bool BreakpointsView::IssueAdd(const BreakpointEntry& e)
 {
     if (!e.needsExplicitNode())
-        return RunCoreCommand(BuildAddCommand(e)); // plain PC ("f <addr>") or watchpoint ("w ...")
+        return RunCoreCommand(BuildAddCommand(e)); // watchpoint ("w ...")
+    if (e.bpSlot < 0)
+        return false; // all 20 bpnode slots are in use
 
-    // Conditional / counted PC breakpoint: drive UAE's explicit bpnode commands.
-    auto cmds = core::BuildSmartBreakpointAddCommands(e.address, e.bpSlot, e.condEnabled, e.condReg,
-                                                      e.condOper, e.condValue, e.condMask,
-                                                      e.condSlot, e.ignoreCount);
+    // A PC breakpoint, plain or not: UAE's explicit bpnode command(s) in the entry's own slot.
+    auto cmds = core::BuildPcBreakpointAddCommands(e.address, e.bpSlot, e.condEnabled, e.condReg,
+                                                   e.condOper, e.condValue, e.condMask, e.condSlot,
+                                                   e.ignoreCount);
     bool ok = true;
     for (const auto& c : cmds)
         ok = RunCoreCommand(c) && ok;
@@ -243,9 +249,10 @@ std::string BreakpointsView::AccessToType(bool read, bool write, bool exec)
 
 std::string BreakpointsView::BuildAddCommand(const BreakpointEntry& e) const
 {
-    // UAE's "f <addr>" toggles (adds if absent) a PC breakpoint.
+    // A PC breakpoint is set in its own bpnode slot (IssueAdd), never with "f <addr>".
     if (e.type == "PC")
-        return "f " + e.address;
+        return e.bpSlot >= 0 ? fmt::format("fo {} PC == {} FFFFFFFF 0", e.bpSlot, e.address)
+                             : std::string{};
     // Watchpoints use UAE's memwatch: "w <slot> <addr> <size> <accessmask> <flags>".
     // R=read, W=write, I=instruction fetch (execute); they combine. `size` is the watched
     // region length and UAE parses it as HEX — memwatch_func() breaks when an access
@@ -286,9 +293,9 @@ std::string BreakpointsView::BuildAddCommand(const BreakpointEntry& e) const
 
 std::string BreakpointsView::BuildRemoveCommand(const BreakpointEntry& e) const
 {
-    // "f <addr>" toggles, so re-sending it removes the PC breakpoint.
+    // "fr <slot>" clears the PC breakpoint's node (core 1.103.0).
     if (e.type == "PC")
-        return "f " + e.address;
+        return e.bpSlot >= 0 ? fmt::format("fr {}", e.bpSlot) : std::string{};
     // "w <slot>" with no address removes that memwatch slot.
     char buf[24];
     snprintf(buf, sizeof(buf), "w %d", e.slot);
@@ -329,75 +336,75 @@ void BreakpointsView::RefreshFromCore()
     if (!emu->ExecuteDebugCommand("fl", output))
         return;
 
-    // Smart PC breakpoints (condition / ignore-count / one-shot) carry host-side metadata that
-    // "fl" can't round-trip, so they are carried over from the current list rather than reparsed.
-    // Their PC head node still appears in "fl" as "PC == addr", so skip those addresses below to
-    // avoid creating a duplicate plain entry.
-    std::set<std::string> smartAddrs;
-    for (const auto& e : m_entries) {
-        if (e.hasHostMeta())
-            smartAddrs.insert(e.address);
-    }
-
-    // Parse active (enabled) breakpoints from "fl" output
-    std::vector<BreakpointEntry> active;
+    // "fl" lists every enabled bpnode as "<slot>: <reg> <op> <value> [<mask> <value2>] ...".
+    // Every PC breakpoint this window holds owns its slot(s), so the core is checked slot by
+    // slot rather than by address: a condition node whose register is PC also reads "PC == ...".
+    std::map<int, std::string> pcNodes; // slot -> address, for "<slot>: PC == <addr>" nodes
     std::istringstream iss(output);
     std::string line;
     while (std::getline(iss, line)) {
-        // Match "N: PC == XXXXXXXX [...]"
-        size_t pcPos = line.find("PC ==");
-        if (pcPos != std::string::npos) {
-            size_t addrStart = pcPos + 5;
-            while (addrStart < line.size() &&
-                   std::isspace(static_cast<unsigned char>(line[addrStart])))
-                ++addrStart;
-            std::string addrHex;
-            while (addrStart < line.size() &&
-                   std::isxdigit(static_cast<unsigned char>(line[addrStart])))
-                addrHex += line[addrStart++];
-            if (auto v = ParseHexAddress(addrHex)) {
-                const std::string norm = FormatAddr8(*v);
-                if (smartAddrs.count(norm))
-                    continue; // belongs to a carried-over smart breakpoint
-                active.push_back({norm, "PC", true});
-            }
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0)
+            continue;
+        int slot = -1;
+        try {
+            slot = std::stoi(line.substr(0, colon));
+        } catch (...) {
+            continue;
         }
+        size_t pos = line.find_first_not_of(' ', colon + 1);
+        if (pos == std::string::npos || line.compare(pos, 5, "PC ==") != 0)
+            continue;
+        pos = line.find_first_not_of(' ', pos + 5);
+        std::string addrHex;
+        while (pos != std::string::npos && pos < line.size() &&
+               std::isxdigit(static_cast<unsigned char>(line[pos])))
+            addrHex += line[pos++];
+        if (auto v = ParseHexAddress(addrHex))
+            pcNodes[slot] = FormatAddr8(*v);
     }
 
-    // Rebuild displayed list: enabled entries from core + disabled entries cached locally.
-    // Prune disabled entries that somehow got re-added to the core (shouldn't happen, but be safe).
-    for (auto it = m_disabledEntries.begin(); it != m_disabledEntries.end();) {
-        const std::string& addr = it->first;
-        bool inCore = std::any_of(active.begin(), active.end(),
-                                  [&](const BreakpointEntry& e) { return e.address == addr; });
-        if (inCore)
-            it = m_disabledEntries.erase(it);
-        else
-            ++it;
-    }
-
-    // "fl" only reports PC breakpoints; carry ALL watchpoint entries (enabled and
-    // disabled) over from the current list so they — and their size/slot — survive a
-    // refresh. m_disabledEntries only tracks address+type, so reconstructing a disabled
-    // watchpoint from it would reset its size to the default.
-    std::vector<BreakpointEntry> watchpoints;
-    std::vector<BreakpointEntry> smartPc;
-    for (const auto& e : m_entries) {
+    // This window's list is the truth for what it set. An enabled PC breakpoint whose node the
+    // core has lost - a fresh core the restart re-injection did not reach, or a raw command
+    // typed past this window - is set again; a node nobody here set is adopted as a plain
+    // breakpoint, so the list never hides something that will stop the machine.
+    std::set<int> owned;
+    for (auto& e : m_entries) {
         if (e.type != "PC")
-            watchpoints.push_back(e);
-        else if (e.hasHostMeta())
-            smartPc.push_back(e); // carry verbatim (enabled or disabled)
+            continue;
+        if (e.bpSlot >= 0)
+            owned.insert(e.bpSlot);
+        if (e.condSlot >= 0)
+            owned.insert(e.condSlot);
     }
-
-    m_entries = active;
-    m_entries.insert(m_entries.end(), watchpoints.begin(), watchpoints.end());
-    m_entries.insert(m_entries.end(), smartPc.begin(), smartPc.end());
-    // Disabled plain PC breakpoints aren't present in the core; restore them from the cache.
-    // (Disabled watchpoints and smart PC breakpoints were already carried over above.)
-    for (const auto& [addr, type] : m_disabledEntries) {
-        if (type == "PC" && !smartAddrs.count(addr))
-            m_entries.push_back({addr, type, false});
+    bool reissued = false;
+    for (auto& e : m_entries) {
+        if (e.type != "PC" || !e.enabled)
+            continue;
+        const auto it = e.bpSlot >= 0 ? pcNodes.find(e.bpSlot) : pcNodes.end();
+        if (it != pcNodes.end() && it->second == e.address)
+            continue;
+        if (e.bpSlot < 0) {
+            e.bpSlot = AllocateBreakpointSlot(owned);
+            if (e.bpSlot >= 0)
+                owned.insert(e.bpSlot);
+        }
+        if (e.condEnabled && e.condSlot < 0) {
+            e.condSlot = AllocateBreakpointSlot(owned);
+            if (e.condSlot >= 0)
+                owned.insert(e.condSlot);
+        }
+        reissued = IssueAdd(e) || reissued;
     }
+    for (const auto& [slot, addr] : pcNodes) {
+        if (owned.count(slot))
+            continue;
+        BreakpointEntry adopted{addr, "PC", true};
+        adopted.bpSlot = slot;
+        m_entries.push_back(adopted);
+    }
+    if (reissued && emu->HasArmDebug())
+        emu->ArmDebugTrace();
 
     if (m_selectedRow >= static_cast<int>(m_entries.size()))
         m_selectedRow = -1;
@@ -482,8 +489,7 @@ void BreakpointsView::ExecuteRemove(int index)
 void BreakpointsView::NotifyEmulatorReset()
 {
     // Reset() reloads only the game, so the core's breakpoint nodes survive but lose their armed
-    // state. Re-arm the debug trace so they fire again; do NOT re-send the add commands ("f <addr>"
-    // toggles, which would delete the still-present breakpoints). Re-query "fl" to resync the UI.
+    // state. Re-arm the debug trace so they fire again, and re-query "fl" to resync the UI.
     if (m_emulatorView) {
         auto* emu = m_emulatorView->GetEmulator();
         if (emu && emu->HasArmDebug())
@@ -707,8 +713,7 @@ void BreakpointsView::ImportEntries(const nlohmann::json& j)
     ReinjectionToCore();
 
     // Claim the current running state so Draw()'s not-running→running auto-reinjection does
-    // not fire and double-toggle these PC breakpoints (UAE's "f <addr>" is a toggle) right
-    // back off on the first frame after a session is opened from a cold start.
+    // not inject these a second time on the first frame after a session is opened cold.
     m_wasRunning = (m_emulatorView && m_emulatorView->IsRunning());
 }
 
@@ -859,6 +864,35 @@ std::vector<core::WatchpointInfo> BreakpointsView::ListWatchpoints() const
         info.enabled = e.enabled;
         auto hitIt = m_hitCounts.find(e.address);
         info.hits = e.logOnly ? e.logHits : (hitIt != m_hitCounts.end() ? hitIt->second : 0);
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::vector<core::PcBreakpointInfo> BreakpointsView::ListPcBreakpoints() const
+{
+    std::vector<core::PcBreakpointInfo> out;
+    for (const auto& e : m_entries) {
+        if (e.type != "PC")
+            continue;
+        auto addr = ParseHexAddress(e.address);
+        if (!addr)
+            continue;
+        core::PcBreakpointInfo info;
+        info.addr = *addr;
+        info.enabled = e.enabled;
+        info.condEnabled = e.condEnabled;
+        if (e.condEnabled) {
+            info.condReg = e.condReg;
+            info.condOper = e.condOper;
+            info.condValue = e.condValue;
+            info.condMask = e.condMask;
+        }
+        info.ignoreCount = e.ignoreCount;
+        info.oneShot = e.oneShot;
+        if (auto it = m_hitCounts.find(e.address); it != m_hitCounts.end())
+            info.hits = it->second;
+        info.origin = GetBreakpointOrigin(*addr);
         out.push_back(std::move(info));
     }
     return out;
@@ -1031,6 +1065,86 @@ void BreakpointsView::ClearAllByType(const std::string& type)
     m_needsRefresh = true; // re-query fl when running to confirm
 }
 
+// The machine has just stopped (EmulatorView's debug-break callback), before anything else gets
+// a turn - an MCP resume queued behind the stop included. The hit is counted, and a one-shot
+// removed, here rather than in Draw(): Draw() only reached this code while the window was open
+// and visible, so a one-shot set from the console or MCP with the window closed was never
+// removed and stopped the machine on every later hit.
+void BreakpointsView::OnDebugBreak()
+{
+    if (!m_emulatorView || !m_emulatorView->IsRunning() || !m_emulatorView->LastStopWasBreak())
+        return;
+    auto* emu = m_emulatorView->GetEmulator();
+    adm::AmigaEmulator::CpuState cpuState;
+    if (!emu || !emu->GetCpuState(cpuState))
+        return;
+    const std::string pcStr = FormatAddr8(cpuState.pc);
+
+    // A PC breakpoint stops BEFORE its instruction runs, so the PC is its address.
+    auto [hasBp, bpEnabled] = GetBreakpointStatus(cpuState.pc);
+    int oneShotRemoveIdx = -1;
+    if (hasBp && bpEnabled) {
+        const uint64_t n = ++m_hitCounts[pcStr];
+        // Record it for the status row too. Without this the footer only ever spoke about
+        // watchpoints, so a run full of PC breakpoint hits still read "No breakpoint hit yet".
+        HitInfo hi;
+        hi.pcBreak = true;
+        hi.accessAddr = cpuState.pc;
+        hi.pc = cpuState.pc;
+        hi.rwi = 4; // instruction fetch
+        hi.source = "CPU";
+        hi.hitCount = n;
+        m_lastHit[pcStr] = hi;
+        m_lastHitAddr = pcStr;
+        for (int i = 0; i < static_cast<int>(m_entries.size()); ++i) {
+            const auto& e = m_entries[static_cast<size_t>(i)];
+            if (e.type == "PC" && e.enabled && e.oneShot && e.address == pcStr) {
+                oneShotRemoveIdx = i;
+                break;
+            }
+        }
+    }
+
+    // Memory watchpoints break at the *next* PC and are keyed by the accessed data address, so
+    // GetBreakpointStatus(pc) never matches them. Match the access range against enabled watch
+    // entries instead.
+    adm::AmigaEmulator::MemwatchHit wh;
+    if (emu->GetLastMemwatchHit(wh)) {
+        const uint32_t accLo = wh.addr;
+        const uint32_t accHi = wh.addr + (wh.size > 0 ? static_cast<uint32_t>(wh.size) : 1u);
+        for (const auto& e : m_entries) {
+            if (e.type == "PC" || !e.enabled)
+                continue;
+            auto eaOpt = ParseHexAddress(e.address);
+            if (!eaOpt)
+                continue;
+            const uint32_t ea = *eaOpt;
+            const uint32_t eHi = ea + static_cast<uint32_t>(e.size > 0 ? e.size : 1);
+            // Proper interval overlap: the watched region [ea, eHi) and the access [accLo,
+            // accHi) intersect.
+            if (ea < accHi && accLo < eHi) {
+                HitInfo hi;
+                hi.hitCount = ++m_hitCounts[e.address];
+                hi.accessAddr = wh.addr;
+                hi.value = wh.val;
+                hi.rwi = wh.rwi;
+                hi.size = wh.size;
+                hi.pc = wh.pc;
+                // True triggering agent if the core exposes the access mask; otherwise fall
+                // back to the watch's configured source.
+                std::string src = SourceFromAccessMask(wh.accessMask);
+                hi.source = src.empty() ? e.source : src;
+                m_lastHit[e.address] = hi;
+                m_lastHitAddr = e.address;
+                break; // the core fires one slot per access
+            }
+        }
+    }
+    // Remove a one-shot breakpoint after all hit bookkeeping (keeps indices valid).
+    if (oneShotRemoveIdx >= 0)
+        ExecuteRemove(oneShotRemoveIdx);
+}
+
 void BreakpointsView::Draw()
 {
     const bool emuRunning = m_emulatorView && m_emulatorView->IsRunning();
@@ -1076,88 +1190,6 @@ void BreakpointsView::Draw()
     // Refresh when window first opens
     if (ImGui::IsWindowAppearing())
         m_needsRefresh = true;
-
-    // Track hits: detect when the emulator pauses at a breakpoint
-    if (emuRunning && m_emulatorView->IsPaused()) {
-        adm::AmigaEmulator::CpuState cpuState;
-        if (m_emulatorView->GetEmulator()->GetCpuState(cpuState)) {
-            std::string pcStr = FormatAddr8(cpuState.pc);
-            if (pcStr != m_lastPausePc) {
-                // Check if we hit an enabled PC breakpoint
-                auto [hasBp, bpEnabled] = GetBreakpointStatus(cpuState.pc);
-                int oneShotRemoveIdx = -1;
-                if (hasBp && bpEnabled) {
-                    const uint64_t n = ++m_hitCounts[pcStr];
-                    // Record it for the status row too. Without this the footer only ever spoke
-                    // about watchpoints, so a run full of PC breakpoint hits still read
-                    // "No breakpoint hit yet".
-                    HitInfo hi;
-                    hi.pcBreak = true;
-                    hi.accessAddr = cpuState.pc;
-                    hi.pc = cpuState.pc;
-                    hi.rwi = 4; // instruction fetch
-                    hi.source = "CPU";
-                    hi.hitCount = n;
-                    m_lastHit[pcStr] = hi;
-                    m_lastHitAddr = pcStr;
-                    // One-shot: now that it has fired (we stay paused here), schedule its removal
-                    // so resuming doesn't stop here again.
-                    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i) {
-                        const auto& e = m_entries[static_cast<size_t>(i)];
-                        if (e.type == "PC" && e.enabled && e.oneShot && e.address == pcStr) {
-                            oneShotRemoveIdx = i;
-                            break;
-                        }
-                    }
-                }
-
-                // Memory watchpoints break at the *next* PC and are keyed by the
-                // accessed data address, so GetBreakpointStatus(pc) never matches
-                // them. Match the access range against enabled watch entries instead.
-                adm::AmigaEmulator::MemwatchHit wh;
-                if (m_emulatorView->GetEmulator()->GetLastMemwatchHit(wh)) {
-                    const uint32_t accLo = wh.addr;
-                    const uint32_t accHi =
-                        wh.addr + (wh.size > 0 ? static_cast<uint32_t>(wh.size) : 1u);
-                    for (const auto& e : m_entries) {
-                        if (e.type == "PC" || !e.enabled)
-                            continue;
-                        auto eaOpt = ParseHexAddress(e.address);
-                        if (!eaOpt)
-                            continue;
-                        const uint32_t ea = *eaOpt;
-                        const uint32_t eHi = ea + static_cast<uint32_t>(e.size > 0 ? e.size : 1);
-                        // Proper interval overlap: the watched region [ea, eHi) and the
-                        // access [accLo, accHi) intersect. (The old start-in-range test
-                        // missed a Long watch whose start is below the accessed byte.)
-                        if (ea < accHi && accLo < eHi) {
-                            // Record hit details for the info column / tooltip (#2).
-                            HitInfo hi;
-                            hi.hitCount = ++m_hitCounts[e.address];
-                            hi.accessAddr = wh.addr;
-                            hi.value = wh.val;
-                            hi.rwi = wh.rwi;
-                            hi.size = wh.size;
-                            hi.pc = wh.pc;
-                            // True triggering agent if the core exposes the access mask;
-                            // otherwise fall back to the watch's configured source.
-                            std::string src = SourceFromAccessMask(wh.accessMask);
-                            hi.source = src.empty() ? e.source : src;
-                            m_lastHit[e.address] = hi;
-                            m_lastHitAddr = e.address;
-                            break; // the core fires one slot per access
-                        }
-                    }
-                }
-                // Remove a one-shot breakpoint after all hit bookkeeping (keeps indices valid).
-                if (oneShotRemoveIdx >= 0)
-                    ExecuteRemove(oneShotRemoveIdx);
-                m_lastPausePc = pcStr;
-            }
-        }
-    } else {
-        m_lastPausePc.clear();
-    }
 
     // ----- Breakpoint list -----
     // Collapsible like the Exceptions / KPrintF sections below, so a long list can be folded

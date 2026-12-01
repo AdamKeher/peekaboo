@@ -1,3 +1,4 @@
+#include "core/LaunchOptions.h"
 #include "core/UserPreferences.h"
 
 #include <gtest/gtest.h>
@@ -23,10 +24,14 @@ protected:
         std::filesystem::create_directories(root);
         original = std::filesystem::current_path();
         std::filesystem::current_path(root);
+        // user_prefs.json is read from the working directory these tests write it into.
+        originalProfile = adm::core::GetLaunchOptions().profileDir;
+        adm::core::GetLaunchOptions().profileDir.clear();
     }
 
     void TearDown() override
     {
+        adm::core::GetLaunchOptions().profileDir = originalProfile;
         std::filesystem::current_path(original);
         std::error_code ec;
         std::filesystem::remove_all(root, ec);
@@ -34,6 +39,7 @@ protected:
 
     std::filesystem::path root;
     std::filesystem::path original;
+    std::filesystem::path originalProfile;
 };
 
 } // namespace

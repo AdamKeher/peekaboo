@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include "core/AmigaEmulator.h"
+#include "core/FrameDigest.h"
 #include "core/MD5.h"
 #include "core/ScenarioFile.h"
 #include "core/ScenarioRunner.h"
@@ -134,6 +137,35 @@ struct MachineOptions
 // Builds the machine a scenario expects and mounts its media. The emulator is heap
 // allocated deliberately: the class is several megabytes and a stack local is a stack
 // overflow waiting for a smaller default stack than this one.
+// FNV-1a over a file's bytes, as hex: which core DLL a bless ran on.
+std::string HashFileHex(const std::filesystem::path& path)
+{
+    const std::vector<uint8_t> bytes = ReadFile(path);
+    if (bytes.empty())
+        return {};
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx",
+                  static_cast<unsigned long long>(adm::core::Fnv1a64(bytes.data(), bytes.size())));
+    return buf;
+}
+
+// Leaves the freed host heap full of a pattern, so a machine built next that maps uncleared
+// memory into the Amiga would boot with different RAM than the one before it.
+void DirtyTheHeap()
+{
+    std::vector<void*> blocks;
+    for (size_t size = 16; size <= (size_t{4} << 20); size = size * 3 / 2 + 8) {
+        for (int n = 0; n < 8; ++n) {
+            if (void* p = std::malloc(size)) {
+                std::memset(p, 0xA5, size);
+                blocks.push_back(p);
+            }
+        }
+    }
+    for (void* p : blocks)
+        std::free(p);
+}
+
 std::unique_ptr<adm::AmigaEmulator> BuildMachine(const MachineOptions& options, std::string& error)
 {
     bool modelFound = false;
@@ -208,8 +240,10 @@ void PrintManifest(const ScenarioFile& scn)
               << "\n"
               << "  model         " << m.model << " " << m.videoStandard << " " << m.videoResolution
               << "\n"
-              << "  core          " << m.coreVersion << "\n"
-              << "  created       " << m.created << "\n";
+              << "  core          " << m.coreVersion << "\n";
+    if (!m.blessedCore.empty())
+        std::cout << "  blessed on    " << m.blessedCore << " (DLL " << m.blessedCoreHash << ")\n";
+    std::cout << "  created       " << m.created << "\n";
     if (!m.appCommit.empty())
         std::cout << "  app           " << m.appCommit << "\n";
     for (const auto& item : m.media)
@@ -477,6 +511,33 @@ int main(int argc, char** argv)
     }
 
     if (verb == "bless") {
+        // A golden is only worth having if the machine reproduces it. Run it again on a fresh
+        // machine, with the host heap dirtied in between, and refuse rather than bless a state
+        // the next run will not see.
+        emu.reset();
+        DirtyTheHeap();
+        auto second = BuildMachine(machine, error);
+        if (!second) {
+            std::cerr << "error: " << error << "\n";
+            return 3;
+        }
+        const ScenarioPlayer::Result again =
+            ScenarioPlayer::Replay(*second, scn, playOptions, progress);
+        if (!again.ok) {
+            std::cerr << "error: " << again.error << "\n";
+            return 3;
+        }
+        ScenarioGolden asGolden;
+        asGolden.frames = run.frames;
+        asGolden.ram = run.ram;
+        if (const ScenarioComparison cmp = CompareToGolden(asGolden, again); !cmp.matched) {
+            std::cout << "NOT BLESSED: a second run differs at frame " << cmp.frame << " ("
+                      << cmp.lane << ")\n  run 1  " << std::hex << cmp.expected << "\n  run 2  "
+                      << cmp.actual << std::dec << "\n";
+            return 1;
+        }
+        scn.manifest.blessedCore = runningCore;
+        scn.manifest.blessedCoreHash = HashFileHex(std::filesystem::absolute(machine.corePath));
         scn.golden.frames = run.frames;
         scn.golden.ram = run.ram;
         scn.golden.keyframes = run.keyframes;
@@ -509,6 +570,14 @@ int main(int argc, char** argv)
     if (!scn.manifest.coreVersion.empty())
         std::cout << "  core recorded " << scn.manifest.coreVersion << ", running " << runningCore
                   << "\n";
+    if (!scn.manifest.blessedCoreHash.empty()) {
+        const std::string runningHash = HashFileHex(std::filesystem::absolute(machine.corePath));
+        std::cout << "  blessed on " << scn.manifest.blessedCore << " (DLL "
+                  << scn.manifest.blessedCoreHash << "), running " << runningCore << " (DLL "
+                  << runningHash << ")"
+                  << (runningHash == scn.manifest.blessedCoreHash ? "" : " - a different core DLL")
+                  << "\n";
+    }
     if (!cmp.summary.empty() && cmp.lane.empty())
         std::cout << "  " << cmp.summary << "\n";
 

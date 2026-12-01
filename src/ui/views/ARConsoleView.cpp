@@ -260,12 +260,8 @@ void ARConsoleView::BuildInterpreter()
         return emu->ExecuteDebugCommand(cmd, out);
     };
 
-    // Breakpoint/watchpoint add/remove/list hooks are wired by WireEmulatorHostHooks
-    // above; the AR console additionally exposes "clear all by class" commands.
-    host.clearAllBreakpoints = [bps]() {
-        if (bps)
-            bps->ClearAllByType("PC");
-    };
+    // Breakpoint/watchpoint add/remove/list/clear hooks are wired by WireEmulatorHostHooks
+    // above; the AR console additionally clears every watchpoint by class.
     host.clearAllWatchpoints = [bps]() {
         if (bps) {
             bps->ClearAllByType("Read");

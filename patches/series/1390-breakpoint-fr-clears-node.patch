@@ -1,0 +1,28 @@
+debug.c: "fr <n>" clears breakpoint node n
+
+instruction_breakpoint() only took its 'R' branch when the 'r' was the last character of the
+command, so "fr 19" never got there: it fell through to "f <start> <end>", which read "r 19" as
+a PC range, armed TRACE_RANGE_PC and left node 19 set. Peekaboo removes every conditional,
+counted and one-shot breakpoint with "fr", so none of them could be removed - remove answered
+ok, the node stayed armed with its old condition, the host's next "fl" listed it again as a
+plain breakpoint, and the stray range trace stopped the machine one instruction after the next
+resume. tests/BreakpointLifecycleTest.cpp covers it.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/debug.c
++++ b/sources/src/debug.c
+@@ -5759,7 +5759,11 @@ int instruction_breakpoint(TCHAR **c)
+ 			}
+ 			console_out(_T("All breakpoints removed.\n"));
+ 			return 0;
+-		} else if (nc == 'R' && (*c)[1] == 0) {
++		} else if (nc == 'R' && ((*c)[1] == 0 || _istspace((*c)[1]))) {
++			/* PEEKaboo: "fr <n>" never reached this branch - it required the 'r' to be the
++			   last character - and fell through to "f <start> <end>", which armed a PC-range
++			   trace and left node <n> set. Step past the 'r' before reading the number. */
++			next_char(c);
+ 			if (more_params(c)) {
+ 				int bpnum = readint(c, NULL);
+ 				if (bpnum >= 0 && bpnum < BREAKPOINT_TOTAL) {

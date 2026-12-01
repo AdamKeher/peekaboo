@@ -71,7 +71,8 @@ Claude uses the system.
 - **Control:** `pause`, `resume`, `step`, `step_over`, `step_frame` (step whole frames while
   paused), `run_until_frame` (free-run to a target frame, optional `turbo`, auto-pauses),
   `click_mouse` (left/right Amiga mouse click with configurable duration in emulated frames),
-  `add_breakpoint`, `remove_breakpoint`, `list_breakpoints`, `add_watchpoint`,
+  `add_breakpoint` (replaces one already at the address), `remove_breakpoint`, `list_breakpoints`,
+  `clear_breakpoints`, `add_watchpoint`,
   `remove_watchpoint`, `list_watchpoints`.
 - **KPrintF traps:** `add_kprintf_breakpoint`, `remove_kprintf_breakpoint`,
   `list_kprintf_breakpoints`, `clear_kprintf_breakpoints` — break when the program's serial debug
@@ -109,6 +110,11 @@ Claude uses the system.
   evaluated when DSKLEN is written, while a `sector` filter needs the MFM headers and so halts at
   transfer completion instead (the log still reports the arming PC). Needs the emulator running
   and a core built from PuAE >= 1.19.0 (`scripts/build_puae`).
+- **Memory, options, symbols:** `list_free_memory` (Exec's free chunks per MemHeader and the
+  largest - what an AllocMem can actually get), `get_debug_resources` (what the running program
+  registered with Bartman's debug_register_*), `set_core_option` (one PuAE option for this session,
+  or `persist:true` to save it), `attach_symbols` (an ELF's symbols and lines for a program a
+  disk's own loader placed: sections at the addresses given, or found by their bytes).
 - **Console:** `exec_console` remains available for free-form input. Every command family also has
   a discoverable, dedicated MCP tool (for example `inspect_memory_hex`, `set_cpu_register`,
   `manage_breakpoints`, `trainer_search`, `read_disk_track`, and `list_exec_tasks`). These tools

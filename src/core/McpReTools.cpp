@@ -2,13 +2,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <fstream>
+#include <map>
 
 #include <fmt/format.h>
 
 #include "AdfWrapper.h"
+#include "AmigaEmulator.h"
 #include "DiskFileIndex.h"
 #include "DiskSearcher.h"
+#include "EmulatorOptions.h"
 #include "HexUtil.h"
 #include "HunkParser.h"
 #include "McpToolHandler.h"
@@ -360,6 +364,191 @@ json SymbolsToJson(const McpHost& host)
         info = host.debugSymbolsInfo();
     return json{
         {"loaded", info.loaded}, {"path", info.path}, {"functionCount", info.functionCount}};
+}
+
+// --- the free list, Bartman's registry, core options, symbols for a loader's programs ----------
+
+std::string MemAttributes(uint16_t a)
+{
+    std::string s;
+    auto add = [&](uint16_t bit, const char* name) {
+        if (a & bit)
+            s += (s.empty() ? "" : "|") + std::string(name);
+    };
+    add(0x0001, "PUBLIC");
+    add(0x0002, "CHIP");
+    add(0x0004, "FAST");
+    add(0x0100, "LOCAL");
+    add(0x0200, "24BITDMA");
+    add(0x0400, "KICK");
+    return s;
+}
+
+json HandleListFreeMemory(const json& args, const McpHost& host)
+{
+    if (!host.execReaders)
+        return Unavailable("The free list needs a running emulator.");
+    auto readers = host.execReaders();
+    auto execBase = exec::ExecBase(readers);
+    if (!execBase)
+        return Unavailable("ExecBase unavailable — no AmigaOS is booted.");
+    for (const char* key : {"minSize", "limit"})
+        if (args.contains(key) && (!args[key].is_number_integer() || args[key].get<int64_t>() < 0))
+            return Err(fmt::format("{} must be a non-negative integer", key));
+    const uint32_t minSize = static_cast<uint32_t>(args.value("minSize", int64_t{0}));
+    const size_t limit = static_cast<size_t>(args.value("limit", int64_t{64}));
+
+    json headers = json::array();
+    uint32_t chipFree = 0, fastFree = 0, chipLargest = 0, fastLargest = 0;
+    for (const auto& mh : exec::ListMemHeaders(readers, *execBase)) {
+        auto chunks = exec::ListFreeChunks(readers, mh);
+        uint64_t sum = 0;
+        exec::MemChunkNode largest;
+        for (const auto& c : chunks) {
+            sum += c.bytes;
+            if (c.bytes > largest.bytes)
+                largest = c;
+        }
+        json list = json::array();
+        size_t shown = 0, matching = 0;
+        for (const auto& c : chunks) {
+            if (c.bytes < minSize)
+                continue;
+            ++matching;
+            if (limit != 0 && shown >= limit)
+                continue;
+            list.push_back({{"addr", Hex(c.addr)}, {"size", c.bytes}});
+            ++shown;
+        }
+        const bool chip = (mh.attributes & 0x0002) != 0;
+        (chip ? chipFree : fastFree) += mh.free;
+        uint32_t& big = chip ? chipLargest : fastLargest;
+        big = std::max(big, largest.bytes);
+        json h{{"name", mh.name},
+               {"node", Hex(mh.node)},
+               {"attributes", MemAttributes(mh.attributes)},
+               {"lower", Hex(mh.lower)},
+               {"upper", Hex(mh.upper)},
+               {"free", mh.free},
+               {"chunkCount", chunks.size()},
+               {"chunks", list}};
+        if (largest.bytes)
+            h["largest"] = {{"addr", Hex(largest.addr)}, {"size", largest.bytes}};
+        // mh_Free is Exec's own count; the chain is what AllocMem walks. They disagree only on a
+        // corrupted list, which is worth saying rather than averaging away.
+        h["consistent"] = sum == mh.free;
+        if (matching > shown)
+            h["truncated"] = true;
+        headers.push_back(std::move(h));
+    }
+    return json{{"available", true},
+                {"execBase", Hex(*execBase)},
+                {"chip", {{"free", chipFree}, {"largest", chipLargest}}},
+                {"fast", {{"free", fastFree}, {"largest", fastLargest}}},
+                {"memHeaders", headers}};
+}
+
+json HandleGetDebugResources(const McpHost& host)
+{
+    auto* emu = host.emulator ? host.emulator() : nullptr;
+    if (!emu || !emu->IsGameLoaded())
+        return Unavailable("Bartman's debug registry needs a running emulator.");
+    if (!emu->HasBartmanDebug())
+        return Unavailable("This core has no Bartman debug registry (adm_get_debug_resources).");
+    std::vector<AmigaEmulator::DebugResource> buf(AmigaEmulator::kMaxDebugResources);
+    const int n = emu->GetDebugResources(buf.data(), static_cast<int>(buf.size()));
+    static const char* kTypes[] = {"bitmap", "palette", "copperlist", "profile", "exocet"};
+    json list = json::array();
+    for (int i = 0; i < n; ++i) {
+        const auto& d = buf[static_cast<size_t>(i)];
+        std::string name(d.name, strnlen(d.name, sizeof(d.name)));
+        json j{{"type", d.type < 5 ? kTypes[d.type] : fmt::format("type {}", d.type)},
+               {"address", Hex(d.address)},
+               {"size", d.size},
+               {"name", name}};
+        if (d.type == 0) {
+            j["width"] = d.width;
+            j["height"] = d.height;
+            j["planes"] = d.numPlanes;
+            j["interleaved"] = (d.flags & 1) != 0;
+            j["masked"] = (d.flags & 2) != 0;
+            j["ham"] = (d.flags & 4) != 0;
+        } else if (d.type == 1) {
+            j["entries"] = d.numEntries;
+        }
+        list.push_back(std::move(j));
+    }
+    json r{{"available", true},
+           {"generation", emu->GetDebugResourceGeneration()},
+           {"supportEnabled", emu->IsBartmanDebugSupportEnabled()},
+           {"count", n},
+           {"resources", list}};
+    if (!emu->IsBartmanDebugSupportEnabled())
+        r["hint"] = "Bartman debug support is off, so a program cannot register anything: turn it "
+                    "on (Debugger > Bartman, then reset) before the program runs.";
+    return r;
+}
+
+json HandleSetCoreOption(const json& args, const McpHost& host)
+{
+    if (!args.contains("key") || !args["key"].is_string())
+        return Err("key (string) required, e.g. \"puae_floppy_speed\"");
+    const std::string key = args["key"].get<std::string>();
+    const EmulatorOptionInfo* info = FindEmulatorOption(key);
+    if (!info) {
+        std::string near;
+        for (const auto& o : GetEmulatorOptions()) {
+            const std::string k = o.key;
+            if (k.find(key.substr(0, std::min<size_t>(key.size(), 9))) != std::string::npos)
+                near += (near.empty() ? "" : ", ") + k;
+        }
+        return Err("unknown core option `" + key + "`" +
+                   (near.empty() ? "" : "; did you mean: " + near));
+    }
+    const bool clear = args.value("clear", false);
+    std::string value;
+    if (!clear) {
+        if (!args.contains("value"))
+            return Err("value required (or clear: true)");
+        value = args["value"].is_string() ? args["value"].get<std::string>() : args["value"].dump();
+        if (!IsEmulatorOptionValue(key, value)) {
+            std::string allowed;
+            for (size_t i = 0; i < info->valueCount; ++i)
+                allowed += (i ? ", " : "") + std::string(info->values[i].value);
+            return Err("`" + value + "` is not a value of " + key + "; it takes: " + allowed);
+        }
+    }
+    if (!host.setCoreOption)
+        return Unavailable("Core options can only be set with Peekaboo's emulator attached.");
+    return host.setCoreOption(key, value, args.value("persist", false));
+}
+
+json HandleAttachSymbols(const json& args, const McpHost& host)
+{
+    if (!args.contains("elf") || !args["elf"].is_string())
+        return Err("elf (path to the program's .elf) required");
+    std::map<std::string, uint32_t> given;
+    for (const char* kind : {"text", "data", "bss"}) {
+        if (!args.contains(kind))
+            continue;
+        uint32_t a = 0;
+        if (!GetAddr(args, kind, a))
+            return AddrArgError(args, kind);
+        given[kind] = a;
+    }
+    if (args.contains("sections")) {
+        if (!args["sections"].is_object())
+            return Err("sections must be an object of section name -> address");
+        for (const auto& [name, v] : args["sections"].items()) {
+            uint32_t a = 0;
+            if (!ParseAddr(v, a))
+                return Err("sections." + name + " is not an address");
+            given[name] = a;
+        }
+    }
+    if (!host.attachSymbols)
+        return Unavailable("Symbols can only be attached with Peekaboo's emulator attached.");
+    return host.attachSymbols(args["elf"].get<std::string>(), given);
 }
 
 json HandleListSegments(const McpHost& host)
@@ -1166,6 +1355,8 @@ const std::vector<std::string> kToolNames = {
     "trace_library_calls",   "add_dos_breakpoint",
     "remove_dos_breakpoint", "list_dos_breakpoints",
     "resolve_source_line",   "line_coverage",
+    "list_free_memory",      "get_debug_resources",
+    "set_core_option",       "attach_symbols",
 };
 
 } // namespace
@@ -1309,6 +1500,51 @@ void AppendMcpReToolManifest(json& tools)
          "path and size. Accepts a block number or a byte offset into the image.",
          {{"block", AddrSchema("512-byte block number")},
           {"offset", AddrSchema("byte offset into the image (converted to a block)")}});
+
+    // --- memory, registry, options, symbols ---
+    tool("list_free_memory",
+         "Exec's free memory, chunk by chunk: for every MemHeader on ExecBase->MemList its name, "
+         "attributes, bounds, mh_Free, the free chunks (address and size, in list order) and the "
+         "largest - what an AllocMem of a given size can actually get, which a total cannot "
+         "say. `consistent` is false when the chunks do not add up to mh_Free (a damaged "
+         "list). chip/fast give each type's free total and largest chunk.",
+         {{"minSize", IntSchema("only list chunks at least this big (default 0)")},
+          {"limit", IntSchema("chunks listed per MemHeader (default 64, 0 = all)")}});
+    tool("get_debug_resources",
+         "Bartman's debug registry: everything the running program registered with "
+         "debug_register_bitmap/palette/copperlist (and the Profile and Exocet blocks) - type, "
+         "address, size, name, and for a bitmap its width, height, planes and layout. "
+         "`generation` changes on every registration. Needs Bartman debug support on before "
+         "the program runs; the reply says when it is off.");
+    tool("set_core_option",
+         "Set one PuAE core option (puae_floppy_speed, puae_cpu_compatibility, ...) for THIS "
+         "session: it beats the saved setting and the model preset until Peekaboo exits, and "
+         "your saved preferences are not touched. persist:true saves it the way the Emulator "
+         "Preferences dialog does instead. clear:true removes a session value. The core reads "
+         "options on its next update: some apply at once, the machine's shape (CPU, memory, "
+         "chipset, Kickstart) on the next start or reset. An unknown key or a value the option "
+         "does not take is an error naming what it does take.",
+         {{"key", StrSchema("the option, e.g. puae_floppy_speed")},
+          {"value", StrSchema("its new value, e.g. \"800\" (turbo floppy)")},
+          {"persist", BoolSchema("save it to the preferences instead of this session only")},
+          {"clear", BoolSchema("remove this session's value for key")}});
+    tool("attach_symbols",
+         "Give symbols, source lines and call frames to a program no seglist describes - one a "
+         "disk's own loader put in memory (flattened, relocated, its .data and .bss not where "
+         "the ELF has them). Each ELF section is placed at the address you pass - text/data/"
+         "bss for the first executable, data and bss sections, or `sections` by name - or, "
+         "when not passed, wherever its bytes are found in memory (relocation sites ignored; "
+         "a .bss can only be passed). The reply lists every section with where it went and "
+         "how. From then on resolve_source_line, line_coverage, the profiler's function view "
+         "and the Call Stack use them, until the next compile-and-run.",
+         {{"elf", StrSchema("path to the program's .elf")},
+          {"text", AddrSchema("where its code section is")},
+          {"data", AddrSchema("where its data section is")},
+          {"bss", AddrSchema("where its bss section is")},
+          {"sections",
+           {{"type", "object"},
+            {"description", "other sections by name, e.g. {\".MEMF_CHIP\": \"0x20000\"}"}}}},
+         json::array({"elf"}));
 
     // --- reset survivors ---
     tool("list_resident_modules",
@@ -1528,6 +1764,14 @@ std::optional<json> DispatchMcpReTool(const std::string& name, const json& args,
         return HandleRemoveDosBreakpoint(args, host);
     if (name == "list_dos_breakpoints")
         return HandleListDosBreakpoints(host);
+    if (name == "list_free_memory")
+        return HandleListFreeMemory(args, host);
+    if (name == "get_debug_resources")
+        return HandleGetDebugResources(host);
+    if (name == "set_core_option")
+        return HandleSetCoreOption(args, host);
+    if (name == "attach_symbols")
+        return HandleAttachSymbols(args, host);
     return std::nullopt;
 }
 

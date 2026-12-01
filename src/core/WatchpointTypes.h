@@ -58,6 +58,22 @@ struct WatchpointInfo : WatchpointSpec
     uint64_t hits = 0;
 };
 
+// A PC breakpoint as the Breakpoints window holds it - list_breakpoints and the console's B.
+struct PcBreakpointInfo
+{
+    uint32_t addr = 0;
+    bool enabled = true;
+    bool condEnabled = false; // a register condition: (condReg & condMask) condOper condValue
+    std::string condReg;
+    std::string condOper;
+    uint32_t condValue = 0;
+    uint32_t condMask = 0xFFFFFFFFu;
+    int ignoreCount = 0;  // hits skipped before the first stop
+    bool oneShot = false; // removed after it first stops
+    uint64_t hits = 0;    // stops counted against it this session
+    std::string origin;   // "gdb" when the debugger set it; empty otherwise
+};
+
 // One recorded access, for log-mode watchpoints.
 struct WatchpointHit
 {

@@ -36,6 +36,12 @@ struct ScenarioManifest
     uint64_t frameCount = 0;
     bool coldBoot = true; // false = the SEED chunk carries a save state
     std::string notes;
+    // The core the goldens were last blessed on, and a hash of its DLL's bytes. The version
+    // alone cannot tell two builds apart: on 13 Nov 2026 a bless on "1.102.0" captured RAM
+    // digests that no build since has reproduced, while every later build matched the
+    // September goldens. Empty in a file blessed before these existed.
+    std::string blessedCore;
+    std::string blessedCoreHash;
 };
 
 // What one frame is expected to look like. `audioSamples` is kept out of the audio hash on

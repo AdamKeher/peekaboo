@@ -688,3 +688,33 @@ TEST(FrameHistoryStatsGaps, CountsPlacesWhereFrameNumbersSkip)
     ASSERT_TRUE(h.Record(20, blob, FrameInput{}));
     EXPECT_EQ(h.Stats().gapCount, 2u);
 }
+
+// Evicted payloads go back to a pool and carry later frames (23 Nov 2026: the main thread used to
+// allocate and free megabyte buffers every frame). A recycled buffer must never leak a byte of the
+// frame it held before: every frame still held reconstructs exactly, through many evictions and
+// with deltas of very different sizes, so buffers are reused across sizes.
+TEST(FrameHistory, RecycledBuffersNeverLeakAnEarlierFrame)
+{
+    FrameHistory h;
+    h.SetEnabled(true);
+    h.SetKeyframeInterval(8);
+    h.SetBudgetBytes(size_t(2) * 1024 * 1024); // a few groups of 64 K blobs: evicts constantly
+
+    std::vector<std::vector<uint8_t>> expected;
+    auto blob = MakeBlob(64 * 1024, 7);
+    for (uint64_t f = 0; f < 600; ++f) {
+        Churn(blob, static_cast<uint32_t>(1000 + f), (f % 7) * 40 + 1);
+        expected.push_back(blob);
+        ASSERT_TRUE(h.Record(f, blob, MakeInput(static_cast<uint16_t>(f))));
+    }
+    const auto s = h.Stats();
+    ASSERT_GT(s.evictedFrames, 300u) << "the budget must force evictions";
+    uint64_t oldest = 0, newest = 0;
+    ASSERT_TRUE(h.Range(oldest, newest));
+    for (uint64_t f = oldest; f <= newest; ++f) {
+        SCOPED_TRACE(f);
+        ASSERT_TRUE(h.Has(f));
+        EXPECT_EQ(h.Reconstruct(f), expected[f]);
+    }
+    EXPECT_LE(s.bytesUsed, size_t(2) * 1024 * 1024);
+}

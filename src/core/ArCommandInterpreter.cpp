@@ -309,6 +309,42 @@ bool ArCommandInterpreter::SplitAtLastComma(const std::string& s, std::string& l
     return true;
 }
 
+std::string ArCommandInterpreter::SearchRangeWithoutComma(const std::string& patternPart)
+{
+    const std::string t = Trim(patternPart);
+    if (!t.empty() && t[0] == '"') {
+        const size_t close = t.find('"', 1);
+        if (close != std::string::npos && !Trim(t.substr(close + 1)).empty())
+            return "Error: text after the closing quote. A range goes after a comma: "
+                   "F \"text\",<start> <end>";
+        return {};
+    }
+    // Two trailing tokens that read as an ascending address range, after at least one token of
+    // bytes. Bytes can be grouped any way ("DEADBEEF" = "DE AD BE EF"), so a pattern that really
+    // ends in such bytes can still be searched for by grouping them differently.
+    const auto tokens = Tokenize(t);
+    if (tokens.size() < 3)
+        return {};
+    auto addr = [](std::string tok) -> std::optional<uint32_t> {
+        if (!tok.empty() && tok[0] == '$')
+            tok.erase(0, 1);
+        if (tok.size() < 5 || tok.size() > 8)
+            return std::nullopt;
+        for (char c : tok)
+            if (!IsHexDigit(c))
+                return std::nullopt;
+        return static_cast<uint32_t>(std::stoul(tok, nullptr, 16));
+    };
+    const auto lo = addr(tokens[tokens.size() - 2]);
+    const auto hi = addr(tokens.back());
+    if (!lo || !hi || *hi <= *lo)
+        return {};
+    return fmt::format("Error: \"{} {}\" reads as a range, and a range goes after a comma: "
+                       "F <bytes>,{} {}. To search for those bytes, group them differently.",
+                       tokens[tokens.size() - 2], tokens.back(), tokens[tokens.size() - 2],
+                       tokens.back());
+}
+
 bool ArCommandInterpreter::ParsePattern(const std::string& s, std::vector<uint8_t>& out)
 {
     out.clear();
@@ -2566,6 +2602,11 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
     static const char* kUsage =
         "Usage: BS <addr> [IF <reg> <op> <val> [mask]] [N <count>] [ONESHOT]";
     auto tokens = Tokenize(args);
+    // "BS CLEAR" is what people reach for; it is BDA.
+    if (tokens.size() == 1 && (tokens[0] == "CLEAR" || tokens[0] == "clear")) {
+        CmdBreakDeleteAll({});
+        return;
+    }
     std::optional<uint32_t> addr = tokens.empty() ? std::nullopt : ParseNumber(tokens[0]);
     if (!addr) {
         Error(kUsage);
@@ -2631,25 +2672,29 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
     }
 
     const bool smart = condEnabled || ignore > 0 || oneShot;
+    if (smart && !m_host.addSmartBreakpoint) {
+        Error("Error: conditional breakpoints unavailable");
+        return;
+    }
+    // A breakpoint already at the address is replaced: the new condition, count and one-shot
+    // are what was asked for, and keeping the old one armed would silently ignore them.
+    const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(*addr);
+    const char* verb = replaced ? "replaced" : "set";
     if (!smart) {
         if (!m_host.addBreakpoint(*addr)) {
-            Error(fmt::format("Error: breakpoint already set at ${:08X}", *addr));
+            Error(fmt::format("Error: could not set a breakpoint at ${:08X}", *addr));
             return;
         }
-        Info(fmt::format("Breakpoint set at ${:08X}", *addr));
+        Info(fmt::format("Breakpoint {} at ${:08X}", verb, *addr));
         StateChanged();
         return;
     }
 
-    if (!m_host.addSmartBreakpoint) {
-        Error("Error: conditional breakpoints unavailable");
-        return;
-    }
     if (!m_host.addSmartBreakpoint(*addr, condEnabled, reg, oper, value, mask, ignore, oneShot)) {
-        Error(fmt::format("Error: breakpoint already set at ${:08X}", *addr));
+        Error(fmt::format("Error: could not set a breakpoint at ${:08X}", *addr));
         return;
     }
-    std::string msg = fmt::format("Breakpoint set at ${:08X}", *addr);
+    std::string msg = fmt::format("Breakpoint {} at ${:08X}", verb, *addr);
     if (condEnabled) {
         if (mask != 0xFFFFFFFFu)
             msg += fmt::format(" if ({} & ${:X}) {} ${:X}", reg, mask, oper, value);
@@ -2691,9 +2736,24 @@ void ArCommandInterpreter::CmdBreakList(const std::string&)
         Info("No breakpoints set.");
         return;
     }
-    EmitTableHead("Address    State");
-    for (const auto& [addr, enabled] : list) {
-        ArLine line(fmt::format("${:08X}  {}", addr, enabled ? "Enabled" : "Disabled"));
+    EmitTableHead("Address    State     Hits  Details");
+    for (const auto& b : list) {
+        std::string details;
+        if (b.condEnabled) {
+            if (b.condMask != 0xFFFFFFFFu)
+                details += fmt::format("if ({} & ${:X}) {} ${:X}", b.condReg, b.condMask,
+                                       b.condOper, b.condValue);
+            else
+                details += fmt::format("if {} {} ${:X}", b.condReg, b.condOper, b.condValue);
+        }
+        if (b.ignoreCount > 0)
+            details += fmt::format("{}ignore {}", details.empty() ? "" : ", ", b.ignoreCount);
+        if (b.oneShot)
+            details += fmt::format("{}one-shot", details.empty() ? "" : ", ");
+        if (!b.origin.empty())
+            details += fmt::format("{}set by {}", details.empty() ? "" : ", ", b.origin);
+        ArLine line(fmt::format("${:08X}  {:<8}  {:>4}  {}", b.addr,
+                                b.enabled ? "Enabled" : "Disabled", b.hits, details));
         line.Span(0, 9, ArColor::Address);
         Emit(line);
     }
@@ -3008,6 +3068,14 @@ void ArCommandInterpreter::CmdFind(const std::string& args, bool caseInsensitive
         rangePart = right;
     }
 
+    // A range goes after a comma. Without one, `F "EXOT" 0 1000000` ignored the range, and
+    // `F 518f48e7... C00000 C80000` searched for the two addresses as six more bytes and answered
+    // "Not found." (25 Sep 2026). Refuse both rather than answer a different question - and
+    // before the pattern is parsed, whose usage line would not say what was wrong.
+    if (const std::string why = SearchRangeWithoutComma(patternPart); !why.empty()) {
+        Error(why);
+        return;
+    }
     std::vector<uint8_t> pattern;
     if (!ParsePattern(patternPart, pattern)) {
         Error("Usage: F (-L) <string|bytes>(,<start> <end>)");

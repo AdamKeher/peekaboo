@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,7 +120,9 @@ struct McpHost
                        bool oneShot)>
         addSmartBreakpoint;
     std::function<bool(uint32_t addr)> removeBreakpoint;
-    std::function<std::vector<std::pair<uint32_t, bool>>()> listBreakpoints; // addr, enabled
+    std::function<std::vector<PcBreakpointInfo>()> listBreakpoints;
+    // Every PC breakpoint, from the core and from the Breakpoints window's list.
+    std::function<void()> clearAllBreakpoints;
     std::function<bool(uint32_t addr)> addWatchpoint;
     std::function<bool(uint32_t addr)> removeWatchpoint;
     std::function<std::vector<uint32_t>()> listWatchpoints;
@@ -232,6 +236,15 @@ struct McpHost
     // expect. Used by describe_address, the resident scanner and the library
     // tracer.
     std::function<exec::Readers()> execReaders;
+    // set_core_option: sets (or with an empty value clears) one PuAE option for this session, or
+    // saves it like the Preferences dialog when persist is true. Returns the reply.
+    std::function<nlohmann::json(const std::string& key, const std::string& value, bool persist)>
+        setCoreOption;
+    // attach_symbols: places an ELF's sections at the given addresses (by section name or by
+    // kind "text"/"data"/"bss"), finding the rest by their bytes. Returns the reply.
+    std::function<nlohmann::json(const std::string& elf,
+                                 const std::map<std::string, uint32_t>& given)>
+        attachSymbols;
     // The live memory map, for describe_address and the stolen-memory check.
     std::function<std::vector<AddressRegion>()> memoryRegions;
     // The same regions with their host pointers, for snapshot_memory.
@@ -376,11 +389,17 @@ private:
     DispatchProfilerTools(const std::string& name, const nlohmann::json& args, AmigaEmulator* emu);
 
     void BuildManifest();
+    // An argument the tool's schema does not declare, named in an error ("" when all are known).
+    // A misspelt one used to be ignored: get_cpu_trace {sinceSeq} (it is startSeq) answered the
+    // same first page every call and a paging loop never ended.
+    std::string UnknownArgumentError(const std::string& name, const nlohmann::json& args) const;
     void Record(const std::string& tool, const nlohmann::json& args, const nlohmann::json& result,
                 double ms);
 
     McpHost m_host;
     nlohmann::json m_manifest;
+    // Each tool's declared argument names, from m_manifest.
+    std::map<std::string, std::set<std::string>> m_toolArgs;
     nlohmann::json m_customRegsDef;
 
     // In-flight run_until_frame(wait: true). The request is re-dispatched once per frame (see
@@ -390,6 +409,7 @@ private:
     {
         bool active = false;
         uint64_t target = 0;
+        int64_t timeoutMs = 0;
         std::chrono::steady_clock::time_point deadline;
     };
     PendingFrameWait m_frameWait;

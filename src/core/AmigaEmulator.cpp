@@ -1654,8 +1654,23 @@ int AmigaEmulator::GetBlitData(uint32_t off, uint32_t count, BlitWord* out) cons
 
 void AmigaEmulator::SetBlitterVisEnabled(bool enabled)
 {
+    m_blitVisRequested = enabled;
+    ApplyBlitterVis();
+}
+
+void AmigaEmulator::SetBlitterVisForCapture(bool enabled)
+{
+    m_blitVisForCapture = enabled;
+    ApplyBlitterVis();
+}
+
+// The map on while the overlay or a recording wants it. Compared against what the core was last
+// told, which an unloaded core resets: a request outliving a core reload arms the next one.
+void AmigaEmulator::ApplyBlitterVis()
+{
     if (!m_adm_set_blitter_vis_enabled)
         return; // core predates the provenance patch
+    const bool enabled = m_blitVisRequested || m_blitVisForCapture;
     if (m_blitVisEnabled == enabled)
         return;
 
@@ -2320,7 +2335,10 @@ bool AmigaEmulator::IsDebugBreakPending() const
 
     if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_debug_break_pending)
         return kprintfBreak;
-    if (m_adm_get_debug_break_pending() == 0) {
+    // Update() may already have taken the core's flag to end a catch-up batch.
+    const bool latched = m_coreBreakLatched;
+    m_coreBreakLatched = false;
+    if (m_adm_get_debug_break_pending() == 0 && !latched) {
         // Nothing from the core: a KPrintF match is the whole reason for this break, so clear
         // any stale watchpoint details that would otherwise be reported alongside it.
         if (kprintfBreak)
@@ -2368,6 +2386,8 @@ bool AmigaEmulator::GetLastKprintfHit(core::KprintfHit& out) const
 
 void AmigaEmulator::ArmDebugTrace() const
 {
+    // adm_arm_debug() clears the core's pending break; a latched copy of it goes too.
+    m_coreBreakLatched = false;
     if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_debug)
         return;
     m_adm_arm_debug();
@@ -3194,7 +3214,11 @@ AmigaEmulator::VideoResolution AmigaEmulator::GetVideoResolution() const
 
 std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
 {
-    // 1. A user override beats everything.
+    // 0. This session's override (MCP set_core_option) beats even the user's setting.
+    if (auto it = m_sessionVariables.find(key); it != m_sessionVariables.end())
+        return it->second;
+
+    // 1. A user override beats everything else.
     if (auto it = m_userVariables.find(key); it != m_userVariables.end())
         return it->second;
 
@@ -3234,6 +3258,15 @@ std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
 void AmigaEmulator::SetUserVariable(const std::string& key, const std::string& value)
 {
     m_userVariables[key] = value;
+    m_variablesUpdated = true;
+}
+
+void AmigaEmulator::SetSessionVariable(const std::string& key, const std::string& value)
+{
+    if (value.empty())
+        m_sessionVariables.erase(key);
+    else
+        m_sessionVariables[key] = value;
     m_variablesUpdated = true;
 }
 
@@ -4955,8 +4988,11 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
     // An intermediate completed frame cannot be observed before the next retro_run(). Keep all
     // emulation-facing bookkeeping above and disk state below, but defer large debug-ring copies
-    // until the final catch-up frame. A mid-frame return is always harvested in full.
-    if (!harvestFrame && frameBoundaryCrossed) {
+    // until the final catch-up frame. A mid-frame return is always harvested in full, and so is
+    // every frame of a composed film: its composer draws each frame from that frame's own logs
+    // (the Exocet video's palette strip, sprites and blitter fill), the catch-up ones included.
+    const bool composingFilm = m_videoCompose && IsVideoRecording();
+    if (!harvestFrame && frameBoundaryCrossed && !composingFilm) {
         HarvestDiskEventsAndState();
         // This return skips the block that recomputes m_partialFrame, so clear it here: a
         // boundary was crossed, which is the definition of a whole frame. Left stale from
@@ -5409,6 +5445,18 @@ void AmigaEmulator::Update()
         m_frameAccumulator -= frameDuration;
         if (!completed || finalFrame)
             break;
+        // A breakpoint can stop the core in a call that ALSO crossed a frame boundary - a
+        // VBlank handler's first instruction runs just after vpos 0 - and that call reports the
+        // frame complete. Running the batch's next frame then executed the instruction under
+        // the breakpoint before anyone saw the stop, which was reported one instruction late
+        // (1 stop in 10 on Kickstart's level-3 handler, 22 Nov 2026). Take the core's flag
+        // here, keep it for IsDebugBreakPending(), and end the batch on the frame it stopped in.
+        if (m_adm_get_debug_break_pending && m_adm_get_debug_break_pending() != 0) {
+            m_coreBreakLatched = true;
+            if (m_adm_redraw_frame)
+                m_adm_redraw_frame();
+            break;
+        }
         // A host break raised by a frame the batch did not expect to stop on: stop anyway, and
         // show the frame it stopped on, which the batch had not presented.
         if (m_hostBreakPending) {
@@ -5471,6 +5519,7 @@ void AmigaEmulator::RunToFrameEnd()
     // Play/Resume doesn't immediately re-pause on a stale flag.
     if (m_adm_get_debug_break_pending)
         (void)m_adm_get_debug_break_pending();
+    m_coreBreakLatched = false;
     m_lastFrameTime = std::chrono::steady_clock::now();
     m_frameAccumulator = 0.0;
 }
@@ -5537,6 +5586,28 @@ void AmigaEmulator::SetStateCaptureEnabled(bool enable)
     // mistake the stale sequence for a fresh capture.
     if (!enable)
         m_lastFrameStartStateSeq = 0;
+}
+
+bool AmigaEmulator::SaveStateForRestoreInto(std::vector<uint8_t>& out)
+{
+    if (!m_coreLoaded || !m_gameLoaded)
+        return false;
+    if (m_stateCaptureArmed && m_adm_get_frame_start_state) {
+        ActiveInstanceScope _g(this);
+        uint64_t seq = 0;
+        const size_t need = m_adm_get_frame_start_state(nullptr, 0, &seq);
+        if (need > 0) {
+            out.resize(need); // no-op once the buffer has the size: the core overwrites it all
+            if (m_adm_get_frame_start_state(out.data(), out.size(), &seq) == need) {
+                m_lastFrameStartStateSeq = seq;
+                return true;
+            }
+        }
+    }
+    // Anything less usual - capture unarmed, nothing captured yet - goes the long way, which
+    // also does that path's bookkeeping.
+    out = SaveStateForRestore();
+    return !out.empty();
 }
 
 std::vector<uint8_t> AmigaEmulator::SaveStateForRestore()
@@ -6901,6 +6972,10 @@ bool AmigaEmulator::StartVideoRecording(const std::string& path, const VideoCapt
     const uint32_t sampleRate = static_cast<uint32_t>(m_coreSampleRate);
 
     const auto& info = core::GetVideoCaptureCodecInfo(options.codec);
+    if (options.enlargeTo4K && !info.needsFfmpeg) {
+        outError = "4K needs one of FFmpeg's codecs: H.264, H.265 or FFV1";
+        return false;
+    }
     std::unique_ptr<core::VideoCaptureSink> sink;
     if (info.needsFfmpeg) {
         core::FfmpegRecorder::Config config;
@@ -6914,6 +6989,7 @@ bool AmigaEmulator::StartVideoRecording(const std::string& path, const VideoCapt
         config.scaleY = scaleY;
         config.aspectNum = aspectNum;
         config.aspectDen = aspectDen;
+        config.enlargeTo4K = options.enlargeTo4K;
         config.fps = fps;
         config.sampleRate = sampleRate;
         auto recorder = std::make_unique<core::FfmpegRecorder>();
@@ -6977,7 +7053,7 @@ bool AmigaEmulator::GetCaptureGeometry(CaptureGeometry& out) const
 }
 
 bool AmigaEmulator::GetVideoCaptureSize(int& outWidth, int& outHeight, int& sourceWidth,
-                                        int& sourceHeight) const
+                                        int& sourceHeight, double* displayAspect) const
 {
     CaptureGeometry geometry;
     if (!m_coreLoaded || !m_gameLoaded || !GetCaptureGeometry(geometry)) {
@@ -6988,6 +7064,8 @@ bool AmigaEmulator::GetVideoCaptureSize(int& outWidth, int& outHeight, int& sour
     outHeight = geometry.height * geometry.scaleY;
     sourceWidth = geometry.width;
     sourceHeight = geometry.height;
+    if (displayAspect)
+        *displayAspect = geometry.aspect;
     return true;
 }
 
@@ -7013,6 +7091,7 @@ void AmigaEmulator::EndVideoCapture(const std::string& reason)
     m_videoComposed.shrink_to_fit();
     // The taps the composer asked for, off again unless a window still wants them
     SetAudioTraceForCapture(false);
+    SetBlitterVisForCapture(false);
     if (m_captureArmedDebugDma) {
         SetDebugDma(0);
         m_captureArmedDebugDma = false;

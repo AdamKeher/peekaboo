@@ -1,5 +1,7 @@
 #include "McpServer.h"
 
+#include <algorithm>
+
 #include <httplib.h>
 #include <chrono>
 
@@ -117,13 +119,21 @@ void McpServer::Start(int port, const std::string& token)
             m_pending.push_back(request);
         }
 
-        // Block this httplib worker thread until the main thread drains + fulfils the request.
-        if (fut.wait_for(std::chrono::seconds(kRequestTimeoutSeconds)) !=
-            std::future_status::ready) {
-            res.status = 504;
-            res.set_content(R"j({"error":"tool timed out (main thread busy?)"})j",
-                            "application/json");
-            return;
+        // Block this httplib worker thread until the main thread drains + fulfils the request,
+        // for kRequestTimeoutSeconds or the longer budget a deferred tool asked for.
+        const auto waitStart = std::chrono::steady_clock::now();
+        while (fut.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+            const int64_t budgetMs =
+                std::max<int64_t>(int64_t{kRequestTimeoutSeconds} * 1000, request->budgetMs.load());
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - waitStart)
+                                    .count();
+            if (waited >= budgetMs) {
+                res.status = 504;
+                res.set_content(R"j({"error":"tool timed out (main thread busy?)"})j",
+                                "application/json");
+                return;
+            }
         }
 
         try {
@@ -191,6 +201,9 @@ void McpServer::DrainPending(const ToolDispatch& dispatch)
         // The tool is waiting on the emulator, which only advances once this function returns.
         // Leave the worker parked on its future and try again next frame.
         if (result.is_object() && result.value(kRetryKey, false)) {
+            if (result.contains(kRetryBudgetKey) && result[kRetryBudgetKey].is_number_integer())
+                req->budgetMs.store(std::clamp<int64_t>(result[kRetryBudgetKey].get<int64_t>(), 0,
+                                                        int64_t{kMaxDeferredSeconds} * 1000));
             deferred.push_back(req);
             continue;
         }

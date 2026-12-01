@@ -97,16 +97,11 @@ void WireEmulatorHostHooks(Host& host, EmulatorView* view, BreakpointsView* bps)
     };
     host.removeBreakpoint = [bps](uint32_t addr) { return bps && bps->RemoveEntryAt(addr, "PC"); };
     host.listBreakpoints = [bps]() {
-        std::vector<std::pair<uint32_t, bool>> out;
-        if (!bps)
-            return out;
-        for (const auto& e : bps->GetEntries()) {
-            if (e.type != "PC")
-                continue;
-            if (auto addr = core::ParseHexAddress(e.address))
-                out.push_back({*addr, e.enabled});
-        }
-        return out;
+        return bps ? bps->ListPcBreakpoints() : std::vector<core::PcBreakpointInfo>{};
+    };
+    host.clearAllBreakpoints = [bps]() {
+        if (bps)
+            bps->ClearAllByType("PC");
     };
     // Break-on-KPrintF-text. The rules live in AmigaEmulator (which does the matching against the
     // serial debug output), so the console, MCP and the Breakpoints window all drive one store.

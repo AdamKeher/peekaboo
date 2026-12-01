@@ -10,7 +10,9 @@
 
 namespace {
 
-constexpr int kTestPort = 17474;
+// One port per test: under ctest -j both used to bind 17474 at once and one failed now and then.
+constexpr int kLoadTestPort = 17481;
+constexpr int kRunTestPort = 17482;
 
 bool WaitUntilReady(httplib::Client& client)
 {
@@ -26,10 +28,10 @@ bool WaitUntilReady(httplib::Client& client)
 
 TEST(PeekabooHttpServerTest, LoadEndpointGatesOriginAndContentType)
 {
-    adm::core::PeekabooHttpServer server(kTestPort);
+    adm::core::PeekabooHttpServer server(kLoadTestPort);
     server.Start();
 
-    httplib::Client client("127.0.0.1", kTestPort);
+    httplib::Client client("127.0.0.1", kLoadTestPort);
     ASSERT_TRUE(WaitUntilReady(client));
 
     const std::string body = R"({"fileUrl":"https://files.example/demo.adf"})";
@@ -75,10 +77,10 @@ TEST(PeekabooHttpServerTest, LoadEndpointGatesOriginAndContentType)
 
 TEST(PeekabooHttpServerTest, AcceptsOnlyValidLocalRunRequests)
 {
-    adm::core::PeekabooHttpServer server(kTestPort);
+    adm::core::PeekabooHttpServer server(kRunTestPort);
     server.Start();
 
-    httplib::Client client("127.0.0.1", kTestPort);
+    httplib::Client client("127.0.0.1", kRunTestPort);
     ASSERT_TRUE(WaitUntilReady(client));
 
     auto missingProgram = client.Post("/api/run", R"({})", "application/json");

@@ -1,5 +1,7 @@
 #include "PeekabooHttpServer.h"
 
+#include <fmt/format.h>
+
 #include <httplib.h>
 #include <algorithm>
 #include <array>
@@ -60,6 +62,7 @@ void PeekabooHttpServer::Start()
             if (state.generation != m_runGeneration) {
                 state.programLoaded = false;
                 state.segments = 0;
+                state.droppedBreakpoints.clear();
             }
         }
         // programLoaded is what the VS Code integration waits for before attaching gdb: the
@@ -74,6 +77,15 @@ void PeekabooHttpServer::Start()
             {"paused", state.paused},
             {"running", state.running},
         };
+        if (!state.droppedBreakpoints.empty()) {
+            nlohmann::json dropped = nlohmann::json::array();
+            for (uint32_t addr : state.droppedBreakpoints)
+                dropped.push_back(fmt::format("${:08X}", addr));
+            body["droppedBreakpoints"] = dropped;
+            body["droppedBreakpointsNote"] =
+                "PC breakpoints in the previous build's code, removed because the program "
+                "changed: at the same addresses the new build has different instructions";
+        }
         res.set_content(body.dump(), "application/json");
     });
 

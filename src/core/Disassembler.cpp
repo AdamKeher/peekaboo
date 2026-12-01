@@ -50,6 +50,52 @@ Disassembler::DisassembleRange(uint32_t start, int maxLines, std::optional<uint3
     return lines;
 }
 
+std::string Disassembler::WithoutLiveAnnotations(const std::string& mnemonic)
+{
+    // The two shapes UAE appends after an operand: " == $xxxxxxxx" (the effective address, or
+    // what is there) and " [xx]" / " [xxxx]" / " [xxxxxxxx]" (the value at it).
+    auto annotationAt = [&](size_t at) -> size_t {
+        auto hexRun = [&](size_t from) {
+            size_t e = from;
+            while (e < mnemonic.size() && std::isxdigit(static_cast<unsigned char>(mnemonic[e])))
+                ++e;
+            return e - from;
+        };
+        if (mnemonic.compare(at, 5, " == $") == 0 && hexRun(at + 5) == 8)
+            return 13;
+        if (mnemonic.compare(at, 2, " [") == 0) {
+            const size_t n = hexRun(at + 2);
+            if ((n == 2 || n == 4 || n == 8) && at + 2 + n < mnemonic.size() &&
+                mnemonic[at + 2 + n] == ']')
+                return n + 3;
+        }
+        return 0;
+    };
+    std::string out;
+    out.reserve(mnemonic.size());
+    for (size_t i = 0; i < mnemonic.size();) {
+        const size_t len = mnemonic[i] == ' ' ? annotationAt(i) : 0;
+        if (len == 0) {
+            out.push_back(mnemonic[i++]);
+            continue;
+        }
+        // The operand it follows: "(PC,$xxxx)" alone is time-independent.
+        bool keep = false;
+        const size_t open = out.rfind('(');
+        if (open != std::string::npos && !out.empty() && out.back() == ')') {
+            std::string operand = out.substr(open);
+            for (auto& ch : operand)
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            keep = operand.rfind("(PC,$", 0) == 0 && operand.find(',', 4) == std::string::npos &&
+                   operand.find('=') == std::string::npos;
+        }
+        if (keep)
+            out.append(mnemonic, i, len);
+        i += len;
+    }
+    return out;
+}
+
 std::string Disassembler::FormatLine(const Line& line)
 {
     std::string out = fmt::format("{:08X}: {}", line.address, line.hex);

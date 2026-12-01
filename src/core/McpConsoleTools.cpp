@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 
 #include <fmt/format.h>
 
@@ -24,6 +25,39 @@ const McpConsoleToolSpec* FindSpec(const std::string& name)
     auto it = std::find_if(specs.begin(), specs.end(),
                            [&](const McpConsoleToolSpec& spec) { return name == spec.name; });
     return it == specs.end() ? nullptr : &*it;
+}
+
+// The hits of a find_memory search as a list, so a caller need not scrape the console text.
+// The console prints them four to a line as "$XXXXXXXX" (ReportMatches); the -L form prints
+// memory dumps instead and gets no list.
+void AddSearchMatches(json& result, const std::string& output)
+{
+    json matches = json::array();
+    bool capped = false;
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.find("capped") != std::string::npos)
+            capped = true;
+        std::istringstream words(line);
+        std::string w;
+        std::vector<std::string> found;
+        bool onlyAddresses = true;
+        while (words >> w) {
+            if (w.size() == 9 && w[0] == '$' &&
+                std::all_of(w.begin() + 1, w.end(),
+                            [](unsigned char c) { return std::isxdigit(c) != 0; }))
+                found.push_back(w.substr(1));
+            else
+                onlyAddresses = false;
+        }
+        if (onlyAddresses)
+            for (auto& a : found)
+                matches.push_back(std::move(a));
+    }
+    result["matches"] = std::move(matches);
+    if (capped)
+        result["capped"] = true;
 }
 
 } // namespace
@@ -81,7 +115,9 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
         {"find_memory",
          {"F", "FS", "FR"},
          "Search memory. F is exact, FS is case-insensitive, and FR is relative. Arguments use "
-         "the console syntax: (-L) <string|bytes>(,<start> <end>)."},
+         "the console syntax: (-L) <string|bytes>(,<start> <end>) - the range goes after a "
+         "COMMA (a range without one is refused). The reply's `matches` lists every hit as hex "
+         "(not with -L)."},
         {"find_memory_accesses",
          {"FA", "FAQ"},
          "Find instructions accessing an address; FAQ is concise. Arguments: <addr> (<start> "
@@ -393,6 +429,8 @@ DispatchMcpConsoleTool(const std::string& name, const json& args,
     json result{{"command", command}, {"output", output}};
     if (transcript.size() > 1)
         result["transcript"] = std::move(transcript);
+    if (std::string(spec->name) == "find_memory")
+        AddSearchMatches(result, output);
     return result;
 }
 

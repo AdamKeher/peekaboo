@@ -60,6 +60,10 @@ public:
         int scaleY = 1;
         int aspectNum = 0; // display aspect, as AviRecorder takes it
         int aspectDen = 0;
+        // Enlarged by FFmpeg to fill 3840x2160 at the display aspect (FourKSize), for uploading:
+        // YouTube's bitrate follows the uploaded size. The pipe still carries width*scaleX by
+        // height*scaleY.
+        bool enlargeTo4K = false;
         int fps = 50;
         uint32_t sampleRate = 0; // 0: no sound
         uint32_t channels = 2;
@@ -82,10 +86,17 @@ public:
     uint32_t FramesWritten() const override { return m_frames.load(); }
     uint64_t BytesWritten() const override;
     const std::string& Path() const override { return m_config.path; }
-    int OutputWidth() const override { return m_outWidth; }
-    int OutputHeight() const override { return m_outHeight; }
+    int OutputWidth() const override { return m_fileWidth; }
+    int OutputHeight() const override { return m_fileHeight; }
 
-    // The ffmpeg command lines, for the tests and the log.
+    // The size a film of width x height shown at aspectNum:aspectDen (none: its own shape) is
+    // enlarged to by enlargeTo4K: the largest even size inside 3840x2160 at that shape. One
+    // already that big - the Exocet video - keeps its size.
+    static void FourKSize(int width, int height, int aspectNum, int aspectDen, int& outWidth,
+                          int& outHeight);
+
+    // The ffmpeg command lines, for the tests and the log. outWidth x outHeight is what the pipe
+    // carries.
     static std::vector<std::string> EncodeArgs(const Config& config, int outWidth, int outHeight,
                                                const std::filesystem::path& videoTemp);
     static std::vector<std::string> MuxArgs(const Config& config,
@@ -99,8 +110,10 @@ private:
     std::string LogTail() const;
 
     Config m_config;
-    int m_outWidth = 0;
+    int m_outWidth = 0; // down the pipe
     int m_outHeight = 0;
+    int m_fileWidth = 0; // in the file: the same, or enlarged to 4K
+    int m_fileHeight = 0;
     size_t m_frameBytes = 0;
     size_t m_queueDepth = 0; // frames, from their size
     std::filesystem::path m_videoTemp;

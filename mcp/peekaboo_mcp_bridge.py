@@ -48,7 +48,9 @@ def _http_post(path: str, payload: dict):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(URL + path, data=data, headers=_headers(), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        # Long enough for the longest wait a tool can ask Peekaboo for (run_until_frame's
+        # timeoutMs, up to 30 minutes); Peekaboo answers 504 itself for anything stuck.
+        with urllib.request.urlopen(req, timeout=1860) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:

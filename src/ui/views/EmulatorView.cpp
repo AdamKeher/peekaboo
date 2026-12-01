@@ -2224,6 +2224,7 @@ void EmulatorView::FinishSteppedFrame()
             return; // the step completed cleanly
         if (!m_debugBreakFilter || !m_debugBreakFilter()) {
             // A real stop. Surface it the same way the running path does.
+            m_lastStopWasBreak = true;
             if (m_onDebugBreak)
                 m_onDebugBreak();
             return;
@@ -3218,6 +3219,7 @@ void EmulatorView::LoadVideoCaptureSettings()
         m_videoCodecChosen = true;
     }
     m_videoQuality = prefs.videoCaptureQuality;
+    m_video4K = prefs.videoCapture4K;
     m_videoPath = prefs.videoCapturePath;
     m_ffmpegPath = prefs.ffmpegPath;
 }
@@ -3227,7 +3229,7 @@ void EmulatorView::SaveVideoCaptureSettings()
     if (!m_userPreferences)
         return;
     const auto& info = core::GetVideoCaptureCodecInfo(m_videoCodec);
-    m_userPreferences->SetVideoCapture(m_videoCodecChosen ? info.id : "", m_videoQuality,
+    m_userPreferences->SetVideoCapture(m_videoCodecChosen ? info.id : "", m_videoQuality, m_video4K,
                                        m_videoPath);
     m_userPreferences->SetFfmpegPath(m_ffmpegPath);
 }
@@ -3246,6 +3248,54 @@ void EmulatorView::StartFfmpegProbe()
     const std::string path = m_ffmpegPath;
     m_ffmpegProbe =
         std::async(std::launch::async, [path] { return core::FfmpegTools::Probe(path); });
+}
+
+// What the Exocet video draws on and around the Amiga's picture, under its checkbox: greyed while
+// the film is not the Exocet video, the choices kept.
+void EmulatorView::DrawExocetVideoLayers(bool enabled)
+{
+    struct Layer
+    {
+        const char* label;
+        bool* value;
+        const char* tip;
+    };
+    // Read across: the left column beside the picture, the right one over it
+    const Layer layers[] = {
+        {"Palette strip##exocet", &m_exocetLayers.palette,
+         "COLOR00-31 as each scanline showed them, a pixel each, down the picture's left edge."},
+        {"Sprite boxes##exocet", &m_exocetLayers.spriteBoxes,
+         "Each sprite's bounding box over the picture."},
+        {"Sprite scanlines##exocet", &m_exocetLayers.spriteLines,
+         "The lines each of the eight sprites covers, down the picture's right edge."},
+        {"Blitter fill##exocet", &m_exocetLayers.blitFill,
+         "The pixels the blitter wrote, coloured by blit. No boxes."},
+        {"Bitplanes##exocet", &m_exocetLayers.bitplanes,
+         "Each bitplane as a thumbnail, in a column between the picture and the grid."},
+        {"Geometry##exocet", &m_exocetLayers.geometry,
+         "The display window and the data fetch over the picture: the window untinted, its size "
+         "under it."},
+        {"Frame scrubber##exocet", &m_exocetLayers.scrubber,
+         "The Frame Scrubber's timeline of the whole frame under the grid: free bus slots a "
+         "line, DMA, Bartman idle regions, the blits and the copper's instructions, with the "
+         "frame's totals."},
+        {"Copper raster##exocet", &m_exocetLayers.copperRaster,
+         "The copper's instructions over the picture, each where the beam was when it ran, as "
+         "the Display window's raster overlay draws them."},
+    };
+    ImGui::BeginDisabled(!enabled);
+    ImGui::Indent();
+    if (ImGui::BeginTable("##exocetLayers", 2, ImGuiTableFlags_SizingStretchSame)) {
+        for (const Layer& layer : layers) {
+            ImGui::TableNextColumn();
+            ImGui::Checkbox(layer.label, layer.value);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", layer.tip);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Unindent();
+    ImGui::EndDisabled();
 }
 
 void EmulatorView::DrawVideoCaptureSection()
@@ -3367,15 +3417,63 @@ void EmulatorView::DrawVideoCaptureSection()
 
     // The Exocet video: the frame with the grid, the timeline and the memory around it, at 4K.
     // Greyed with the reason when there is no pack, or the codec cannot take 4K. Not offered at
-    // all while Exocet is hidden: nothing has set it up (core/PrivateFeatures.h).
-    bool exocetVideo = false;
+    // all while Exocet is hidden: nothing has set it up (core/PrivateFeatures.h). Worked out
+    // here, before the Size line, which it greys.
+    std::string exocetReason;
     if (m_setUpExocetVideo) {
-        std::string exocetReason =
+        exocetReason =
             m_exocetVideoUnavailable ? m_exocetVideoUnavailable() : "Exocet is not available.";
         if (exocetReason.empty() && !info.needsFfmpeg)
             exocetReason =
                 "The 4K Exocet video needs one of FFmpeg's codecs: H.264, H.265 or FFV1.";
-        exocetVideo = m_videoExocet && exocetReason.empty();
+    }
+    const bool exocetVideo = m_setUpExocetVideo && m_videoExocet && exocetReason.empty();
+
+    // Size: the machine's own, or enlarged to fill 4K for uploading - YouTube's bitrate follows
+    // the uploaded size, and a 720x574 film is served at 480p. FFmpeg does the enlarging, so it
+    // takes FFmpeg's codecs; the Exocet video is 4K already.
+    int outW = 0, outH = 0, srcW = 0, srcH = 0, fourKW = 0, fourKH = 0;
+    double displayAspect = 0.0;
+    const bool haveSize =
+        m_emulator && m_emulator->GetVideoCaptureSize(outW, outH, srcW, srcH, &displayAspect);
+    if (haveSize)
+        core::FfmpegRecorder::FourKSize(outW, outH,
+                                        static_cast<int>(std::lround(displayAspect * 10000.0)),
+                                        10000, fourKW, fourKH);
+    std::string sizeReason;
+    if (!info.needsFfmpeg)
+        sizeReason = "4K needs one of FFmpeg's codecs: H.264, H.265 or FFV1.";
+    else if (exocetVideo)
+        sizeReason = "The Exocet video is 4K already.";
+    const bool use4K = m_video4K && sizeReason.empty();
+    const std::string machineSize =
+        haveSize ? fmt::format("Machine's size ({}x{})", outW, outH) : "Machine's size";
+    const std::string fourKSize =
+        haveSize ? fmt::format("4K for YouTube ({}x{})", fourKW, fourKH) : "4K for YouTube";
+    ImGui::BeginDisabled(!sizeReason.empty());
+    ImGui::SetNextItemWidth(-buttonWidth - ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::BeginCombo("Size##video", use4K ? fourKSize.c_str() : machineSize.c_str())) {
+        if (ImGui::Selectable(machineSize.c_str(), !m_video4K)) {
+            m_video4K = false;
+            SaveVideoCaptureSettings();
+        }
+        if (ImGui::Selectable(fourKSize.c_str(), m_video4K)) {
+            m_video4K = true;
+            SaveVideoCaptureSettings();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", sizeReason.empty()
+                                    ? "4K: the picture enlarged without blurring to fill "
+                                      "3840x2160 at its shape, at the machine's frame rate. "
+                                      "YouTube gives a 4K upload many times the bitrate of a "
+                                      "small one, which keeps pixel edges sharp; it serves "
+                                      "720x574 at 480p."
+                                    : sizeReason.c_str());
+
+    if (m_setUpExocetVideo) {
         ImGui::BeginDisabled(!exocetReason.empty());
         bool exocetChecked = exocetVideo;
         if (ImGui::Checkbox("Exocet video (4K)##video", &exocetChecked))
@@ -3388,6 +3486,7 @@ void EmulatorView::DrawVideoCaptureSection()
                                           "memory over the drives, and Paula's voices over the "
                                           "DMA slots."
                                         : exocetReason.c_str());
+        DrawExocetVideoLayers(exocetVideo);
     }
 
     // FFmpeg: found, or not and how to fix that.
@@ -3468,10 +3567,11 @@ void EmulatorView::DrawVideoCaptureSection()
             AmigaEmulator::VideoCaptureOptions options;
             options.codec = m_videoCodec;
             options.quality = m_videoQuality;
+            options.enlargeTo4K = use4K;
             options.ffmpegExecutable = m_ffmpegTools.executable;
             std::string error;
             if (exocetVideo && m_setUpExocetVideo)
-                error = m_setUpExocetVideo(options);
+                error = m_setUpExocetVideo(options, m_exocetLayers);
             if (!error.empty() || !m_emulator->StartVideoRecording(m_videoPath, options, error))
                 m_videoStatus = fmt::format("Could not start recording: {}", error);
             else
@@ -3492,13 +3592,16 @@ void EmulatorView::DrawVideoCaptureSection()
 
     // What this codec costs at the size the machine is running, said before somebody records a
     // whole demo with it. The size depends on the screen mode: a superhires field is quadrupled.
-    int outW = 0, outH = 0, srcW = 0, srcH = 0;
-    const bool haveSize = m_emulator && m_emulator->GetVideoCaptureSize(outW, outH, srcW, srcH);
     std::string note;
     if (exocetVideo)
         note = "Records 3840x2160, the machine's picture enlarged without blurring. Where "
                "FFmpeg cannot encode 4K as fast as the machine runs, the machine waits for it; "
                "the film keeps its timing. ";
+    else if (haveSize && use4K)
+        note = fmt::format("Records {}x{} - the machine's {}x{}, enlarged without blurring to "
+                           "fill 4K. Where FFmpeg cannot keep up, the machine waits for it; the "
+                           "film keeps its timing. ",
+                           fourKW, fourKH, srcW, srcH);
     else if (haveSize)
         note = (outW == srcW && outH == srcH)
                    ? fmt::format("Records {}x{}. ", outW, outH)
@@ -3743,6 +3846,7 @@ void EmulatorView::HandlePostStepStop()
     m_isPaused = true;
     m_runIsStepOver = false; // the transient step-over run (if any) has ended
     ReleaseMouse();
+    m_lastStopWasBreak = breakPending;
     if (m_onDebugBreak)
         m_onDebugBreak();
 }

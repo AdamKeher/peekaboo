@@ -55,6 +55,12 @@ public:
      */
     bool Relocate(const std::vector<AmigaSegment>& segments, std::string& outError);
 
+    /// The sections alone, none placed yet - for a program no seglist describes (attach_symbols).
+    void SetSections(std::vector<MappedSection> sections);
+    /// Put one section at `runtimeBase`. The map counts as relocated once any section is placed;
+    /// an unplaced one translates nothing.
+    void Place(size_t index, uint32_t runtimeBase);
+
     void Clear();
 
     [[nodiscard]] bool IsLoaded() const { return !m_sections.empty(); }

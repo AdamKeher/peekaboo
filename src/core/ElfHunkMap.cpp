@@ -282,11 +282,30 @@ std::string ElfHunkMap::QOffsetsReply() const
            ";";
 }
 
+void ElfHunkMap::SetSections(std::vector<MappedSection> sections)
+{
+    m_sections = std::move(sections);
+    for (auto& s : m_sections)
+        s.relocated = false;
+    m_relocated = false;
+}
+
+void ElfHunkMap::Place(size_t index, uint32_t runtimeBase)
+{
+    if (index >= m_sections.size())
+        return;
+    m_sections[index].runtimeBase = runtimeBase;
+    m_sections[index].relocated = true;
+    m_relocated = true;
+}
+
 std::optional<uint32_t> ElfHunkMap::ToRuntime(uint32_t linkAddr) const
 {
     if (!m_relocated)
         return std::nullopt;
     for (const auto& s : m_sections) {
+        if (!s.relocated)
+            continue;
         if (linkAddr >= s.linkAddr && linkAddr < s.linkAddr + s.size)
             return s.runtimeBase + (linkAddr - s.linkAddr);
     }
@@ -298,6 +317,8 @@ std::optional<uint32_t> ElfHunkMap::ToLink(uint32_t runtimeAddr) const
     if (!m_relocated)
         return std::nullopt;
     for (const auto& s : m_sections) {
+        if (!s.relocated)
+            continue;
         if (runtimeAddr >= s.runtimeBase && runtimeAddr < s.runtimeBase + s.size)
             return s.linkAddr + (runtimeAddr - s.runtimeBase);
     }

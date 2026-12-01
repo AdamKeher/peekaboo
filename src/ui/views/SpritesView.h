@@ -71,6 +71,14 @@ public:
     void SetAllBBoxes(bool show);
     void SetShowCrosshairs(bool show) { m_showCrosshairs = show; }
 
+    // The frame's eight sprite channels and their instances, decoded now if they have not been
+    // - for a picture drawn outside this window (the Exocet video keeps a view of its own).
+    const DecodedSprite* GetDecodedSprites()
+    {
+        EnsureDecoded();
+        return m_decoded;
+    }
+
     void SetOnJumpToMemory(std::function<void(uint32_t)> cb) { m_onJumpToMemory = std::move(cb); }
 
     // Persisted layout — the resizable Scanlines panel width and bottom detail-panel height.

@@ -1,0 +1,223 @@
+The core builds on macOS (arm64) again
+
+Everything here is code MinGW never compiles - the POSIX side of a host layer, or a gap the
+Windows headers happened to fill - so the Windows core is unchanged by it; each hunk is either
+inside a !_WIN32 branch or resolves to what Windows already had.
+
+- sysconfig.h: SIZEOF_VOID_P from __SIZEOF_POINTER__. The old test knew only the Switch and
+  x86-64, so arm64 got 4 and get_pointer/put_pointer cut bsdsocket.library's socketbase pointer
+  to 32 bits - a crash on the first library call, not a compile error. MinGW x64 still gets 8.
+  Also HAVE_LIBKERN_OSBYTEORDER_H on Apple, which is what uae/endian.h needs to give scp.c
+  le32toh/be16toh there.
+- threaddep/thread.h: uae_start_thread casts to pthread_create's function type rather than
+  (void*), which C accepted and C++ (bsdsocket_host.cpp) does not.
+- adm_hostio.c: <arpa/inet.h> for inet_ntop on POSIX.
+- bsdsocket.c: threaddep/thread.h before bsdsocket.h off Windows, where the socketbase holds a
+  uae_sem_t and a uae_thread_id. Windows keeps the original order.
+- bsdsocket_host.cpp, POSIX half (1230 brought it from Amiberry, and only the Winsock half was
+  ever built): the event monitor's mutex and sleep from the standard library instead of SDL3,
+  which a libretro core does not link; Amiberry's int (*)(void *) thread functions adapted to
+  this tree's uae_start_thread; uae_wait_thread given the id, and a semaphore's creation tested
+  through its .sem, as this tree's thread.h has them.
+- picasso96.c: _byteswap_ushort/_byteswap_ulong (MSVC intrinsics MinGW also has) as the
+  GCC/Clang builtins off Windows.
+- scp.c: min() where windows.h does not supply it.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/retrodep/sysconfig.h
++++ b/retrodep/sysconfig.h
+@@ -449,12 +449,24 @@
+ #define SIZEOF_SHORT 2
+ 
+ /* The size of `void *', as computed by sizeof. */
+-#if defined(__SWITCH__) || defined(__x86_64__)
++/* PEEKaboo: from the compiler where it says. The list below knows only the Switch and x86-64,
++ * so every other 64-bit target - arm64 macOS among them - got 4, and get_pointer/put_pointer
++ * cut the host pointer bsdsocket.library keeps in Amiga memory (its socketbase) to 32 bits.
++ * GCC and Clang both define __SIZEOF_POINTER__; MinGW x64 still gets 8. */
++#if defined(__SIZEOF_POINTER__)
++#define SIZEOF_VOID_P __SIZEOF_POINTER__
++#elif defined(__SWITCH__) || defined(__x86_64__)
+ #define SIZEOF_VOID_P 8
+ #else
+ #define SIZEOF_VOID_P 4
+ #endif
+ 
++/* PEEKaboo: uae/endian.h (scp.c's le32toh/be16toh) knows OS X's <libkern/OSByteOrder.h>,
++ * but only when this says it is there. */
++#if defined(__APPLE__)
++#define HAVE_LIBKERN_OSBYTEORDER_H 1
++#endif
++
+ /* The size of `__int64', as computed by sizeof. */
+ #define SIZEOF___INT64 0
+ 
+--- a/retrodep/threaddep/thread.h
++++ b/retrodep/threaddep/thread.h
+@@ -227,7 +227,9 @@
+     uae_thread_id new_foo;
+     if (!foo)
+        foo = &new_foo;
+-    result = pthread_create (foo, NULL, (void*)f, arg);
++    /* PEEKaboo: cast to the type pthread_create takes - C accepted (void*), C++
++     * (bsdsocket_host.cpp) does not. */
++    result = pthread_create (foo, NULL, (void *(*)(void *))f, arg);
+ 
+     return 0 == result;
+ }
+--- a/retrodep/adm_hostio.c
++++ b/retrodep/adm_hostio.c
+@@ -36,6 +36,7 @@
+ #define ADM_BAD_SOCKET INVALID_SOCKET
+ #define adm_closesocket closesocket
+ #else
++#include <arpa/inet.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <netdb.h>
+--- a/sources/src/bsdsocket.c
++++ b/sources/src/bsdsocket.c
+@@ -20,8 +20,16 @@
+ #include "newcpu.h"
+ #include "autoconf.h"
+ #include "traps.h"
++#ifndef _WIN32
++/* PEEKaboo: the POSIX socketbase in bsdsocket.h holds a uae_sem_t and a uae_thread_id, so the
++ * threading header has to come first there. On Windows both are HANDLEs and the original
++ * order is kept. */
++#include "threaddep/thread.h"
++#endif
+ #include "bsdsocket.h"
++#ifdef _WIN32
+ #include "threaddep/thread.h"
++#endif
+ #include "native2amiga.h"
+ #include "debug.h"
+ 
+--- a/sources/src/bsdsocket_host.cpp
++++ b/sources/src/bsdsocket_host.cpp
+@@ -2712,7 +2712,22 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <vector>
+-#include <SDL3/SDL_mutex.h>
++/* PEEKaboo: Amiberry takes the event monitor's mutex and sleep from SDL3, which a libretro
++ * core does not link. The handful used below map straight onto the standard library;
++ * keeping SDL's names keeps the code below as Amiberry has it. */
++#include <chrono>
++#include <mutex>
++#include <new>
++#include <thread>
++typedef std::mutex SDL_Mutex;
++static inline SDL_Mutex* SDL_CreateMutex() { return new (std::nothrow) std::mutex; }
++static inline void SDL_DestroyMutex(SDL_Mutex* m) { delete m; }
++static inline void SDL_LockMutex(SDL_Mutex* m) { m->lock(); }
++static inline void SDL_UnlockMutex(SDL_Mutex* m) { m->unlock(); }
++static inline void SDL_Delay(unsigned int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
++/* Amiberry's uae_start_thread takes an int (*)(void *), this tree's a void (*)(void *); the
++ * thread functions below keep Amiberry's signature. */
++template <int (*F)(void*)> static void adm_bsd_thread(void* arg) { F(arg); }
+ #if defined(_WIN32)
+ #include <mutex>
+ static std::mutex bsdsock_mutex;
+@@ -3690,7 +3705,7 @@
+ 	g_event_monitor->socket_list.clear();
+ 	
+ 	// Start thread
+-	if (!uae_start_thread("bsdsock_event_monitor", event_monitor_thread, g_event_monitor, &g_event_monitor->thread)) {
++	if (!uae_start_thread("bsdsock_event_monitor", adm_bsd_thread<event_monitor_thread>, g_event_monitor, &g_event_monitor->thread)) {
+ 		write_log("BSDSOCK: Failed to start event monitor thread\n");
+ 		SDL_DestroyMutex(g_event_monitor->mutex);
+ 		close_pipe(g_event_monitor->wake_pipe[0]);
+@@ -3721,7 +3736,7 @@
+ 	write_pipe(g_event_monitor->wake_pipe[1], &wake, 1);
+ 	
+ 	// Wait for thread to exit
+-	uae_wait_thread(&g_event_monitor->thread);
++	uae_wait_thread(g_event_monitor->thread);
+ 	
+ 	// Cleanup
+ 	SDL_DestroyMutex(g_event_monitor->mutex);
+@@ -4440,7 +4455,8 @@
+ 	ensure_winsock();
+ 
+ 	if (currprefs.socket_emu) {
+-		if (uae_sem_init(&sem_queue, 0, 1) < 0) {
++		uae_sem_init(&sem_queue, 0, 1);
++		if (!sem_queue.sem) {
+ 			write_log("Can't create sem %d\n", errno);
+ 			return 0;
+ 		}
+@@ -4483,7 +4499,8 @@
+ 	}
+ #endif
+ 
+-	if (uae_sem_init (&sb->sem, 0, 0)) {
++	uae_sem_init (&sb->sem, 0, 0);
++	if (!sb->sem.sem) {
+ 		write_log ("BSDSOCK: Failed to create semaphore.\n");
+ 		close_pipe (sb->sockabort[0]);
+ 		close_pipe (sb->sockabort[1]);
+@@ -4495,7 +4512,7 @@
+ 	sb->hostentsize = 1024;
+ 
+ 	/* @@@ The thread should be PTHREAD_CREATE_DETACHED */
+-	if (uae_start_thread ("bsdsocket", bsdlib_threadfunc, (void *)sb, &sb->thread) == BAD_THREAD) {
++	if (uae_start_thread ("bsdsocket", adm_bsd_thread<bsdlib_threadfunc>, (void *)sb, &sb->thread) == BAD_THREAD) {
+ 		write_log ("BSDSOCK: Failed to create thread.\n");
+ 		uae_sem_destroy (&sb->sem);
+ 		close_pipe (sb->sockabort[0]);
+@@ -4533,7 +4550,7 @@
+ 	if (thread) {
+ 		sb->action = 0;
+ 		sockabort(sb);           /* unblocks any select() waiting on sockabort[0] */
+-		if (sb->sem) {
++		if (sb->sem.sem) {
+ 			uae_sem_post(&sb->sem);  /* wakes thread if blocked on semaphore instead */
+ 		}
+ 
+@@ -4542,11 +4559,11 @@
+ 		 * Ideally, this shouldn't be necessary, but, for example, when SDL uses
+ 		 * pthreads, it always creates joinable threads - and we can't do anything
+ 		 * about that. */
+-		uae_wait_thread (&thread);
++		uae_wait_thread (thread);
+ 		sb->thread = nullptr;
+ 	}
+ 
+-	if (sb->sem) {
++	if (sb->sem.sem) {
+ 		uae_sem_destroy(&sb->sem);
+ 	}
+ 
+--- a/sources/src/picasso96.c
++++ b/sources/src/picasso96.c
+@@ -76,6 +76,12 @@
+  * libretro front-end implements. */
+ #include "picasso_host.h"
+ #include "gfxboard.h"
++#ifndef _WIN32
++/* PEEKaboo: WinUAE's module uses the MSVC byte-swap intrinsics, which MinGW also has.
++ * GCC and Clang have the same thing as builtins. */
++#define _byteswap_ushort(x) __builtin_bswap16((uae_u16)(x))
++#define _byteswap_ulong(x) __builtin_bswap32((uae_u32)(x))
++#endif
+ #include "devices.h"
+ #include "statusline.h"
+ 
+--- a/sources/src/scp.c
++++ b/sources/src/scp.c
+@@ -19,6 +19,11 @@
+ 
+ #include <stdint.h>
+ 
++/* PEEKaboo: on Windows min() comes from windows.h; nothing else in this tree defines it. */
++#ifndef min
++#define min(a, b) ((a) < (b) ? (a) : (b))
++#endif
++
+ #define MAX_REVS 5
+ 
+ enum pll_mode {

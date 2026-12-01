@@ -432,8 +432,9 @@ int main(int argc, char** argv)
             int w, h, channels;
             unsigned char* pixels = stbi_load(iconPath.string().c_str(), &w, &h, &channels, 4);
             if (pixels) {
-#ifndef _WIN32
-                // Set GLFW window icon (works on Linux/Windows; no-op on macOS)
+#if !defined(_WIN32) && !defined(__APPLE__)
+                // Set the GLFW window icon. Windows takes it from the exe's resource; macOS
+                // windows have no icon (GLFW reports an error if asked) - the Dock icon below.
                 GLFWimage glfwIcon;
                 glfwIcon.width = w;
                 glfwIcon.height = h;

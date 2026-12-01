@@ -201,6 +201,23 @@ core::BitplaneLayout BitplanesView::GetBitplaneLayout()
     return m_decodeResult.layout;
 }
 
+BitplanesView::PlaneTextures BitplanesView::GetPlaneTextures()
+{
+    EnsureDecoded();
+    PlaneTextures planes;
+    if (!m_regsValid)
+        return planes;
+    planes.count = std::clamp(m_bplCount, 0, kMaxPlanes);
+    planes.width = m_screenWidth;
+    planes.height = m_screenHeight;
+    planes.resolution = m_decodeResult.layout.resolution;
+    for (int p = 0; p < planes.count; ++p) {
+        planes.texture[p] = m_planeTexW[p] > 0 ? m_planeTex[p] : 0;
+        planes.pointer[p] = m_bplBase[p];
+    }
+    return planes;
+}
+
 // ---------------------------------------------------------------------------
 // BuildTraceInstances
 // ---------------------------------------------------------------------------

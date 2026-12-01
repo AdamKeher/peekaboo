@@ -271,6 +271,20 @@ public:
     // User-configurable variable overrides.
     // These are checked before all hardcoded defaults in the environment callback,
     // giving the user full control over any PuAE core variable.
+    // A core option set for this session only (MCP set_core_option): it beats the user's own
+    // setting and every preset, survives SetUserVariables() and model changes, and is gone when
+    // Peekaboo exits - an agent's turbo-floppy run does not change the saved preferences. Empty
+    // value clears it.
+    void SetSessionVariable(const std::string& key, const std::string& value);
+    const std::unordered_map<std::string, std::string>& GetSessionVariables() const
+    {
+        return m_sessionVariables;
+    }
+    // What the core is told for `key` right now, whichever layer it comes from.
+    std::string GetEffectiveCoreVariable(const std::string& key) const
+    {
+        return ResolveCoreVariable(key);
+    }
     void SetUserVariable(const std::string& key, const std::string& value);
     void ClearUserVariable(const std::string& key);
     void SetUserVariables(const std::unordered_map<std::string, std::string>& vars);
@@ -454,6 +468,9 @@ public:
     // So this returns the state the core took inside its own vpos = 0 reset, which is exactly
     // where a restore lands. Falls back to SaveState() (with one warning) on a core too old to
     // export the capture, or before the first frame boundary has gone past.
+    // The same, into a buffer the caller keeps, so a once-a-frame caller (the timeline
+    // recorder) does not allocate and zero a megabyte every frame.
+    bool SaveStateForRestoreInto(std::vector<uint8_t>& out);
     std::vector<uint8_t> SaveStateForRestore();
 
     // Turn the core's per-frame vpos-0 capture on or off. No-op on a core that predates it,
@@ -589,6 +606,9 @@ public:
         core::VideoCaptureCodec codec = core::VideoCaptureCodec::Zmbv;
         int quality = -1;             // CRF for H.264/H.265; -1 takes the codec's default
         std::string ffmpegExecutable; // from FfmpegTools::Probe, for the FFmpeg codecs
+        // Enlarged to fill 3840x2160 at the display shape, for uploading (FFmpeg codecs only;
+        // FfmpegRecorder::FourKSize). A composed film is 4K already.
+        bool enlargeTo4K = false;
 
         // A film of a picture made from each frame rather than the frame itself - the Exocet
         // video: `compose` is handed the frame at its
@@ -613,8 +633,8 @@ public:
     // The size a recording started now would be written at - the core's frame enlarged by
     // whole numbers towards the display shape - and the frame it comes from. False before the
     // first frame.
-    bool GetVideoCaptureSize(int& outWidth, int& outHeight, int& sourceWidth,
-                             int& sourceHeight) const;
+    bool GetVideoCaptureSize(int& outWidth, int& outHeight, int& sourceWidth, int& sourceHeight,
+                             double* displayAspect = nullptr) const;
     bool IsVideoRecording() const { return m_videoCapture && m_videoCapture->IsActive(); }
     // An FFmpeg recording that has stopped but is still being written out.
     bool IsVideoFinishing() const;
@@ -1247,7 +1267,12 @@ public:
     // roughly 50 MB of tables while on, so the UI enables it only while the overlay is
     // shown. No-op on a core that predates the patch.
     void SetBlitterVisEnabled(bool enabled);
+    // Whether the map is on in the core, for the overlay or a recording
     bool IsBlitterVisEnabled() const { return m_blitVisEnabled; }
+    // The same map, asked for by a recording (the Exocet video's blitter fill) rather than the
+    // Display window: a request of its own, so neither turns the other's off. The map runs
+    // while either wants it; the recording's request ends with it.
+    void SetBlitterVisForCapture(bool enabled);
 
     // Whether the loaded core exports the provenance API at all (false on an older DLL).
     bool HasBlitterVis() const { return m_adm_set_blitter_vis_enabled != nullptr; }
@@ -2671,6 +2696,8 @@ private:
     std::unordered_map<std::string, CoreOptionDeclaration> m_coreOptionDeclarations;
     std::unordered_map<std::string, std::string>
         m_userVariables; // user overrides (highest priority)
+    std::unordered_map<std::string, std::string>
+        m_sessionVariables; // SetSessionVariable: this session's overrides, above the user's
     // Backing store for the string handed back through RETRO_ENVIRONMENT_GET_VARIABLE; the core
     // only reads it before the next call.
     std::string m_variableScratch;
@@ -3171,7 +3198,10 @@ private:
     // only while enabled: 64 K spans × 12 bytes is too large to sit in the object.
     std::vector<BlitVisSpan> m_blitVisSpans;
     int m_blitVisSpanCount = 0;
-    bool m_blitVisEnabled = false;
+    bool m_blitVisEnabled = false;    // what the core was told
+    bool m_blitVisRequested = false;  // what the overlay asked for
+    bool m_blitVisForCapture = false; // ... and what a recording did
+    void ApplyBlitterVis();
 
     // Idle-region event cache (populated during Update() → retro_run(); empty on older cores)
     IdleEvent m_idleEvents[kMaxIdleEvents];
@@ -3197,6 +3227,9 @@ private:
     uint64_t m_frameStopTarget = 0;
     uint64_t m_frameBreakTarget = 0;         // SetFrameBreakTarget
     mutable bool m_hostBreakPending = false; // RequestHostBreak
+    // The core's pending break, taken by Update() to end a catch-up batch on the frame it
+    // stopped in; handed out by the next IsDebugBreakPending().
+    mutable bool m_coreBreakLatched = false;
 
     // Partial-frame state, latched in RunOneRetroFrame when retro_run() stops mid-frame.
     // Stable while paused (RunOneRetroFrame isn't called again until the user steps/resumes).

@@ -6,6 +6,7 @@
 #include <map>
 #include <numeric>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../src/core/McpReTools.h"
@@ -567,9 +568,14 @@ TEST(McpReToolsTest, DiskToolsSayWhenNoDiskIsOpen)
     host.activeDiskDocument = []() { return adm::core::DiskDocumentAccess{}; };
     McpToolHandler handler(std::move(host));
 
-    for (const char* name :
-         {"list_disk_files", "read_disk_file", "which_file_owns", "find_disk_bytes"}) {
-        json r = handler.Handle(name, json{{"path", "s/startup-sequence"}, {"block", 880}});
+    const std::pair<const char*, json> calls[] = {
+        {"list_disk_files", json{{"path", "s"}}},
+        {"read_disk_file", json{{"path", "s/startup-sequence"}}},
+        {"which_file_owns", json{{"block", 880}}},
+        {"find_disk_bytes", json{{"text", "Workbench"}}},
+    };
+    for (const auto& [name, args] : calls) {
+        json r = handler.Handle(name, args);
         EXPECT_FALSE(r.value("available", true)) << name;
         EXPECT_NE(r.value("hint", std::string{}).find("disk"), std::string::npos) << name;
     }
@@ -644,4 +650,105 @@ TEST(McpReToolsTest, MapFileToMemoryReadsAHunkFileWithoutARunningProgram)
     ASSERT_EQ(r["hunks"].size(), 1u);
     EXPECT_EQ(r["hunks"][0].value("index", -1), 0);
     EXPECT_FALSE(r["hunks"][0].contains("base"));
+}
+
+// --- list_free_memory, set_core_option, attach_symbols ------------------------
+
+// Two free chunks in one chip MemHeader: the reply gives each, the largest, and whether they add
+// up to mh_Free - the question AVAIL's totals could not answer (why did a 104 K AllocMem fail?).
+TEST(McpReToolsTest, ListFreeMemoryGivesTheChunksAndTheLargest)
+{
+    FakeMem mem = BuildBootedMachine();
+    constexpr uint32_t kHeader = 0x00C01000;
+    mem.PutList(kExecBase + ex::EB_MEMLIST, {kHeader});
+    mem.PutLong(kHeader + ex::LN_NAME, 0x00C01100);
+    mem.PutCString(0x00C01100, "chip memory");
+    mem.PutWord(kHeader + ex::MH_ATTRIBUTES, 0x0003); // PUBLIC|CHIP
+    mem.PutLong(kHeader + ex::MH_FIRST, 0x00001000);
+    mem.PutLong(kHeader + ex::MH_LOWER, 0x00000400);
+    mem.PutLong(kHeader + ex::MH_UPPER, 0x00080000);
+    mem.PutLong(kHeader + ex::MH_FREE, 0x2800);
+    mem.PutLong(0x00001000 + ex::MC_NEXT, 0x00004000);
+    mem.PutLong(0x00001000 + ex::MC_BYTES, 0x800);
+    mem.PutLong(0x00004000 + ex::MC_NEXT, 0);
+    mem.PutLong(0x00004000 + ex::MC_BYTES, 0x2000);
+
+    McpHost host = BareHost();
+    host.execReaders = [&mem]() { return mem.Readers(); };
+    json r = *adm::core::DispatchMcpReTool("list_free_memory", json::object(), host);
+    ASSERT_TRUE(r.value("available", false)) << r.dump();
+    ASSERT_EQ(r["memHeaders"].size(), 1u);
+    const json& h = r["memHeaders"][0];
+    EXPECT_EQ(h["name"], "chip memory");
+    EXPECT_EQ(h["attributes"], "PUBLIC|CHIP");
+    EXPECT_EQ(h["chunkCount"], 2);
+    EXPECT_EQ(h["largest"]["addr"], "$00004000");
+    EXPECT_EQ(h["largest"]["size"], 0x2000);
+    EXPECT_TRUE(h["consistent"].get<bool>());
+    EXPECT_EQ(r["chip"]["largest"], 0x2000);
+
+    r = *adm::core::DispatchMcpReTool("list_free_memory", json{{"minSize", 0x1000}}, host);
+    ASSERT_EQ(r["memHeaders"][0]["chunks"].size(), 1u);
+    EXPECT_EQ(r["memHeaders"][0]["chunks"][0]["addr"], "$00004000");
+
+    // A chain that does not add up to mh_Free says so.
+    mem.PutLong(kHeader + ex::MH_FREE, 0x3000);
+    r = *adm::core::DispatchMcpReTool("list_free_memory", json::object(), host);
+    EXPECT_FALSE(r["memHeaders"][0]["consistent"].get<bool>());
+}
+
+TEST(McpReToolsTest, SetCoreOptionChecksTheKeyAndValueBeforeTheHost)
+{
+    McpHost host = BareHost();
+    std::vector<std::tuple<std::string, std::string, bool>> calls;
+    host.setCoreOption = [&](const std::string& k, const std::string& v, bool persist) {
+        calls.emplace_back(k, v, persist);
+        return json{{"ok", true}};
+    };
+    auto call = [&](const json& args) {
+        return *adm::core::DispatchMcpReTool("set_core_option", args, host);
+    };
+    json r = call(json{{"key", "puae_floppy_sped"}, {"value", "800"}});
+    ASSERT_TRUE(r.contains("error"));
+    EXPECT_NE(r["error"].get<std::string>().find("puae_floppy_speed"), std::string::npos)
+        << "a near miss names the real option: " << r.dump();
+
+    r = call(json{{"key", "puae_floppy_speed"}, {"value", "7"}});
+    ASSERT_TRUE(r.contains("error"));
+    EXPECT_NE(r["error"].get<std::string>().find("800"), std::string::npos) << r.dump();
+
+    EXPECT_TRUE(call(json{{"key", "puae_floppy_speed"}, {"value", "800"}}).value("ok", false));
+    EXPECT_TRUE(call(json{{"key", "puae_floppy_speed"}, {"clear", true}}).value("ok", false));
+    EXPECT_TRUE(call(json{{"key", "puae_floppy_speed"}, {"value", "100"}, {"persist", true}})
+                    .value("ok", false));
+    ASSERT_EQ(calls.size(), 3u);
+    EXPECT_EQ(calls[0],
+              std::make_tuple(std::string("puae_floppy_speed"), std::string("800"), false));
+    EXPECT_EQ(calls[1], std::make_tuple(std::string("puae_floppy_speed"), std::string(), false));
+    EXPECT_EQ(calls[2],
+              std::make_tuple(std::string("puae_floppy_speed"), std::string("100"), true));
+}
+
+TEST(McpReToolsTest, AttachSymbolsPassesTheAddressesItWasGiven)
+{
+    McpHost host = BareHost();
+    std::map<std::string, uint32_t> got;
+    host.attachSymbols = [&](const std::string&, const std::map<std::string, uint32_t>& given) {
+        got = given;
+        return json{{"ok", true}};
+    };
+    json r = *adm::core::DispatchMcpReTool("attach_symbols",
+                                           json{{"elf", "x.elf"},
+                                                {"text", "$C12000"},
+                                                {"bss", 0x20000},
+                                                {"sections", {{".MEMF_CHIP", "0x30000"}}}},
+                                           host);
+    EXPECT_TRUE(r.value("ok", false)) << r.dump();
+    EXPECT_EQ(got.at("text"), 0xC12000u);
+    EXPECT_EQ(got.at("bss"), 0x20000u);
+    EXPECT_EQ(got.at(".MEMF_CHIP"), 0x30000u);
+    EXPECT_FALSE(got.count("data"));
+    EXPECT_TRUE(adm::core::DispatchMcpReTool("attach_symbols",
+                                             json{{"elf", "x.elf"}, {"text", "nope"}}, host)
+                    ->contains("error"));
 }

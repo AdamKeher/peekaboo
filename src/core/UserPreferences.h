@@ -481,6 +481,7 @@ public:
         // chosen one, and the window then picks H.264 when FFmpeg can do it, ZMBV otherwise.
         std::string videoCaptureCodec;
         int videoCaptureQuality = -1; // CRF for H.264/H.265; -1 takes the codec's default
+        bool videoCapture4K = false;  // enlarged to 3840x2160, for uploading
         std::string videoCapturePath;
         std::string ffmpegPath; // empty: find FFmpeg on PATH
         // The emulator's output volume, 0-100 (the Emulator window's volume popup). Mute is not
@@ -1036,13 +1037,14 @@ public:
         Save();
     }
 
-    void SetVideoCapture(const std::string& codec, int quality, const std::string& path)
+    void SetVideoCapture(const std::string& codec, int quality, bool fourK, const std::string& path)
     {
         if (m_prefs.videoCaptureCodec == codec && m_prefs.videoCaptureQuality == quality &&
-            m_prefs.videoCapturePath == path)
+            m_prefs.videoCapture4K == fourK && m_prefs.videoCapturePath == path)
             return;
         m_prefs.videoCaptureCodec = codec;
         m_prefs.videoCaptureQuality = quality;
+        m_prefs.videoCapture4K = fourK;
         m_prefs.videoCapturePath = path;
         Save();
     }
@@ -1503,6 +1505,7 @@ private:
         j["emulatorVolume"] = m_prefs.emulatorVolume;
         j["videoCapture"] = {{"codec", m_prefs.videoCaptureCodec},
                              {"quality", m_prefs.videoCaptureQuality},
+                             {"4k", m_prefs.videoCapture4K},
                              {"path", m_prefs.videoCapturePath},
                              {"ffmpegPath", m_prefs.ffmpegPath}};
         j["whdload"] = {{"buttonWait", m_prefs.whdload.buttonWait},
@@ -1896,6 +1899,7 @@ private:
                         jsonread::ReadIf(v, "codec", m_prefs.videoCaptureCodec);
                         m_prefs.videoCaptureQuality = std::clamp(
                             jsonread::ReadOr(v, "quality", m_prefs.videoCaptureQuality), -1, 51);
+                        jsonread::ReadIf(v, "4k", m_prefs.videoCapture4K);
                         jsonread::ReadIf(v, "path", m_prefs.videoCapturePath);
                         jsonread::ReadIf(v, "ffmpegPath", m_prefs.ffmpegPath);
                     }

@@ -679,6 +679,79 @@ void Application::SetupMcpServer()
                 out.push_back({r.amigaAddr, r.size, r.hostPtr, r.name, r.writable});
         return out;
     };
+    // A session value lives in the emulator's own layer above the user's settings, so a model
+    // change or a Preferences apply (both rewrite the user layer) cannot drop it; persist writes
+    // the user layer and the saved preferences, as the dialog does.
+    host.setCoreOption = [this](const std::string& key, const std::string& value,
+                                bool persist) -> nlohmann::json {
+        auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+        if (!emu)
+            return {{"error", "no emulator"}};
+        const std::string previous = emu->GetEffectiveCoreVariable(key);
+        emu->SetSessionVariable(key, persist ? std::string{} : value);
+        if (persist) {
+            auto saved = m_userPrefs.Get().emulatorSettings;
+            if (value.empty()) {
+                saved.erase(key);
+                emu->ClearUserVariable(key);
+            } else {
+                saved[key] = value;
+                emu->SetUserVariable(key, value);
+            }
+            m_userPrefs.SetEmulatorSettings(saved);
+        }
+        nlohmann::json r{{"ok", true},
+                         {"key", key},
+                         {"previous", previous},
+                         {"effective", emu->GetEffectiveCoreVariable(key)},
+                         {"scope", persist ? "saved" : "session"},
+                         {"running", m_emulatorView->IsRunning()}};
+        if (!value.empty())
+            r["value"] = value;
+        else
+            r["cleared"] = true;
+        r["note"] = "the core reads options on its next update: some take effect at once, the "
+                    "machine's shape (CPU, memory, chipset, Kickstart) on the next start or reset";
+        return r;
+    };
+    host.attachSymbols = [this](const std::string& elf,
+                                const std::map<std::string, uint32_t>& given) -> nlohmann::json {
+        auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+        std::vector<core::MemorySpan> memory;
+        if (emu && emu->IsGameLoaded())
+            for (const auto& r : emu->GetMemoryRegions())
+                if (r.hostPtr && r.writable)
+                    memory.push_back({r.amigaAddr, r.hostPtr, r.size});
+        std::vector<core::CompiledProgram::AttachedSection> sections;
+        std::string error;
+        if (!m_compiledProgram.AttachSymbols(elf, given, memory, sections, error))
+            return {{"error", error}};
+        nlohmann::json list = nlohmann::json::array();
+        int placed = 0;
+        for (const auto& s : sections) {
+            nlohmann::json j{{"name", s.name},
+                             {"linkAddr", fmt::format("${:08X}", s.linkAddr)},
+                             {"size", s.size},
+                             {"how", s.how}};
+            if (s.placed) {
+                j["runtimeBase"] = fmt::format("${:08X}", s.runtimeBase);
+                ++placed;
+            }
+            list.push_back(std::move(j));
+        }
+        const auto info = GetActiveDebugInfo();
+        nlohmann::json r{{"ok", placed > 0},
+                         {"elf", elf},
+                         {"functions", info.symbols ? info.symbols->FunctionCount() : 0},
+                         {"lineTable", info.lines != nullptr},
+                         {"callFrames", info.frames != nullptr},
+                         {"placed", placed},
+                         {"sections", list}};
+        if (placed == 0)
+            r["hint"] = "no section was placed: pass text (and data/bss) addresses, or run the "
+                        "program first so its bytes are in memory";
+        return r;
+    };
     host.resolveSymbol = [this](uint32_t linkAddr, std::string& name, uint32_t& base,
                                 uint32_t& size) {
         const core::DebugSymbols* syms = GetActiveDebugInfo().symbols;

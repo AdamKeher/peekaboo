@@ -36,6 +36,17 @@ struct FrameHistoryStats
     size_t gapCount = 0;
     double avgDeltaBytes = 0.0; // mean encoded size of a non-keyframe
     double avgRecordMs = 0.0;   // mean wall time spent encoding a frame
+    // What a frame costs the main thread, end to end (FrameTimeline::RecordFrame: the save
+    // state, the encode, the eviction, the thumbnail), and the slowest frame's breakdown. The
+    // main thread is the audio producer, so a slow one here is a gap in the sound card's queue.
+    double meanFrameMs = 0.0;
+    double maxFrameMs = 0.0;
+    uint64_t slowFrames = 0; // frames over kSlowFrameMs
+    uint64_t slowestFrame = 0;
+    double slowestSaveMs = 0.0;
+    double slowestEncodeMs = 0.0;
+    double slowestEvictMs = 0.0;
+    double slowestThumbMs = 0.0;
     // How far back the budget reaches at the observed amortised cost per frame.
     // 0 until something has been recorded.
     uint64_t estimatedCapacityFrames = 0;
@@ -74,6 +85,8 @@ public:
     // Runs closer together than this are merged into one; below it the run header costs
     // more than copying the unchanged bytes between them.
     static constexpr size_t kMinRunGap = 8;
+    // A frame whose recording takes longer than this is counted as slow.
+    static constexpr double kSlowFrameMs = 8.0;
 
     void SetEnabled(bool enabled);
     bool IsEnabled() const { return m_enabled; }
@@ -178,6 +191,20 @@ private:
     // plus one copy instead of an O(keyframe interval) rebuild of the previous frame.
     std::vector<uint8_t> m_lastBlob;
 
+    // Recording runs on the main thread, which is also the audio producer. It used to allocate
+    // a fresh megabyte-scale payload every frame (and grow it insert by insert, then shrink it),
+    // and eviction freed a keyframe group's worth at once - each one fresh, zero-filled pages
+    // from the OS, and with a full budget the slowest frame's encode took 17.8 ms (23 Nov 2026,
+    // tvfyb: Update() over 40 ms 35 times in 69 s against none with history off). So deltas are
+    // encoded into a scratch buffer that is kept, and payloads come from, and go back to, a
+    // bounded pool of spare buffers.
+    std::vector<uint8_t> m_encodeScratch;
+    std::vector<std::vector<uint8_t>> m_spare;
+    size_t m_spareBytes = 0;
+    std::vector<uint8_t> TakeBuffer(size_t bytes);
+    void GiveBack(std::vector<uint8_t>&& buffer);
+    size_t SpareLimit() const;
+
     // Rolling cursor for ReconstructInto(): the frame it holds and that frame's blob.
     // Purely a cache - dropping it only costs speed - so every mutation of m_entries
     // invalidates it rather than trying to keep it in step.
@@ -200,6 +227,15 @@ private:
     uint64_t m_deltaBytesTotal = 0;
     uint64_t m_recordSamples = 0;
     double m_recordMsTotal = 0.0;
+
+public:
+    // The last Record()'s split: the encode, and the eviction it triggered.
+    double LastEncodeMs() const { return m_lastEncodeMs; }
+    double LastEvictMs() const { return m_lastEvictMs; }
+
+private:
+    double m_lastEncodeMs = 0.0;
+    double m_lastEvictMs = 0.0;
 };
 
 // Delta codec, exposed for tests. `base` and `cur` must be the same length.

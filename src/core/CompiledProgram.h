@@ -5,6 +5,10 @@
 #include <string>
 
 #include "ElfHunkMap.h"
+#include "SymbolAttach.h"
+
+#include <map>
+#include <vector>
 
 namespace adm::ui {
 class EmulatorView;
@@ -104,6 +108,38 @@ public:
     ElfHunkMap& HunkMap() { return m_hunkMap; }
     const ElfHunkMap& HunkMap() const { return m_hunkMap; }
 
+    /// What attach_symbols did with one section of the ELF.
+    struct AttachedSection
+    {
+        std::string name;
+        uint32_t linkAddr = 0;
+        uint32_t size = 0;
+        bool placed = false;
+        uint32_t runtimeBase = 0;
+        std::string how; // "given", "found", or why it was not placed
+    };
+    /**
+     * @brief Symbols, lines and call frames from `elfPath` for a program that was not loaded by
+     *        LoadSeg - a disk whose own loader flattens and relocates its programs has no seglist
+     *        to say where they went (todo.md, the Sneezeman player and scroller).
+     *
+     * Each allocated section goes where `given` says - by section name (".text") or by kind
+     * ("text" the first executable one, "data" the first other one with contents, "bss" the
+     * first SHT_NOBITS one) - or, when not given, where its bytes are found in `memory`, the
+     * relocation sites ignored. A section found in more than one place, or nowhere, is left out
+     * and says so. Replaces whatever compile-and-run left; the next /api/run replaces this.
+     */
+    bool AttachSymbols(const std::string& elfPath, const std::map<std::string, uint32_t>& given,
+                       const std::vector<MemorySpan>& memory,
+                       std::vector<AttachedSection>& sections, std::string& outError);
+
+    /// The PC breakpoints the current run dropped (see
+    /// Application::DropBreakpointsFromPreviousBuild), reported in /api/status for this run.
+    void SetDroppedBreakpoints(std::vector<uint32_t> addrs)
+    {
+        m_droppedBreakpoints = std::move(addrs);
+    }
+
 private:
     ui::EmulatorView* m_emulatorView = nullptr;
     PeekabooHttpServer* m_httpServer = nullptr;
@@ -127,6 +163,7 @@ private:
     // Which /api/run this readiness refers to; see PeekabooRunState::generation.
     uint64_t m_generation = 0;
     int m_frameCounter = 0;
+    std::vector<uint32_t> m_droppedBreakpoints;
 };
 
 } // namespace adm::core

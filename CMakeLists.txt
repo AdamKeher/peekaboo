@@ -40,7 +40,7 @@ if(NOT DEFINED VCPKG_TARGET_TRIPLET)
     endif()
 endif()
 
-project(peekaboo VERSION 0.9.1 LANGUAGES CXX C)
+project(peekaboo VERSION 0.9.2 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -259,6 +259,7 @@ add_library(adm_core STATIC
     src/core/SourceDebugContext.cpp
     src/core/SourceDebugContext.h
     src/core/ElfHunkMap.cpp
+    src/core/SymbolAttach.cpp
     src/core/LineCoverage.cpp
     src/core/TimeTravel.cpp
     src/core/GdbPacketHandler.cpp
@@ -303,6 +304,8 @@ add_library(adm_core STATIC
     src/core/DiskProfiler.cpp
     src/core/RegWriteProfiler.cpp
     src/core/RegWriteProfiler.h
+    src/core/LinePalette.cpp
+    src/core/LinePalette.h
     src/core/DiskProfiler.h
     src/core/DiskLogSnapshot.h
     src/core/IpfConverter.cpp
@@ -618,6 +621,9 @@ set(APP_SOURCES
     src/ui/views/ExocetTimeline.h
     src/ui/ExocetVideoComposer.cpp
     src/ui/ExocetVideoComposer.h
+    src/ui/ExocetVideoLayers.h
+    src/ui/DisplayGeometryOverlay.cpp
+    src/ui/DisplayGeometryOverlay.h
     src/ui/views/ExocetDiskMapView.cpp
     src/ui/views/ExocetDiskMapView.h
     src/ui/views/ExocetMusicView.cpp
@@ -916,6 +922,7 @@ add_executable(unit_tests
     tests/AmigaMfmDecoderTest.cpp
     tests/DiskProfilerTest.cpp
     tests/RegWriteProfilerTest.cpp
+    tests/LinePaletteTest.cpp
     tests/ArMemoryAccessTest.cpp
     tests/ExtAdfConverterTest.cpp
     tests/ScpConverterTest.cpp
@@ -972,6 +979,9 @@ add_executable(unit_tests
     tests/HostPortsTest.cpp
     tests/AmigaModelConfigurationTest.cpp
     tests/ExceptionBreakTest.cpp
+    tests/BreakpointLifecycleTest.cpp
+    tests/RamDigestDeterminismTest.cpp
+    tests/SymbolAttachTest.cpp
     tests/EndFrameTest.cpp
     tests/KickstartRomsTest.cpp
     tests/SystemFilesTest.cpp

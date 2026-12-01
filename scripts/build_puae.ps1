@@ -59,7 +59,7 @@ $WinUaeDir = Join-Path $ExternalDir "winuae-picasso96"
 
 # The ADM patch revision, reported by adm_get_version() and logged by the host on core load.
 # Bump this on every rebuild so a stale DLL is visible. Keep it identical in build_puae.sh.
-$AdmVersion = "1.102.0+$UpstreamSha7"
+$AdmVersion = "1.104.0+$UpstreamSha7"
 
 # Ensure directories exist
 if (-not (Test-Path $ExternalDir)) { New-Item -ItemType Directory -Path $ExternalDir | Out-Null }

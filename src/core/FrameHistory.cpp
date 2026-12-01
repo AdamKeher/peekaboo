@@ -143,19 +143,26 @@ bool FrameHistory::Record(uint64_t frame, const std::vector<uint8_t>& blob, cons
     // frame has to anchor a new group.
     const bool needKeyframe = m_entries.empty() || m_lastBlob.size() != blob.size() ||
                               m_sinceKeyframe >= m_keyframeInterval;
+    const uint8_t* source = blob.data();
+    size_t sourceBytes = blob.size();
     if (needKeyframe) {
         e.keyframe = true;
-        e.payload = blob;
     } else {
-        EncodeDelta(m_lastBlob.data(), blob.data(), blob.size(), e.payload);
+        m_encodeScratch.clear();
+        if (m_encodeScratch.capacity() < blob.size())
+            m_encodeScratch.reserve(blob.size());
+        EncodeDelta(m_lastBlob.data(), blob.data(), blob.size(), m_encodeScratch);
         // A frame that changed nearly everything encodes larger than the blob it came
         // from; keep the blob instead and re-anchor the group on it.
-        if (e.payload.size() >= blob.size()) {
+        if (m_encodeScratch.size() >= blob.size()) {
             e.keyframe = true;
-            e.payload = blob;
+        } else {
+            source = m_encodeScratch.data();
+            sourceBytes = m_encodeScratch.size();
         }
     }
-    e.payload.shrink_to_fit();
+    e.payload = TakeBuffer(sourceBytes);
+    std::memcpy(e.payload.data(), source, sourceBytes);
 
     if (!e.keyframe) {
         ++m_deltaSamples;
@@ -166,9 +173,12 @@ bool FrameHistory::Record(uint64_t frame, const std::vector<uint8_t>& blob, cons
     m_bytesUsed += EntryBytes(e);
     m_entries.push_back(std::move(e));
     m_lastBlob = blob;
+    const auto tEncoded = std::chrono::steady_clock::now();
     EvictToBudget();
 
     const auto t1 = std::chrono::steady_clock::now();
+    m_lastEncodeMs = std::chrono::duration<double, std::milli>(tEncoded - t0).count();
+    m_lastEvictMs = std::chrono::duration<double, std::milli>(t1 - tEncoded).count();
     m_recordMsTotal += std::chrono::duration<double, std::milli>(t1 - t0).count();
     ++m_recordSamples;
     return true;
@@ -312,6 +322,7 @@ void FrameHistory::TrimAfter(uint64_t frame)
     InvalidateCursor();
     while (!m_entries.empty() && m_entries.back().frame > frame) {
         m_bytesUsed -= EntryBytes(m_entries.back());
+        GiveBack(std::move(m_entries.back().payload));
         m_entries.pop_back();
     }
     if (m_entries.empty()) {
@@ -347,15 +358,59 @@ void FrameHistory::EvictToBudget()
         if (next == 0)
             return; // one group left - keep it rather than lose the timeline entirely
 
-        for (size_t i = 0; i < next; ++i)
+        for (size_t i = 0; i < next; ++i) {
             m_bytesUsed -= EntryBytes(m_entries[i]);
+            GiveBack(std::move(m_entries[i].payload));
+        }
         m_entries.erase(m_entries.begin(), m_entries.begin() + static_cast<ptrdiff_t>(next));
         m_evictedFrames += next;
     }
 }
 
+size_t FrameHistory::SpareLimit() const
+{
+    // Enough to recycle a whole evicted keyframe group on a busy demo, never more than an
+    // eighth of the budget on top of it.
+    return std::min(static_cast<size_t>(64) * 1024 * 1024, m_budget / 8);
+}
+
+std::vector<uint8_t> FrameHistory::TakeBuffer(size_t bytes)
+{
+    // The smallest spare that holds it without wasting more than its own size again.
+    size_t best = m_spare.size();
+    for (size_t i = 0; i < m_spare.size(); ++i) {
+        const size_t cap = m_spare[i].capacity();
+        if (cap >= bytes && cap <= bytes * 2 &&
+            (best == m_spare.size() || cap < m_spare[best].capacity()))
+            best = i;
+    }
+    std::vector<uint8_t> out;
+    if (best < m_spare.size()) {
+        out = std::move(m_spare[best]);
+        m_spare[best] = std::move(m_spare.back());
+        m_spare.pop_back();
+        m_spareBytes -= out.capacity();
+    } else {
+        out.reserve(bytes);
+    }
+    out.resize(bytes);
+    return out;
+}
+
+void FrameHistory::GiveBack(std::vector<uint8_t>&& buffer)
+{
+    if (buffer.capacity() == 0 || m_spareBytes + buffer.capacity() > SpareLimit())
+        return; // freed with the entry
+    m_spareBytes += buffer.capacity();
+    m_spare.push_back(std::move(buffer));
+}
+
 void FrameHistory::Clear()
 {
+    m_spare.clear();
+    m_spareBytes = 0;
+    m_encodeScratch.clear();
+    m_encodeScratch.shrink_to_fit();
     m_entries.clear();
     m_lastBlob.clear();
     m_lastBlob.shrink_to_fit();

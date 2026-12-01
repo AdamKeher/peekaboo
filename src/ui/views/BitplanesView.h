@@ -72,6 +72,20 @@ public:
     // this frame (nullptr = none). Owned by the caller; valid only for the current Draw().
     void SetActiveBlit(const core::BlitRecord* rec) { m_activeBlit = rec; }
 
+    // The planes as this view decodes them, for a picture drawn outside the window (the Exocet
+    // video keeps a view of its own): the frame decoded now if it has not been, then each
+    // active plane's texture - white on black, width x height - and where it was read from. A
+    // plane that could not be read has no texture.
+    struct PlaneTextures
+    {
+        int count = 0;
+        int width = 0, height = 0;
+        core::BitplaneResolution resolution = core::BitplaneResolution::Lores;
+        GLuint texture[core::BitplaneLayout::kMaxPlanes] = {};
+        uint32_t pointer[core::BitplaneLayout::kMaxPlanes] = {};
+    };
+    PlaneTextures GetPlaneTextures();
+
 private:
     static constexpr int kSourceAuto = 0;
     static constexpr int kSourceFrameTrace = 1;

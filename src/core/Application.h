@@ -1179,6 +1179,11 @@ private:
     core::DownloadManager m_downloadManager;
     void OnPeekabooLoadRequested(const core::PeekabooLoadEvent& ev);
     void OnPeekabooRunRequested(const PeekabooRunRequest& request);
+    // Before a compile-and-run of a program whose bytes differ from the last run's: removes the
+    // PC breakpoints inside the last build's relocated sections, which would otherwise sit
+    // mid-instruction in the new build and stop it every pass. Returns the addresses removed.
+    std::vector<uint32_t> DropBreakpointsFromPreviousBuild(const std::string& program);
+    uint64_t m_lastRunProgramHash = 0; // FNV-1a of the last /api/run program's bytes
 
     // Poll in-flight download documents; convert + mount completed ones in place.
     void PollDownloads();

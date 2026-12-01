@@ -34,8 +34,12 @@ public:
     // thread it would block is the one that runs the emulator. Instead it returns a result
     // carrying this key set to true, which re-queues the request for the next frame while the
     // HTTP worker stays parked on its future. The tool is responsible for its own deadline —
-    // it must eventually return something without the key, well inside kRequestTimeoutSeconds.
+    // it must eventually return something without the key, well inside kRequestTimeoutSeconds,
+    // or inside the longer budget it asks for with kRetryBudgetKey (milliseconds, at most
+    // kMaxDeferredSeconds): run_until_frame {wait:true, timeoutMs} waits as long as asked.
     static constexpr const char* kRetryKey = "__mcp_retry";
+    static constexpr const char* kRetryBudgetKey = "__mcp_retry_budget_ms";
+    static constexpr int kMaxDeferredSeconds = 1800;
 
     McpServer();
     ~McpServer();
@@ -68,6 +72,9 @@ private:
         std::string name;
         nlohmann::json args;
         std::promise<nlohmann::json> result;
+        // How long the worker waits, set by the main thread when a deferred tool asks for more
+        // than kRequestTimeoutSeconds. 0 = the default.
+        std::atomic<int64_t> budgetMs{0};
     };
 
     struct Impl;

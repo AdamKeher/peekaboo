@@ -1,4 +1,6 @@
 #include "CompiledProgram.h"
+#include <algorithm>
+#include <iterator>
 
 #include <filesystem>
 #include <fstream>
@@ -65,6 +67,7 @@ void CompiledProgram::PublishRunState()
 {
     core::PeekabooRunState state;
     state.sectionMap = m_hunkMap.IsLoaded();
+    state.droppedBreakpoints = m_droppedBreakpoints;
     state.paused = m_emulatorView && m_emulatorView->IsPaused();
     state.running = m_emulatorView && m_emulatorView->IsRunning();
 
@@ -120,6 +123,108 @@ bool CompiledProgram::RelocateHunkMap(std::string& outError)
         return false;
     }
     return m_hunkMap.Relocate(segments, outError);
+}
+
+bool CompiledProgram::AttachSymbols(const std::string& elfPath,
+                                    const std::map<std::string, uint32_t>& given,
+                                    const std::vector<MemorySpan>& memory,
+                                    std::vector<AttachedSection>& sections, std::string& outError)
+{
+    sections.clear();
+    std::vector<uint8_t> elf;
+    {
+        std::ifstream in(std::filesystem::u8path(elfPath), std::ios::binary);
+        elf.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    if (elf.empty()) {
+        outError = "cannot read " + elfPath;
+        return false;
+    }
+    std::vector<ElfSectionBytes> elfSections;
+    if (!ReadElfSectionBytes(elf, elfSections, outError))
+        return false;
+    // Whatever the ELF carries: an assembler program may have a line table and no function
+    // symbols, and that is still worth having.
+    auto symbols = std::make_unique<core::DebugSymbols>();
+    auto lines = std::make_unique<core::DebugLines>();
+    const bool haveSymbols = symbols->LoadFromElf(elfPath);
+    const bool haveLines = lines->LoadFromElf(elfPath);
+    if (!haveSymbols && !haveLines) {
+        outError = "no function symbols and no line table in " + elfPath;
+        return false;
+    }
+
+    m_debugSymbols = haveSymbols ? std::move(symbols) : nullptr;
+    m_debugLines = haveLines ? std::move(lines) : nullptr;
+    m_debugInline.reset();
+    m_debugFrame.reset();
+    if (auto inlines = std::make_unique<core::DebugInline>(); inlines->LoadFromElf(elfPath))
+        m_debugInline = std::move(inlines);
+    if (auto frames = std::make_unique<core::DebugFrame>(); frames->LoadFromElf(elfPath))
+        m_debugFrame = std::move(frames);
+    // Not a compile-and-run: nothing is waiting for a seglist that will never come.
+    m_awaitingLoad = false;
+
+    std::vector<MappedSection> mapped;
+    for (const auto& s : elfSections) {
+        MappedSection m;
+        m.name = s.name;
+        m.linkAddr = s.linkAddr;
+        m.size = s.size;
+        m.bss = s.bss;
+        m.chip = s.name.find("MEMF_CHIP") != std::string::npos;
+        mapped.push_back(std::move(m));
+    }
+    m_hunkMap.SetSections(std::move(mapped));
+
+    bool firstText = true, firstData = true, firstBss = true;
+    for (size_t i = 0; i < elfSections.size(); ++i) {
+        const ElfSectionBytes& s = elfSections[i];
+        AttachedSection a{s.name, s.linkAddr, s.size};
+        // The kind keys name the first section of each kind only; the rest go by name.
+        std::string kind;
+        if (s.exec && firstText) {
+            kind = "text";
+            firstText = false;
+        } else if (s.bss && firstBss) {
+            kind = "bss";
+            firstBss = false;
+        } else if (!s.exec && !s.bss && firstData) {
+            kind = "data";
+            firstData = false;
+        }
+        auto it = given.find(s.name);
+        if (it == given.end() && !kind.empty())
+            it = given.find(kind);
+        if (it != given.end()) {
+            a.placed = true;
+            a.runtimeBase = it->second;
+            a.how = "given";
+        } else if (s.bss) {
+            a.how = "not placed: a bss section has no bytes to find - pass its address";
+        } else {
+            const auto hits = FindSectionImage(s, memory);
+            if (hits.size() == 1) {
+                a.placed = true;
+                a.runtimeBase = hits.front();
+                a.how = "found";
+            } else if (hits.empty()) {
+                a.how = "not placed: its bytes are not in memory (not loaded yet, or packed)";
+            } else {
+                a.how = "not placed: its bytes are in " + std::to_string(hits.size()) +
+                        " places - pass its address";
+            }
+        }
+        if (a.placed)
+            m_hunkMap.Place(i, a.runtimeBase);
+        sections.push_back(std::move(a));
+    }
+    Logger::Info("Debugger: attached {} ({} symbols) to {} of {} sections", elfPath,
+                 m_debugSymbols ? m_debugSymbols->FunctionCount() : 0,
+                 std::count_if(sections.begin(), sections.end(),
+                               [](const AttachedSection& a) { return a.placed; }),
+                 sections.size());
+    return true;
 }
 
 void CompiledProgram::LoadDebugInfo(const std::string& programPath)

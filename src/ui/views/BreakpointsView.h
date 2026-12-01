@@ -98,11 +98,9 @@ public:
         uint64_t logHits = 0;
 
         // ---- Smart PC breakpoint extensions (PC type only) ----
-        // A breakpoint carrying a register condition or an ignore-count is driven through UAE's
-        // explicit "fo <idx> ..." bpnode command (+ chaining) instead of the "f <addr>" toggle.
-        // One-shot is host-side only (the breakpoint is removed after it first fires). Any of
-        // these flags marks the entry as carrying host-side metadata, so it is carried across an
-        // "fl" refresh rather than reconstructed from the core (which can't round-trip them).
+        // A register condition is a second bpnode chained from the PC node ("fo <idx> ... H<n>"),
+        // an ignore-count the PC node's N=. One-shot is host-side only: OnDebugBreak() removes
+        // the breakpoint when it first stops.
         bool condEnabled = false;       // register-compare condition attached
         std::string condReg = "D0";     // UAE register token: D0..D7, A0..A7, PC, SR, USP, ...
         std::string condOper = "==";    // UAE operator token: == != < > <= >=
@@ -119,9 +117,11 @@ public:
         {
             return type == "PC" && (condEnabled || ignoreCount > 0 || oneShot);
         }
-        // True when this breakpoint needs UAE's explicit "fo" bpnode command (a register
-        // condition and/or an ignore-count). One-shot alone stays on the "f <addr>" toggle.
-        bool needsExplicitNode() const { return type == "PC" && (condEnabled || ignoreCount > 0); }
+        // Every PC breakpoint lives in a bpnode slot of its own, set with "fo <slot> PC ==
+        // <addr>" and cleared with "fr <slot>" (core 1.103.0 - before it "fr" did nothing). UAE's
+        // "f <addr>" is a toggle that removes the first enabled node of ANY kind holding that
+        // value, takes the lowest free slot, and zeroes trace_mode; it is no longer used.
+        bool needsExplicitNode() const { return type == "PC"; }
     };
 
     // Split a watchpoint type string into its read/write/execute flags, and back again.
@@ -192,6 +192,8 @@ public:
     bool RemoveWatchpointSlot(int slot);
     // Every watchpoint entry (not PC breakpoints), with its configuration and hit count.
     std::vector<core::WatchpointInfo> ListWatchpoints() const;
+    // Every PC breakpoint, with its condition, ignore-count, one-shot flag, hits and origin.
+    std::vector<core::PcBreakpointInfo> ListPcBreakpoints() const;
     // Recorded log-mode hits, oldest first. slot < 0 means every slot; limit <= 0 means
     // all of them. With clear, the returned hits are removed from the buffer.
     std::vector<core::WatchpointHit> GetWatchpointLog(int slot, int limit, bool clear);
@@ -201,6 +203,11 @@ public:
     // was caused by a log-mode watchpoint, the hit is recorded and true is returned,
     // meaning "keep running". Anything else returns false and the normal pause happens.
     bool ConsumeLogModeBreak();
+
+    // Called when the machine has stopped and the stop is being surfaced (after the filters
+    // above let it through): counts the hit against the breakpoint or watchpoint that fired and
+    // removes a one-shot, whether or not this window is open.
+    void OnDebugBreak();
 
     // Break-on-CPU-exception (EB): the armed mask is a bitmask of 68k vector numbers (0..63).
     // SetExceptionMask arms the core (if running) and stores the mask for the UI + session.
@@ -235,8 +242,7 @@ public:
     // Call when the emulator is reset (toolbar button or console "reset"). Unlike a stop→start,
     // Reset() only reloads the game (retro_unload_game/retro_load_game); the core dylib stays
     // loaded, so its breakpoint nodes survive — but the CPU re-init clears SPCFLAG_BRK/trace_mode
-    // so they stop firing. Re-arm the debug trace WITHOUT re-sending "f <addr>" (a toggle that
-    // would remove the surviving breakpoints).
+    // so they stop firing. Re-arm the debug trace; the nodes themselves are still there.
     void NotifyEmulatorReset();
 
 private:
@@ -256,19 +262,17 @@ private:
     void ExecuteToggle(int index);
     bool RunCoreCommand(const std::string& uaeCmd);
     std::string NormalizeAddress(const std::string& token) const;
-    // PC breakpoints use UAE's "f <addr>" (a toggle). Watchpoints use UAE's memwatch
-    // "w <slot> <addr> <size> <flags>" to add and "w <slot>" to remove — these are NOT
-    // toggles, so add and remove need distinct command builders.
+    // A PC breakpoint is "fo <slot> PC == <addr>" / "fr <slot>". Watchpoints use UAE's memwatch
+    // "w <slot> <addr> <size> <flags>" to add and "w <slot>" to remove.
     std::string BuildAddCommand(const BreakpointEntry& e) const;
     std::string BuildRemoveCommand(const BreakpointEntry& e) const;
     // Lowest memwatch slot (0..MEMWATCH_TOTAL-1) not used by an existing watchpoint entry.
     int AllocateWatchpointSlot() const;
-    // Highest free bpnode index (BREAKPOINT_TOTAL-1 .. 0) not used by an existing explicit-node
-    // breakpoint, excluding any indices in `exclude`. Top-down so explicit nodes don't collide
-    // with the plain "f <addr>" toggle path (which auto-allocates bottom-up in the core).
+    // Highest free bpnode index (BREAKPOINT_TOTAL-1 .. 0) not used by an existing PC
+    // breakpoint, excluding any indices in `exclude`.
     int AllocateBreakpointSlot(const std::set<int>& exclude = {}) const;
-    // Run the core command(s) to add/remove an entry. Smart PC breakpoints (condition and/or
-    // ignore-count) need two bpnode commands; plain PC and watchpoints need one. Returns true on
+    // Run the core command(s) to add/remove an entry. A conditional PC breakpoint needs two
+    // bpnode commands; any other PC breakpoint and a watchpoint need one. Returns true on
     // success (or when the emulator is not running, treated as deferred success).
     bool IssueAdd(const BreakpointEntry& e);
     bool IssueRemove(const BreakpointEntry& e);
@@ -341,7 +345,6 @@ private:
     std::map<std::string, uint64_t> m_hitCounts; // key: Normalized address (8-digit hex)
     std::map<std::string, HitInfo> m_lastHit;    // key: Normalized address (8-digit hex)
     std::string m_lastHitAddr;                   // key of the most recent hit (for the status row)
-    std::string m_lastPausePc;
 
     // Minimum height of the breakpoint table, in rows. Small enough to leave room for the
     // sections below in a short window, large enough that the list is still a list.

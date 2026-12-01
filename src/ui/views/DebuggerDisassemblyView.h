@@ -109,9 +109,15 @@ public:
     void GetProfileCycleSplit(uint32_t& resolved, uint32_t& unresolved);
     // Top-N per-PC instruction stats (mnemonics filled), sorted by totalCycles desc.
     // maxRows <= 0 returns all rows.
-    std::vector<adm::core::InstructionStats> GetProfileInstructions(int maxRows);
+    // pcLo/pcHi (hi exclusive, 0/0 = all) filter before maxRows; totalRows/droppedCycles, when
+    // given, say how many rows there were and how many cycles maxRows left out.
+    std::vector<adm::core::InstructionStats>
+    GetProfileInstructions(int maxRows, uint32_t pcLo = 0, uint32_t pcHi = 0,
+                           size_t* totalRows = nullptr, uint64_t* droppedCycles = nullptr);
     // Top-N per-function stats, sorted by totalCycles desc. maxRows <= 0 returns all.
-    std::vector<adm::core::FunctionStats> GetProfileFunctions(int maxRows);
+    std::vector<adm::core::FunctionStats> GetProfileFunctions(int maxRows,
+                                                              size_t* totalRows = nullptr,
+                                                              uint64_t* droppedCycles = nullptr);
 
     void SetAddressContext(const AddressActionContext* ctx) { m_addrCtx = ctx; }
     // Fired when selected trace entry changes (active=false when returning to Live mode)

@@ -25,6 +25,9 @@ struct ProfileQuery
 {
     ProfileView view = ProfileView::Functions;
     int limit = 32; // max rows returned (<= 0 means "all")
+    // Instructions view: only PCs in [pcLo, pcHi), applied BEFORE the limit. 0/0 = every PC.
+    uint32_t pcLo = 0;
+    uint32_t pcHi = 0;
 };
 
 // A self-contained snapshot of the last traced frame's profiling data, produced on demand
@@ -39,6 +42,12 @@ struct ProfileSnapshot
     uint32_t resolvedCycles = 0;   // cycles attributed to a named function
     uint32_t unresolvedCycles = 0; // ROM / library / inter-function gaps
     uint32_t playheadLRef = 0;     // scrubber position (CallStack view)
+    // Instructions / Functions views: rows there were (after the PC range), and what the limit
+    // left out - the cheapest rows, since both are sorted by cycles. A once-a-field path of a
+    // few cheap instructions is exactly what a limit drops, so it is reported, not hidden.
+    size_t totalRows = 0;
+    size_t droppedRows = 0;
+    uint64_t droppedCycles = 0;
 
     std::vector<InstructionStats> instructions; // ProfileView::Instructions
     std::vector<FunctionStats> functions;       // ProfileView::Functions

@@ -1,0 +1,128 @@
+name: macOS build
+
+# Builds Peekaboo and its PuAE core on Apple Silicon and makes the macOS download with
+# scripts/package_macos.sh, from the Windows public package of the same release (the data,
+# workspaces and settings in a package are put together on Windows).
+#
+# - A published release: builds its tag and attaches Peekaboo-<version>-macos-arm64.zip to it.
+#   The release must carry the Windows ...-public.zip (gh release create uploads it first).
+# - Run by hand with a tag: the same, for a release that is already out.
+# - A push to a ci/ branch: a test build against the latest release's Windows package, kept as
+#   a workflow artifact.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach the macOS zip to (e.g. v0.9.2)
+        required: true
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The oldest macOS the program and every vcpkg dependency are built for.
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || '' }}
+
+      - name: Tools
+        run: |
+          for p in ninja autoconf automake libtool autoconf-archive; do
+            brew list "$p" >/dev/null 2>&1 || brew install "$p"
+          done
+          command -v pkg-config >/dev/null || brew install pkgconf
+          cmake --version | head -1
+          clang --version | head -1
+
+      - name: The release matches the source
+        if: env.TAG != ''
+        run: |
+          version=$(sed -nE 's/^project\(peekaboo VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)
+          echo "CMakeLists.txt says $version, the tag is $TAG"
+          [ "v$version" = "$TAG" ]
+
+      - name: vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      # vcpkg's binary cache, so a rebuild does not compile every dependency again.
+      - name: Restore the vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-macos15-arm64-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('vcpkg.json', 'vcpkg-overlay-ports/**') }}
+          restore-keys: vcpkg-macos15-arm64-${{ env.MACOSX_DEPLOYMENT_TARGET }}-
+
+      - name: Configure
+        run: cmake --preset release -DADM_EXOCET_BUNDLE=OFF
+
+      - name: Save the vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build Peekaboo
+        run: cmake --build build/release --target peekaboo
+
+      - name: Build the PuAE core
+        run: ./scripts/build_puae.sh
+
+      - name: The Windows package to build on
+        run: |
+          tag="$TAG"
+          [ -n "$tag" ] || tag=$(gh release view --json tagName -q .tagName)
+          echo "base release: $tag"
+          mkdir -p base
+          # gh release create uploads its assets before it publishes, but allow for a slow one.
+          for i in 1 2 3 4 5 6; do
+            gh release download "$tag" --pattern '*-public.zip' --dir base --clobber && break
+            echo "no ...-public.zip on $tag yet; waiting"; sleep 60
+          done
+          ls -l base
+
+      - name: Package
+        id: package
+        run: |
+          any=""
+          [ -n "$TAG" ] || any="--any-version"
+          zip=$(./scripts/package_macos.sh $any base/*-public.zip build/release/peekaboo \
+                build/release/emulation/puae_libretro.dylib dist)
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          ls -l "$zip"
+          shasum -a 256 "$zip"
+
+      - name: Attach to the release
+        if: env.TAG != ''
+        run: gh release upload "$TAG" "${{ steps.package.outputs.zip }}" --clobber
+
+      - name: Keep the test build
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: peekaboo-macos-arm64
+          path: ${{ steps.package.outputs.zip }}
+          retention-days: 14

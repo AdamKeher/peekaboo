@@ -111,22 +111,41 @@ endif()
 
 string(REPLACE ";" "," GLAD_API "${GLAD_API}")
 
-# On macOS, vcpkg_find_acquire_program / find_package(Python) may select Homebrew's
-# python@3.14 (and on some machines python@3.12), whose pyexpat module is broken
-# ("No module named expat"), causing glad's XML-spec generator to fail. Prefer a
-# known-good stable interpreter there. Other platforms (incl. Windows/MinGW) are
-# left untouched and use the upstream acquire path.
+# On macOS, vcpkg_find_acquire_program / find_package(Python) picks the first python3 on PATH,
+# which is usually Homebrew's - and Homebrew's interpreters keep turning up with a pyexpat
+# that cannot load ("No module named expat": its pyexpat wants a newer libexpat than the
+# /usr/lib one it resolves to). Which versions are affected has changed from release to
+# release (3.14, then 3.12, then every one of 3.12-3.15 on macOS 26), so a fixed preference
+# list goes stale. Instead, try each candidate and take the first whose XML parser actually
+# loads - glad's generator needs nothing else. Apple's /usr/bin/python3 comes with the
+# Command Line Tools a C++ build needs anyway, and has always passed. Other platforms (incl.
+# Windows/MinGW) are left untouched and use the upstream acquire path.
 if(VCPKG_TARGET_IS_OSX)
-    find_program(PYTHON3
-        NAMES python3.13 python3.11 python3.10 python3
-        PATHS
-            /opt/homebrew/opt/python@3.13/bin
-            /opt/homebrew/opt/python@3.11/bin
-            /opt/homebrew/opt/python@3.10/bin
-            /opt/homebrew/bin
-            /usr/local/bin
-            /usr/bin
-    )
+    find_program(_glad_path_python NAMES python3)
+    file(GLOB _glad_versioned_pythons
+        /opt/homebrew/bin/python3.[0-9]* /usr/local/bin/python3.[0-9]*)
+    list(FILTER _glad_versioned_pythons EXCLUDE REGEX "-config$")
+    foreach(_glad_candidate IN ITEMS ${_glad_path_python} /usr/bin/python3
+                                     ${_glad_versioned_pythons})
+        if(EXISTS "${_glad_candidate}")
+            execute_process(
+                COMMAND "${_glad_candidate}" -I -c
+                        "import xml.etree.ElementTree as E; E.XMLParser()"
+                RESULT_VARIABLE _glad_probe_result
+                OUTPUT_QUIET ERROR_QUIET)
+            if(_glad_probe_result EQUAL 0)
+                set(PYTHON3 "${_glad_candidate}")
+                break()
+            endif()
+            message(STATUS "glad: ${_glad_candidate} has no working pyexpat; skipped")
+        endif()
+    endforeach()
+    if(PYTHON3)
+        message(STATUS "glad: generating with ${PYTHON3}")
+    else()
+        message(WARNING "glad: no python3 with a working XML parser found; the generator "
+                        "will most likely fail with 'No module named expat'")
+    endif()
 endif()
 if(NOT PYTHON3)
     vcpkg_find_acquire_program(PYTHON3)

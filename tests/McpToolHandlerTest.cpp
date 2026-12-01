@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <set>
+#include <thread>
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -1627,6 +1631,82 @@ TEST(McpToolHandlerTest, RunUntilFrameWaitReportsAnEarlyBreakpointStop)
     EXPECT_EQ(r.value("current", 0u), 42u);
 }
 
+// wait:true used to give up after 8 s whatever the run needed. It now waits for timeoutMs, and
+// tells the HTTP worker the same budget so the worker does not answer 504 first.
+TEST(McpToolHandlerTest, RunUntilFrameWaitHonoursTimeoutMs)
+{
+    FrameControlState s;
+    s.frame = 10;
+    McpToolHandler handler(MakeFrameControlHost(&s));
+    const json args{{"frame", 5000}, {"wait", true}, {"turbo", true}, {"timeoutMs", 30}};
+
+    json r = handler.Handle("run_until_frame", args);
+    ASSERT_TRUE(r.value(adm::core::McpServer::kRetryKey, false)) << r.dump();
+    ASSERT_TRUE(r.contains(adm::core::McpServer::kRetryBudgetKey)) << r.dump();
+    EXPECT_GT(r[adm::core::McpServer::kRetryBudgetKey].get<int64_t>(), 30);
+
+    // Still running inside the budget: asked to be called again.
+    EXPECT_TRUE(
+        handler.Handle("run_until_frame", args).value(adm::core::McpServer::kRetryKey, false));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    r = handler.Handle("run_until_frame", args);
+    ASSERT_FALSE(r.value(adm::core::McpServer::kRetryKey, false)) << r.dump();
+    EXPECT_TRUE(r.value("timedOut", false));
+    const std::string note = r.value("note", std::string{});
+    EXPECT_NE(note.find("timeoutMs"), std::string::npos) << note;
+    // It already asked for turbo; the note must not tell it to.
+    EXPECT_EQ(note.find("turbo:true"), std::string::npos) << note;
+
+    EXPECT_TRUE(handler.Handle("run_until_frame", json{{"frame", 5000}, {"timeoutMs", 0}})
+                    .contains("error"));
+}
+
+// get_cpu_trace {sinceSeq} - the argument is startSeq - answered the first page every time and a
+// paging loop never ended. An argument the schema does not declare is now an error naming it.
+TEST(McpToolHandlerTest, AnArgumentTheToolDoesNotTakeIsAnError)
+{
+    McpToolHandler handler(MakeHost(nullptr));
+    json r = handler.Handle("get_status", json{{"verbose", true}});
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("verbose"), std::string::npos);
+    EXPECT_NE(r["error"].get<std::string>().find("no arguments"), std::string::npos);
+
+    r = handler.Handle("remove_breakpoint", json{{"address", 0x1000}});
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("`address`"), std::string::npos);
+    EXPECT_NE(r["error"].get<std::string>().find("addr"), std::string::npos);
+
+    // Declared ones, and no arguments at all, are fine.
+    EXPECT_FALSE(handler.Handle("get_status", json::object()).contains("error"));
+}
+
+// The schema says no arguments (or end 0) clears the loop; the handler skipped both and the
+// replay kept going.
+TEST(McpToolHandlerTest, LoopFramesWithNoRangeClearsTheLoop)
+{
+    McpHost host = MakeHost(nullptr);
+    std::vector<std::pair<uint64_t, uint64_t>> loops;
+    host.frameHistoryLoop = [&](uint64_t a, uint64_t b) {
+        loops.push_back({a, b});
+        return std::string{};
+    };
+    float speed = 1.0f;
+    host.frameHistoryPlaySpeed = [&](double v) { speed = static_cast<float>(v); };
+    McpToolHandler handler(std::move(host));
+
+    EXPECT_FALSE(handler.Handle("loop_frames", json::object()).contains("error"));
+    EXPECT_FALSE(handler.Handle("loop_frames", json{{"end", 0}}).contains("error"));
+    ASSERT_EQ(loops.size(), 2u);
+    EXPECT_EQ(loops[0], (std::pair<uint64_t, uint64_t>{0, 0}));
+    EXPECT_EQ(loops[1], (std::pair<uint64_t, uint64_t>{0, 0}));
+
+    // A transport argument alone acts on the running loop and leaves its range alone.
+    EXPECT_FALSE(handler.Handle("loop_frames", json{{"speed", 0.5}}).contains("error"));
+    EXPECT_EQ(loops.size(), 2u);
+    EXPECT_FLOAT_EQ(speed, 0.5f);
+}
+
 TEST(McpToolHandlerTest, RunUntilFrameSchemaDocumentsWaitAndAlreadyPast)
 {
     McpToolHandler handler(MakeHost(nullptr));
@@ -2005,27 +2085,51 @@ TEST(McpToolHandlerTest, DiskLogAcceptsOrderAndOrdinalFilters)
 }
 
 // ok:false meant "already set" but read as "the core refused it".
-TEST(McpToolHandlerTest, AddBreakpointReportsArmedStateAndDuplicateReason)
+TEST(McpToolHandlerTest, AddBreakpointReportsArmedStateAndReplacesOneAlreadyThere)
 {
     McpHost host = MakeHost(nullptr);
     bool running = false;
-    int calls = 0;
+    std::set<uint32_t> set;
+    std::vector<std::string> calls;
     host.isRunning = [&running]() { return running; };
-    host.addBreakpoint = [&calls](uint32_t) { return ++calls == 1; };
+    host.addBreakpoint = [&](uint32_t a) {
+        calls.push_back("add");
+        return set.insert(a).second;
+    };
+    host.addSmartBreakpoint = [&](uint32_t a, bool, const std::string&, const std::string&,
+                                  uint32_t, uint32_t, int, bool) {
+        calls.push_back("addSmart");
+        return set.insert(a).second;
+    };
+    host.removeBreakpoint = [&](uint32_t a) {
+        calls.push_back("remove");
+        return set.erase(a) > 0;
+    };
     McpToolHandler handler(std::move(host));
 
     json r = handler.Handle("add_breakpoint", json{{"addr", "30000"}});
     ASSERT_FALSE(r.contains("error"));
     EXPECT_TRUE(r.value("ok", false));
     EXPECT_EQ(r.value("addr", std::string{}), "00030000");
+    EXPECT_FALSE(r.value("replaced", true));
     // Not running: the breakpoint is held host-side and injected on start. Saying so
     // is the difference between "it will fire" and "it silently did nothing".
     EXPECT_FALSE(r.value("armed", true));
     EXPECT_TRUE(r.contains("note"));
 
-    r = handler.Handle("add_breakpoint", json{{"addr", "30000"}});
+    // A second one at the same address replaces the first - with its own terms. The old
+    // answer was ok:false, which left the first breakpoint armed on its old condition.
+    calls.clear();
+    r = handler.Handle("add_breakpoint", json{{"addr", "30000"}, {"oneShot", true}});
+    EXPECT_TRUE(r.value("ok", false));
+    EXPECT_TRUE(r.value("replaced", false));
+    EXPECT_TRUE(r.value("oneShot", false));
+    EXPECT_EQ(calls, (std::vector<std::string>{"remove", "addSmart"}));
+
+    // Removing one that is not there says so.
+    r = handler.Handle("remove_breakpoint", json{{"addr", "40000"}});
     EXPECT_FALSE(r.value("ok", true));
-    EXPECT_NE(r.value("reason", std::string{}).find("already exists"), std::string::npos);
+    EXPECT_FALSE(r.value("reason", std::string{}).empty());
 }
 
 TEST(McpToolHandlerTest, ExtendedCpuRegistersCarryOnlyWhatTheCpuHas)

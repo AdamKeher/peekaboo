@@ -50,7 +50,7 @@ WINUAE_DIR="$EXTERNAL_DIR/winuae-picasso96"
 
 # The ADM patch revision, reported by adm_get_version() and logged by the host on core load.
 # Bump this on every rebuild so a stale DLL is visible. Keep it identical in build_puae.ps1.
-ADM_VERSION="1.102.0+$UPSTREAM_SHA7"
+ADM_VERSION="1.104.0+$UPSTREAM_SHA7"
 
 # Ensure directories exist
 mkdir -p "$EXTERNAL_DIR"

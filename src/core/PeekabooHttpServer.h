@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 #include "PeekabooEvents.h"
 
 namespace adm {
@@ -42,6 +43,9 @@ struct PeekabooRunState
     // The run this state describes. Compared against the newest queued run before reporting
     // programLoaded, so a stale "yes" from the previous launch is never handed out.
     uint64_t generation = 0;
+    // PC breakpoints this run removed because they sat in the previous build's code and the
+    // program has changed since (Application::DropBreakpointsFromPreviousBuild).
+    std::vector<uint32_t> droppedBreakpoints;
 };
 
 // Listens on localhost:7474 for requests from Peekaboo integrations. POST /api/load accepts

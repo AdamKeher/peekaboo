@@ -450,7 +450,8 @@ void DebuggerDisassemblyView::RebuildFormattedTrace()
         }
         if (line) {
             row.hexStr = line->hex;
-            row.mnemo = line->mnemonic;
+            // A trace row ran with other registers than the machine has now.
+            row.mnemo = core::Disassembler::WithoutLiveAnnotations(line->mnemonic);
             fallThrough = line->nextAddress;
         } else {
             char hexStr[128] = "";
@@ -562,7 +563,9 @@ void DebuggerDisassemblyView::RebuildProfileRows()
     if (emu) {
         for (auto& s : m_profileRows) {
             core::Disassembler::Line line;
-            s.mnemonic = m_disassembler.DisassembleOne(s.pc, line) ? line.mnemonic : "???";
+            s.mnemonic = m_disassembler.DisassembleOne(s.pc, line)
+                             ? core::Disassembler::WithoutLiveAnnotations(line.mnemonic)
+                             : "???";
         }
     }
 
@@ -736,27 +739,53 @@ void DebuggerDisassemblyView::GetProfileCycleSplit(uint32_t& resolved, uint32_t&
 }
 
 std::vector<adm::core::InstructionStats>
-DebuggerDisassemblyView::GetProfileInstructions(int maxRows)
+DebuggerDisassemblyView::GetProfileInstructions(int maxRows, uint32_t pcLo, uint32_t pcHi,
+                                                size_t* totalRows, uint64_t* droppedCycles)
 {
     EnsureProfiler();
     auto rows = m_profiler.GetSorted(); // already sorted by totalCycles desc
-    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows)
+    if (pcLo != 0 || pcHi != 0) {
+        std::erase_if(rows, [&](const adm::core::InstructionStats& s) {
+            return s.pc < pcLo || (pcHi != 0 && s.pc >= pcHi);
+        });
+    }
+    if (totalRows)
+        *totalRows = rows.size();
+    if (droppedCycles)
+        *droppedCycles = 0;
+    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows) {
+        if (droppedCycles)
+            for (size_t i = static_cast<size_t>(maxRows); i < rows.size(); ++i)
+                *droppedCycles += rows[i].totalCycles;
         rows.resize(static_cast<size_t>(maxRows));
+    }
     if (m_emulatorView && m_emulatorView->GetEmulator()) {
         for (auto& s : rows) {
             core::Disassembler::Line line;
-            s.mnemonic = m_disassembler.DisassembleOne(s.pc, line) ? line.mnemonic : "???";
+            s.mnemonic = m_disassembler.DisassembleOne(s.pc, line)
+                             ? core::Disassembler::WithoutLiveAnnotations(line.mnemonic)
+                             : "???";
         }
     }
     return rows;
 }
 
-std::vector<adm::core::FunctionStats> DebuggerDisassemblyView::GetProfileFunctions(int maxRows)
+std::vector<adm::core::FunctionStats>
+DebuggerDisassemblyView::GetProfileFunctions(int maxRows, size_t* totalRows,
+                                             uint64_t* droppedCycles)
 {
     EnsureFunctionRollup();
     auto rows = m_funcProfiler.GetSorted(); // sorted by totalCycles desc
-    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows)
+    if (totalRows)
+        *totalRows = rows.size();
+    if (droppedCycles)
+        *droppedCycles = 0;
+    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows) {
+        if (droppedCycles)
+            for (size_t i = static_cast<size_t>(maxRows); i < rows.size(); ++i)
+                *droppedCycles += rows[i].totalCycles;
         rows.resize(static_cast<size_t>(maxRows));
+    }
     return rows;
 }
 

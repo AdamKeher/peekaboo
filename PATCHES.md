@@ -298,6 +298,18 @@ preamble that explains it in full; the newer ones (from 1160 on) say why as well
 | `series/1370-dma-record-hdiw-units.patch` | DMA record: horizontal display-window events land at the clock they happen |
 | `series/1380-cpu-ext-state-export.patch` | newcpu.c: adm_get_cpu_ext_state() - every register beyond D/A/PC/SR |
 
+### Debugger
+
+| Entry | What it does |
+| --- | --- |
+| `series/1390-breakpoint-fr-clears-node.patch` | debug.c: `fr <n>` clears breakpoint node n - it fell through to `f <start> <end>`, left the node armed and stopped the next resume one instruction late |
+
+### macOS (arm64) build
+
+| Entry | What it does |
+| --- | --- |
+| `series/1400-macos-build.patch` | The core builds on macOS again: the POSIX side of bsdsocket.library's host layer, `SIZEOF_VOID_P` from the compiler (arm64 had 4), and gaps windows.h filled. Only code MinGW never compiles |
+
 ### Finishing steps
 
 | Entry | What it does |

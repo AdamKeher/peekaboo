@@ -343,12 +343,15 @@ core::DiskLogSnapshot LogSnapshots::MakeDiskLogSnapshot(const core::DiskLogQuery
     // on every restart. Default it to the current session so incremental polling cannot
     // silently re-match transfers from a previous run that happen to share seq numbers.
     const uint32_t sinceSession = q.sinceSession != 0 ? q.sinceSession : snap.currentSession;
+    const uint32_t onlySession = q.currentSessionOnly ? snap.currentSession : q.session;
 
     // Walk newest-first so a limit keeps the most RECENT transfers.
     std::vector<const core::DiskRecord*> matched;
     for (auto it = records.rbegin(); it != records.rend(); ++it) {
         const core::DiskRecord& r = *it;
         if (q.direction != 0 && r.raw.direction != q.direction)
+            continue;
+        if (onlySession != 0 && r.session != onlySession)
             continue;
         if (q.sinceOrdinal != 0 && r.ordinal <= q.sinceOrdinal)
             continue;

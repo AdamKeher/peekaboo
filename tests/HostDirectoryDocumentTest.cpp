@@ -52,30 +52,25 @@ TEST(HostDirectoryDocument, ScansRecursivelyHidesSidecarsAndReportsCollisions)
     TemporaryDirectory temp;
     std::filesystem::create_directory(temp.path / "Drawer");
     WriteFile(temp.path / "Drawer" / "ReadMe", "one");
-#ifndef _WIN32
     WriteFile(temp.path / "Drawer" / "README", "two");
-#endif
     WriteFile(temp.path / "_uaefsdb.___", "metadata");
+    // Whether README is a second file is the filesystem's call, not the OS's: NTFS and a default
+    // macOS (APFS) volume fold case and README just rewrites ReadMe; most Linux filesystems and a
+    // case-sensitive APFS volume keep both, and only then is there a collision to report.
+    const bool caseSensitive =
+        std::distance(std::filesystem::directory_iterator(temp.path / "Drawer"),
+                      std::filesystem::directory_iterator()) == 2;
 
     HostDirectoryDocument document;
     std::string error;
     ASSERT_TRUE(document.Open(temp.path, true, error));
     const auto& entries = document.GetScan().entries;
-    EXPECT_EQ(entries.size(),
-#ifdef _WIN32
-              2u
-#else
-              3u
-#endif
-    );
-#ifndef _WIN32
+    const size_t expectedEntries = caseSensitive ? 3u : 2u;
+    EXPECT_EQ(entries.size(), expectedEntries);
     EXPECT_EQ(std::count_if(entries.begin(), entries.end(),
                             [](const auto& entry) { return entry.amigaNameCollision; }),
-              2);
-    EXPECT_EQ(document.GetScan().fingerprint.entryCount, 3u);
-#else
-    EXPECT_EQ(document.GetScan().fingerprint.entryCount, 2u);
-#endif
+              caseSensitive ? 2 : 0);
+    EXPECT_EQ(document.GetScan().fingerprint.entryCount, expectedEntries);
 }
 
 TEST(HostDirectoryDocument, EnforcesReadOnlyCapabilitiesAndMutations)

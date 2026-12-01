@@ -34,6 +34,21 @@ bool Has(const std::vector<std::string>& args, const std::string& a)
     return std::find(args.begin(), args.end(), a) != args.end();
 }
 
+// The -vf chain, or empty.
+std::string Vf(const std::vector<std::string>& args)
+{
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "-vf")
+            return args[i + 1];
+    }
+    return {};
+}
+
+bool VfHas(const std::vector<std::string>& args, const std::string& filter)
+{
+    return Vf(args).find(filter) != std::string::npos;
+}
+
 std::filesystem::path OutputDir()
 {
     std::error_code ec;
@@ -137,8 +152,10 @@ TEST(FfmpegRecorder, EncodeArgsDeclareThePixelShapeAndTheCodec)
     EXPECT_TRUE(Contains(args, "-pix_fmt", "yuv420p"));
     // 12544/10000 over 720/574: (12544*574)/(10000*720) = 7200256/7200000 = 28126/28125, square
     // to within the rounding of the aspect.
-    EXPECT_TRUE(Contains(args, "-vf", "setsar=28126/28125"))
-        << "the display shape must reach the file";
+    EXPECT_TRUE(VfHas(args, "setsar=28126/28125")) << "the display shape must reach the file";
+    EXPECT_TRUE(VfHas(args, "out_color_matrix=bt709")) << Vf(args);
+    EXPECT_TRUE(VfHas(args, "colorspace=bt709")) << "the file must say which maths it used";
+    EXPECT_FALSE(VfHas(args, "flags=neighbor")) << "the machine's size is not enlarged";
     EXPECT_TRUE(Contains(args, "-f", "matroska"));
     EXPECT_EQ(args.back(), "v.mkv");
 }
@@ -148,7 +165,8 @@ TEST(FfmpegRecorder, OddSizesArePaddedOnlyForFourTwoZeroCodecs)
     auto h264 = BaseConfig(VideoCaptureCodec::H264, "x.mp4");
     h264.aspectNum = h264.aspectDen = 0;
     const auto a = FfmpegRecorder::EncodeArgs(h264, 721, 287, "v.mkv");
-    EXPECT_TRUE(Contains(a, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"));
+    EXPECT_EQ(Vf(a).rfind("pad=ceil(iw/2)*2:ceil(ih/2)*2,", 0), 0u)
+        << "padded before the 4:2:0 conversion: " << Vf(a);
 
     auto ffv1 = BaseConfig(VideoCaptureCodec::Ffv1, "x.mkv");
     ffv1.aspectNum = ffv1.aspectDen = 0;
@@ -156,6 +174,56 @@ TEST(FfmpegRecorder, OddSizesArePaddedOnlyForFourTwoZeroCodecs)
     EXPECT_FALSE(Has(b, "-vf")) << "lossless RGB has no even-size rule";
     EXPECT_TRUE(Contains(b, "-c:v", "ffv1"));
     EXPECT_TRUE(Contains(b, "-pix_fmt", "bgr0")) << "FFV1 must keep exact RGB";
+    EXPECT_TRUE(Contains(b, "-slices", "4"));
+}
+
+TEST(FfmpegRecorder, FourKFillsTheFrameAtTheDisplayShape)
+{
+    int w = 0, h = 0;
+    FfmpegRecorder::FourKSize(720, 574, 12544, 10000, w, h);
+    EXPECT_EQ(w, 2710); // 2160 * 1.2544 = 2709.5, to the even 2710
+    EXPECT_EQ(h, 2160);
+    // A superhires field quadrupled to 1440x1148, shown at 1.306: the shape, not the buffer
+    FfmpegRecorder::FourKSize(1440, 1148, 13060, 10000, w, h);
+    EXPECT_EQ(w, 2820);
+    EXPECT_EQ(h, 2160);
+    // Wider than 16:9 fills the width instead
+    FfmpegRecorder::FourKSize(1000, 100, 0, 0, w, h);
+    EXPECT_EQ(w, 3840);
+    EXPECT_EQ(h, 384);
+    // 4K already - the Exocet video - is left alone
+    FfmpegRecorder::FourKSize(3840, 2160, 3840, 2160, w, h);
+    EXPECT_EQ(w, 3840);
+    EXPECT_EQ(h, 2160);
+}
+
+TEST(FfmpegRecorder, EncodeArgsEnlargeTo4KWithoutBlurring)
+{
+    auto h264 = BaseConfig(VideoCaptureCodec::H264, "x.mp4");
+    h264.enlargeTo4K = true;
+    const auto a = FfmpegRecorder::EncodeArgs(h264, 720, 574, "v.mkv");
+    EXPECT_TRUE(Contains(a, "-s", "720x574")) << "the pipe carries the machine's size";
+    // Repeated to the first whole multiple past 2710x2160, then averaged down to it
+    EXPECT_TRUE(VfHas(a, "scale=2880:2296:flags=neighbor")) << Vf(a);
+    EXPECT_TRUE(VfHas(a, "scale=2710:2160:flags=area:out_color_matrix=bt709")) << Vf(a);
+    EXPECT_TRUE(VfHas(a, "setsar=1"));
+    EXPECT_FALSE(VfHas(a, "setsar=28126")) << "the 4K frame has square pixels";
+
+    auto ffv1 = BaseConfig(VideoCaptureCodec::Ffv1, "x.mkv");
+    ffv1.enlargeTo4K = true;
+    const auto b = FfmpegRecorder::EncodeArgs(ffv1, 720, 574, "v.mkv");
+    EXPECT_TRUE(VfHas(b, "scale=2710:2160:flags=area")) << Vf(b);
+    EXPECT_FALSE(VfHas(b, "bt709")) << "FFV1 stays RGB";
+    EXPECT_TRUE(Contains(b, "-pix_fmt", "bgr0"));
+    EXPECT_TRUE(Contains(b, "-slices", "16")) << "4 slices cannot keep up at 4K";
+
+    // A composed 4K film is not enlarged again
+    auto composed = BaseConfig(VideoCaptureCodec::H264, "x.mp4");
+    composed.enlargeTo4K = true;
+    composed.aspectNum = 3840;
+    composed.aspectDen = 2160;
+    const auto c = FfmpegRecorder::EncodeArgs(composed, 3840, 2160, "v.mkv");
+    EXPECT_FALSE(VfHas(c, "flags=neighbor")) << Vf(c);
 }
 
 TEST(FfmpegRecorder, MuxArgsPickTheAudioCodecAndContainerFlags)
@@ -359,6 +427,101 @@ TEST(FfmpegRecorder, H264RecordsAPlayableMp4WithTheDisplayShape)
     EXPECT_EQ(Value(info, "height"), "128");
     EXPECT_EQ(Value(info, "display_aspect_ratio"), "5:2") << "the shape must survive the mux";
     EXPECT_EQ(Value(info, "codec_name", 1), "aac");
+}
+
+TEST(FfmpegRecorder, H264IsWrittenInBt709AndSaysSo)
+{
+    if (!FfmpegAvailable())
+        GTEST_SKIP() << "ffmpeg is not on PATH";
+    const auto tools = FfmpegTools::Probe("");
+    if (!tools.UnavailableReason(VideoCaptureCodec::H264).empty())
+        GTEST_SKIP() << tools.UnavailableReason(VideoCaptureCodec::H264);
+
+    // One flat colour, far enough from grey that BT.601 and BT.709 disagree by tens of levels.
+    auto config = BaseConfig(VideoCaptureCodec::H264, "bt709.mp4");
+    config.quality = 0;
+    std::vector<uint8_t> frame(64u * 48u * 4u, 255);
+    for (size_t i = 0; i < frame.size(); i += 4) {
+        frame[i] = 40;
+        frame[i + 1] = 200;
+        frame[i + 2] = 90;
+    }
+    FfmpegRecorder recorder;
+    std::string error;
+    ASSERT_TRUE(recorder.Begin(config, error)) << error;
+    for (int f = 0; f < 5; ++f)
+        ASSERT_TRUE(recorder.WriteVideoFrame(frame.data(), 64, 48));
+    ASSERT_TRUE(recorder.End());
+    ASSERT_TRUE(WaitForFinish(recorder));
+    ASSERT_FALSE(recorder.HasFailed()) << recorder.ResultMessage();
+
+    int rc = 0;
+    const auto info = RunTool({"ffprobe", "-v", "error", "-show_entries",
+                               "stream=color_space,color_primaries,color_transfer,color_range",
+                               "-of", "default=noprint_wrappers=1", recorder.Path()},
+                              rc);
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(Value(info, "color_space"), "bt709");
+    EXPECT_EQ(Value(info, "color_primaries"), "bt709");
+    EXPECT_EQ(Value(info, "color_transfer"), "bt709");
+    EXPECT_EQ(Value(info, "color_range"), "tv");
+
+    // Read back the way YouTube and HD players read it: as BT.709.
+    const auto raw = OutputDir() / "bt709.raw";
+    RunTool({"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i",
+             recorder.Path(), "-frames:v", "1", "-vf",
+             "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo",
+             PathUtf8(raw)},
+            rc);
+    ASSERT_EQ(rc, 0);
+    std::ifstream in(raw, std::ios::binary);
+    const std::vector<uint8_t> decoded((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+    ASSERT_EQ(decoded.size(), 64u * 96u * 3u);
+    const uint8_t* centre = decoded.data() + (48u * 64u + 32u) * 3u;
+    EXPECT_NEAR(centre[0], 40, 4);
+    EXPECT_NEAR(centre[1], 200, 4);
+    EXPECT_NEAR(centre[2], 90, 4);
+}
+
+TEST(FfmpegRecorder, FourKRecordsTheEnlargedPictureWithSquarePixels)
+{
+    if (!FfmpegAvailable())
+        GTEST_SKIP() << "ffmpeg is not on PATH";
+    const auto tools = FfmpegTools::Probe("");
+    if (!tools.UnavailableReason(VideoCaptureCodec::H264).empty())
+        GTEST_SKIP() << tools.UnavailableReason(VideoCaptureCodec::H264);
+
+    auto config = BaseConfig(VideoCaptureCodec::H264, "fourk.mp4"); // 64x96 at 1.2544
+    config.enlargeTo4K = true;
+    FfmpegRecorder recorder;
+    std::string error;
+    ASSERT_TRUE(recorder.Begin(config, error)) << error;
+    EXPECT_EQ(recorder.OutputWidth(), 2710);
+    EXPECT_EQ(recorder.OutputHeight(), 2160);
+    std::vector<int16_t> audio(882 * 2, 0);
+    for (int f = 0; f < 10; ++f) {
+        const auto frame = Frame(64, 48, f);
+        ASSERT_TRUE(recorder.WriteVideoFrame(frame.data(), 64, 48));
+        recorder.WriteAudio(audio.data(), 882);
+    }
+    ASSERT_TRUE(recorder.End());
+    ASSERT_TRUE(WaitForFinish(recorder));
+    ASSERT_FALSE(recorder.HasFailed()) << recorder.ResultMessage();
+
+    int rc = 0;
+    const auto info = RunTool({"ffprobe", "-v", "error", "-show_entries",
+                               "stream=codec_name,width,height,sample_aspect_ratio,r_frame_rate,"
+                               "color_space",
+                               "-of", "default=noprint_wrappers=1", recorder.Path()},
+                              rc);
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(Value(info, "codec_name", 0), "h264");
+    EXPECT_EQ(Value(info, "width"), "2710");
+    EXPECT_EQ(Value(info, "height"), "2160");
+    EXPECT_EQ(Value(info, "sample_aspect_ratio"), "1:1");
+    EXPECT_EQ(Value(info, "r_frame_rate"), "50/1") << "the machine's frame rate";
+    EXPECT_EQ(Value(info, "color_space"), "bt709");
 }
 
 } // namespace

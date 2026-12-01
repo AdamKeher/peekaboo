@@ -59,7 +59,10 @@ struct DiskLogQuery
     // whenever the machine is restarted.
     uint32_t sinceSession = 0;
     uint64_t sinceOrdinal = 0; // only transfers with ordinal > this (0 = all); session-proof
-    bool newestFirst = true;   // order of `transfers`; the limit always keeps the newest
+    // Only one session's transfers: `session` (0 = no filter), or the current one.
+    uint32_t session = 0;
+    bool currentSessionOnly = false;
+    bool newestFirst = true; // order of `transfers`; the limit always keeps the newest
 };
 
 // Snapshot of the session's disk DMA activity, produced on demand by Application from the

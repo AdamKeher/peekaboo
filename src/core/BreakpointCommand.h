@@ -62,6 +62,23 @@ BuildSmartBreakpointAddCommands(const std::string& addr8, int bpSlot, bool condE
     return cmds;
 }
 
+// The same for ANY PC breakpoint, a plain one included: always at least the PC head node, in
+// `bpSlot`. The Breakpoints window sets every PC breakpoint this way rather than with UAE's
+// "f <addr>", which is a toggle - it removes the first enabled node of ANY kind whose value
+// equals the address, takes the lowest free slot (one the host may have handed to a disabled
+// smart breakpoint), and zeroes trace_mode as a side effect, so other breakpoints stop being
+// checked until the next re-arm.
+inline std::vector<std::string>
+BuildPcBreakpointAddCommands(const std::string& addr8, int bpSlot, bool condEnabled,
+                             const std::string& condReg, const std::string& condOper,
+                             uint32_t condValue, uint32_t condMask, int condSlot, int ignoreCount)
+{
+    if (condEnabled || ignoreCount > 0)
+        return BuildSmartBreakpointAddCommands(addr8, bpSlot, condEnabled, condReg, condOper,
+                                               condValue, condMask, condSlot, ignoreCount);
+    return {fmt::format("fo {} PC == {} FFFFFFFF 0", bpSlot, addr8)};
+}
+
 // Build the bpnode removal command(s) for a smart PC breakpoint: `fr <idx>` disables a node.
 // Removes the chained condition node (if any) and the PC head node.
 inline std::vector<std::string> BuildSmartBreakpointRemoveCommands(int bpSlot, bool condEnabled,

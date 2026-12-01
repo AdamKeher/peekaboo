@@ -229,3 +229,32 @@ TEST(DisassemblerTest, FormatLineLongHexStillSeparated)
     // Mnemonic must still be preceded by at least one space
     EXPECT_NE(text.find(" FAKE"), std::string::npos);
 }
+
+// A trace or profile row ran with other registers than the machine has now, so the effective
+// address UAE works out from today's registers is wrong there.
+TEST(DisassemblerTest, LiveAnnotationsAreStrippedExceptPlainPcRelative)
+{
+    using adm::core::Disassembler;
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("MOVE.W $0001234a,(A0,$000c) == $00000010"),
+              "MOVE.W $0001234a,(A0,$000c)");
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("MOVE.L (A0) == $00c13678,D0"),
+              "MOVE.L (A0),D0");
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("MOVE.L -(A7) == $00c7fffc,D1"),
+              "MOVE.L -(A7),D1");
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("MOVE.W (A0,D0.W*2,$04) == $00012340,D2"),
+              "MOVE.W (A0,D0.W*2,$04),D2");
+    // A plain PC-relative address is the same whenever it is read.
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("LEA.L (PC,$0012) == $00c0d9b0,A1"),
+              "LEA.L (PC,$0012) == $00c0d9b0,A1");
+    // ...but with an index register it is not.
+    EXPECT_EQ(
+        Disassembler::WithoutLiveAnnotations("MOVE.W (PC,D0.W,$06=$00c0d9b0) == $00c0d9b4,D1"),
+        "MOVE.W (PC,D0.W,$06=$00c0d9b0),D1");
+    // The value at the address, in brackets, is read just as late.
+    EXPECT_EQ(
+        Disassembler::WithoutLiveAnnotations("MOVE.L (a3,$0126) [216d0020],(a1,$0020) [5c410339]"),
+        "MOVE.L (a3,$0126),(a1,$0020)");
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("BSET.B #$0007,(a1,$001e) [e4]"),
+              "BSET.B #$0007,(a1,$001e)");
+    EXPECT_EQ(Disassembler::WithoutLiveAnnotations("RTS"), "RTS");
+}

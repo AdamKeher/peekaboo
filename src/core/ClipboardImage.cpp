@@ -116,8 +116,12 @@ bool CopyImageToClipboard(const uint8_t* rgb, int width, int height, std::string
     // The path is one we just generated, so there is no injection surface in the quoting below.
 #ifdef __APPLE__
     // osascript reads the file and exits, so the temporary can go straight afterwards.
+    // «class PNGf» in UTF-8. The literal is split after \xab because a hex escape runs on
+    // through every hex digit that follows it: "\xabclass" would be read as \xabc.
     const std::string cmd = "/usr/bin/osascript -e 'set the clipboard to (read (POSIX file \"" +
-                            png.string() + "\") as \xc2\xabclass PNGf\xc2\xbb)' >/dev/null 2>&1";
+                            png.string() +
+                            "\") as \xc2\xab"
+                            "class PNGf\xc2\xbb)' >/dev/null 2>&1";
     const int rc = std::system(cmd.c_str());
     std::filesystem::remove(png, ec);
     if (rc != 0) {

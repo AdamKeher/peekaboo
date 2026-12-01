@@ -44,6 +44,14 @@ public:
     // "00FC0000: 4EF9 00FC 00D2           JMP $00FC00D2"
     static std::string FormatLine(const Line& line);
 
+    // UAE's disassembler follows an operand with " == $xxxxxxxx" - the effective address, or the
+    // value there - worked out from the registers and memory as they are NOW. Right for the
+    // instruction at the PC; wrong for one listed from a trace or a profile, which ran earlier
+    // with other registers ("(A0,$000c) == $00000010" after A0 had moved on, 22 Oct 2026).
+    // Removes every such annotation except after a plain PC-relative operand "(PC,$xxxx)",
+    // whose address does not depend on when it is read.
+    static std::string WithoutLiveAnnotations(const std::string& mnemonic);
+
     // Leading opcode of a disassembled mnemonic, split into the bare opcode token
     // (uppercased, no size suffix) and the size character. The single shared
     // tokenizer behind IsSectionEnd / ParseRelativeBranch and the views' control-

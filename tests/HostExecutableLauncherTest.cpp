@@ -1,6 +1,7 @@
 #include "core/AmigaEmulator.h"
 #include "core/HostExecutableLauncher.h"
 #include "core/HostMountService.h"
+#include "core/LaunchOptions.h"
 #include "core/UserPreferences.h"
 
 #include <gtest/gtest.h>
@@ -26,6 +27,10 @@ protected:
         root = std::filesystem::temp_directory_path() /
                ("peekaboo_host_launcher_test_" + std::to_string(nonce));
         std::filesystem::create_directories(root);
+        // The launcher canonicalises the paths it mounts, so the expectations must start from the
+        // canonical form too. macOS's temp directory is under /var, which is itself a symlink, so
+        // the canonical path is not the one temp_directory_path() gives.
+        root = std::filesystem::canonical(root);
     }
 
     void TearDown() override
@@ -306,9 +311,15 @@ TEST_F(HostExecutableLauncherTest, MigratesMissingAndConflictingMountPreferences
     struct CurrentPathGuard
     {
         std::filesystem::path original = std::filesystem::current_path();
-        ~CurrentPathGuard() { std::filesystem::current_path(original); }
+        std::filesystem::path profile = adm::core::GetLaunchOptions().profileDir;
+        ~CurrentPathGuard()
+        {
+            std::filesystem::current_path(original);
+            adm::core::GetLaunchOptions().profileDir = profile;
+        }
     } guard;
     std::filesystem::current_path(root);
+    adm::core::GetLaunchOptions().profileDir.clear(); // user_prefs.json in `root`
 
     std::ofstream("user_prefs.json") << "{}";
     adm::core::UserPreferences legacy;
@@ -341,9 +352,15 @@ TEST_F(HostExecutableLauncherTest, PreferencesRoundTripHardfileMountsAndRoms)
     struct CurrentPathGuard
     {
         std::filesystem::path original = std::filesystem::current_path();
-        ~CurrentPathGuard() { std::filesystem::current_path(original); }
+        std::filesystem::path profile = adm::core::GetLaunchOptions().profileDir;
+        ~CurrentPathGuard()
+        {
+            std::filesystem::current_path(original);
+            adm::core::GetLaunchOptions().profileDir = profile;
+        }
     } guard;
     std::filesystem::current_path(root);
+    adm::core::GetLaunchOptions().profileDir.clear(); // user_prefs.json in `root`
     std::ofstream("user_prefs.json") << "{}";
 
     const auto image = WriteBlankHardfile(root / "prefs.hdf", 2048, true);

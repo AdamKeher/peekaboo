@@ -31,6 +31,7 @@
 #include "RegLogSnapshot.h"
 #include "ScenarioRequest.h"
 #include "SegListResolver.h"
+#include "WatchpointTypes.h"
 #include "WhdloadLaunch.h"
 
 namespace adm::core {
@@ -80,8 +81,8 @@ struct ArHost
                        const std::string& oper, uint32_t value, uint32_t mask, int ignoreCount,
                        bool oneShot)>
         addSmartBreakpoint;
-    std::function<bool(uint32_t addr)> removeBreakpoint;                     // false if not found
-    std::function<std::vector<std::pair<uint32_t, bool>>()> listBreakpoints; // addr, enabled
+    std::function<bool(uint32_t addr)> removeBreakpoint; // false if not found
+    std::function<std::vector<PcBreakpointInfo>()> listBreakpoints;
     std::function<void()> clearAllBreakpoints;
     std::function<bool(uint32_t addr)> addWatchpoint;
     std::function<bool(uint32_t addr)> removeWatchpoint;
@@ -568,6 +569,8 @@ public:
     // Splits "<string|bytes>,<addr-part>" at the last comma outside quotes.
     static bool SplitAtLastComma(const std::string& s, std::string& left, std::string& right);
     // Parses a quoted string or hex byte list into bytes.
+    // An error naming a range given without its comma, or "" (CmdFind).
+    static std::string SearchRangeWithoutComma(const std::string& patternPart);
     static bool ParsePattern(const std::string& s, std::vector<uint8_t>& out);
 
     static constexpr int kMemBytesPerLine = 16;

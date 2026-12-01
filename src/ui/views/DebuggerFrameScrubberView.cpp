@@ -389,14 +389,14 @@ void DebuggerFrameScrubberView::DrawIdleRow(const TimelineCtx& c)
             continue;
         x0 = std::max(x0, clipL);
         x1 = std::min(x1, clipR);
-        if (x1 < x0 + 1.0f)
-            x1 = x0 + 1.0f;
+        if (x1 < x0 + c.lineW)
+            x1 = x0 + c.lineW;
         dl->AddRectFilled({x0, y0}, {x1, y1}, idleCol);
         // Mark the real (non-clamped) boundaries; a frame-edge-clamped side is left borderless.
         if (!s.openStart)
-            dl->AddLine({x0, y0}, {x0, y1}, idleEdge, 1.0f);
+            dl->AddLine({x0, y0}, {x0, y1}, idleEdge, c.lineW);
         if (!s.openEnd)
-            dl->AddLine({x1, y0}, {x1, y1}, idleEdge, 1.0f);
+            dl->AddLine({x1, y0}, {x1, y1}, idleEdge, c.lineW);
         if (c.hovered && mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1)
             hovered = static_cast<int>(i);
     }
@@ -1365,6 +1365,82 @@ void DebuggerFrameScrubberView::Clear()
     m_pinnedBlitLRef = UINT32_MAX;
 }
 
+void DebuggerFrameScrubberView::LayOutBands(TimelineCtx& c)
+{
+    // Band geometry, shared by the hit-tests and the render passes. Anchor the blit and copper
+    // sub-areas below the CPU+DMA rows so the split stays consistent however many rows exist.
+    const float rowsH = c.cpuRowH + c.dmaRowH + c.idleRowH + c.funcRowH;
+    c.blitY0 = c.canvasPos.y + rowsH + 3.0f;
+    c.blitY1 = c.canvasPos.y + rowsH + (c.canvasH - rowsH) * 0.55f;
+    c.copperY0 = c.canvasPos.y + rowsH + (c.canvasH - rowsH) * 0.6f;
+    c.copperY1 = c.canvasPos.y + c.canvasH - 3.0f;
+}
+
+void DebuggerFrameScrubberView::DrawWholeFrame(ImVec2 size, float rowH, float lineW)
+{
+    TimelineCtx c;
+    c.canvasPos = ImGui::GetCursorScreenPos();
+    c.canvasWidth = size.x;
+    c.totalH = size.y;
+    c.canvasH = size.y - ImGui::GetTextLineHeightWithSpacing();
+    c.cpuRowH = rowH;
+    c.dmaRowH = rowH;
+    c.idleRowH = rowH;
+    c.lineW = lineW;
+    c.axisFontSize = ImGui::GetFontSize() * 0.8f;
+    ImGui::Dummy(size);
+    if (c.canvasWidth <= 0.0f || c.canvasH <= rowH * 3.0f)
+        return;
+
+    // The whole frame, every pass drawing it as the window does when zoomed right out
+    m_zoom = 1.0f;
+    m_scrollL = 0.0f;
+    c.visibleRange = kTotalSlots;
+    c.slotToPixel = c.canvasWidth / kTotalSlots;
+    LayOutBands(c);
+    c.dl = ImGui::GetWindowDrawList();
+    const ImVec2 canvasEnd = {c.canvasPos.x + c.canvasWidth, c.canvasPos.y + c.canvasH};
+    c.dl->AddRectFilled(c.canvasPos, canvasEnd, IM_COL32(25, 25, 25, 255));
+    c.dl->AddRect(c.canvasPos, canvasEnd, IM_COL32(70, 70, 70, 255));
+    DrawHeatRow(c);
+    DrawDmaRow(c);
+    DrawIdleRow(c);
+    DrawAxis(c);
+    DrawBlitBars(c);
+    DrawCopperTicks(c);
+    // The bands named, as the rows are: a film has no tooltips to say what they hold
+    const float labelSize = ImGui::GetFontSize() * 0.75f;
+    c.dl->AddText(ImGui::GetFont(), labelSize, {c.canvasPos.x + 2.0f, c.blitY0},
+                  IM_COL32(200, 200, 200, 180), "Blits");
+    c.dl->AddText(ImGui::GetFont(), labelSize, {c.canvasPos.x + 2.0f, c.copperY0},
+                  IM_COL32(200, 200, 200, 180), "Copper");
+}
+
+ImU32 DebuggerFrameScrubberView::BlitBarColour(bool lineMode, bool fromCopper)
+{
+    return ImGui::ColorConvertFloat4ToU32(lineMode     ? kColorLine
+                                          : fromCopper ? kColorCopper
+                                                       : kColorCpu);
+}
+
+ImU32 DebuggerFrameScrubberView::CopperTickColour() { return IM_COL32(180, 100, 255, 160); }
+
+DebuggerFrameScrubberView::FrameTotals DebuggerFrameScrubberView::GetFrameTotals() const
+{
+    FrameTotals t;
+    t.blits = static_cast<int>(m_blitRecords.size());
+    for (const auto& rec : m_blitRecords) {
+        t.blitCycles += rec.dmaCycles;
+        if (rec.raw.fromCopper)
+            ++t.copperBlits;
+    }
+    t.copperInstructions = static_cast<int>(m_copperEvents.size());
+    t.idleSeen = m_idleRowActive;
+    for (const auto& s : BuildIdleSpans())
+        t.idleCycles += s.endLRef - s.startLRef;
+    return t;
+}
+
 float DebuggerFrameScrubberView::LRefToX(const TimelineCtx& c, float l) const
 {
     return c.canvasPos.x + (l - m_scrollL) * c.slotToPixel;
@@ -1583,8 +1659,8 @@ void DebuggerFrameScrubberView::DrawHeatRow(const TimelineCtx& c)
                 return {"BRANCH", "taken branches", IM_COL32(90, 220, 200, 200)};
             case 4:
                 return {"DMA", "DMA slots", IM_COL32(220, 220, 220, 200)};
-            case 5:
-                return {"IDLE", "free slots", IM_COL32(110, 220, 110, 200)};
+            case 5: // not "IDLE": the Idle row under it is Bartman's markers
+                return {"FREE", "free slots", IM_COL32(110, 220, 110, 200)};
             case 6:
                 return {"BPL", "bitplane slots", DmaTypeColor(6)};
             case 7:
@@ -1836,7 +1912,8 @@ void DebuggerFrameScrubberView::DrawAxis(const TimelineCtx& c)
     ImDrawList* dl = c.dl;
 
     ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]);
-    float fontSize = ImGui::GetFontSize() * 0.8f;
+    const float fontSize = c.axisFontSize > 0.0f ? c.axisFontSize : ImGui::GetFontSize() * 0.8f;
+    const float labelScale = fontSize / ImGui::GetFontSize();
     {
         // Round x up to the nearest "nice" value using the 1-2-5 sequence
         auto niceStep = [](float x) -> float {
@@ -1898,7 +1975,7 @@ void DebuggerFrameScrubberView::DrawAxis(const TimelineCtx& c)
             }
 
             ImVec2 ts = ImGui::CalcTextSize(label.c_str());
-            float labelW = ts.x * 0.8f;
+            float labelW = ts.x * labelScale;
             float labelX = x - labelW * 0.5f;
             if (labelX >= lastLabelRight + 4.0f) {
                 dl->AddText(ImGui::GetFont(), fontSize, {labelX, c.canvasPos.y + c.canvasH + 2.0f},
@@ -1952,12 +2029,11 @@ void DebuggerFrameScrubberView::DrawBlitBars(TimelineCtx& c)
 
         float x0 = lToX(visStart);
         float x1 = lToX(visEnd);
-        if (x1 - x0 < 1.0f)
-            x1 = x0 + 1.0f;
+        if (x1 - x0 < c.lineW)
+            x1 = x0 + c.lineW;
 
-        ImVec4 col4 = rec.lineMode ? kColorLine : (rec.raw.fromCopper ? kColorCopper : kColorCpu);
-        ImU32 col = ImGui::ColorConvertFloat4ToU32(col4);
-        dl->AddRectFilled({x0, c.blitY0}, {x1, c.blitY1}, col);
+        dl->AddRectFilled({x0, c.blitY0}, {x1, c.blitY1},
+                          BlitBarColour(rec.lineMode, rec.raw.fromCopper));
 
         if (mousePos.x >= x0 && mousePos.x < x1 && mousePos.y >= c.blitY0 && mousePos.y < c.blitY1)
             hoveredBlit = i;
@@ -2015,9 +2091,10 @@ void DebuggerFrameScrubberView::DrawCopperTicks(const TimelineCtx& c)
             continue;
         float x = lToX(lRef);
         if (i == hoveredCopper)
-            dl->AddLine({x, c.copperY0}, {x, c.copperY1}, IM_COL32(220, 170, 255, 255), 2.0f);
+            dl->AddLine({x, c.copperY0}, {x, c.copperY1}, IM_COL32(220, 170, 255, 255),
+                        2.0f * c.lineW);
         else
-            dl->AddLine({x, c.copperY0}, {x, c.copperY1}, IM_COL32(180, 100, 255, 160), 1.0f);
+            dl->AddLine({x, c.copperY0}, {x, c.copperY1}, CopperTickColour(), c.lineW);
     }
 
     // Copper tick tooltip on hover (and hand cursor to signal it is clickable).
@@ -2069,13 +2146,7 @@ void DebuggerFrameScrubberView::DrawTimeline()
     c.active = ImGui::IsItemActive();
     c.activated = ImGui::IsItemActivated();
 
-    // Band geometry, shared by the hit-tests and the render passes. Anchor the blit and copper
-    // sub-areas below the CPU+DMA rows so the split stays consistent however many rows exist.
-    const float rowsH = c.cpuRowH + c.dmaRowH + c.idleRowH + c.funcRowH;
-    c.blitY0 = c.canvasPos.y + rowsH + 3.0f;
-    c.blitY1 = c.canvasPos.y + rowsH + (c.canvasH - rowsH) * 0.55f;
-    c.copperY0 = c.canvasPos.y + rowsH + (c.canvasH - rowsH) * 0.6f;
-    c.copperY1 = c.canvasPos.y + c.canvasH - 3.0f;
+    LayOutBands(c);
 
     // Input first (zoom/pan/drag), then render passes in z-order.
     HandleTimelineInput(c);

@@ -104,7 +104,12 @@ namespace {
 
 // How long run_until_frame(wait: true) will hold its caller. Kept under the HTTP request
 // timeout so the wait ends with a real answer rather than the transport giving up on it.
-constexpr int kFrameWaitBudgetSeconds = McpServer::kRequestTimeoutSeconds - 2;
+// run_until_frame {wait:true}: how long it waits by default and at most, and how much longer
+// the HTTP worker is told to wait so the tool's own deadline is the one that ends it.
+constexpr int64_t kDefaultFrameWaitMs = 300000;
+constexpr int64_t kFrameWaitMarginMs = 5000;
+constexpr int64_t kMaxFrameWaitMs =
+    int64_t{McpServer::kMaxDeferredSeconds} * 1000 - kFrameWaitMarginMs;
 
 // Accepts a JSON number, or a string parsed as hex ("0x1234", "$1234" or bare
 // "1234" — bare strings are treated as hex to match the debugger's habit).
@@ -203,6 +208,18 @@ void RefreshMem(ArMemoryAccess& mem, adm::AmigaEmulator* emu)
 
 // Serialize a profiler snapshot for the requested view. Summary fields are always present;
 // the view-specific array is included when a trace is available.
+// How much a row limit (or a PC range) left out. The rows are sorted by cycles, so a limit drops
+// the cheapest - an instruction run once a field, ~6 cycles, is the first to go.
+void AddProfileTruncation(json& j, const ProfileSnapshot& snap)
+{
+    j["totalRows"] = snap.totalRows;
+    j["truncated"] = snap.droppedRows > 0;
+    if (snap.droppedRows > 0) {
+        j["droppedRows"] = snap.droppedRows;
+        j["droppedCycles"] = snap.droppedCycles;
+    }
+}
+
 json ProfileToJson(const ProfileSnapshot& snap, ProfileView view)
 {
     json j;
@@ -239,6 +256,7 @@ json ProfileToJson(const ProfileSnapshot& snap, ProfileView view)
                                {"maxCycles", s.maxCycles},
                                {"avgCycles", s.AvgCycles()}});
             j["instructions"] = arr;
+            AddProfileTruncation(j, snap);
             break;
         }
         case ProfileView::Functions: {
@@ -254,6 +272,7 @@ json ProfileToJson(const ProfileSnapshot& snap, ProfileView view)
                                {"pctFrame", f.pctFrame * 100.0f},
                                {"avgCycles", f.AvgCycles()}});
             j["functions"] = arr;
+            AddProfileTruncation(j, snap);
             break;
         }
         case ProfileView::Flat:
@@ -1591,12 +1610,26 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         const uint64_t cur = m_host.getFrameCount ? m_host.getFrameCount() : 0;
         const bool paused = m_host.isPaused && m_host.isPaused();
 
+        // How long wait:true waits. The HTTP worker is told the same budget (kRetryBudgetKey),
+        // plus a margin, so it is the tool's deadline that ends the wait and the reply says so.
+        int64_t timeoutMs = kDefaultFrameWaitMs;
+        if (args.contains("timeoutMs")) {
+            if (!args["timeoutMs"].is_number_integer())
+                return Err("timeoutMs must be an integer");
+            timeoutMs = args["timeoutMs"].get<int64_t>();
+            if (timeoutMs < 1 || timeoutMs > kMaxFrameWaitMs)
+                return Err(fmt::format("timeoutMs must be between 1 and {}", kMaxFrameWaitMs));
+        }
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, timeoutMs + kFrameWaitMarginMs}};
+
         // Re-entry: this request was deferred on a previous frame and the emulator has been
         // running in between. Decide whether the run has finished.
         if (m_frameWait.active && m_frameWait.target == target) {
             const bool expired = std::chrono::steady_clock::now() >= m_frameWait.deadline;
             if (!paused && !expired)
-                return json{{McpServer::kRetryKey, true}};
+                return json(retry);
+            const PendingFrameWait finished = m_frameWait;
             m_frameWait = {};
             json j{{"ok", true}, {"current", cur}, {"target", target}, {"turbo", turbo}};
             j["reached"] = cur >= target;
@@ -1611,9 +1644,10 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             } else {
                 j["timedOut"] = true;
                 j["note"] = fmt::format(
-                    "still running after {}s; the run is not cancelled. Poll get_status until "
-                    "paused with frameCount >= target, or pass turbo:true to get there faster.",
-                    kFrameWaitBudgetSeconds);
+                    "still running after timeoutMs ({} ms); the run is not cancelled. Poll "
+                    "get_status until paused with frameCount >= target, or call again with a "
+                    "longer timeoutMs{}.",
+                    finished.timeoutMs, turbo ? "" : ", or turbo:true to get there faster");
             }
             return j;
         }
@@ -1647,9 +1681,10 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
 
         m_frameWait.active = true;
         m_frameWait.target = target;
+        m_frameWait.timeoutMs = timeoutMs;
         m_frameWait.deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(kFrameWaitBudgetSeconds);
-        return json{{McpServer::kRetryKey, true}};
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        return json(retry);
     }
 
     if (name == "start") {
@@ -1998,7 +2033,11 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (name == "remove_breakpoint") {
             if (!m_host.removeBreakpoint)
                 return Err("breakpoints unavailable");
-            return json{{"ok", m_host.removeBreakpoint(addr)}};
+            const bool removed = m_host.removeBreakpoint(addr);
+            json j{{"ok", removed}, {"addr", ToHex(addr, 8)}};
+            if (!removed)
+                j["reason"] = "no PC breakpoint at this address";
+            return j;
         }
 
         const bool hasCondition = args.contains("register") || args.contains("operator") ||
@@ -2016,49 +2055,74 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return Err("ignoreCount must be >= 0");
         const bool oneShot = args.value("oneShot", false);
         const bool smart = hasCondition || ignoreCount > 0 || oneShot;
-        if (!smart) {
-            if (!m_host.addBreakpoint)
-                return Err("breakpoints unavailable");
-            const bool added = m_host.addBreakpoint(addr);
-            // ok:false has exactly one meaning here - an identical PC breakpoint was
-            // already set - so say that rather than leaving a bare false to be read as
-            // "the core refused it".
-            json j{{"ok", added}, {"addr", ToHex(addr, 8)}, {"type", "PC"}};
-            if (!added)
-                j["reason"] = "a PC breakpoint already exists at this address";
-            const bool running = m_host.isRunning && m_host.isRunning();
-            j["armed"] = running;
-            if (!running)
-                j["note"] = "the emulator is not running; the breakpoint is held by the "
-                            "host and injected into the core when it starts";
-            return j;
-        }
-        if (!m_host.addSmartBreakpoint)
+        if (!smart && !m_host.addBreakpoint)
+            return Err("breakpoints unavailable");
+        if (smart && !m_host.addSmartBreakpoint)
             return Err("conditional breakpoints unavailable");
-
         uint32_t value = 0;
         uint32_t mask = 0xFFFFFFFFu;
         if (hasCondition && !GetAddrArg(args, "value", value))
             return AddrArgError(args, "value");
         if (args.contains("mask") && !GetAddrArg(args, "mask", mask))
             return AddrArgError(args, "mask");
+
+        // One already at the address is replaced: the caller asked for THIS condition, count
+        // and one-shot, and leaving the old one armed would quietly stop on the old terms.
+        const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(addr);
+        const bool running = m_host.isRunning && m_host.isRunning();
+        auto finish = [&](bool ok, json j) {
+            j["ok"] = ok;
+            j["addr"] = ToHex(addr, 8);
+            j["type"] = "PC";
+            j["replaced"] = replaced;
+            if (!ok)
+                j["reason"] = "no free breakpoint slot (the core has 20; a conditional "
+                              "breakpoint takes two)";
+            j["armed"] = ok && running;
+            if (ok && !running)
+                j["note"] = "the emulator is not running; the breakpoint is held by the "
+                            "host and injected into the core when it starts";
+            return j;
+        };
+        if (!smart)
+            return finish(m_host.addBreakpoint(addr), json::object());
+
         const std::string reg =
             hasCondition ? UpperTrimmed(args["register"].get<std::string>()) : "";
         const std::string oper = hasCondition ? args["operator"].get<std::string>() : "";
         const bool ok = m_host.addSmartBreakpoint(addr, hasCondition, reg, oper, value, mask,
                                                   ignoreCount, oneShot);
-        return json{{"ok", ok},
-                    {"conditional", hasCondition},
-                    {"ignoreCount", ignoreCount},
-                    {"oneShot", oneShot}};
+        return finish(ok, json{{"conditional", hasCondition},
+                               {"ignoreCount", ignoreCount},
+                               {"oneShot", oneShot}});
     }
     if (name == "list_breakpoints") {
         if (!m_host.listBreakpoints)
             return Err("breakpoints unavailable");
         json arr = json::array();
-        for (auto& [addr, enabled] : m_host.listBreakpoints())
-            arr.push_back({{"addr", ToHex(addr, 8)}, {"enabled", enabled}});
+        for (const auto& b : m_host.listBreakpoints()) {
+            json j{{"addr", ToHex(b.addr, 8)},
+                   {"enabled", b.enabled},
+                   {"oneShot", b.oneShot},
+                   {"ignoreCount", b.ignoreCount},
+                   {"hits", b.hits}};
+            if (b.condEnabled)
+                j["condition"] = {{"register", b.condReg},
+                                  {"operator", b.condOper},
+                                  {"value", ToHex(b.condValue, 8)},
+                                  {"mask", ToHex(b.condMask, 8)}};
+            if (!b.origin.empty())
+                j["origin"] = b.origin;
+            arr.push_back(std::move(j));
+        }
         return json{{"breakpoints", arr}};
+    }
+    if (name == "clear_breakpoints") {
+        if (!m_host.clearAllBreakpoints || !m_host.listBreakpoints)
+            return Err("breakpoints unavailable");
+        const size_t before = m_host.listBreakpoints().size();
+        m_host.clearAllBreakpoints();
+        return json{{"ok", true}, {"removed", before}};
     }
     if (name == "add_watchpoint") {
         WatchpointSpec spec;
@@ -2489,6 +2553,12 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         q.view = view;
         int limit = args.value("limit", 32);
         q.limit = limit < 0 ? 0 : (limit > 1000 ? 1000 : limit);
+        if (args.contains("pcLo") && !GetAddrArg(args, "pcLo", q.pcLo))
+            return AddrArgError(args, "pcLo");
+        if (args.contains("pcHi") && !GetAddrArg(args, "pcHi", q.pcHi))
+            return AddrArgError(args, "pcHi");
+        if (q.pcHi != 0 && q.pcHi <= q.pcLo)
+            return Err("pcHi must be above pcLo");
         return ProfileToJson(m_host.getProfile(q), view);
     }
 
@@ -2650,6 +2720,17 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         r["gapCount"] = st.gapCount;
         r["avgDeltaBytes"] = st.avgDeltaBytes;
         r["avgRecordMs"] = st.avgRecordMs;
+        // The main thread's cost per frame: it is also the audio producer, so a slow frame here
+        // is a gap in the sound card's queue.
+        r["frameCostMs"] = {{"mean", st.meanFrameMs},
+                            {"max", st.maxFrameMs},
+                            {"slowFrames", st.slowFrames},
+                            {"slowest",
+                             {{"frame", st.slowestFrame},
+                              {"saveStateMs", st.slowestSaveMs},
+                              {"encodeMs", st.slowestEncodeMs},
+                              {"evictMs", st.slowestEvictMs},
+                              {"thumbnailMs", st.slowestThumbMs}}}};
         r["estimatedCapacityFrames"] = st.estimatedCapacityFrames;
         if (m_host.getFrameHistoryPosition)
             r["position"] = m_host.getFrameHistoryPosition();
@@ -2720,8 +2801,15 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         const uint64_t a = args.value("start", static_cast<uint64_t>(0));
         const uint64_t b = args.value("end", static_cast<uint64_t>(0));
         // The range is optional: the transport arguments alone act on whatever is already
-        // playing, which is how you slow down or reverse a loop that is already running.
-        if (a || b) {
+        // playing, which is how you slow down or reverse a loop that is already running. No
+        // arguments at all, or an explicit end of 0, clears the loop, as the schema says - the
+        // handler used to skip both and leave the replay running.
+        const bool noArgs = !args.is_object() || args.empty();
+        if (noArgs || (args.contains("end") && b == 0)) {
+            const std::string err = m_host.frameHistoryLoop(0, 0);
+            if (!err.empty())
+                return Err(err);
+        } else if (a || b) {
             const std::string err = m_host.frameHistoryLoop(a, b);
             if (!err.empty())
                 return Err(err);
@@ -2962,6 +3050,15 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         q.sinceSeq = args.value("sinceSeq", 0u);
         q.sinceSession = args.value("sinceSession", 0u);
         q.sinceOrdinal = args.value("sinceOrdinal", 0ull);
+        if (args.contains("session")) {
+            const auto& s = args["session"];
+            if (s.is_string() && s.get<std::string>() == "current")
+                q.currentSessionOnly = true;
+            else if (s.is_number_unsigned() && s.get<uint64_t>() > 0)
+                q.session = static_cast<uint32_t>(s.get<uint64_t>());
+            else
+                return Err("session must be \"current\" or a session number (>= 1)");
+        }
         const std::string order = args.value("order", std::string("newestFirst"));
         if (order == "newestFirst")
             q.newestFirst = true;
@@ -3040,6 +3137,9 @@ nlohmann::json McpToolHandler::Dispatch(const std::string& name, const json& arg
     if (IsPrivateTool(name) && !PrivateFeatures())
         return Err("unknown tool: " + name);
 
+    if (const std::string err = UnknownArgumentError(name, args); !err.empty())
+        return Err(err);
+
     auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
 
     // One dispatcher per tool category (the former 1,900-line if/else chain, split along
@@ -3110,7 +3210,11 @@ void McpToolHandler::BuildManifest()
          {{"group",
            {{"type", "string"},
             {"enum", json::array({"all", "control", "mmu", "fpu"})},
-            {"description", "which registers (default all); control includes the stacks"}}}});
+            {"description", "which registers (default all); control includes the stacks"}}},
+          {"variant",
+           {{"type", "string"},
+            {"enum", json::array({"RC", "RF", "RM"})},
+            {"description", "the console's spelling of group (RC control, RF fpu, RM mmu)"}}}});
     tool("get_custom_registers",
          "Amiga custom chip (DFF000) registers: DMA/interrupt/bitplane control, "
          "copper/bitplane/sprite pointers, colors, and the input registers JOY0DAT "
@@ -3226,10 +3330,10 @@ void McpToolHandler::BuildManifest()
          "you must poll. A target at/behind the current frame is not an error — it returns "
          "alreadyPast:true, since \"run until at least frame N\" is already satisfied. "
          "With wait=true the reply says how it ended: reached:true at the target, "
-         "stoppedEarly:true if a breakpoint got there first, or timedOut:true if the wait budget "
-         "(" +
-             std::to_string(kFrameWaitBudgetSeconds) +
-             "s) ran out — a timeout does not cancel the run, so poll get_status or use turbo. "
+         "stoppedEarly:true if a breakpoint got there first, or timedOut:true if timeoutMs "
+         "(default " +
+             std::to_string(kDefaultFrameWaitMs / 1000) +
+             " s) ran out — a timeout does not cancel the run, so poll get_status or use turbo. "
              "`frame` is an absolute frame number on the CURRENT session's clock. start() "
              "rebases that clock to 0 (reset_emulator does not), so a target computed before a "
              "start() no longer means what it did: compare the `frameSession` in the reply "
@@ -3240,7 +3344,14 @@ void McpToolHandler::BuildManifest()
            {{"type", "boolean"},
             {"default", false},
             {"description", "block until the run ends and report the final frame count, instead "
-                            "of returning immediately"}}}},
+                            "of returning immediately"}}},
+          {"timeoutMs",
+           {{"type", "integer"},
+            {"minimum", 1},
+            {"maximum", kMaxFrameWaitMs},
+            {"default", kDefaultFrameWaitMs},
+            {"description", "with wait=true, how long to wait for the run to end before "
+                            "answering timedOut (the run carries on)"}}}},
          json::array({"frame"}));
     tool("start", "Start the emulator with the active document (same as the Run/F5 button). "
                   "Fails if the emulator is already running. This reloads the game, so it also "
@@ -3419,9 +3530,11 @@ void McpToolHandler::BuildManifest()
          "instruction BOUNDARY the CPU fetched from - a load address is not necessarily the "
          "entry point, and a breakpoint mid-instruction never matches. Use add_watchpoint with "
          "access:\"x\" and a `len` covering the range to catch control entering it anywhere.\n"
+         "A breakpoint already at addr is REPLACED by this one (`replaced: true` in the reply): "
+         "its condition, ignoreCount and oneShot are the ones you pass now.\n"
          "The reply reports `armed` - false when the emulator is not running, in which case the "
          "breakpoint is held by the host and injected on start - and, on ok:false, a `reason` "
-         "(the only one being that an identical PC breakpoint already exists).",
+         "(all 20 of the core's breakpoint slots in use; a conditional one takes two).",
          {{"addr", addrSchema()},
           {"register", {{"type", "string"}, {"description", "D0-D7, A0-A7, PC, SR, ..."}}},
           {"operator",
@@ -3431,9 +3544,17 @@ void McpToolHandler::BuildManifest()
           {"ignoreCount", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
           {"oneShot", {{"type", "boolean"}, {"default", false}}}},
          json::array({"addr"}));
-    tool("remove_breakpoint", "Remove the PC breakpoint at addr.", {{"addr", addrSchema()}},
-         json::array({"addr"}));
-    tool("list_breakpoints", "List PC breakpoints.");
+    tool("remove_breakpoint",
+         "Remove the PC breakpoint at addr - also the one the machine is stopped on. ok:false "
+         "with a `reason` when there is none there.",
+         {{"addr", addrSchema()}}, json::array({"addr"}));
+    tool("list_breakpoints",
+         "List PC breakpoints: addr, enabled, oneShot, ignoreCount, hits (stops counted this "
+         "session), `condition` {register, operator, value, mask} when it has one, and `origin` "
+         "\"gdb\" for one the debugger set.");
+    tool("clear_breakpoints",
+         "Remove every PC breakpoint (watchpoints, exception, beam and disk breaks are left "
+         "alone). Replies with how many were removed.");
     tool("add_watchpoint",
          "Watch a region of memory. `len` makes it a range — the watchpoint fires on any "
          "access touching [addr, addr+len), so one slot can cover a whole vector table or "
@@ -3599,7 +3720,17 @@ void McpToolHandler::BuildManifest()
            {{"type", "string"},
             {"enum", json::array({"functions", "instructions", "flat", "flame", "callstack"})},
             {"description", "which profiling surface (default functions)"}}},
-          {"limit", {{"type", "integer"}, {"description", "max rows (default 32, max 1000)"}}}});
+          {"limit",
+           {{"type", "integer"},
+            {"description", "max rows (default 32, max 1000). Rows are sorted by cycles, so a "
+                            "limit drops the cheapest; the reply's truncated/droppedRows/"
+                            "droppedCycles say what it left out"}}},
+          {"pcLo",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "view=instructions: only PCs from here (applied before limit)"}}},
+          {"pcHi",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "view=instructions: only PCs below here (exclusive)"}}}});
 
     {
         auto maskArgSchema = [](const char* items, const char* range) {
@@ -4157,7 +4288,11 @@ void McpToolHandler::BuildManifest()
           {"sinceOrdinal",
            {{"type", "integer"},
             {"description", "only transfers with ordinal > this. The session-proof way to poll "
-                            "incrementally: pass the highest ordinal you have already seen."}}}});
+                            "incrementally: pass the highest ordinal you have already seen."}}},
+          {"session",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "only this session's transfers: a session number, or \"current\" "
+                            "for the run now in the machine (the log keeps every run's)"}}}});
 
     tool("add_disk_breakpoint",
          "Break when the emulated program starts a disk DMA transfer, so a disk write traps at "
@@ -4196,6 +4331,34 @@ void McpToolHandler::BuildManifest()
     }
 
     m_manifest = tools;
+
+    m_toolArgs.clear();
+    for (const auto& t : m_manifest) {
+        auto& names = m_toolArgs[t.value("name", std::string())];
+        if (!t.contains("inputSchema") || !t["inputSchema"].contains("properties"))
+            continue;
+        for (const auto& [key, _] : t["inputSchema"]["properties"].items())
+            names.insert(key);
+    }
+}
+
+std::string McpToolHandler::UnknownArgumentError(const std::string& name, const json& args) const
+{
+    if (!args.is_object() || args.empty())
+        return {};
+    const auto it = m_toolArgs.find(name);
+    if (it == m_toolArgs.end())
+        return {}; // not a tool in the manifest: Dispatch says so
+    for (const auto& [key, _] : args.items()) {
+        if (it->second.count(key))
+            continue;
+        std::string known;
+        for (const auto& k : it->second)
+            known += (known.empty() ? "" : ", ") + k;
+        return fmt::format("unknown argument `{}` for {}; it takes: {}", key, name,
+                           known.empty() ? "no arguments" : known);
+    }
+    return {};
 }
 
 bool McpToolHandler::IsPrivateTool(const std::string& name)

@@ -509,10 +509,14 @@ core::ProfileSnapshot DebuggerView::GetProfileSnapshot(const core::ProfileQuery&
 
     switch (query.view) {
         case core::ProfileView::Instructions:
-            snap.instructions = m_disasmView->GetProfileInstructions(query.limit);
+            snap.instructions = m_disasmView->GetProfileInstructions(
+                query.limit, query.pcLo, query.pcHi, &snap.totalRows, &snap.droppedCycles);
+            snap.droppedRows = snap.totalRows - snap.instructions.size();
             break;
         case core::ProfileView::Functions:
-            snap.functions = m_disasmView->GetProfileFunctions(query.limit);
+            snap.functions = m_disasmView->GetProfileFunctions(query.limit, &snap.totalRows,
+                                                               &snap.droppedCycles);
+            snap.droppedRows = snap.totalRows - snap.functions.size();
             break;
         case core::ProfileView::Flat:
             snap.frames = m_scrubberView->GetFlatFrames();
@@ -1095,6 +1099,9 @@ void DebuggerView::MarkMemoryRegionsDirty() { m_memoryView->MarkRegionsDirty(); 
 
 void DebuggerView::NotifyDebugBreak()
 {
+    // First, so the hit is counted (and a one-shot gone) before anything reports the stop.
+    if (m_breakpointsView)
+        m_breakpointsView->OnDebugBreak();
     if (m_consoleView)
         m_consoleView->OnDebugBreak();
     // Snap the disassembly listing to the stopped PC so it shows where execution broke,

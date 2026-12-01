@@ -42,6 +42,10 @@ nlohmann::json ManifestToJson(const ScenarioManifest& m, uint64_t frameCount)
     j["frameCount"] = frameCount;
     j["seed"] = m.coldBoot ? "coldboot" : "savestate";
     j["notes"] = m.notes;
+    if (!m.blessedCore.empty())
+        j["blessedCore"] = m.blessedCore;
+    if (!m.blessedCoreHash.empty())
+        j["blessedCoreHash"] = m.blessedCoreHash;
 
     nlohmann::json media = nlohmann::json::array();
     for (const auto& item : m.media) {
@@ -84,6 +88,8 @@ void ReadManifestFields(const nlohmann::json& j, ScenarioManifest& m)
     m.videoStandard = j.value("videoStandard", "");
     m.videoResolution = j.value("videoResolution", "");
     m.notes = j.value("notes", "");
+    m.blessedCore = j.value("blessedCore", "");
+    m.blessedCoreHash = j.value("blessedCoreHash", "");
     m.frameCount = j.value("frameCount", 0ull);
     m.coldBoot = j.value("seed", "coldboot") != "savestate";
 

@@ -1,5 +1,7 @@
 #include "FrameTimeline.h"
 
+#include <chrono>
+
 #include <algorithm>
 #include <cmath>
 
@@ -150,10 +152,12 @@ void FrameTimeline::RecordFrame(uint64_t frame)
     if (m_ops.anyDriveBridged && m_ops.anyDriveBridged())
         return;
 
-    std::vector<uint8_t> blob = emu->SaveStateForRestore();
-    if (blob.empty())
+    const auto tStart = std::chrono::steady_clock::now();
+    if (!emu->SaveStateForRestoreInto(m_saveBuffer))
         return;
-    m_history.Record(frame, blob, emu->LastFrameInput());
+    const auto tSaved = std::chrono::steady_clock::now();
+    m_history.Record(frame, m_saveBuffer, emu->LastFrameInput());
+    const auto tRecorded = std::chrono::steady_clock::now();
     m_position = frame;
     // The machine ran this frame live, so it is no longer holding a re-run to hand back.
     m_machineHoldsReplayedFrame = false;
@@ -170,6 +174,40 @@ void FrameTimeline::RecordFrame(uint64_t frame)
     }
     if (m_history.Range(oldest, newest))
         m_thumbs.PruneBefore(oldest);
+
+    const auto tEnd = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const double total = ms(tStart, tEnd);
+    ++m_frameSamples;
+    m_frameMsTotal += total;
+    if (total > FrameHistory::kSlowFrameMs)
+        ++m_slowFrames;
+    if (total > m_frameMsMax) {
+        m_frameMsMax = total;
+        m_slowestFrame = frame;
+        m_slowestSaveMs = ms(tStart, tSaved);
+        m_slowestEncodeMs = m_history.LastEncodeMs();
+        m_slowestEvictMs = m_history.LastEvictMs();
+        m_slowestThumbMs = ms(tRecorded, tEnd);
+    }
+}
+
+FrameHistoryStats FrameTimeline::Stats() const
+{
+    FrameHistoryStats s = m_history.Stats();
+    if (m_frameSamples) {
+        s.meanFrameMs = m_frameMsTotal / static_cast<double>(m_frameSamples);
+        s.maxFrameMs = m_frameMsMax;
+        s.slowFrames = m_slowFrames;
+        s.slowestFrame = m_slowestFrame;
+        s.slowestSaveMs = m_slowestSaveMs;
+        s.slowestEncodeMs = m_slowestEncodeMs;
+        s.slowestEvictMs = m_slowestEvictMs;
+        s.slowestThumbMs = m_slowestThumbMs;
+    }
+    return s;
 }
 
 bool FrameTimeline::GetThumbnail(uint64_t frame, std::vector<uint8_t>& rgb, int& w, int& h,

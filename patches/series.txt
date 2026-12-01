@@ -185,6 +185,13 @@ series/1360-horizontal-crop-clamp.patch
 series/1370-dma-record-hdiw-units.patch
 series/1380-cpu-ext-state-export.patch
 
+# --- debugger -------------------------------------------------------------------
+series/1390-breakpoint-fr-clears-node.patch
+
+# --- macOS (arm64) build ----------------------------------------------------------
+# Only code MinGW never compiles; the Windows core is unchanged by it.
+series/1400-macos-build.patch
+
 # --- finishing steps ---------------------------------------------------------
 @install-link-t
 @set-version
