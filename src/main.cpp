@@ -1031,6 +1031,7 @@ int main(int argc, char** argv)
             };
             ctx.onShowBootBlockView = [&]() { app.ShowBootBlockView(); };
             ctx.onShowAbout = [&]() { app.ShowAbout(); };
+            ctx.onCheckForUpdates = [&]() { app.ShowUpdateCheck(); };
             ctx.onWriteDisk = [&]() { app.ShowWriteDisk(); };
             ctx.onReadFloppy = [&]() { app.ShowReadDisk(); };
             ctx.onFormatFloppy = [&]() { app.ShowFormatFloppy(); };

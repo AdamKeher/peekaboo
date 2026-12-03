@@ -8,11 +8,11 @@ namespace adm::core {
 
 struct FrameThumbnailStats
 {
-    size_t count = 0;        // thumbnails held
+    size_t count = 0; // thumbnails held
     size_t keyframeCount = 0;
     size_t bytesUsed = 0;
     size_t bytesBudget = 0;
-    size_t imageBytes = 0;   // uncompressed size of one thumbnail
+    size_t imageBytes = 0; // uncompressed size of one thumbnail
     int width = 0;
     int height = 0;
     uint64_t oldestFrame = 0;

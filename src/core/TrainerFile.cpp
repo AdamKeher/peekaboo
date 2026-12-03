@@ -46,10 +46,14 @@ std::string Unquote(const std::string& s)
 uint8_t ChtSearchSizeToBytes(int v)
 {
     switch (v) {
-        case 3: return 1;
-        case 4: return 2;
-        case 5: return 4;
-        default: return 0; // 1/2/4-bit cheats have no Amiga equivalent worth inventing
+        case 3:
+            return 1;
+        case 4:
+            return 2;
+        case 5:
+            return 4;
+        default:
+            return 0; // 1/2/4-bit cheats have no Amiga equivalent worth inventing
     }
 }
 
@@ -70,9 +74,12 @@ int ChtInt(const std::map<std::string, std::string>& kv, const std::string& key,
 const char* ToString(TrainerMatch m)
 {
     switch (m) {
-        case TrainerMatch::None: return "none";
-        case TrainerMatch::ExactMd5: return "exact md5";
-        case TrainerMatch::TitleGroup: return "title group";
+        case TrainerMatch::None:
+            return "none";
+        case TrainerMatch::ExactMd5:
+            return "exact md5";
+        case TrainerMatch::TitleGroup:
+            return "title group";
     }
     return "none";
 }
@@ -291,9 +298,9 @@ std::optional<TrainerDoc> TrainerFile::ImportCht(const std::string& path, std::s
     if (skipped)
         *skipped = dropped;
     if (doc.entries.empty()) {
-        err = dropped ? fmt::format("all {} cheat(s) use features with no Amiga equivalent",
-                                    dropped)
-                      : "no usable cheats found";
+        err = dropped
+                  ? fmt::format("all {} cheat(s) use features with no Amiga equivalent", dropped)
+                  : "no usable cheats found";
         return std::nullopt;
     }
     return doc;

@@ -23,6 +23,7 @@
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/OnboardingView.h"
 #include "../ui/views/PreferencesView.h"
+#include "../ui/views/UpdateView.h"
 
 // Windows API macro pollution: glad/glad.h (pulled in by TextureManager.h) includes
 // windows.h which #defines CreateDirectory/DeleteFile/MoveFile to their A/W variants.
@@ -719,6 +720,7 @@ public:
     void ShowAdvancedFind();
     bool* GetShowAdvancedFindPtr() { return &m_showAdvancedFind; }
     void ShowAbout();
+    void ShowUpdateCheck();
     void ShowLog();
     void ShowPreferences();
     // Preferences, opened on the Appearance tab.
@@ -977,6 +979,7 @@ private:
     std::unique_ptr<ui::ValidationView> m_validationView;
     std::unique_ptr<ui::BootBlockView> m_bootBlockView;
     std::unique_ptr<ui::AboutView> m_aboutView;
+    std::unique_ptr<ui::UpdateView> m_updateView;
     std::unique_ptr<ui::PreferencesView> m_preferencesView;
     std::unique_ptr<ui::OnboardingView> m_onboardingView;
     std::unique_ptr<ui::IdentifyView> m_identifyView;

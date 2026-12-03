@@ -33,8 +33,7 @@ struct TrainerIdentity
 };
 
 /// How a trainer file came to be associated with what is loaded.
-enum class TrainerMatch
-{
+enum class TrainerMatch {
     None,       ///< Opened by hand.
     ExactMd5,   ///< The loaded media's hash is listed in the file.
     TitleGroup, ///< Same TOSEC title, but a release the author never verified.

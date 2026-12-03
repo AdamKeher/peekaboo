@@ -40,8 +40,7 @@ struct BytePattern
     bool MatchesAt(const uint8_t* data) const;
 };
 
-enum class AnchorKind
-{
+enum class AnchorKind {
     Absolute,  ///< A fixed address. Fine for OS-takeover loaders, brittle otherwise.
     Seglist,   ///< AmigaDOS segment + offset, resolved through SegListResolver.
     Signature, ///< Masked byte scan; the target sits at matchBase + targetOffset.
@@ -72,7 +71,7 @@ struct Anchor
     int seg = 0;         ///< Seglist: index into the process's segment list
     uint32_t offset = 0; ///< Seglist: byte offset within that segment
 
-    BytePattern pattern; ///< Signature / Operand
+    BytePattern pattern;  ///< Signature / Operand
     int targetOffset = 0; ///< Signature: target = matchBase + targetOffset (may be negative)
     int operandAt = 0;    ///< Operand: byte offset of the operand within the match
     int operandSize = 4;  ///< Operand: 2 (absolute short) or 4 (absolute long)
@@ -81,8 +80,7 @@ struct Anchor
     std::string Describe(std::optional<uint32_t> resolved) const;
 };
 
-enum class ResolveState
-{
+enum class ResolveState {
     Unresolved,     ///< Not looked up yet.
     Resolved,       ///< Found, and the verify bytes matched.
     NotFound,       ///< The signature/segment is not present in memory right now.

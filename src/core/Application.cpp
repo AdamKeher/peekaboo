@@ -131,6 +131,7 @@ Application::Application()
       m_validationView(std::make_unique<ui::ValidationView>()),
       m_bootBlockView(std::make_unique<ui::BootBlockView>()),
       m_aboutView(std::make_unique<ui::AboutView>(&m_textureManager)),
+      m_updateView(std::make_unique<ui::UpdateView>()),
       m_preferencesView(std::make_unique<ui::PreferencesView>()),
       m_onboardingView(std::make_unique<ui::OnboardingView>()),
       m_identifyView(std::make_unique<ui::IdentifyView>(&m_textureManager)),
@@ -2937,6 +2938,7 @@ void Application::RunFrameDrawSharedViews()
     DrawVirusAlertModal();
     m_unsavedChanges.Draw();
     m_aboutView->Draw();
+    m_updateView->Draw();
     m_preferencesView->Draw();
     m_onboardingView->Draw();
     m_identifyView->SetDocumentLoaded(diskMounted);
@@ -7481,6 +7483,8 @@ void Application::ShowAbout()
     }
     m_aboutView->Open();
 }
+
+void Application::ShowUpdateCheck() { m_updateView->Open(); }
 
 void Application::ShowPreferences() { m_preferencesView->Open(); }
 

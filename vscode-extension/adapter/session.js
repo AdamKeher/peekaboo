@@ -264,13 +264,14 @@ class PeekabooSession {
     this.mi.start();
 
     this.attaching = true;
+    // Peekaboo already told us the program is in memory, so `monitor offsets` answers on the
+    // first poll; the RSP wait only has to cover the gap between the two channels. Without
+    // that signal it is the only mechanism there is, so give it the full budget.
+    const rspLoadTimeout = this.readinessSupported ? 15000 : args.loadTimeout || 180000;
     const result = await launch.attach(this.mi, {
       elfPath,
       port,
-      // Peekaboo already told us the program is in memory, so `monitor offsets` answers on the
-      // first poll; the RSP wait only has to cover the gap between the two channels. Without
-      // that signal it is the only mechanism there is, so give it the full budget.
-      loadTimeout: this.readinessSupported ? 15000 : args.loadTimeout || 180000,
+      loadTimeout: rspLoadTimeout,
       onProgress: (text) => this.output(text),
       setQuiet: (quiet) => {
         this.consoleQuiet = quiet;
@@ -293,7 +294,8 @@ class PeekabooSession {
         "breakpoints will bind to the wrong code.\n";
       if (result.reason === "timeout") {
         this.output(
-          `The program did not load within ${Math.round((args.loadTimeout || 180000) / 1000)}s. ` +
+          // The wait that ran out is the RSP one, whose budget is not always loadTimeout.
+          `The program did not load within ${Math.round(rspLoadTimeout / 1000)}s. ` +
             `Peekaboo last reported: ${result.detail || "nothing"}. ` +
             'Raise "loadTimeout" in the launch configuration, or press F5 again once the ' +
             `program is on screen. ${shared}`,

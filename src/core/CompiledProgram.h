@@ -94,6 +94,10 @@ public:
     // Walk the running process's seglist and apply the bases to the hunk map.
     bool RelocateHunkMap(std::string& outError);
 
+    /// The hunk map holds this program's runtime bases: relocated, and not waiting for a newer
+    /// launch to load (a relaunch keeps the old bases until the new seglist is found).
+    bool IsLocated() const { return m_hunkMap.IsRelocated() && !m_awaitingLoad; }
+
     /**
      * @brief The debug info to use, preferring the compiled target's over the document's.
      *

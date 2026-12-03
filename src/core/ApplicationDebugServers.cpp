@@ -344,8 +344,14 @@ void Application::SetupGdbServer()
             if (!m_compiledProgram.HunkMap().IsLoaded())
                 return "no section map: launch through Peekaboo's VS Code target so the ELF "
                        "is known\n";
+            // Once the program has been found, answer from that. The seglist walk starts at
+            // ExecBase->ThisTask, and gdb asks with the machine halted wherever attaching caught
+            // it -- usually after a demo has taken the system over, when ThisTask is no longer
+            // the CLI process that loaded it. Walking again then failed on every poll, and the
+            // adapter loaded the symbols at link addresses. A relaunch re-arms the wait, so a
+            // previous run's bases are never handed out for the new one.
             std::string err;
-            if (!m_compiledProgram.RelocateHunkMap(err))
+            if (!m_compiledProgram.IsLocated() && !m_compiledProgram.RelocateHunkMap(err))
                 return "not relocated: " + err + "\n";
             // "offsets" gives the add-symbol-file arguments verbatim, so the adapter can paste
             // them straight into a command; "sections" is the human-readable table.

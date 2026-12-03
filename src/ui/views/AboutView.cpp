@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include "../../core/Constants.h"
 #include "../../core/Logger.h"
+#include "../HelpLinks.h"
 
 // nanosvg - headers only (implementation in nanosvg static lib)
 #include <nanosvg.h>
@@ -128,6 +129,12 @@ void AboutView::Draw()
             ImGui::Text("PuAE core %s", m_coreVersion.c_str());
         ImGui::Spacing();
 
+        ImGui::Text("Website:");
+        ImGui::SameLine();
+        ImGui::TextLinkOpenURL(kWebsiteUrl);
+        ImGui::Text("Guides:");
+        ImGui::SameLine();
+        ImGui::TextLinkOpenURL(kGuidesUrl);
         ImGui::Text("Github:");
         ImGui::SameLine();
         ImGui::TextLinkOpenURL(m_githubUrl.c_str());

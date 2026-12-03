@@ -41,7 +41,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || '' }}
 
@@ -69,7 +69,7 @@ jobs:
       # vcpkg's binary cache, so a rebuild does not compile every dependency again.
       - name: Restore the vcpkg binary cache
         id: vcpkg-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-macos15-arm64-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('vcpkg.json', 'vcpkg-overlay-ports/**') }}
@@ -80,7 +80,7 @@ jobs:
 
       - name: Save the vcpkg binary cache
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cache/vcpkg/archives
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
@@ -121,7 +121,7 @@ jobs:
 
       - name: Keep the test build
         if: env.TAG == ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: peekaboo-macos-arm64
           path: ${{ steps.package.outputs.zip }}

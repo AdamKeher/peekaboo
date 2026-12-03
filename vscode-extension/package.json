@@ -2,7 +2,7 @@
   "name": "peekaboo-run",
   "displayName": "Peekaboo Compile & Run",
   "description": "Compile Amiga projects with Bartman's tools and debug them in Peekaboo: source-level breakpoints, variables, watches and call stacks.",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "publisher": "peekaboo",
   "license": "SEE LICENSE IN LICENSE.txt",
   "repository": {
@@ -109,9 +109,24 @@
                 "description": "Bartman output program, with or without the .exe suffix.",
                 "default": "${workspaceFolder}/${config:amiga.program}"
               },
+              "server": {
+                "type": "string",
+                "description": "URL of the running Peekaboo instance.",
+                "default": "http://127.0.0.1:7474"
+              },
               "elfPath": {
                 "type": "string",
                 "description": "ELF carrying debug info. Defaults to the sibling .elf next to the program."
+              },
+              "timeout": {
+                "type": "number",
+                "description": "How long to wait for Peekaboo's GDB server, in milliseconds.",
+                "default": 20000
+              },
+              "loadTimeout": {
+                "type": "number",
+                "description": "How long to wait for the program to finish loading in Peekaboo, in milliseconds.",
+                "default": 30000
               },
               "gdbPath": {
                 "type": "string",

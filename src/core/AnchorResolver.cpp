@@ -26,12 +26,18 @@ int HexVal(char c)
 const char* ToString(ResolveState s)
 {
     switch (s) {
-        case ResolveState::Unresolved: return "unresolved";
-        case ResolveState::Resolved: return "resolved";
-        case ResolveState::NotFound: return "not found";
-        case ResolveState::Ambiguous: return "ambiguous";
-        case ResolveState::VerifyMismatch: return "verify mismatch";
-        case ResolveState::Invalid: return "invalid";
+        case ResolveState::Unresolved:
+            return "unresolved";
+        case ResolveState::Resolved:
+            return "resolved";
+        case ResolveState::NotFound:
+            return "not found";
+        case ResolveState::Ambiguous:
+            return "ambiguous";
+        case ResolveState::VerifyMismatch:
+            return "verify mismatch";
+        case ResolveState::Invalid:
+            return "invalid";
     }
     return "?";
 }
@@ -177,10 +183,9 @@ ResolveResult AnchorResolver::Resolve(const Anchor& anchor, const ArMemoryAccess
         case AnchorKind::Seglist: {
             if (anchor.seg < 0 || static_cast<size_t>(anchor.seg) >= segments.size()) {
                 out.state = ResolveState::NotFound;
-                out.note = segments.empty()
-                               ? "no AmigaDOS process running (seglist unavailable)"
-                               : fmt::format("segment {} of {} does not exist", anchor.seg,
-                                             segments.size());
+                out.note = segments.empty() ? "no AmigaDOS process running (seglist unavailable)"
+                                            : fmt::format("segment {} of {} does not exist",
+                                                          anchor.seg, segments.size());
                 return out;
             }
             const AmigaSegment& sg = segments[static_cast<size_t>(anchor.seg)];
@@ -238,8 +243,7 @@ ResolveResult AnchorResolver::Resolve(const Anchor& anchor, const ArMemoryAccess
                 // Read the variable's address out of the matched instruction's operand.
                 bool ok = false;
                 const uint32_t at = site + static_cast<uint32_t>(anchor.operandAt);
-                target = anchor.operandSize == 4 ? mem.ReadLong(at, &ok)
-                                                 : mem.ReadWord(at, &ok);
+                target = anchor.operandSize == 4 ? mem.ReadLong(at, &ok) : mem.ReadWord(at, &ok);
                 if (!ok) {
                     out.state = ResolveState::NotFound;
                     out.note = fmt::format("operand at ${:08X} is unmapped", at);
@@ -247,8 +251,8 @@ ResolveResult AnchorResolver::Resolve(const Anchor& anchor, const ArMemoryAccess
                 }
                 // A 16-bit absolute operand is sign-extended by the 68000.
                 if (anchor.operandSize == 2)
-                    target = static_cast<uint32_t>(static_cast<int32_t>(
-                        static_cast<int16_t>(static_cast<uint16_t>(target))));
+                    target = static_cast<uint32_t>(
+                        static_cast<int32_t>(static_cast<int16_t>(static_cast<uint16_t>(target))));
             }
             break;
         }
@@ -262,8 +266,8 @@ ResolveResult AnchorResolver::Resolve(const Anchor& anchor, const ArMemoryAccess
         if (read != got.size()) {
             out.state = ResolveState::VerifyMismatch;
             out.addr = target;
-            out.note = fmt::format("cannot read the {} verify byte(s) at ${:08X}", verify.Size(),
-                                   site);
+            out.note =
+                fmt::format("cannot read the {} verify byte(s) at ${:08X}", verify.Size(), site);
             return out;
         }
         if (!verify.MatchesAt(got.data())) {

@@ -107,3 +107,7 @@
 
 // Disk menu: the physical-hardware tooling submenu, distinct from the floppy-glyph rows above it
 #define ICON_FA_SCREWDRIVER_WRENCH "\xef\x9f\x99" // U+f7d9
+
+// Help menu: the guides and the website
+#define ICON_FA_BOOK_OPEN "\xef\x94\x98" // U+f518
+#define ICON_FA_GLOBE     "\xef\x82\xac" // U+f0ac

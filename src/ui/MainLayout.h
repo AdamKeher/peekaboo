@@ -190,6 +190,7 @@ public:
         std::function<void(const std::string& label, bool useOFS)> onFormatDisk;
         ShowBootBlockCallback onShowBootBlockView;
         ShowAboutCallback onShowAbout;
+        std::function<void()> onCheckForUpdates;
         WriteDiskCallback onWriteDisk;
         ReadFloppyCallback onReadFloppy;
         ReadFloppyCallback onFormatFloppy;

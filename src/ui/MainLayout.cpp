@@ -1,6 +1,7 @@
 #include "MainLayout.h"
 #include "../core/AmigaEmulator.h"
 #include "../core/PrivateFeatures.h"
+#include "HelpLinks.h"
 #include "IconsFontAwesome6.h"
 #include "MenuIcons.h"
 #include "TableLayout.h"
@@ -1276,6 +1277,26 @@ bool MainLayout::Draw(const DrawContext& ctx)
         }
 
         if (ImGui::BeginMenu("Help")) {
+            if (MenuItemIcon(ICON_FA_BOOK_OPEN, "Getting Started"))
+                OpenHelpUrl(GuideUrl("getting-started.html"));
+            if (BeginMenuIcon(ICON_FA_CIRCLE_QUESTION, "Guides")) {
+                if (ImGui::MenuItem("All Guides"))
+                    OpenHelpUrl(kGuidesUrl);
+                ImGui::Separator();
+                for (const HelpGuide& g : kHelpGuides) {
+                    if (ImGui::MenuItem(g.label))
+                        OpenHelpUrl(GuideUrl(g.page));
+                }
+                ImGui::EndMenu();
+            }
+            if (MenuItemIcon(ICON_FA_GLOBE, "PEEKaboo Website"))
+                OpenHelpUrl(kWebsiteUrl);
+            if (MenuItemIcon(ICON_FA_UPLOAD, "Releases"))
+                OpenHelpUrl(kReleasesUrl);
+            if (MenuItemIcon(ICON_FA_ARROW_ROTATE_RIGHT, "Check for Updates...") &&
+                ctx.onCheckForUpdates)
+                ctx.onCheckForUpdates();
+            ImGui::Separator();
             if (MenuItemIcon(ICON_FA_MAP, "Setup Wizard") && ctx.onShowSetupWizard)
                 ctx.onShowSetupWizard();
             if (MenuItemIcon(ICON_FA_CIRCLE_INFO, "About")) {

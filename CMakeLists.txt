@@ -40,7 +40,7 @@ if(NOT DEFINED VCPKG_TARGET_TRIPLET)
     endif()
 endif()
 
-project(peekaboo VERSION 0.9.2 LANGUAGES CXX C)
+project(peekaboo VERSION 0.9.3 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -384,6 +384,8 @@ add_library(adm_core STATIC
     src/core/TosecManager.h
     src/core/DownloadManager.cpp
     src/core/DownloadManager.h
+    src/core/UpdateChecker.cpp
+    src/core/UpdateChecker.h
     src/core/DiskSearcher.cpp
     src/core/DiskSearcher.h
     src/core/MemorySearcher.cpp
@@ -675,6 +677,8 @@ set(APP_SOURCES
     src/ui/views/BootBlockView.cpp
     src/ui/views/AboutView.h
     src/ui/views/AboutView.cpp
+    src/ui/views/UpdateView.h
+    src/ui/views/UpdateView.cpp
     src/ui/views/PreferencesView.h
     src/ui/views/PreferencesView.cpp
     src/ui/views/SystemFilesFinder.h
@@ -914,6 +918,7 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(unit_tests 
     tests/main_test.cpp 
     tests/AdfWrapperTest.cpp
+    tests/UpdateCheckerTest.cpp
     tests/AdfPartitionTest.cpp
     tests/DefinitionManagerTest.cpp
     tests/BrokenChainTest.cpp
