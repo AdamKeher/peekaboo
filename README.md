@@ -12,8 +12,15 @@ Peekaboo ships **no Kickstart ROMs, Workbench or AmigaOS disks**. Bring your own
 wizard finds them for you (see [Emulator setup](#emulator-setup)).
 
 **Download:** [Releases](https://github.com/AdamKeher/peekaboo/releases) ·
-**Website:** [demoscene.au/peekaboo](https://demoscene.au/peekaboo)
+**Guides:** [peekaboo.demoscene.au/docs](https://peekaboo.demoscene.au/docs/) ·
+**Website:** [peekaboo.demoscene.au](https://peekaboo.demoscene.au/)
 
+> **New to Peekaboo? Read the [guides](https://peekaboo.demoscene.au/docs/).**
+> They walk through it with screenshots, one guide for each way people use it, starting with
+> [Getting started](https://peekaboo.demoscene.au/docs/getting-started.html).
+> The app links them from its *Help* menu.
+
+- [Guides](#guides)
 - [Getting started](#getting-started)
 - [Disks](#disks)
 - [The emulator](#the-emulator)
@@ -24,7 +31,25 @@ wizard finds them for you (see [Emulator setup](#emulator-setup)).
 - [Building](#building)
 - [License](#license)
 
+## Guides
+
+The user guides live at **[peekaboo.demoscene.au/docs](https://peekaboo.demoscene.au/docs/)**.
+This README is the reference; the guides are the walkthroughs. Pick the one that sounds like you:
+
+| Guide | For |
+| --- | --- |
+| [Getting started](https://peekaboo.demoscene.au/docs/getting-started.html) | Download, first start, the setup wizard, and booting your first disk. |
+| [Explorer](https://peekaboo.demoscene.au/docs/explorer.html) | Find, download and play anything in the 97,424-disk TOSEC catalogue. Send releases from Demozoo and Pouët. Rewind. |
+| [Archivist](https://peekaboo.demoscene.au/docs/archivist.html) | Look inside disks block by block, check and repair them, spot boot-block viruses, and read real floppies. |
+| [Tinkerer](https://peekaboo.demoscene.au/docs/tinkerer.html) | Build the Amiga you wanted: CPU, chipset, RAM, graphics cards, hard drives, networking and MIDI. |
+| [Curious](https://peekaboo.demoscene.au/docs/curious.html) | See how the custom chips draw a frame: the copper, bitplanes, sprites and the blitter, live. |
+| [Pirate](https://peekaboo.demoscene.au/docs/pirate.html) | Freeze the machine Action Replay style, search memory, and make trainers and cheats. |
+| [Developer](https://peekaboo.demoscene.au/docs/developer.html) | Compile and run from VS Code, debug at source level, and profile your code against the beam. |
+| [AI enthusiast](https://peekaboo.demoscene.au/docs/ai.html) | Connect Claude or another AI agent to Peekaboo's debugger, and take a program apart by talking to it. |
+
 ## Getting started
+
+The [Getting started guide](https://peekaboo.demoscene.au/docs/getting-started.html) covers the same steps with screenshots.
 
 1. Download the zip from [Releases](https://github.com/AdamKeher/peekaboo/releases) -
    `Peekaboo-<version>-<commit>-public.zip` for Windows 10/11 (x64),
@@ -139,6 +164,8 @@ one, and compares a disk with an image; the *Greaseweazle* submenu measures RPM 
 The *Debug* menu opens the debugger's windows; each docks anywhere, and **workspaces** (*View >
 Workspaces*) save and restore whole arrangements.
 
+![The Graphics workspace: Frame Scrubber across the top, the raster overlay on the picture, DMA Stats and the Display window](docs/screenshots/overview.webp)
+
 | Group | Windows |
 |---|---|
 | CPU | CPU (every register the configured CPU has, FPU and MMU included), Disassembly, Call Stack, Breakpoints (PC, memory watchpoints, exceptions, beam position, boot block entry), Debugger Console |
@@ -154,6 +181,49 @@ Workspaces*) save and restore whole arrangements.
   stacks (DWARF), so the disassembly, profiler and call stack speak C and assembler source.
 - **Overlays on the picture**: the raster beam view, blit provenance (which blit drew each pixel),
   bitplane and sprite isolation, and the performance graph.
+
+### Screenshots
+
+**Frame Scrubber** - one frame laid against the beam, rasterline by rasterline: sprite, DMA and
+idle lanes, the program's functions as a flame chart (from the CPU trace and the `.elf`), then
+blitter activity and CPU instructions.
+
+![Frame Scrubber showing a full frame as a flame chart](docs/screenshots/frame-scrubber.webp)
+
+**Disassembly** - live disassembly with the C source interleaved from DWARF, branch arrows, and
+PC breakpoints (the red dots); here the machine has stopped on one.
+
+![Disassembly with source lines and breakpoints](docs/screenshots/disassembly.webp)
+
+**Memory Map** - chip RAM drawn as raw bitplanes, in the spirit of Losso's
+[Coppenheimer](https://heckmeck.de/amigastyle/coppenheimer/), so buffers, fonts and graphics show
+up by eye. The sidebar lists the display's bitplane pointers.
+
+![Memory Map drawing chip RAM as bitplanes](docs/screenshots/memory-map.webp)
+
+**Memory** - the hex and ASCII inspector, region by region.
+
+![Memory hex inspector](docs/screenshots/memory.webp)
+
+**Copper** - the live copper list, decoded, with the selected MOVE's register broken into its
+bits.
+
+![Copper list with the BPLCON0 decoder](docs/screenshots/copper.webp)
+
+**Blitter Operations** - every blit in the frame: when it ran, what started it, its channels,
+modulos, minterm, BLTCON values, size and cycle cost.
+
+![Blitter Operations listing a frame's blits](docs/screenshots/blitter-operations.webp)
+
+**Custom Registers** - every chipset register with its current value, a bit-by-bit decoder and
+the hardware reference documentation.
+
+![Custom Registers with BPLCON0 decoded and documented](docs/screenshots/custom-registers.webp)
+
+**Profile** - time per instruction for the traced frame, with the source line each one came from;
+*Group by function* rolls it up per function.
+
+![Profile sorted by total cycles](docs/screenshots/profile.webp)
 
 ### Copper raster overlay
 
@@ -196,7 +266,8 @@ Compile-and-run launch**:
 * **Bootable ADF** - always use the compatibility runner.
 
 Each F5 run starts a clean emulated machine. See the
-[extension README](vscode-extension/README.md) for configuration and troubleshooting.
+[extension README](vscode-extension/README.md) for configuration and troubleshooting, and the
+[Developer guide](https://peekaboo.demoscene.au/docs/developer.html) for a walkthrough.
 
 ### VS Code: source-level debugging (GDB)
 
@@ -209,7 +280,8 @@ while the program runs in Peekaboo.
 Peekaboo can serve its debugger as MCP tools: registers, memory, disassembly, chipset state,
 breakpoints, screenshots, annotations and more. Enable it under *Preferences > Claude / MCP
 Server*; [`mcp/README.md`](mcp/README.md) sets up Claude Desktop through the included bridge. Every
-call shows in *Debug > MCP Activity*.
+call shows in *Debug > MCP Activity*. The [AI enthusiast guide](https://peekaboo.demoscene.au/docs/ai.html) walks
+through it.
 
 ### Browser extension
 
