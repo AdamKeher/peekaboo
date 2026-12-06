@@ -56,10 +56,12 @@ TEST(AmigaModelConfiguration, A600AndA2000PresetsMatchTheirDisplayedKickstartVer
 
 TEST(AmigaModelConfiguration, BundledCoreBootsSelectedA500HardwareInsteadOfSavedOverrides)
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     constexpr const char* coreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
@@ -109,10 +111,12 @@ TEST(AmigaModelConfiguration, BundledCoreBootsSelectedA500HardwareInsteadOfSaved
 // restored exactly this pair. Core 1.94.0 reports the mismatch and boots the ROM anyway.
 TEST(AmigaModelConfiguration, KickstartTheCpuCannotRunStartsInsteadOfCrashingTheHost)
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     constexpr const char* coreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
@@ -149,10 +153,12 @@ TEST(AmigaModelConfiguration, KickstartTheCpuCannotRunStartsInsteadOfCrashingThe
 
 TEST(AmigaModelConfiguration, LiveSelectionColdReinitializesCoreBeforeLoadingNewMachine)
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     constexpr const char* coreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
@@ -197,10 +203,12 @@ TEST(AmigaModelConfiguration, LiveSelectionColdReinitializesCoreBeforeLoadingNew
 // Software that leaves garbage in an address's top byte then works here and not on the hardware.
 TEST(AmigaModelConfiguration, PresetsBootWithTheAddressSpaceTheirCpuActuallyHas)
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     constexpr const char* coreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;

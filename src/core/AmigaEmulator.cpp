@@ -408,10 +408,12 @@ static const char* const kRequiredCoreSymbols[] = {
 
 std::string AmigaEmulator::GetDefaultCorePath()
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     return "./emulation/puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     return "./emulation/puae_libretro.dylib";
+#else
+    return "./emulation/puae_libretro.so";
 #endif
 }
 

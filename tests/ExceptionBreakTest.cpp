@@ -16,10 +16,12 @@
 // cannot itself stop us) and the handler's first instruction raises vector 4.
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 constexpr uint32_t kIllegalStub = 0x00070000; // Chip RAM, above anything KS 1.3 boots into

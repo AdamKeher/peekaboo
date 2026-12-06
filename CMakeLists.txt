@@ -824,11 +824,13 @@ add_custom_command(TARGET peekaboo POST_BUILD
 # does not run when only the source DLL changes, which can otherwise leave a stale
 # core in an existing build directory after scripts/build_puae.* is run.
 # The core file name must match AmigaEmulator::GetDefaultCorePath(): .dll on
-# Windows, .dylib everywhere else.
+# Windows, .dylib on macOS, .so everywhere else.
 if(WIN32)
     set(PUAE_CORE_NAME "puae_libretro.dll")
-else()
+elseif(APPLE)
     set(PUAE_CORE_NAME "puae_libretro.dylib")
+else()
+    set(PUAE_CORE_NAME "puae_libretro.so")
 endif()
 set(PUAE_CORE_SOURCE "${CMAKE_SOURCE_DIR}/emulation/${PUAE_CORE_NAME}")
 set(PUAE_CORE_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/emulation/${PUAE_CORE_NAME}")

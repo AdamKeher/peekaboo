@@ -21,10 +21,12 @@
 // installed on a bootable Workbench, which no fixture in this repo has.
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 std::unique_ptr<adm::AmigaEmulator> BootWithRtg(const std::string& sizeMb, const std::string& type,

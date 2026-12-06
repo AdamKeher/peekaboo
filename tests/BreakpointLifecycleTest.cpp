@@ -21,10 +21,12 @@
 // exactly once a frame, at a known address, with a known instruction after it.
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 constexpr uint32_t kStub = 0x00070000; // Chip RAM, above anything KS 1.3 boots into
