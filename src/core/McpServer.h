@@ -55,6 +55,8 @@ public:
     // budget any kRetryKey-deferred tool may spend waiting.
     static constexpr int kRequestTimeoutSeconds = 10;
 
+    // Binds 127.0.0.1:port and starts serving; IsRunning() is false afterwards if the port
+    // could not be bound. Port 0 takes any free port: Port() says which.
     void Start(int port, const std::string& token);
     void Stop();
     bool IsRunning() const { return m_running.load(); }

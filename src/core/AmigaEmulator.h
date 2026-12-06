@@ -589,6 +589,9 @@ public:
     // Captures the current emulator display texture as an in-memory PNG (RGB). Must be called on
     // the thread that owns the GL context (the main thread). Returns false if there is no frame
     // yet or the encode failed. Used by the MCP server's screenshot tool.
+    //
+    // With no display texture - a build without OpenGL (ADM_NO_GL), or no context made current -
+    // this and CaptureFrameRGBA return the last presented frame from a copy kept in memory.
     bool CaptureScreenshotPNG(std::vector<uint8_t>& out) const;
 
     // Reads the current display texture back as raw top-row-first RGBA8 into `out`, reporting the
@@ -690,6 +693,10 @@ public:
     // channel mask is held at 0 - set now and again after every core load, which resets it.
     void SetForceSilent(bool on);
     bool IsForceSilent() const { return m_forceSilent; }
+    // Off: no host playback device is opened at all, for a process with no use for sound and
+    // perhaps no sound system to ask. Set before the machine starts. The audio digest and the
+    // core-side recording tap sit upstream of the device and still work.
+    void SetAudioDeviceEnabled(bool enabled) { m_audioDeviceEnabled = enabled; }
     // The app's output volume, 0-100 as the slider has it: a gain on what the sound card is fed,
     // the slider's position squared so its travel sounds even. Mute is apart from it.
     void SetVolume(int percent);
@@ -2719,6 +2726,14 @@ private:
     int m_texAllocH = 0;
     unsigned int m_texAllocFormat = 0; // GLenum
     unsigned int m_texAllocType = 0;   // GLenum
+    // The frame last presented, as the core delivered it (rows packed to the width), kept only
+    // when there is no OpenGL to upload it to. What a capture returns in place of the texture.
+    std::vector<uint8_t> m_presentedFrame;
+    unsigned int m_presentedFrameW = 0;
+    unsigned int m_presentedFrameH = 0;
+    retro_pixel_format m_presentedFrameFormat = RETRO_PIXEL_FORMAT_UNKNOWN;
+    void KeepPresentedFrame(const void* data, unsigned width, unsigned height, size_t pitch);
+    bool CopyPresentedFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) const;
     unsigned int m_maxWidth = 720;
     unsigned int m_maxHeight = 576;
     float m_aspectRatio = 4.0f / 3.0f;
@@ -2786,6 +2801,7 @@ private:
     void* m_audioResampler = nullptr; // ma_resampler*, opaque to avoid header include
     // Read by the miniaudio callback thread, written on the main thread.
     std::atomic<bool> m_audioInitialized{false};
+    bool m_audioDeviceEnabled = true; // SetAudioDeviceEnabled
     bool m_needsResampling = false;
     double m_coreSampleRate = 44100.0;
     uint32_t m_deviceSampleRate = 44100;
@@ -2877,6 +2893,10 @@ private:
         m_videoCompose;
     std::vector<uint8_t> m_videoComposed;
     void CaptureVideoFrame(const void* data, unsigned width, unsigned height, size_t pitch);
+    // `out` takes width * height * 4 bytes.
+    static void ConvertFramebufferToRGBA(const void* data, unsigned width, unsigned height,
+                                         size_t pitch, retro_pixel_format pixelFormat,
+                                         uint8_t* out);
     // Writes the frame just completed - or the last one again, when the core did not draw it -
     // to the recording, composed when it is a composed film.
     void WriteCapturedFrame();

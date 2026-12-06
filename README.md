@@ -305,11 +305,35 @@ peekaboo.exe [options] [disk image]
 
 `peekaboo.exe --help` lists every option.
 
+### Headless
+
+`peekaboo-headless` is the emulator and the MCP tool server with no window, for an agent that
+starts Peekaboo as a child process, drives it through the tools and stops it. It needs no display,
+no OpenGL and no sound device, and builds without the GUI libraries (see *Building*).
+
+```text
+peekaboo-headless --mcp-token T [options] [disk image]
+  --mcp-port N          MCP tool server port; 0, the default, takes a free one
+  --mcp-token T         MCP token (required)
+  --profile DIR         keep annotations and saved states in DIR
+  --model ID            pick a machine preset (A500, A1200, ...)
+  --turbo               run flat out
+  --run                 start the machine at once
+```
+
+Once the server is up it prints one line to stdout, `peekaboo-headless: MCP listening on
+127.0.0.1:<port>`; the log goes to stderr. The disk image is the document the `start` tool boots
+from DF0, and `load_document` replaces it. `SIGINT`, `SIGTERM` and the `shutdown` tool end the
+process with status 0. Tools that belong to one of the application's windows - breakpoints and
+watchpoints, the profiler, the blitter / register / disk logs, frame history, Peekaboo's own UI -
+answer that they are unavailable.
+
 ## Emulator setup
 
-The emulator core (`puae_libretro.dll` on Windows, `puae_libretro.dylib` on macOS) lives in the
-`emulation` directory next to the application; the release packages ship it, and
-`scripts/build_puae.ps1` / `scripts/build_puae.sh` build it from source.
+The emulator core (`puae_libretro.dll` on Windows, `puae_libretro.dylib` on macOS,
+`puae_libretro.so` on Linux) lives in the `emulation` directory next to the application; the
+release packages ship it, and `scripts/build_puae.ps1` / `scripts/build_puae.sh` build it from
+source.
 
 **Kickstart ROMs and Workbench are not included** - they are copyrighted. Use your own: Amiga
 Forever, AmigaOS 3.2, or ROMs and disks dumped from your own Amiga. On the first start the
@@ -404,6 +428,22 @@ The same presets apply. Built and tested on Apple Silicon (arm64). Homebrew's Py
 have repeatedly shipped with an XML parser that cannot load, which stops glad's generator with
 "No module named expat"; the glad overlay port in `vcpkg-overlay-ports/` tries each `python3` it
 finds and uses the first whose parser works, so no particular Python needs installing.
+
+### Headless build
+
+The `headless` preset builds without the GUI: no GLFW, OpenGL, Dear ImGui or native file dialogs,
+so it works on a machine with no display and no GL headers, Linux included. vcpkg is not asked for
+those libraries (`ADM_BUILD_GUI=OFF` leaves out the manifest's default features).
+
+```bash
+cmake --preset headless
+cmake --build build/headless
+./build/headless/peekaboo-headless --mcp-token T
+```
+
+It builds `peekaboo-headless` and the emulator harnesses (`peekaboo_smoke`,
+`emulator_validation_tests`); the application and the unit tests, which link Dear ImGui, are left
+out. `peekaboo-headless` is built by the other presets too.
 
 ### The emulator core
 

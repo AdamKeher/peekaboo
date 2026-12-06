@@ -57,6 +57,15 @@
       }
     },
     {
+      "name": "headless",
+      "inherits": "default",
+      "displayName": "Headless",
+      "description": "peekaboo-headless only: no window, OpenGL or Dear ImGui",
+      "cacheVariables": {
+        "ADM_BUILD_GUI": "OFF"
+      }
+    },
+    {
       "name": "debug-mingw",
       "inherits": "mingw",
       "displayName": "Debug (MinGW)",
@@ -92,6 +101,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "headless",
+      "configurePreset": "headless"
     },
     {
       "name": "debug-mingw",

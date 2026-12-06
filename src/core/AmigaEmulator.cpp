@@ -26,18 +26,26 @@
 
 // Platform specific includes for dynamic loading
 // Platform specific includes for dynamic loading
+// ADM_NO_GL: built without the GUI's libraries (ADM_BUILD_GUI off). There is no display
+// texture then, and no GLFW to read gamepads from.
 #ifdef _WIN32
+#ifndef ADM_NO_GL
 #include <glad/glad.h>
+#endif
 #include <windows.h>
 #undef CreateDirectory
 #undef DeleteFile
 #else
 #include <dlfcn.h>
+#ifndef ADM_NO_GL
 #include <glad/glad.h>
+#endif
 #include <unistd.h>
 #endif
 
+#ifndef ADM_NO_GL
 #include <GLFW/glfw3.h>
+#endif
 
 #include <stb_image_write.h> // declarations only; implementation in external/stb/stb_image_write_impl.cpp
 
@@ -1068,11 +1076,15 @@ void AmigaEmulator::UnloadCore()
         m_frameStartCycle = 0;
         ResetDemoPerformance();
 
+#ifndef ADM_NO_GL
         if (m_textureID) {
             glDeleteTextures(1, &m_textureID);
             m_textureID = 0;
         }
+#endif
         m_texAllocW = m_texAllocH = 0; // force reallocation when the texture is recreated
+        m_presentedFrame.clear();
+        m_presentedFrameW = m_presentedFrameH = 0;
     }
 
     if (m_libHandle) {
@@ -3560,12 +3572,20 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
         s_instance->CaptureThumbnail(data, width, height, pitch);
     }
 
+#ifdef ADM_NO_GL
+    // No OpenGL in this build: the frame is kept in memory instead, for CaptureScreenshotPNG
+    // and CaptureFrameRGBA.
+    s_instance->KeepPresentedFrame(data, width, height, pitch);
+#else
     // Everything below uploads the frame into an OpenGL texture. glad only resolves the GL
     // entry points once a context has been made current, so a headless embedder (unit tests,
     // batch tooling) would call straight through a null function pointer. Dimensions above are
-    // still tracked; only the upload is skipped.
-    if (!glad_glGenTextures)
+    // still tracked; only the upload is skipped, and the frame is kept in memory instead so a
+    // screenshot still has a picture to return.
+    if (!glad_glGenTextures) {
+        s_instance->KeepPresentedFrame(data, width, height, pitch);
         return;
+    }
 
     if (s_instance->m_textureID == 0) {
         glGenTextures(1, &s_instance->m_textureID);
@@ -3610,6 +3630,37 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, data);
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+#endif // ADM_NO_GL
+}
+
+// The frame as the core delivered it, rows packed to the width. Converting it is left to the
+// capture that wants it: this runs for every presented frame, a screenshot only now and then.
+void AmigaEmulator::KeepPresentedFrame(const void* data, unsigned width, unsigned height,
+                                       size_t pitch)
+{
+    const size_t rowBytes =
+        static_cast<size_t>(width) * (m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2);
+    m_presentedFrame.resize(rowBytes * height);
+    const auto* base = static_cast<const uint8_t*>(data);
+    for (unsigned y = 0; y < height; ++y)
+        std::memcpy(m_presentedFrame.data() + rowBytes * y, base + static_cast<size_t>(y) * pitch,
+                    rowBytes);
+    m_presentedFrameW = width;
+    m_presentedFrameH = height;
+    m_presentedFrameFormat = m_pixelFormat;
+}
+
+bool AmigaEmulator::CopyPresentedFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) const
+{
+    if (m_presentedFrame.empty() || m_presentedFrameW == 0 || m_presentedFrameH == 0)
+        return false;
+    out.resize(static_cast<size_t>(m_presentedFrameW) * m_presentedFrameH * 4);
+    ConvertFramebufferToRGBA(m_presentedFrame.data(), m_presentedFrameW, m_presentedFrameH,
+                             m_presentedFrame.size() / m_presentedFrameH, m_presentedFrameFormat,
+                             out.data());
+    w = static_cast<int>(m_presentedFrameW);
+    h = static_cast<int>(m_presentedFrameH);
+    return true;
 }
 
 void AmigaEmulator::SetThumbnailCapture(bool enabled, int everyNFrames)
@@ -3630,19 +3681,13 @@ void AmigaEmulator::SetThumbnailCapture(bool enabled, int everyNFrames)
 
 // The core's framebuffer at native size, as RGBA top row first - what the capture sinks take. The
 // format handling mirrors CaptureThumbnail's, including its UNKNOWN-means-0RGB1555 default.
-void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned height,
-                                      size_t pitch)
+void AmigaEmulator::ConvertFramebufferToRGBA(const void* data, unsigned width, unsigned height,
+                                             size_t pitch, retro_pixel_format pixelFormat,
+                                             uint8_t* out)
 {
-    if (!data || width == 0 || height == 0)
-        return;
-    m_captureFrameScratch.resize(static_cast<size_t>(width) * height * 4);
-    m_captureFrameWidth = static_cast<int>(width);
-    m_captureFrameHeight = static_cast<int>(height);
-
     const auto* base = static_cast<const uint8_t*>(data);
-    uint8_t* out = m_captureFrameScratch.data();
-    const bool xrgb8888 = m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888;
-    const bool rgb565 = m_pixelFormat == RETRO_PIXEL_FORMAT_RGB565;
+    const bool xrgb8888 = pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888;
+    const bool rgb565 = pixelFormat == RETRO_PIXEL_FORMAT_RGB565;
 
     for (unsigned y = 0; y < height; ++y) {
         const uint8_t* row = base + static_cast<size_t>(y) * pitch;
@@ -3675,6 +3720,18 @@ void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned
             *out++ = 255; // opaque
         }
     }
+}
+
+void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned height,
+                                      size_t pitch)
+{
+    if (!data || width == 0 || height == 0)
+        return;
+    m_captureFrameScratch.resize(static_cast<size_t>(width) * height * 4);
+    m_captureFrameWidth = static_cast<int>(width);
+    m_captureFrameHeight = static_cast<int>(height);
+    ConvertFramebufferToRGBA(data, width, height, pitch, m_pixelFormat,
+                             m_captureFrameScratch.data());
     m_captureFramePending = true;
 }
 
@@ -3748,22 +3805,37 @@ bool AmigaEmulator::CopyThumbnail(std::vector<uint8_t>& out, int& w, int& h) con
 bool AmigaEmulator::CaptureScreenshotPNG(std::vector<uint8_t>& out) const
 {
     out.clear();
-    if (m_textureID == 0)
-        return false;
-    int w = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
-    int h = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
-    if (w <= 0 || h <= 0)
-        return false;
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgb;
+    if (m_textureID == 0) {
+        // No display texture - a build without OpenGL, or no context: the frame
+        // VideoRefreshCallback kept in memory instead.
+        std::vector<uint8_t> rgba;
+        if (!CopyPresentedFrameRGBA(rgba, w, h))
+            return false;
+        const size_t pixels = static_cast<size_t>(w) * h;
+        rgb.resize(pixels * 3);
+        for (size_t i = 0; i < pixels; ++i)
+            std::memcpy(&rgb[i * 3], &rgba[i * 4], 3);
+    } else {
+#ifndef ADM_NO_GL
+        w = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
+        h = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
+        if (w <= 0 || h <= 0)
+            return false;
 
-    // Read the display texture back as 24-bit RGB. The texture's internal format is GL_RGB, so a
-    // GL_RGB/GL_UNSIGNED_BYTE read is a straight copy with no alpha noise. Rows are top-first,
-    // which is what PNG wants — no vertical flip needed.
-    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
-    glBindTexture(GL_TEXTURE_2D, m_textureID);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glBindTexture(GL_TEXTURE_2D, 0);
+        // Read the display texture back as 24-bit RGB. The texture's internal format is GL_RGB,
+        // so a GL_RGB/GL_UNSIGNED_BYTE read is a straight copy with no alpha noise. Rows are
+        // top-first, which is what PNG wants — no vertical flip needed.
+        rgb.resize(static_cast<size_t>(w) * h * 3);
+        glBindTexture(GL_TEXTURE_2D, m_textureID);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glBindTexture(GL_TEXTURE_2D, 0);
+#endif
+    }
 
     auto writeCb = [](void* ctx, void* data, int size) {
         auto* vec = static_cast<std::vector<uint8_t>*>(ctx);
@@ -3778,8 +3850,10 @@ bool AmigaEmulator::CaptureFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) 
 {
     out.clear();
     w = h = 0;
+    // No display texture: the frame kept in memory, as in CaptureScreenshotPNG.
     if (m_textureID == 0)
-        return false;
+        return CopyPresentedFrameRGBA(out, w, h);
+#ifndef ADM_NO_GL
     int tw = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
     int th = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
     if (tw <= 0 || th <= 0)
@@ -3796,6 +3870,9 @@ bool AmigaEmulator::CaptureFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) 
     w = tw;
     h = th;
     return true;
+#else
+    return false;
+#endif
 }
 
 void AmigaEmulator::AudioSampleCallback(int16_t left, int16_t right)
@@ -6543,6 +6620,7 @@ void AmigaEmulator::PollGamepad()
         }
     }
 
+#ifndef ADM_NO_GL
     for (int joyId : m_connectedJoystickIds) {
         GLFWgamepadstate gpState;
         if (glfwGetGamepadState(joyId, &gpState)) {
@@ -6615,11 +6693,13 @@ void AmigaEmulator::PollGamepad()
             mapButton(RETRO_DEVICE_ID_JOYPAD_START, GLFW_GAMEPAD_BUTTON_START);
         }
     }
+#endif
 }
 
 std::vector<AmigaEmulator::ConnectedController> AmigaEmulator::GetConnectedControllers() const
 {
     std::vector<ConnectedController> controllers;
+#ifndef ADM_NO_GL
     controllers.reserve(m_connectedJoystickIds.size());
     for (int id : m_connectedJoystickIds) {
         ConnectedController c;
@@ -6635,16 +6715,19 @@ std::vector<AmigaEmulator::ConnectedController> AmigaEmulator::GetConnectedContr
         }
         controllers.push_back(c);
     }
+#endif
     return controllers;
 }
 
 void AmigaEmulator::RefreshConnectedControllers()
 {
     m_connectedJoystickIds.clear();
+#ifndef ADM_NO_GL
     for (int id = GLFW_JOYSTICK_1; id <= GLFW_JOYSTICK_LAST; ++id) {
         if (glfwJoystickPresent(id))
             m_connectedJoystickIds.push_back(id);
     }
+#endif
 }
 
 void AmigaEmulator::SetControllerType(const std::string& controllerName, ControllerType type)
@@ -6783,6 +6866,9 @@ std::string AmigaEmulator::TempImageTag() const
 
 void AmigaEmulator::InitAudio()
 {
+    if (!m_audioDeviceEnabled)
+        return;
+
     // Reloading a game does not change the host audio device. Tearing down and
     // recreating the CoreAudio device on every reload exhausts the macOS audio HAL
     // after a handful of cycles (e.g. flicking through boot-block previews crashed
