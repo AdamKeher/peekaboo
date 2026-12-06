@@ -309,6 +309,7 @@ preamble that explains it in full; the newer ones (from 1160 on) say why as well
 | Entry | What it does |
 | --- | --- |
 | `series/1400-macos-build.patch` | The core builds on macOS again: the POSIX side of bsdsocket.library's host layer, `SIZEOF_VOID_P` from the compiler (arm64 had 4), and gaps windows.h filled. Only code MinGW never compiles |
+| `series/1410-linux-gcc-build.patch` | The core builds on Linux with GCC and libstdc++: the POSIX half of bsdsocket.library's host layer includes its standard headers before `sysdeps.h` defines `min`/`max`, and clears its thread handle without assuming `pthread_t` is a pointer. Only code MinGW never compiles |
 
 ### Finishing steps
 
