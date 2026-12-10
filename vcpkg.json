@@ -5,28 +5,44 @@
     "cpr",
     "crc32c",
     "fmt",
-    "glad",
-    "glfw3",
     "glm",
-    "gtest",
-    {
-      "name": "imgui",
-      "features": [
-        "docking-experimental",
-        "freetype",
-        "glfw-binding",
-        "opengl3-binding"
-      ]
-    },
     "libopenmpt",
     "libzip",
-    "nativefiledialog-extended",
     "nlohmann-json",
     "pkgconf",
     "tinyxml2",
-    "zlib",
-    "md4c"
+    "zlib"
   ],
+  "default-features": [
+    "gui",
+    "tests"
+  ],
+  "features": {
+    "gui": {
+      "description": "The Peekaboo application: its window, OpenGL, Dear ImGui and native file dialogs. Left out by a headless build (ADM_BUILD_GUI=OFF).",
+      "dependencies": [
+        "glad",
+        "glfw3",
+        {
+          "name": "imgui",
+          "features": [
+            "docking-experimental",
+            "freetype",
+            "glfw-binding",
+            "opengl3-binding"
+          ]
+        },
+        "md4c",
+        "nativefiledialog-extended"
+      ]
+    },
+    "tests": {
+      "description": "The unit tests, which link Dear ImGui and so are built with the GUI only.",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  },
   "builtin-baseline": "81de6771512413aaf89ea77add5ad1fda126b9d0",
   "overrides": [
     {

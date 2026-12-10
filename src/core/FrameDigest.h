@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace adm::core {
 
@@ -33,6 +35,48 @@ inline uint64_t Fnv1a64Value(uint64_t value, uint64_t hash = kFnvOffsetBasis)
 }
 
 /**
+ * @brief Pixel rows and columns a scenario leaves out of its video digest.
+ *
+ * For the part of a picture that changes from run to run while the rest is still worth
+ * checking: a clock, a frame counter, a random star field. Zero-based and inclusive, in the
+ * framebuffer the core delivers (not the cropped view the app shows) - the same convention as
+ * ENGINE9000's --smoke-ignore-rows / --smoke-ignore-columns.
+ */
+struct DigestExclusions
+{
+    struct Span
+    {
+        uint32_t first = 0;
+        uint32_t last = 0;
+        bool operator==(const Span&) const = default;
+    };
+    std::vector<Span> rows;
+    std::vector<Span> columns;
+
+    bool Empty() const { return rows.empty() && columns.empty(); }
+    bool ExcludesRow(unsigned y) const { return Covers(rows, y); }
+    bool ExcludesColumn(unsigned x) const { return Covers(columns, x); }
+    bool operator==(const DigestExclusions&) const = default;
+
+    // "START,END[,START,END...]". Also "none" (or empty), which clears. False with `error`
+    // set when the list is malformed; `out` is untouched then.
+    static bool ParseSpans(const std::string& text, std::vector<Span>& out, std::string& error);
+    // "0-9,250-255" - the spans of one axis, for printing. Empty when there are none.
+    static std::string FormatSpans(const std::vector<Span>& spans);
+    // "rows 0-9, columns 300-319", or "none".
+    std::string Describe() const;
+
+private:
+    static bool Covers(const std::vector<Span>& spans, unsigned v)
+    {
+        for (const auto& s : spans)
+            if (v >= s.first && v <= s.last)
+                return true;
+        return false;
+    }
+};
+
+/**
  * @brief Digest one framebuffer exactly as the core delivered it.
  *
  * Row by row over `width * bytesPerPixel`, never over `pitch`: the padding at the end of a
@@ -44,6 +88,17 @@ inline uint64_t Fnv1a64Value(uint64_t value, uint64_t hash = kFnvOffsetBasis)
  */
 uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size_t pitch,
                          unsigned bytesPerPixel, uint32_t pixelFormat);
+
+/**
+ * @brief The same, with rows and columns left out.
+ *
+ * With no exclusions this is exactly the digest above, so every golden blessed before
+ * exclusions existed still matches. With some, the spans themselves are folded in first: a
+ * golden blessed with one set of exclusions must not quietly match a run with another.
+ */
+uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size_t pitch,
+                         unsigned bytesPerPixel, uint32_t pixelFormat,
+                         const DigestExclusions& exclusions);
 
 /**
  * @brief Accumulates the audio one frame produced.

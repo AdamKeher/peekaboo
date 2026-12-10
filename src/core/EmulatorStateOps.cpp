@@ -31,7 +31,8 @@ StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
     if (auto err = CheckPreconditions(emu, name); !err.empty())
         return Fail(std::move(err));
 
-    std::vector<uint8_t> data = emu.SaveStateForRestore();
+    bool frameStart = false;
+    std::vector<uint8_t> data = emu.SaveStateForRestore(&frameStart);
     if (data.empty())
         return Fail("core produced no snapshot (retro_serialize unsupported or failed)");
 
@@ -41,10 +42,20 @@ StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
 
     StateOpResult r;
     r.ok = true;
+    r.frameStart = frameStart;
     if (auto info = store.Info(name))
         r.info = *info;
     if (persist && !wrote)
         r.warning = "kept in memory only: " + saveError;
+    if (!frameStart) {
+        // The fallback: serialized where the machine stands. A restore resumes at vpos 0
+        // regardless, so everything between vpos 0 and here runs a second time.
+        const std::string note =
+            "saved mid-field, not at a frame start (no frame boundary has passed since the "
+            "machine started, or the core predates the capture); a restore re-runs the "
+            "scanlines before this point. Step a frame and save again for an exact state.";
+        r.warning = r.warning.empty() ? note : r.warning + "; " + note;
+    }
     return r;
 }
 

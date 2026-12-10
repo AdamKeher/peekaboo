@@ -159,12 +159,25 @@ int Subprocess::Run(const std::vector<std::string>& args,
         AppendQuotedArg(cmdline, a);
     }
 
+    // stderr to its own file when asked, inherited like the pipe's write end
+    HANDLE errFile = nullptr;
+    if (!options.stderrFile.empty()) {
+        errFile = CreateFileW(options.stderrFile.wstring().c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (errFile == INVALID_HANDLE_VALUE) {
+            CloseHandle(readPipe);
+            CloseHandle(writePipe);
+            return -1;
+        }
+    }
+
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = writePipe;
-    si.hStdError = writePipe;
+    si.hStdError = errFile ? errFile : writePipe;
 
     std::wstring wideCmd = WidenUtf8(cmdline);
     std::wstring envBlock;
@@ -182,6 +195,8 @@ int Subprocess::Run(const std::vector<std::string>& args,
 
     // Parent never writes to the pipe; close our copy so ReadFile sees EOF when the child exits.
     CloseHandle(writePipe);
+    if (errFile)
+        CloseHandle(errFile);
 
     if (!ok) {
         CloseHandle(readPipe);
@@ -423,6 +438,8 @@ int Subprocess::Run(const std::vector<std::string>& args,
         envp.push_back(nullptr);
     }
     const char* dir = options.workingDir.empty() ? nullptr : options.workingDir.c_str();
+    const std::string errPath = options.stderrFile.string();
+    const char* errFile = errPath.empty() ? nullptr : errPath.c_str();
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -435,8 +452,17 @@ int Subprocess::Run(const std::vector<std::string>& args,
         // Child: become our own process-group leader so the parent can kill the whole group,
         // redirect stdout+stderr into the pipe, then exec the target.
         setpgid(0, 0);
-        if (dup2(pipeFds[1], STDOUT_FILENO) < 0 || dup2(pipeFds[1], STDERR_FILENO) < 0)
+        if (dup2(pipeFds[1], STDOUT_FILENO) < 0)
             _exit(126); // no pipe = the parent would block forever on a silent child
+        if (errFile) {
+            // open() and dup2() are async-signal-safe, so this is allowed after fork()
+            const int fd = open(errFile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
+                _exit(126);
+            close(fd);
+        } else if (dup2(pipeFds[1], STDERR_FILENO) < 0) {
+            _exit(126);
+        }
         close(pipeFds[0]);
         close(pipeFds[1]);
         if (dir && chdir(dir) != 0)

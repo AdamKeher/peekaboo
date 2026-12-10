@@ -25,10 +25,16 @@ struct StateOpResult
     bool ok = false;
     std::string error;   // why nothing happened; empty when ok
     std::string warning; // it happened, but with a caveat worth reporting
+    // Save only: true when the snapshot is the core's capture at the start of the current
+    // frame (beam vpos 0), which restores exactly; false when it was serialized where the
+    // machine stands, mid-field (no frame boundary yet, or a core without the capture).
+    bool frameStart = false;
     EmulatorStateStore::StateInfo info;
 };
 
-// Snapshot the running machine under `name`. `document` is the path of the currently
+// Snapshot the running machine under `name`. What is saved is the machine at the start of
+// the current frame (beam vpos 0), not where it is paused - see StateOpResult::frameStart.
+// `document` is the path of the currently
 // mounted document, recorded so a later restore can refuse a mismatched disk. With
 // `persist`, the snapshot is also written to the store's directory; a disk failure there
 // is reported as a warning, not an error, because the in-memory copy is still usable.

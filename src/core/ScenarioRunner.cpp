@@ -1,5 +1,7 @@
 #include "ScenarioRunner.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 
@@ -215,7 +217,9 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     const bool hadDigest = emu.IsFrameDigestEnabled();
     const bool hadThumbs = emu.IsThumbnailCaptureEnabled();
     const int thumbInterval = emu.GetThumbnailInterval();
+    const DigestExclusions hadExclusions = emu.GetFrameDigestExclusions();
     emu.SetFrameDigestEnabled(true);
+    emu.SetFrameDigestExclusions(scenario.manifest.exclusions);
     if (options.keyframeInterval > 0)
         emu.SetThumbnailCapture(true, 1);
 
@@ -230,6 +234,17 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     const uint64_t total = static_cast<uint64_t>(scenario.input.size());
     result.frames.reserve(scenario.input.size());
 
+    // The guest debug arguments the scenario was made with, and nothing left over from
+    // before this replay in the event queue.
+    if (!scenario.manifest.debugArgs.empty()) {
+        std::array<uint32_t, kGuestDebugArgCount> args{};
+        for (size_t i = 0; i < scenario.manifest.debugArgs.size() && i < args.size(); ++i)
+            args[i] = scenario.manifest.debugArgs[i];
+        emu.SetGuestDebugArgs(args);
+    }
+    emu.TakeGuestDebugEvents();
+    PresentTracker presents(scenario.manifest.startOnWrite);
+
     emu.BeginInputReplay();
     for (uint64_t i = 0; i < total; ++i) {
         emu.SetReplayInput(scenario.input[static_cast<size_t>(i)]);
@@ -239,6 +254,7 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
 
         const AmigaEmulator::FrameDigest digest = emu.GetLastFrameDigest();
         result.frames.push_back({digest.video, digest.audio, digest.audioSamples});
+        presents.OnFrame(i, digest.video, emu.TakeGuestDebugEvents());
 
         if (options.ramInterval > 0 && (i % options.ramInterval) == 0)
             result.ram.push_back({i, emu.ComputeRamDigest()});
@@ -258,11 +274,14 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     }
     emu.EndInputReplay();
 
+    emu.SetFrameDigestExclusions(hadExclusions);
     if (!hadDigest)
         emu.SetFrameDigestEnabled(false);
     if (options.keyframeInterval > 0 && !hadThumbs)
         emu.SetThumbnailCapture(false, thumbInterval);
 
+    result.presents = presents.Presents();
+    result.exitFrame = presents.ExitFrame();
     result.framesRun = total;
     result.ok = true;
     if (progress)
@@ -272,7 +291,77 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
 
 // ---------------------------------------------------------------- CompareToGolden
 
-ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioPlayer::Result& run)
+void PresentTracker::OnFrame(uint64_t frame, uint64_t video,
+                             const std::vector<GuestDebugEvent>& events)
+{
+    // Presents the previous frame marked for this frame's picture.
+    for (; m_pendingNext > 0; --m_pendingNext)
+        m_presents.push_back({frame, video});
+    for (const GuestDebugEvent& e : events) {
+        if (m_exitFrame)
+            break;
+        switch (e.type) {
+            case GuestDebugEventType::Start:
+                m_capturing = e.value != 0;
+                break;
+            case GuestDebugEventType::Exit:
+                m_exitFrame = frame;
+                break;
+            case GuestDebugEventType::Present:
+                if (!m_capturing)
+                    break;
+                if (e.nextFrame)
+                    ++m_pendingNext;
+                else
+                    m_presents.push_back({frame, video});
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+namespace {
+
+// Present mode: the n-th picture the program marked against the n-th the golden has.
+ScenarioComparison ComparePresents(const ScenarioGolden& golden, const ScenarioPlayer::Result& run)
+{
+    ScenarioComparison out;
+    const size_t common = std::min(golden.presents.size(), run.presents.size());
+    for (size_t i = 0; i < common; ++i) {
+        if (golden.presents[i].video != run.presents[i].video) {
+            out.matched = false;
+            out.frame = run.presents[i].frame;
+            out.lane = "present";
+            out.expected = golden.presents[i].video;
+            out.actual = run.presents[i].video;
+            out.summary = "presented picture " + std::to_string(i + 1) + " differs (frame " +
+                          std::to_string(run.presents[i].frame) + ", golden frame " +
+                          std::to_string(golden.presents[i].frame) + ")";
+            return out;
+        }
+        out.videoMatchedThrough = i + 1;
+    }
+    if (golden.presents.size() != run.presents.size()) {
+        out.matched = false;
+        out.lane = "present count";
+        out.expected = golden.presents.size();
+        out.actual = run.presents.size();
+        out.frame = common < run.presents.size() ? run.presents[common].frame
+                    : run.presents.empty()       ? 0
+                                                 : run.presents.back().frame;
+        out.summary = "the program presented " + std::to_string(run.presents.size()) +
+                      " pictures, the golden has " + std::to_string(golden.presents.size());
+        return out;
+    }
+    out.summary = "all " + std::to_string(run.presents.size()) + " presented pictures matched";
+    return out;
+}
+
+} // namespace
+
+ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioPlayer::Result& run,
+                                   bool presentMarkers)
 {
     ScenarioComparison out;
 
@@ -281,6 +370,8 @@ ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioP
         out.summary = "the scenario has no golden table - bless it first";
         return out;
     }
+    if (presentMarkers)
+        return ComparePresents(golden, run);
     if (golden.frames.size() != run.frames.size()) {
         out.matched = false;
         out.summary = "golden table covers " + std::to_string(golden.frames.size()) +

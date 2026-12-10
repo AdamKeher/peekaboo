@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "GuestDebug.h"
 #include "ScenarioFile.h"
 
 namespace adm {
@@ -106,6 +108,10 @@ public:
         std::vector<ScenarioFrameDigest> frames;
         std::vector<ScenarioRamDigest> ram;
         std::vector<ScenarioKeyframe> keyframes;
+        // The pictures the program marked through its present register, and the frame it
+        // wrote $DEAD to $FC0024 in (nothing it presents after that counts).
+        std::vector<ScenarioPresent> presents;
+        std::optional<uint64_t> exitFrame;
         uint64_t framesRun = 0;
     };
 
@@ -134,7 +140,33 @@ struct ScenarioComparison
     std::string summary;
 };
 
-ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioPlayer::Result& run);
+// presentMarkers: compare the presented pictures in order instead of every frame (the
+// scenario's manifest says which).
+ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioPlayer::Result& run,
+                                   bool presentMarkers = false);
+
+/**
+ * @brief Which pictures a program marked as complete (ENGINE9000's cooperative smoke mode).
+ *
+ * Fed one frame at a time with the frame's video digest and the guest debug events drained
+ * after it. A present the program wrote while the beam was already showing the old picture
+ * belongs to the next frame's picture; the start register ($FC0028) pauses and resumes the
+ * count; nothing after the exit ($FC0024) counts.
+ */
+class PresentTracker
+{
+public:
+    explicit PresentTracker(bool startPaused) : m_capturing(!startPaused) {}
+    void OnFrame(uint64_t frame, uint64_t video, const std::vector<GuestDebugEvent>& events);
+    const std::vector<ScenarioPresent>& Presents() const { return m_presents; }
+    std::optional<uint64_t> ExitFrame() const { return m_exitFrame; }
+
+private:
+    bool m_capturing;
+    int m_pendingNext = 0; // presents whose picture is the next frame's
+    std::optional<uint64_t> m_exitFrame;
+    std::vector<ScenarioPresent> m_presents;
+};
 
 // PNG-encode a top-row-first RGB888 image. Returns empty on failure.
 std::vector<uint8_t> EncodeRgbPng(const std::vector<uint8_t>& rgb, int width, int height);

@@ -26,6 +26,10 @@ struct SubprocessOptions
 {
     std::string workingDir;
     std::vector<std::pair<std::string, std::optional<std::string>>> env;
+    // When set, the child's standard error goes to this file (created, or emptied) instead of
+    // joining its standard output in the lines the caller is given. For a child whose stdout is
+    // a document - a JSON report - that a stray warning on stderr would otherwise break.
+    std::filesystem::path stderrFile;
 };
 
 /**

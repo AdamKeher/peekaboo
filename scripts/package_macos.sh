@@ -60,6 +60,21 @@ mv "$work/$win_name" "$stage"
 # The Windows program out, the macOS one in.
 rm -f "$stage/peekaboo.exe" "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
       "$stage/libwinpthread-1.dll" "$stage/emulation/puae_libretro.dll"
+# xfd-native and prowiz: the Windows builds out; the macOS ones cmake put beside the macOS
+# peekaboo in its own tools/ (cmake/RipToolsBundle.cmake) in. Without those, no tools/ at all.
+rm -f "$stage/tools/xfdnative.exe" "$stage/tools/prowiz.exe"
+mac_tools="$(dirname "$exe")/tools"
+if [[ -x "$mac_tools/xfdnative" || -x "$mac_tools/prowiz" ]]; then
+    mkdir -p "$stage/tools"   # a package from before the tools were bundled has none
+    for t in xfdnative prowiz; do
+        if [[ -x "$mac_tools/$t" ]]; then
+            cp "$mac_tools/$t" "$stage/tools/$t"
+            chmod 755 "$stage/tools/$t"
+        fi
+    done
+else
+    rm -rf "$stage/tools"
+fi
 left=$(cd "$stage" && find . -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)
 [[ -z "$left" ]] || die "Windows files the script does not know about:"$'\n'"$left"
 cp "$exe" "$stage/peekaboo"

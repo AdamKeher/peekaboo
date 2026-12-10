@@ -1,0 +1,63 @@
+custom.c: the register write shadow as it stood at each frame start
+
+custom_storage[] holds the last value the CPU or the copper wrote to every custom
+register. adm_snapshot_frame_start_custom() copies it at vpos 0, next to
+adm_record_frame_start(), keeping this frame's copy and the previous frame's; DMACON,
+INTENA, INTREQ and ADKCON are stored as the state they hold, not the last set/clear word
+written. adm_get_frame_start_custom() hands either copy to the host, which replays the
+frame's register-write log on top of it to answer "what did BPLCON1 hold at line N"
+(get_register_state). The previous frame's copy is the one that matters at a frame
+boundary: the log the host holds then is the frame that just completed.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/custom.c
++++ b/sources/src/custom.c
+@@ -14327,6 +14327,38 @@ static void delayed_framestart(uae_u32 v)
+ 	INTREQ_INT(5, 0); // total REFRESH_FIRST_HPOS - 1 + 1 (in INTREQ_INT)
+ }
+ 
++/* ADM frame-start register shadow (get_register_state). custom_storage[] holds the last
++   value the CPU or the copper wrote to every register; a copy taken at vpos 0, replayed
++   with that frame's register-write log, gives the write-only registers at any point in the
++   frame. Two copies - this frame's start and the previous one's - because the host reads
++   the log of the frame that has just completed. The set/clear registers are kept as the
++   state they hold rather than the last word written to them. */
++static uae_u16 adm_fs_custom[2][256];
++static int adm_fs_custom_seen = 0;
++static void adm_snapshot_frame_start_custom(void)
++{
++	memcpy(adm_fs_custom[1], adm_fs_custom[0], sizeof(adm_fs_custom[0]));
++	for (int i = 0; i < 256; i++)
++		adm_fs_custom[0][i] = custom_storage[i].value;
++	adm_fs_custom[0][0x096 >> 1] = dmacon;
++	adm_fs_custom[0][0x09a >> 1] = intena;
++	adm_fs_custom[0][0x09c >> 1] = intreq;
++	adm_fs_custom[0][0x09e >> 1] = adkcon;
++	if (adm_fs_custom_seen < 2)
++		adm_fs_custom_seen++;
++}
++/* which: 0 = the current frame's start, 1 = the previous frame's. Returns the words copied,
++   0 while that frame start has not happened yet. */
++int adm_get_frame_start_custom(int which, uae_u16 *out, int max)
++{
++	if (which < 0 || which > 1 || which >= adm_fs_custom_seen || !out || max <= 0)
++		return 0;
++	if (max > 256)
++		max = 256;
++	memcpy(out, adm_fs_custom[which], max * sizeof(uae_u16));
++	return max;
++}
++
+ // this prepares for new line
+ static void hsync_handler_post(bool onvsync)
+ {
+@@ -14418,6 +14450,7 @@ static void hsync_handler_post(bool onvsync)
+ 		vpos = 0;
+ 		extern void adm_record_frame_start(void);
+ 		adm_record_frame_start();
++		adm_snapshot_frame_start_custom();
+ 		vsync_handler_post();
+ 		vpos_count = 0;
+ 	}

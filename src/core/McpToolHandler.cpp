@@ -4,33 +4,41 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 
 #include <fmt/format.h>
+#include <stb_image_write.h> // declarations; implemented in external/stb
 
 #include "AmigaCustom.h"
 #include "AmigaEmulator.h"
+#include "AmigaScreenMap.h"
 #include "ArMemoryAccess.h"
 #include "BitplaneDecoder.h"
 #include "Constants.h"
 #include "CopperDisassembler.h"
 #include "DisplayMasks.h"
+#include "DmaSlotCount.h"
 #include "EmulatorStateOps.h"
 #include "EmulatorStateStore.h"
 #include "ExocetPack.h"
 #include "ExocetQuery.h"
 #include "ExocetSession.h"
 #include "HexUtil.h"
+#include "IndexFrame.h"
 #include "Logger.h"
 #include "McpConsoleTools.h"
 #include "McpReTools.h"
+#include "McpRipTools.h"
 #include "McpServer.h"
 #include "McpUiTools.h"
 #include "MemoryAnnotations.h"
 #include "PrivateFeatures.h"
+#include "ProgramImage.h"
+#include "RegisterReplay.h"
 #include "RetroKeyNames.h"
 
 namespace adm::core {
@@ -173,6 +181,69 @@ bool BeamHasOverwrittenTheVisibleField(const adm::AmigaEmulator* emu, int vpos)
     if (!emu || !emu->GetCustomRegisters(custom))
         custom = core::Custom{}; // falls back to the default display window
     return core::BeamHasOverwrittenVisibleField(custom, vpos);
+}
+
+// Why [addr, addr+len) cannot take a program, or "" when one writable RAM region holds all of
+// it. Checked before writing anything, so a program that would run off the end of chip RAM is
+// refused whole instead of landing half in memory.
+std::string UnwritableRangeReason(const adm::AmigaEmulator* emu, uint32_t addr, uint64_t len)
+{
+    std::string near;
+    for (const auto& r : emu->GetMemoryRegions()) {
+        const uint64_t lo = r.amigaAddr, hi = uint64_t(r.amigaAddr) + r.size;
+        if (addr < lo || addr >= hi)
+            continue;
+        if (!r.writable || !r.hostPtr)
+            return fmt::format("${:08X} is in {} (${:08X}-${:08X}), which is not writable RAM",
+                               addr, r.name, lo, hi - 1);
+        if (uint64_t(addr) + len > hi)
+            return fmt::format("${:08X}-${:08X} runs past the end of {} (${:08X}-${:08X})", addr,
+                               uint64_t(addr) + len - 1, r.name, lo, hi - 1);
+        return {};
+    }
+    return fmt::format("no RAM is mapped at ${:08X}", addr);
+}
+
+// The region name an address falls in ("" for none), for the chip-RAM check on hunks.
+std::string RegionNameAt(const adm::AmigaEmulator* emu, uint32_t addr)
+{
+    for (const auto& r : emu->GetMemoryRegions())
+        if (addr >= r.amigaAddr && uint64_t(addr) < uint64_t(r.amigaAddr) + r.size)
+            return r.name;
+    return {};
+}
+
+// Where an emulator image of width x height sits in hardware coordinates. PuAE centres and
+// crops the picture to the display window, so the same framebuffer pixel means a different
+// raster position whenever DIWSTRT moves; this pins it down for one capture.
+json ImageOriginJson(const adm::AmigaEmulator* emu, int width, int height)
+{
+    const core::AmigaScreenMap smap =
+        core::AmigaScreenMap::Build(emu->GetDisplayGeometry(), width, height);
+    if (!smap.valid)
+        return json{};
+    json j{{"x", smap.hbase},
+           {"line", smap.vbase},
+           {"pixelsPerLores", smap.loresScale},
+           {"rowsPerLine", smap.vScale},
+           {"beamCCK", smap.hbase / 2.0 + constants::beam::DeniseLagCCK}};
+    core::Custom regs{};
+    if (emu->GetCustomRegisters(regs)) {
+        // OCS decoding, as the display geometry overlay does it: DIWSTOP's H has an implied
+        // bit 8, its V one whenever bit 7 is clear.
+        const int hStart = regs.diwstrt & 0xFF, vStart = (regs.diwstrt >> 8) & 0xFF;
+        const int hStop = (regs.diwstop & 0xFF) | 0x100;
+        int vStop = (regs.diwstop >> 8) & 0xFF;
+        if ((vStop & 0x80) == 0)
+            vStop |= 0x100;
+        j["displayWindow"] = {{"x", static_cast<int>((hStart - smap.hbase) * smap.loresScale)},
+                              {"y", static_cast<int>((vStart - smap.vbase) * smap.vScale)},
+                              {"width", static_cast<int>((hStop - hStart) * smap.loresScale)},
+                              {"height", static_cast<int>((vStop - vStart) * smap.vScale)},
+                              {"diwstrt", ToHex(regs.diwstrt, 4)},
+                              {"diwstop", ToHex(regs.diwstop, 4)}};
+    }
+    return j;
 }
 
 // Build an ArMemoryAccess view onto the live emulator memory for a single tool call.
@@ -675,6 +746,52 @@ McpToolHandler::McpToolHandler(McpHost host) : m_host(std::move(host))
     if (!m_customRegsDef.is_object())
         m_customRegsDef = json::object();
     BuildManifest();
+}
+
+nlohmann::json McpToolHandler::BuildFrameCapture(const json& args, AmigaEmulator* emu, int line)
+{
+    std::set<std::string> include{"image", "regLog", "cpu"};
+    if (args.contains("include") && args["include"].is_array()) {
+        include.clear();
+        for (const auto& s : args["include"])
+            if (s.is_string())
+                include.insert(s.get<std::string>());
+    }
+    json cap{{"ok", true},
+             {"line", line},
+             {"beam", BeamJson(emu)},
+             {"frameCount", emu->GetTotalFrameCount()},
+             {"frameSession", emu->GetSessionId()},
+             {"partialFrame", emu->IsPartialFrame()}};
+    // The sub-results are the ordinary tools' own replies, so they read exactly as they do
+    // when asked for one at a time.
+    if (include.count("image"))
+        cap["image"] = Dispatch("screenshot", json::object());
+    if (include.count("regLog"))
+        cap["regLog"] = Dispatch("get_register_log", json{{"limit", 0}});
+    if (include.count("cpu"))
+        cap["cpu"] = Dispatch("get_registers", json::object());
+    if (include.count("custom"))
+        cap["custom"] = Dispatch("get_custom_registers", json::object());
+    if (args.contains("memory")) {
+        ArMemoryAccess mem;
+        RefreshMem(mem, emu);
+        json ranges = json::array();
+        for (const auto& r : args["memory"]) {
+            uint32_t addr = 0;
+            GetAddrArg(r, "addr", addr);
+            const size_t len = r["len"].get<size_t>();
+            std::vector<uint8_t> buf(len);
+            std::vector<bool> valid;
+            const size_t got = mem.Read(addr, buf.data(), len, &valid);
+            json j{{"addr", ToHex(addr, 8)}, {"len", len}, {"base64", Base64Encode(buf)}};
+            if (got != len)
+                j["unmappedBytes"] = len - got; // zero-filled in the data
+            ranges.push_back(j);
+        }
+        cap["memory"] = ranges;
+    }
+    return cap;
 }
 
 nlohmann::json McpToolHandler::Handle(const std::string& name, const nlohmann::json& args)
@@ -1349,7 +1466,13 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
             return Err("screenshot failed (no frame?)");
         json j{{"image_png_base64", Base64Encode(png)},
                {"width", emu->GetWidth()},
-               {"height", emu->GetHeight()}};
+               {"height", emu->GetHeight()},
+               {"frameCount", emu->GetTotalFrameCount()},
+               {"frameSession", emu->GetSessionId()}};
+        if (const json origin = ImageOriginJson(emu, static_cast<int>(emu->GetWidth()),
+                                                static_cast<int>(emu->GetHeight()));
+            !origin.is_null())
+            j["origin"] = origin;
 
         // A capture taken part-way through a field only contains the scanlines drawn so far;
         // whatever was underneath fills the rest. For anything drawn late in the field that is
@@ -1576,6 +1699,141 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return Err("step_over unavailable");
         return json{{"ok", m_host.stepOver()}};
     }
+    if (name == "step_source") {
+        const SourceDebugHooks& src = m_host.source;
+        if (!src.step || !src.lastStep || !src.stepActive)
+            return Err("source stepping unavailable");
+        auto report = [](const SourceStepReport& r) {
+            json j{{"ok", r.result.stop != SourceStepStop::Failed &&
+                              r.result.stop != SourceStepStop::Cancelled},
+                   {"kind", SourceStepKindName(r.result.kind)},
+                   {"stop", SourceStepStopName(r.result.stop)},
+                   {"pc", ToHex(r.result.pc, 8)},
+                   {"instructions", r.result.instructions},
+                   {"text", r.text}};
+            if (r.result.where && r.result.where->line != 0) {
+                j["file"] = r.result.where->file;
+                j["line"] = r.result.where->line;
+            }
+            if (!r.result.message.empty())
+                j["message"] = r.result.message;
+            return j;
+        };
+        int64_t timeoutMs = 10000;
+        if (args.contains("timeoutMs")) {
+            if (!args["timeoutMs"].is_number_integer())
+                return Err("timeoutMs must be an integer");
+            timeoutMs = args["timeoutMs"].get<int64_t>();
+            if (timeoutMs < 1 || timeoutMs > kMaxFrameWaitMs)
+                return Err(fmt::format("timeoutMs must be between 1 and {}", kMaxFrameWaitMs));
+        }
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, timeoutMs + kFrameWaitMarginMs}};
+        const auto now = std::chrono::steady_clock::now();
+
+        // Re-entry: the step began on an earlier frame and the machine has run since.
+        if (m_sourceStepWait.active &&
+            now < m_sourceStepWait.deadline + std::chrono::milliseconds(kFrameWaitMarginMs)) {
+            const auto last = src.lastStep();
+            if (last && last->seq > m_sourceStepWait.beforeSeq) {
+                m_sourceStepWait = {};
+                return report(*last);
+            }
+            // A step that has just ended is reported on the next frame: keep waiting for it.
+            if (now < m_sourceStepWait.deadline)
+                return json(retry);
+            const int64_t waited = m_sourceStepWait.timeoutMs;
+            m_sourceStepWait = {};
+            if (!src.stepActive())
+                return Err("the step ended without a report");
+            return json{{"ok", true},
+                        {"timedOut", true},
+                        {"note", fmt::format("the step is still running after {} ms (a long "
+                                             "loop, or a call that does not return yet); it "
+                                             "is not cancelled. Poll get_status until paused, "
+                                             "or pause to cancel it.",
+                                             waited)}};
+        }
+        m_sourceStepWait = {};
+
+        const std::string kindName = args.value("kind", std::string("next"));
+        SourceStepKind kind = SourceStepKind::Over;
+        if (kindName == "step")
+            kind = SourceStepKind::Into;
+        else if (kindName == "finish")
+            kind = SourceStepKind::Out;
+        else if (kindName != "next")
+            return Err("kind must be step, next or finish");
+        const auto before = src.lastStep();
+        const uint64_t beforeSeq = before ? before->seq : 0;
+        std::string error;
+        if (!src.step(kind, error))
+            return Err(error);
+        if (auto last = src.lastStep(); last && last->seq > beforeSeq)
+            return report(*last); // a short line: done already
+        if (!args.value("wait", true))
+            return json{{"ok", true},
+                        {"running", true},
+                        {"note", "the step is under way; get_status says when it has paused"}};
+        m_sourceStepWait.active = true;
+        m_sourceStepWait.beforeSeq = beforeSeq;
+        m_sourceStepWait.timeoutMs = timeoutMs;
+        m_sourceStepWait.deadline = now + std::chrono::milliseconds(timeoutMs);
+        return json(retry);
+    }
+    if (name == "evaluate_expression") {
+        if (!m_host.source.evaluate)
+            return Err("variables unavailable");
+        if (!args.contains("expression") || !args["expression"].is_string())
+            return Err("expression (string) required");
+        const std::string fmtName = args.value("format", std::string("natural"));
+        ValueFormat format = ValueFormat::Natural;
+        if (fmtName == "hex")
+            format = ValueFormat::Hex;
+        else if (fmtName == "decimal")
+            format = ValueFormat::Decimal;
+        else if (fmtName != "natural")
+            return Err("format must be natural, hex or decimal");
+        const std::string expr = args["expression"].get<std::string>();
+        const VariableValue v = m_host.source.evaluate(expr, format);
+        if (!v.ok)
+            return Err(v.error);
+        json j{{"ok", true}, {"expression", expr}, {"type", v.type}, {"value", v.value}};
+        if (!v.location.empty())
+            j["location"] = v.location;
+        if (v.address)
+            j["address"] = ToHex(*v.address, 8);
+        if (!(m_host.isPaused && m_host.isPaused()))
+            j["note"] = "the machine is running: registers and memory moved on as this was read";
+        return j;
+    }
+    if (name == "list_locals") {
+        if (!m_host.source.locals || !m_host.source.evaluate)
+            return Err("variables unavailable");
+        std::string function, error;
+        std::vector<LocalVariable> locals;
+        if (!m_host.source.locals(function, locals, error))
+            return Err(error);
+        const bool values = args.value("values", true);
+        json arr = json::array();
+        for (const LocalVariable& l : locals) {
+            json j{{"name", l.name},
+                   {"type", l.type},
+                   {"parameter", l.parameter},
+                   {"available", l.available}};
+            if (!l.scope.empty())
+                j["scope"] = l.scope;
+            if (values && l.available) {
+                const VariableValue v = m_host.source.evaluate(l.name, ValueFormat::Natural);
+                if (v.ok)
+                    j["value"] = v.value;
+                else
+                    j["error"] = v.error;
+            }
+            arr.push_back(std::move(j));
+        }
+        return json{{"ok", true}, {"function", function}, {"locals", std::move(arr)}};
+    }
     if (name == "step_frame") {
         if (!m_host.stepFrame)
             return Err("step_frame unavailable");
@@ -1683,6 +1941,100 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         m_frameWait.target = target;
         m_frameWait.timeoutMs = timeoutMs;
         m_frameWait.deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        return json(retry);
+    }
+
+    if (name == "capture_frame") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!(m_host.isRunning && m_host.isRunning()) || !emu->IsGameLoaded()) {
+            m_capture = {};
+            return Err("emulator not running");
+        }
+        if (!emu->HasBeamBreak())
+            return Err("this core cannot stop on a beam position");
+        int line = 0;
+        if (args.contains("line")) {
+            if (!args["line"].is_number_integer())
+                return Err("line must be an integer (a scanline, in decimal)");
+            line = args["line"].get<int>();
+            if (line < 0 || line > 1023)
+                return Err("line must be between 0 and 1023");
+        }
+        int64_t timeoutMs = 20000;
+        if (args.contains("timeoutMs")) {
+            if (!args["timeoutMs"].is_number_integer())
+                return Err("timeoutMs must be an integer");
+            timeoutMs = args["timeoutMs"].get<int64_t>();
+            if (timeoutMs < 1 || timeoutMs > kMaxFrameWaitMs)
+                return Err(fmt::format("timeoutMs must be between 1 and {}", kMaxFrameWaitMs));
+        }
+        // Refuse a bad request before running anything.
+        if (args.contains("include")) {
+            if (!args["include"].is_array())
+                return Err("include must be an array");
+            for (const auto& s : args["include"])
+                if (!s.is_string() ||
+                    (s != "image" && s != "regLog" && s != "cpu" && s != "custom"))
+                    return Err("include takes image, regLog, cpu and custom");
+        }
+        if (args.contains("memory")) {
+            if (!args["memory"].is_array())
+                return Err("memory must be an array of {addr, len}");
+            uint64_t total = 0;
+            for (const auto& r : args["memory"]) {
+                uint32_t a = 0;
+                if (!r.is_object() || !GetAddrArg(r, "addr", a) || !r.contains("len") ||
+                    !r["len"].is_number_integer() || r["len"].get<int64_t>() < 1 ||
+                    r["len"].get<int64_t>() > 0x100000)
+                    return Err("each memory range needs addr and a len of 1 to 1048576 bytes");
+                total += r["len"].get<uint64_t>();
+            }
+            if (total > 0x400000)
+                return Err("the memory ranges add up to more than 4 MB");
+        }
+
+        const bool paused = m_host.isPaused && m_host.isPaused();
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, timeoutMs + kFrameWaitMarginMs}};
+        if (m_capture.active && m_capture.line == line) {
+            const bool expired = std::chrono::steady_clock::now() >= m_capture.deadline;
+            if (!paused && !expired)
+                return json(retry);
+            const PendingCapture finished = m_capture;
+            m_capture = {};
+            if (!paused) {
+                emu->ArmBeamBreak(-1);
+                return Err(fmt::format("the beam did not reach line {} within {} ms (the run "
+                                       "continues; the beam break is disarmed). Is the frame "
+                                       "that tall?",
+                                       line, finished.timeoutMs));
+            }
+            int v = -1, h = 0;
+            emu->GetBeamPosition(v, h);
+            // The stop lands at the first instruction boundary after the line starts, which a
+            // long instruction or a starved CPU can push onto the next line.
+            if (v != line && v != line + 1) {
+                emu->ArmBeamBreak(-1);
+                return json{{"ok", false},
+                            {"stoppedEarly", true},
+                            {"beam", BeamJson(emu)},
+                            {"frameCount", emu->GetTotalFrameCount()},
+                            {"note", "something else stopped the machine before the beam reached "
+                                     "the line (a breakpoint or watchpoint); nothing was "
+                                     "captured and the beam break is disarmed."}};
+            }
+            return BuildFrameCapture(args, emu, line);
+        }
+
+        emu->ArmBeamBreak(line);
+        if (paused && m_host.resume)
+            m_host.resume();
+        m_capture.active = true;
+        m_capture.line = line;
+        m_capture.timeoutMs = timeoutMs;
+        m_capture.deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         return json(retry);
     }
@@ -1986,6 +2338,7 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                    {"name", stateName},
                    {"bytes", r.info.bytes},
                    {"frame", r.info.frame},
+                   {"capturedAt", r.frameStart ? "frameStart" : "now"},
                    {"persisted", r.info.persisted}};
             if (!r.warning.empty())
                 j["warning"] = r.warning;
@@ -2026,6 +2379,187 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         return json{{"states", arr}, {"directory", m_host.states->Directory().string()}};
     }
 
+    if (name == "load_binary") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running - start it (or boot the disk once) first");
+        const std::string path = args.value("path", std::string{});
+        if (path.empty())
+            return Err("path required");
+        uint32_t base = 0;
+        if (!GetAddrArg(args, "addr", base))
+            return AddrArgError(args, "addr");
+        ProgramFormat format = ProgramFormat::Auto;
+        if (args.contains("format")) {
+            const std::string f = args.value("format", std::string{});
+            if (f == "raw")
+                format = ProgramFormat::Raw;
+            else if (f == "hunk")
+                format = ProgramFormat::Hunk;
+            else if (f != "auto")
+                return Err("format must be auto, raw or hunk");
+        }
+        uint32_t sr = 0;
+        const bool setSr = args.contains("sr");
+        if (setSr && (!ParseAddr(args["sr"], sr) || sr > 0xFFFF))
+            return Err("sr must be a 16-bit value such as \"$2000\"");
+        const bool jump = args.value("jump", true);
+        const bool run = args.value("run", true);
+        std::string stateName;
+        if (args.contains("state")) {
+            if (!args["state"].is_string())
+                return Err("state must be a snapshot name");
+            stateName = args["state"].get<std::string>();
+            if (!m_host.states)
+                return Err("state snapshots unavailable");
+            if (!EmulatorStateStore::IsValidName(stateName))
+                return Err("state must be 1-64 characters of letters, digits, '-', '_' or '.'");
+        }
+
+        // Everything that can be refused is checked before the machine is touched.
+        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+        if (!in)
+            return Err("cannot open " + path);
+        const std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        std::string err;
+        const auto img = BuildProgramImage(file, base, format, err);
+        if (!img)
+            return Err(err);
+        if (jump && (img->entry & 1))
+            return Err(
+                fmt::format("entry ${:08X} is odd; the 68000 cannot execute there", img->entry));
+        if (const std::string why = UnwritableRangeReason(emu, base, img->bytes.size());
+            !why.empty())
+            return Err(why);
+
+        // Stop the machine for the duration, so the restore, the write and the PC change all
+        // land between the same two instructions.
+        const bool wasRunning = !(m_host.isPaused && m_host.isPaused());
+        if (wasRunning && m_host.pause)
+            m_host.pause();
+
+        json reply{{"ok", true}};
+        if (!stateName.empty()) {
+            const std::string document =
+                m_host.activeDocumentPath ? m_host.activeDocumentPath() : std::string{};
+            const auto r = LoadEmulatorState(*emu, *m_host.states, stateName, document);
+            if (!r.ok) {
+                if (wasRunning && m_host.resume)
+                    m_host.resume();
+                return Err("load_state " + stateName + ": " + r.error);
+            }
+            if (m_host.refreshBreakpoints)
+                m_host.refreshBreakpoints();
+            reply["state"] = {{"name", stateName}, {"frame", r.info.frame}};
+        }
+
+        // The restore re-checked nothing about the range, and a snapshot from another model
+        // can map memory differently, so check again against what is mapped now.
+        if (const std::string why = UnwritableRangeReason(emu, base, img->bytes.size());
+            !why.empty())
+            return Err(why + (stateName.empty() ? "" : " (after restoring " + stateName + ")"));
+        ArMemoryAccess mem;
+        RefreshMem(mem, emu);
+        std::string werr;
+        if (!mem.Write(base, img->bytes.data(), img->bytes.size(), werr))
+            return Err("write failed: " + werr);
+
+        adm::AmigaEmulator::CpuState before;
+        const bool haveBefore = emu->GetCpuState(before);
+        std::string out;
+        if (jump && !emu->ExecuteDebugCommand(fmt::format("r PC {:x}", img->entry), out))
+            return Err("wrote the program but could not set the PC: " + out);
+        if (setSr && !emu->ExecuteDebugCommand(fmt::format("r SR {:x}", sr), out))
+            return Err("wrote the program but could not set SR: " + out);
+
+        json warnings = json::array();
+        json sections = json::array();
+        for (const auto& s : img->sections) {
+            json j{{"index", s.index},
+                   {"kind", s.kind},
+                   {"addr", ToHex(s.addr, 8)},
+                   {"size", s.size},
+                   {"memory", s.memory}};
+            if (s.kind != "raw")
+                j["fileSize"] = s.fileSize;
+            sections.push_back(j);
+            if (s.memory == "chip" && s.size > 0) {
+                const std::string region = RegionNameAt(emu, s.addr);
+                if (region.find("Chip") == std::string::npos)
+                    warnings.push_back(fmt::format(
+                        "hunk {} asks for chip RAM but sits at ${:08X} in {}; the custom chips "
+                        "cannot reach it there",
+                        s.index, s.addr, region.empty() ? "unmapped space" : region));
+            }
+        }
+
+        adm::AmigaEmulator::CpuState st;
+        if (emu->GetCpuState(st)) {
+            const int ipl = (st.sr >> 8) & 7;
+            reply["pc"] = ToHex(st.pc, 8);
+            reply["sr"] = ToHex(st.sr, 4);
+            reply["ipl"] = ipl;
+            reply["supervisor"] = ((st.sr >> 13) & 1) != 0;
+            if (ipl > 0 && jump && !setSr)
+                warnings.push_back(fmt::format(
+                    "SR is ${:04X}: the CPU is at interrupt level {}{}, so interrupts at level {} "
+                    "and below stay masked until the program lowers SR. Pass sr:\"$2000\" to "
+                    "start with them open.",
+                    st.sr, ipl,
+                    haveBefore
+                        ? fmt::format(" (it was at ${:08X} when the PC was moved)", before.pc)
+                        : std::string{},
+                    ipl));
+        }
+        if (!jump)
+            reply["note"] = "jump:false - the PC is where the machine or snapshot left it";
+
+        reply["path"] = path;
+        reply["format"] = img->hunk ? "hunk" : "raw";
+        reply["base"] = ToHex(img->base, 8);
+        reply["end"] = ToHex(img->End(), 8);
+        reply["bytes"] = img->bytes.size();
+        reply["entry"] = ToHex(img->entry, 8);
+        reply["sections"] = sections;
+        if (img->hunk)
+            reply["relocations"] = img->relocations;
+        if (!warnings.empty())
+            reply["warnings"] = warnings;
+
+        if (run && m_host.resume)
+            m_host.resume();
+        reply["running"] = !(m_host.isPaused && m_host.isPaused());
+        reply["frameCount"] = emu->GetTotalFrameCount();
+        if (m_host.onStateChanged)
+            m_host.onStateChanged();
+        return reply;
+    }
+
+    if (name == "add_breakpoint" && args.contains("location")) {
+        // A symbol or a source line: one breakpoint on each address it comes to.
+        if (args.contains("addr"))
+            return Err("give addr or location, not both");
+        if (!args["location"].is_string())
+            return Err("location must be a string: file:line, symbol or symbol+offset");
+        if (!m_host.source.resolveLocation)
+            return Err("source locations unavailable");
+        const CodeLocation loc = m_host.source.resolveLocation(args["location"].get<std::string>());
+        if (!loc.ok)
+            return Err(loc.error);
+        json each = json::array();
+        bool allOk = true;
+        for (const uint32_t a : loc.addresses) {
+            json one = args;
+            one.erase("location");
+            one["addr"] = a;
+            json r = Dispatch("add_breakpoint", one);
+            allOk = allOk && r.value("ok", false);
+            each.push_back(std::move(r));
+        }
+        return json{{"ok", allOk}, {"location", loc.description}, {"breakpoints", std::move(each)}};
+    }
     if (name == "add_breakpoint" || name == "remove_breakpoint") {
         uint32_t addr = 0;
         if (!GetAddrArg(args, "addr", addr))
@@ -2206,6 +2740,33 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             spec.oneShot = args["oneShot"].get<bool>();
         }
 
+        // Conditions judged against each access (core 1.108.0).
+        if (args.contains("oldValue")) {
+            if (!ParseAddr(args["oldValue"], spec.cond.oldValue))
+                return Err("oldValue must be an integer or hex string");
+            spec.cond.oldEnabled = true;
+        }
+        if (args.contains("changedOnly")) {
+            if (!args["changedOnly"].is_boolean())
+                return Err("changedOnly must be a boolean");
+            spec.cond.changedOnly = args["changedOnly"].get<bool>();
+        }
+        if (args.contains("accessSize")) {
+            if (!args["accessSize"].is_number_integer() && !args["accessSize"].is_number_unsigned())
+                return Err("accessSize must be 1, 2 or 4");
+            const int width = args["accessSize"].get<int>();
+            if (width != 1 && width != 2 && width != 4)
+                return Err("accessSize must be 1, 2 or 4");
+            spec.cond.accessSize = width;
+        }
+        if (args.contains("valueMask") && !ParseAddr(args["valueMask"], spec.cond.valueMask))
+            return Err("valueMask must be an integer or hex string");
+        if (args.contains("addrMask")) {
+            if (!ParseAddr(args["addrMask"], spec.cond.addrMask))
+                return Err("addrMask must be an integer or hex string");
+            spec.cond.addrMaskEnabled = true;
+        }
+
         if (!m_host.addWatchpointFull)
             return Err("watchpoints unavailable");
         std::string error;
@@ -2214,13 +2775,15 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return Err(error.empty() ? "could not add watchpoint" : error);
         if (m_host.onStateChanged)
             m_host.onStateChanged();
-        return json{{"ok", true},
-                    {"slot", slot},
-                    {"addr", ToHex(spec.addr, 8)},
-                    {"len", spec.len},
-                    {"access", spec.AccessString()},
-                    {"source", spec.source},
-                    {"mode", spec.logOnly ? "log" : "break"}};
+        return json{
+            {"ok", true},
+            {"slot", slot},
+            {"addr", ToHex(spec.addr, 8)},
+            {"len", spec.len},
+            {"access", spec.AccessString()},
+            {"source", spec.source},
+            {"mode", spec.logOnly ? "log" : "break"},
+            {"conditions", DescribeWatchCondition(spec.cond, spec.valueEnabled, spec.value)}};
     }
     if (name == "remove_watchpoint") {
         if (args.contains("slot")) {
@@ -2262,18 +2825,30 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (m_host.listWatchpointsFull) {
             json arr = json::array();
             for (const auto& w : m_host.listWatchpointsFull()) {
-                arr.push_back(
-                    {{"slot", w.slot},
-                     {"addr", ToHex(w.addr, 8)},
-                     {"len", w.len},
-                     {"access", w.AccessString()},
-                     {"source", w.source},
-                     {"mode", w.logOnly ? "log" : "break"},
-                     {"enabled", w.enabled},
-                     {"hits", w.hits},
-                     {"maxHits", w.maxHits},
-                     {"oneShot", w.oneShot},
-                     {"value", w.valueEnabled ? json(ToHex(w.value, 8)) : json(nullptr)}});
+                arr.push_back({{"slot", w.slot},
+                               {"addr", ToHex(w.addr, 8)},
+                               {"len", w.len},
+                               {"access", w.AccessString()},
+                               {"source", w.source},
+                               {"mode", w.logOnly ? "log" : "break"},
+                               {"enabled", w.enabled},
+                               {"hits", w.hits},
+                               {"maxHits", w.maxHits},
+                               {"oneShot", w.oneShot},
+                               {"value", w.valueEnabled ? json(ToHex(w.value, 8)) : json(nullptr)},
+                               {"oldValue", w.cond.oldEnabled ? json(ToHex(w.cond.oldValue, 8))
+                                                              : json(nullptr)},
+                               {"changedOnly", w.cond.changedOnly},
+                               {"accessSize", w.cond.accessSize},
+                               {"valueMask", ToHex(w.cond.valueMask, 8)},
+                               {"addrMask", w.cond.addrMaskEnabled ? json(ToHex(w.cond.addrMask, 8))
+                                                                   : json(nullptr)},
+                               {"ignored", [&w] {
+                                    json a = json::array();
+                                    for (uint32_t x : w.cond.ignoreAddrs)
+                                        a.push_back(ToHex(x, 8));
+                                    return a;
+                                }()}});
             }
             return json{{"watchpoints", arr}};
         }
@@ -2283,6 +2858,106 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         for (auto addr : m_host.listWatchpoints())
             arr.push_back(ToHex(addr, 8));
         return json{{"watchpoints", arr}};
+    }
+    if (name == "guest_debug") {
+        if (!m_host.guestDebug)
+            return Err("guest debug registers unavailable");
+        std::string error;
+        json out = m_host.guestDebug(args, error);
+        if (!error.empty())
+            return Err(error);
+        return out;
+    }
+    if (name == "get_frame_timing") {
+        if (!m_host.frameTiming)
+            return Err("frame timing is unavailable");
+        std::string error;
+        json out = m_host.frameTiming(args, error);
+        if (!error.empty())
+            return Err(error);
+        return out;
+    }
+    if (name == "get_checkpoints") {
+        if (!m_host.checkpoints)
+            return Err("the checkpoint profiler is unavailable");
+        return m_host.checkpoints(args.value("reset", false));
+    }
+    if (name == "list_symbols") {
+        if (!m_host.programSymbols)
+            return Err("symbols unavailable");
+        const std::vector<ProgramSymbol> symbols = m_host.programSymbols();
+        auto toJson = [](const ProgramSymbol& s) {
+            static const char* kSources[] = {"elf", "hunk", "annotation"};
+            json j{{"name", s.name},
+                   {"addr", s.address ? json(ToHex(*s.address, 8)) : json(nullptr)},
+                   {"link", ToHex(s.link, 8)},
+                   {"size", s.size},
+                   {"kind", SymbolKindName(s.kind)},
+                   {"source", kSources[static_cast<size_t>(s.source)]},
+                   {"global", s.global}};
+            if (!s.section.empty())
+                j["section"] = s.section;
+            return j;
+        };
+        if (args.contains("addr")) {
+            uint32_t addr = 0;
+            if (!ParseAddr(args["addr"], addr))
+                return Err("addr must be an integer or hex string");
+            uint32_t offset = 0;
+            const ProgramSymbol* s = FindSymbolForAddress(symbols, addr, offset);
+            if (!s)
+                return json{{"addr", ToHex(addr, 8)}, {"symbol", nullptr}};
+            return json{{"addr", ToHex(addr, 8)}, {"symbol", toJson(*s)}, {"offset", offset}};
+        }
+        if (args.contains("name")) {
+            if (!args["name"].is_string())
+                return Err("name must be a string");
+            const ProgramSymbol* s = FindSymbolByName(symbols, args["name"].get<std::string>());
+            return json{{"symbol", s ? toJson(*s) : json(nullptr)}};
+        }
+        SymbolFilter filter;
+        if (args.contains("filter")) {
+            if (!args["filter"].is_string())
+                return Err("filter must be a string");
+            filter.text = args["filter"].get<std::string>();
+        }
+        if (args.contains("kinds")) {
+            if (!args["kinds"].is_array())
+                return Err("kinds must be an array of function|data|label|user");
+            filter.functions = filter.data = filter.labels = filter.userLabels = false;
+            for (const auto& k : args["kinds"]) {
+                const std::string kind = k.is_string() ? k.get<std::string>() : std::string{};
+                if (kind == "function")
+                    filter.functions = true;
+                else if (kind == "data")
+                    filter.data = true;
+                else if (kind == "label")
+                    filter.labels = true;
+                else if (kind == "user")
+                    filter.userLabels = true;
+                else
+                    return Err("kinds must be an array of function|data|label|user");
+            }
+        }
+        size_t limit = 200;
+        if (args.contains("limit")) {
+            if (!args["limit"].is_number_integer() && !args["limit"].is_number_unsigned())
+                return Err("limit must be an integer");
+            const int64_t l = args["limit"].get<int64_t>();
+            limit = l <= 0 ? symbols.size() : static_cast<size_t>(l);
+        }
+        json arr = json::array();
+        size_t matched = 0;
+        for (const auto& s : symbols) {
+            if (!filter.Matches(s))
+                continue;
+            if (matched++ < limit)
+                arr.push_back(toJson(s));
+        }
+        return json{{"total", symbols.size()},
+                    {"matched", matched},
+                    {"truncated", matched > limit},
+                    {"symbols", arr}};
     }
     if (name == "get_watchpoint_log") {
         if (!m_host.getWatchpointLog)
@@ -2310,14 +2985,17 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                 access += 'w';
             if (h.rwi & 4)
                 access += 'x';
-            arr.push_back({{"slot", h.slot},
-                           {"pc", ToHex(h.pc, 8)},
-                           {"addr", ToHex(h.addr, 8)},
-                           {"value", ToHex(h.value, 8)},
-                           {"access", access},
-                           {"size", h.size},
-                           {"source", h.source},
-                           {"frame", h.frame}});
+            json j{{"slot", h.slot},           {"pc", ToHex(h.pc, 8)},
+                   {"addr", ToHex(h.addr, 8)}, {"value", ToHex(h.value, 8)},
+                   {"access", access},         {"size", h.size},
+                   {"source", h.source},       {"frame", h.frame}};
+            if (h.vpos >= 0) {
+                j["line"] = h.vpos;
+                j["hpos"] = h.hpos;
+                if (!h.beamExact)
+                    j["beamApprox"] = true;
+            }
+            arr.push_back(std::move(j));
         }
         return json{{"hits", arr}, {"count", arr.size()}};
     }
@@ -2505,7 +3183,26 @@ McpToolHandler::DispatchConsoleTools(const std::string& name, const json& args, 
         std::string cmd = args.value("cmd", std::string{});
         if (cmd.empty())
             return Err("cmd required");
-        return json{{"output", m_host.execConsole(cmd)}};
+        // XFD / RIP: the command's own lines, parked here until its tool job has printed too
+        static std::map<std::string, std::string> parked;
+        const bool busy = m_host.consoleBusy && m_host.consoleBusy();
+        if (auto it = parked.find(cmd); it != parked.end()) {
+            if (busy)
+                return json{{McpServer::kRetryKey, true}, {McpServer::kRetryBudgetKey, 120000}};
+            std::string output = std::move(it->second);
+            parked.erase(it);
+            const std::string late =
+                m_host.takeConsoleLateOutput ? m_host.takeConsoleLateOutput() : std::string();
+            if (!late.empty())
+                output += (output.empty() ? "" : "\n") + late;
+            return json{{"output", output}};
+        }
+        std::string output = m_host.execConsole(cmd);
+        if (m_host.consoleBusy && m_host.consoleBusy()) {
+            parked[cmd] = std::move(output);
+            return json{{McpServer::kRetryKey, true}, {McpServer::kRetryBudgetKey, 120000}};
+        }
+        return json{{"output", output}};
     }
 
     // Console-specific tools are declarative adapters over ArCommandInterpreter. This preserves
@@ -2518,6 +3215,10 @@ McpToolHandler::DispatchConsoleTools(const std::string& name, const json& args, 
     // tracing, segment/hunk mapping, ADF filesystem, reset survivors, trace
     // search) live in their own file so this one does not keep growing.
     if (auto result = DispatchMcpReTool(name, args, m_host))
+        return std::move(*result);
+
+    // xfd-native and prowiz: packers, decrunching, unlinking, music rips
+    if (auto result = DispatchMcpRipTool(name, args, m_host))
         return std::move(*result);
 
     if (auto result = DispatchMcpUiTool(name, args, m_host))
@@ -2891,6 +3592,451 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         if (const json beam = BeamJson(emu); !beam.is_null())
             r["beam"] = beam;
         return r;
+    }
+
+    if (name == "get_dma_slots") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running");
+        if (!emu->HasDmaDebug())
+            return Err("this core does not record DMA slots");
+        if (args.contains("record") && !args["record"].is_boolean())
+            return Err("record must be true or false");
+        if (!args.value("record", true)) {
+            emu->SetDebugDma(0);
+            return json{{"ok", true},
+                        {"recording", false},
+                        {"note", "DMA slot recording is off. An open DMA Stats window or raster "
+                                 "overlay turns it back on."}};
+        }
+        if (emu->GetDebugDma() == 0) {
+            emu->SetDebugDma(1);
+            return Err("DMA slot recording was off and is on from the next frame. Run at least "
+                       "one whole frame (step_frame, or back to your breakpoint) and ask again.");
+        }
+
+        const bool partial = emu->IsPartialFrame();
+        adm::AmigaEmulator::DmaSlotRecord* recs = nullptr;
+        int hc = 0, vc = 0;
+        const bool have =
+            partial ? emu->GetDmaRecordLive(&recs, hc, vc) : emu->GetDmaRecord(&recs, hc, vc);
+        if (!have || !recs || hc <= 0 || vc <= 0)
+            return Err("no DMA record yet - run a frame and ask again");
+        if (partial ? !emu->IsDmaRecordLiveFromFrameStart() : !emu->IsDmaRecordWholeFrame())
+            return Err(fmt::format(
+                "the DMA record does not cover the whole of {} - recording was off for part of "
+                "it (it had just been switched on, a turbo run suspends it, or a state was "
+                "restored). Run {} and ask again.",
+                partial ? "this frame so far" : "the last frame",
+                partial ? "on to the next frame and back to this point" : "one more frame"));
+        const auto typeAt = [recs, hc](int v, int h) {
+            return static_cast<int>(recs[static_cast<size_t>(v) * hc + h].type);
+        };
+
+        // The record buffer is far taller than a frame. Refresh DMA runs on every line, so the
+        // last line with anything in it is the frame's last line.
+        int lines = 0;
+        for (int v = vc - 1; v >= 0 && lines == 0; --v)
+            for (int h = 0; h < hc; ++h)
+                if (typeAt(v, h) != dmarec::None) {
+                    lines = v + 1;
+                    break;
+                }
+        BeamPoint end{lines, 0};
+        int bv = 0, bh = 0;
+        if (partial && emu->GetBeamPosition(bv, bh))
+            end = {bv, bh};
+
+        RegLogSnapshot regLog;
+        bool regLogFetched = false;
+        // A mark is a beam position or a register write in this frame's register log.
+        auto resolve = [&](const char* key, BeamPoint dflt, BeamPoint after, bool strictlyAfter,
+                           BeamPoint& out, json& described) -> std::string {
+            if (!args.contains(key)) {
+                out = dflt;
+                described = {{"line", out.line}, {"hpos", out.hpos}};
+                return {};
+            }
+            const json& m = args[key];
+            if (!m.is_object())
+                return fmt::format("{} must be an object: {{line, hpos}} or {{reg, value, nth}}",
+                                   key);
+            if (m.contains("line")) {
+                if (!m["line"].is_number_integer() ||
+                    (m.contains("hpos") && !m["hpos"].is_number_integer()))
+                    return fmt::format("{}.line and {}.hpos must be integers", key, key);
+                out = {m["line"].get<int>(), m.value("hpos", 0)};
+                described = {{"line", out.line}, {"hpos", out.hpos}};
+                return {};
+            }
+            if (!m.contains("reg"))
+                return fmt::format("{} needs either line (and hpos) or reg", key);
+            RegMark mark;
+            uint32_t v = 0;
+            if (ParseAddr(m["reg"], v)) {
+                if (v >= 0xDFF000 && v < 0xDFF200)
+                    v -= 0xDFF000;
+                if (v > 0x1FF)
+                    return fmt::format("{}.reg ${:X} is not a custom register", key, v);
+                mark.offset = static_cast<uint16_t>(v & 0x1FE);
+            } else if (m["reg"].is_string()) {
+                mark.name = m["reg"].get<std::string>();
+            } else {
+                return fmt::format("{}.reg must be a register name or offset", key);
+            }
+            if (m.contains("value")) {
+                if (!ParseAddr(m["value"], v) || v > 0xFFFF)
+                    return fmt::format("{}.value must be a 16-bit value", key);
+                mark.value = static_cast<uint16_t>(v);
+            }
+            if (m.contains("nth")) {
+                if (!m["nth"].is_number_integer() || m["nth"].get<int>() < 1)
+                    return fmt::format("{}.nth must be 1 or more", key);
+                mark.nth = m["nth"].get<int>();
+            }
+            if (!regLogFetched) {
+                if (!m_host.getRegLog)
+                    return "register log unavailable";
+                regLog = m_host.getRegLog(0);
+                regLogFetched = true;
+            }
+            if (!regLog.available || !regLog.coreSupported)
+                return "the register log is unavailable on this core, so register marks are too";
+            const int i = FindRegMark(regLog.writes, mark, after, strictlyAfter);
+            if (i < 0)
+                return fmt::format(
+                    "no write matching {} in this frame's register log{} ({} writes in it; "
+                    "get_register_log lists them)",
+                    m.dump(),
+                    strictlyAfter ? fmt::format(" after line {} hpos {}", after.line, after.hpos)
+                                  : std::string{},
+                    regLog.writes.size());
+            const RegLogEntry& w = regLog.writes[static_cast<size_t>(i)];
+            out = {w.line, w.clock};
+            described = {{"line", w.line},
+                         {"hpos", w.clock},
+                         {"reg", w.name},
+                         {"offset", ToHex(w.reg, 3)},
+                         {"value", ToHex(w.value, 4)},
+                         {"source", w.fromCopper ? "copper" : "cpu"},
+                         {"pc", ToHex(w.pc, 8)}};
+            return {};
+        };
+
+        BeamPoint from, to;
+        json fromJson, toJson;
+        if (std::string err = resolve("from", {0, 0}, {0, 0}, false, from, fromJson); !err.empty())
+            return Err(err);
+        if (std::string err = resolve("to", end, from, true, to, toJson); !err.empty())
+            return Err(err);
+        if (end < to) {
+            to = end;
+            toJson["clampedTo"] = {{"line", end.line}, {"hpos", end.hpos}};
+        }
+        if (!(from < to))
+            return Err(fmt::format("the range is empty: from line {} hpos {} is not before to "
+                                   "line {} hpos {}",
+                                   from.line, from.hpos, to.line, to.hpos));
+
+        const bool perLine = args.value("perLine", false);
+        std::vector<std::pair<int, DmaSlotTally>> rows;
+        const DmaSlotTally t =
+            CountDmaSlots(typeAt, hc, from, to, static_cast<int>(constants::beam::CCKPerAgnusLine),
+                          perLine ? &rows : nullptr);
+
+        const auto tallyJson = [](const DmaSlotTally& s) {
+            return json{{"copper", s.copper},     {"blitter", s.blitter}, {"cpu", s.cpu},
+                        {"bitplane", s.bitplane}, {"sprite", s.sprite},   {"disk", s.disk},
+                        {"audio", s.audio},       {"refresh", s.refresh}, {"conflict", s.conflict},
+                        {"idle", s.idle}};
+        };
+        const json slots = tallyJson(t);
+        json reply{{"frame", partial ? "current (stopped mid-frame; counted up to the beam)"
+                                     : "last complete"},
+                   {"frameCount", emu->GetTotalFrameCount()},
+                   {"frameSession", emu->GetSessionId()},
+                   {"from", fromJson},
+                   {"to", toJson},
+                   {"slots", slots},
+                   {"used", t.Used()},
+                   {"total", t.Total()}};
+        if (t.Total() > 0) {
+            json pct = json::object();
+            for (const auto& [k, v] : slots.items())
+                if (v.get<uint32_t>() > 0)
+                    pct[k] = std::round(1000.0 * v.get<uint32_t>() / t.Total()) / 10.0;
+            reply["percent"] = pct;
+        }
+        if (perLine) {
+            reply["perLineColumns"] =
+                json::array({"line", "copper", "blitter", "cpu", "bitplane", "sprite", "disk",
+                             "audio", "refresh", "conflict", "idle"});
+            json arr = json::array();
+            for (const auto& [line, s] : rows)
+                arr.push_back(json::array({line, s.copper, s.blitter, s.cpu, s.bitplane, s.sprite,
+                                           s.disk, s.audio, s.refresh, s.conflict, s.idle}));
+            reply["perLine"] = arr;
+        }
+        return reply;
+    }
+
+    if (name == "get_register_state") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running");
+        if (!emu->HasFrameStartCustom())
+            return Err("this core does not keep the frame-start register shadow (core 1.105.0 "
+                       "or later)");
+        if (!args.contains("line") || !args["line"].is_number_integer() ||
+            args["line"].get<int>() < 0)
+            return Err("line (a scanline, decimal) required");
+        const BeamPoint at{args["line"].get<int>(), args.value("hpos", 0)};
+        if (args.contains("hpos") && !args["hpos"].is_number_integer())
+            return Err("hpos must be an integer");
+
+        const bool partial = emu->IsPartialFrame();
+        uint16_t state[256] = {};
+        if (!emu->GetFrameStartCustom(!partial, state))
+            return Err("no frame start has been recorded since the machine started or a state "
+                       "was restored - run a frame (two at a frame boundary) and ask again");
+        if (!m_host.getRegLog)
+            return Err("register log unavailable");
+        const RegLogSnapshot log = m_host.getRegLog(0);
+        if (!log.available || !log.coreSupported)
+            return Err("the register log is unavailable on this core");
+        int bv = -1, bh = 0;
+        if (partial && emu->GetBeamPosition(bv, bh) && BeamPoint{bv, bh} < at)
+            return Err(fmt::format("line {} hpos {} is past the beam (line {} hpos {}): this "
+                                   "frame has not got there yet",
+                                   at.line, at.hpos, bv, bh));
+
+        // Replay the frame's writes that happened before the point asked about.
+        std::array<const RegLogEntry*, 256> last{};
+        ReplayRegisterWrites(state, log.writes, at, &last);
+
+        const auto nameOf = [&](uint32_t off) {
+            std::string n = m_host.customRegName ? m_host.customRegName(off) : std::string{};
+            return n.empty() || n == "-" ? fmt::format("${:03X}", off) : n;
+        };
+        // Which registers: the display set by default, a list, or every one.
+        std::vector<uint32_t> offsets;
+        bool all = false;
+        if (args.contains("registers")) {
+            const json& r = args["registers"];
+            if (r.is_string() && r.get<std::string>() == "all") {
+                all = true;
+                for (uint32_t off = 0x020; off < 0x200; off += 2)
+                    offsets.push_back(off);
+            } else if (r.is_array()) {
+                for (const auto& item : r) {
+                    uint32_t v = 0;
+                    if (ParseAddr(item, v)) {
+                        if (v >= 0xDFF000 && v < 0xDFF200)
+                            v -= 0xDFF000;
+                        if (v > 0x1FF)
+                            return Err(fmt::format("${:X} is not a custom register", v));
+                        offsets.push_back(v & 0x1FE);
+                        continue;
+                    }
+                    if (!item.is_string())
+                        return Err("registers holds names (\"BPLCON1\") or offsets (\"$102\")");
+                    std::string want = item.get<std::string>();
+                    std::transform(want.begin(), want.end(), want.begin(), ::toupper);
+                    bool found = false;
+                    for (uint32_t off = 0; off < 0x200 && !found; off += 2)
+                        if (nameOf(off) == want) {
+                            offsets.push_back(off);
+                            found = true;
+                        }
+                    if (!found)
+                        return Err("no custom register called " + want);
+                }
+            } else {
+                return Err("registers must be a list, or \"all\"");
+            }
+        } else {
+            for (uint32_t off : {0x08Eu, 0x090u, 0x092u, 0x094u, 0x096u, 0x09Au, 0x100u, 0x102u,
+                                 0x104u, 0x106u, 0x108u, 0x10Au, 0x10Cu, 0x1E4u, 0x1FCu})
+                offsets.push_back(off);
+            for (uint32_t off = 0x180; off < 0x1C0; off += 2)
+                offsets.push_back(off);
+        }
+
+        json regs = json::object();
+        json writtenHere = json::object();
+        for (uint32_t off : offsets) {
+            const int i = static_cast<int>(off >> 1);
+            const std::string n = nameOf(off);
+            if (all && state[i] == 0 && !last[i])
+                continue; // "all" lists what has a value, not 200 zeroes
+            regs[n] = ToHex(state[i], 4);
+            if (const RegLogEntry* w = last[i])
+                writtenHere[n] = {{"line", w->line},
+                                  {"hpos", w->clock},
+                                  {"source", w->fromCopper ? "copper" : "cpu"},
+                                  {"pc", ToHex(w->pc, 8)}};
+        }
+        // The pointer pairs, put together. These are what the CPU/copper last WROTE; the DMA
+        // advances the live pointers as it fetches, which is what bitplaneFetch shows.
+        json pointers = json::object();
+        const auto pair = [&](const char* nm, uint32_t hiOff) {
+            const uint32_t v = (uint32_t(state[hiOff >> 1]) << 16) | state[(hiOff + 2) >> 1];
+            pointers[nm] = ToHex(v, 6);
+        };
+        pair("COP1LC", 0x080);
+        pair("COP2LC", 0x084);
+        for (int p = 0; p < 8; ++p)
+            pair(fmt::format("BPL{}PT", p + 1).c_str(), 0x0E0 + 4u * p);
+        for (int s = 0; s < 8; ++s)
+            pair(fmt::format("SPR{}PT", s).c_str(), 0x120 + 4u * s);
+
+        json reply{{"frame", partial ? "current (stopped mid-frame)" : "last complete"},
+                   {"frameCount", emu->GetTotalFrameCount()},
+                   {"frameSession", emu->GetSessionId()},
+                   {"line", at.line},
+                   {"hpos", at.hpos},
+                   {"registers", regs},
+                   {"writtenThisFrame", writtenHere},
+                   {"pointers", pointers}};
+
+        // What the bitplane DMA actually fetched on that line: the live pointers.
+        adm::AmigaEmulator::DmaSlotRecord* recs = nullptr;
+        int hc = 0, vc = 0;
+        const bool haveRec =
+            partial ? emu->GetDmaRecordLive(&recs, hc, vc) : emu->GetDmaRecord(&recs, hc, vc);
+        const bool wholeRec =
+            partial ? emu->IsDmaRecordLiveFromFrameStart() : emu->IsDmaRecordWholeFrame();
+        if (haveRec && recs && wholeRec && at.line < vc) {
+            json planes = json::array();
+            for (int p = 0; p < 8; ++p) {
+                int count = 0;
+                uint32_t first = 0, lastAddr = 0;
+                for (int h = 0; h < hc; ++h) {
+                    const auto& r = recs[static_cast<size_t>(at.line) * hc + h];
+                    if (r.type != dmarec::Bitplane || (r.reg & 0x1FE) != 0x110 + 2u * p)
+                        continue;
+                    if (count++ == 0)
+                        first = r.addr;
+                    lastAddr = r.addr;
+                }
+                if (count > 0)
+                    planes.push_back({{"plane", p + 1},
+                                      {"firstFetch", ToHex(first, 6)},
+                                      {"lastFetch", ToHex(lastAddr, 6)},
+                                      {"fetches", count}});
+            }
+            reply["bitplaneFetch"] = planes;
+        } else {
+            reply["bitplaneFetchNote"] =
+                "no DMA record for this frame - call get_dma_slots once to turn recording on, "
+                "run a frame, and ask again for the pointers the bitplane DMA fetched from";
+        }
+        return reply;
+    }
+
+    if (name == "get_index_frame") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running");
+        if (!emu->HasIndexCapture())
+            return Err("this core cannot capture the index frame (core 1.107.0 or later)");
+        if (args.contains("capture") && !args["capture"].is_boolean())
+            return Err("capture must be true or false");
+        if (!args.value("capture", true)) {
+            emu->SetIndexCapture(false);
+            return json{{"ok", true}, {"capturing", false}};
+        }
+        const std::string encoding = args.value("encoding", std::string("raw"));
+        if (encoding != "raw" && encoding != "png")
+            return Err("encoding must be raw or png");
+        int ppl = 0; // auto
+        if (args.contains("resolution")) {
+            const std::string r = args.value("resolution", std::string{});
+            if (r == "lores")
+                ppl = 1;
+            else if (r == "hires")
+                ppl = 2;
+            else if (r == "shres" || r == "superhires")
+                ppl = 4;
+            else if (r != "auto")
+                return Err("resolution must be auto, lores, hires or shres");
+        }
+        if (!emu->IsIndexCaptureOn()) {
+            emu->SetIndexCapture(true);
+            return Err("index capture was off and is on now; lines are captured as the core "
+                       "draws them, so run a frame (step_frame) and ask again");
+        }
+
+        std::vector<adm::AmigaEmulator::IndexLineHeader> hdrs;
+        std::vector<uint8_t> px;
+        int lineShift = 0;
+        if (!emu->GetIndexFrame(hdrs, px, lineShift))
+            return Err("could not read the index frame");
+        std::vector<IndexLine> lines;
+        int lastRow = -1, drawn = 0;
+        json info = json::array();
+        const bool wantInfo = args.value("lineInfo", false);
+        for (int r = 0; r < static_cast<int>(hdrs.size()); ++r) {
+            const auto& h = hdrs[static_cast<size_t>(r)];
+            if (!(h.flags & 8))
+                continue;
+            ++drawn;
+            lastRow = r;
+            if (h.count > 0)
+                lines.push_back(
+                    {r, h.x0Shres, h.count, h.pxShres,
+                     px.data() + static_cast<size_t>(r) * adm::AmigaEmulator::kIndexLineBytes});
+            if (wantInfo && h.count > 0)
+                info.push_back({{"row", r},
+                                {"x", h.x0Shres / 4.0},
+                                {"pixels", h.count},
+                                {"pixelsPerLores", h.pxShres ? 4 / h.pxShres : 0},
+                                {"planes", h.planes},
+                                {"bplcon0", ToHex(h.bplcon0, 4)},
+                                {"ham", (h.flags & 2) != 0},
+                                {"dualPlayfield", (h.flags & 4) != 0}});
+        }
+        if (drawn == 0)
+            return Err("no line has been drawn since index capture was turned on - run a frame "
+                       "and ask again");
+        if (ppl == 0)
+            ppl = FinestIndexResolution(lines);
+        const IndexCanvas canvas = BuildIndexCanvas(lines, ppl, lastRow + 1);
+
+        json reply{{"width", canvas.width},
+                   {"height", canvas.height},
+                   {"pixelsPerLores", canvas.pixelsPerLores},
+                   {"rowsPerScanline", 1 << lineShift},
+                   {"origin", {{"x", 0}, {"line", 0}}},
+                   {"noPlayfield", kIndexNoPlayfield},
+                   {"drawnRows", drawn},
+                   {"playfieldRows", lines.size()},
+                   {"frameCount", emu->GetTotalFrameCount()},
+                   {"frameSession", emu->GetSessionId()},
+                   {"partialFrame", emu->IsPartialFrame()},
+                   {"encoding", encoding}};
+        if (const json beam = BeamJson(emu); !beam.is_null())
+            reply["beam"] = beam;
+        if (encoding == "png") {
+            std::vector<uint8_t> png;
+            auto writeCb = [](void* ctx, void* data, int size) {
+                auto* v = static_cast<std::vector<uint8_t>*>(ctx);
+                const auto* b = static_cast<const uint8_t*>(data);
+                v->insert(v->end(), b, b + size);
+            };
+            if (!stbi_write_png_to_func(writeCb, &png, canvas.width, canvas.height, 1,
+                                        canvas.data.data(), canvas.width))
+                return Err("PNG encoding failed");
+            reply["image_png_base64"] = Base64Encode(png);
+        } else {
+            reply["data_base64"] = Base64Encode(canvas.data);
+        }
+        if (wantInfo)
+            reply["lineInfo"] = info;
+        return reply;
     }
 
     if (name == "get_audio_stats") {
@@ -3287,7 +4433,17 @@ void McpToolHandler::BuildManifest()
          "— a band drawn late in the field will be missing. That is a capture artefact, not a "
          "bug in the program: call end_frame (while paused) and screenshot again. The frame is "
          "never auto-completed, so a capture taken at a breakpoint stays exactly what the "
-         "machine had drawn at that instant.");
+         "machine had drawn at that instant. `frameCount` and `frameSession` (as get_status "
+         "has them) identify the frame. `origin` pins the picture to the hardware: the "
+         "emulator centres and crops the image around the display window, so pixel (0,0) is a "
+         "different raster position whenever DIWSTRT moves. origin.x is the Denise horizontal "
+         "position of the left edge in lores pixels (DIWSTRT's units), origin.line the "
+         "scanline of the top row, pixelsPerLores/rowsPerLine the image pixels per lores pixel "
+         "and per scanline, beamCCK the beam clock that drew column 0 (Denise trails the beam "
+         "by 4 clocks). So image pixel (px,py) is lores x = origin.x + px/pixelsPerLores on "
+         "line origin.line + py/rowsPerLine. `displayWindow` is where the window from the "
+         "current DIWSTRT/DIWSTOP lands in the image, in image pixels - the bitmap's (0,0) "
+         "is at its x,y.");
 
     tool("set_label", "Set the symbolic label rendered above the instruction at addr.",
          {{"addr", addrSchema()}, {"text", {{"type", "string"}}}}, json::array({"addr", "text"}));
@@ -3318,6 +4474,38 @@ void McpToolHandler::BuildManifest()
             {"maximum", 65536},
             {"description", "instruction count (default 1)"}}}});
     tool("step_over", "Step over the instruction at PC (over BSR/JSR).");
+    tool("step_source",
+         "Source-level stepping by the sibling .elf's DWARF line table, as GDB does it. "
+         "kind `next` (default) runs to the next line of this function, over calls; `step` "
+         "stops at the first line of a function it calls (functions with no lines, such as the "
+         "OS, are run over); `finish` runs until this function returns (via the call-frame "
+         "information, else the return instruction that pops this frame). Pauses the machine "
+         "first if it is running. With wait (default true) the reply comes when the step has "
+         "ended: `stop` says why (new line, entered function, returned, finished, breakpoint "
+         "- a breakpoint or watchpoint inside a call ends it there -, no line information, "
+         "instruction budget), with the `file`, `line`, `pc` and the console's `text`. The "
+         "step is also printed in the debugger console.",
+         {{"kind", {{"type", "string"}, {"enum", json::array({"next", "step", "finish"})}}},
+          {"wait", {{"type", "boolean"}, {"default", true}}},
+          {"timeoutMs",
+           {{"type", "integer"}, {"description", "how long wait waits (default 10000)"}}}});
+    tool("evaluate_expression",
+         "Evaluate a C expression against the halted frame, from the sibling .elf's DWARF: a "
+         "local, parameter or global by name, and `*p`, `&v`, `p->field`, `s.field`, `a[3]`, "
+         "`(expr)` on it. Optimised code is followed through location lists, so a variable "
+         "lives in a register at one pc and on the stack at another, and is `optimized out` "
+         "where it is not. The value is rendered as GDB renders it (structs as {a = 1, ...}, "
+         "char arrays and char* as strings, enums by name). `location` says where it lives "
+         "(an address, a register, `computed`).",
+         {{"expression", {{"type", "string"}}},
+          {"format", {{"type", "string"}, {"enum", json::array({"natural", "hex", "decimal"})}}}},
+         json::array({"expression"}));
+    tool("list_locals",
+         "The parameters and local variables in scope at the halted pc, innermost scope first, "
+         "with their values (values:false leaves them out). `scope` names the inlined function "
+         "a variable belongs to when it is not the function itself; `available:false` means "
+         "the optimiser left it nowhere at this pc.",
+         {{"values", {{"type", "boolean"}, {"default", true}}}});
     tool("step_frame",
          "Step whole emulated frames (emulator must be paused). Steps `count` frames "
          "(default 1) and returns the new frameCount.",
@@ -3353,6 +4541,51 @@ void McpToolHandler::BuildManifest()
             {"description", "with wait=true, how long to wait for the run to end before "
                             "answering timedOut (the run carries on)"}}}},
          json::array({"frame"}));
+    tool("capture_frame",
+         "One consistent snapshot of the machine at a chosen raster line: run until the beam "
+         "reaches `line`, stop, and return the picture, that frame's register writes, the CPU "
+         "and any memory ranges - all read at the same stop, all stamped with the same "
+         "frameCount/frameSession/beam. This is what step_frame + screenshot + read_memory "
+         "cannot give: step_frame stops three lines into the next field, after the vertical "
+         "blank interrupt, so a program that swaps or clears buffers there has already "
+         "changed memory the picture still shows. The default, line 0, is the end of a "
+         "field: the picture is the whole field, the register log is that field's (get_"
+         "register_log's shape), and memory is as the field left it: none of the vertical "
+         "blank handler's code has run, though the interrupt itself may just have been taken "
+         "(the CPU then sits on the handler's first instruction, SR $2300 - get_registers "
+         "shows which). Any other line stops mid-field: the "
+         "picture holds the lines above it from this field and the rest from the one "
+         "before (partialFrame), the register log runs up to the beam, and memory is now. "
+         "`line` is a decimal scanline (unlike set_beam_break's hex). The machine runs from "
+         "where it is to the NEXT time the beam reaches the line, and is left paused there. "
+         "`include` picks the parts: image (screenshot's reply, with origin), regLog, cpu "
+         "(get_registers'), custom (get_custom_registers'); default image, regLog, cpu. "
+         "`memory` is a list of {addr, len} ranges (up to 1 MB each, 4 MB in all), returned "
+         "base64. If a breakpoint stops the machine first the reply says stoppedEarly and "
+         "captures nothing.",
+         {{"line",
+           {{"type", "integer"},
+            {"minimum", 0},
+            {"default", 0},
+            {"description", "scanline to stop at, decimal; 0 = the end of the field"}}},
+          {"include",
+           {{"type", "array"},
+            {"items",
+             {{"type", "string"}, {"enum", json::array({"image", "regLog", "cpu", "custom"})}}},
+            {"description", "parts to return (default image, regLog, cpu)"}}},
+          {"memory",
+           {{"type", "array"},
+            {"items",
+             {{"type", "object"},
+              {"properties",
+               {{"addr", addrSchema()},
+                {"len", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1048576}}}}}}},
+            {"description", "memory ranges to read at the stop, returned base64"}}},
+          {"timeoutMs",
+           {{"type", "integer"},
+            {"minimum", 1},
+            {"default", 20000},
+            {"description", "how long to wait for the beam to get there"}}}});
     tool("start", "Start the emulator with the active document (same as the Run/F5 button). "
                   "Fails if the emulator is already running. This reloads the game, so it also "
                   "REBASES the frame counter: frameCount restarts at 0 and `frameSession` "
@@ -3471,19 +4704,21 @@ void McpToolHandler::BuildManifest()
           {"fire2", {{"type", "boolean"}, {"description", "second button"}}},
           {"release", {{"type", "boolean"}, {"description", "release every button"}}}});
     tool("save_state",
-         "Snapshot the entire machine (CPU, chip state, RAM) under a name, so you can return to "
-         "this moment later instead of re-booting. The snapshot is frame-granular: CPU registers "
-         "and RAM round-trip exactly, but the raster position does not — UAE's state format "
-         "stores VPOSR/VHPOSR and discards them on restore, and a restore always resumes at "
-         "vpos 0 / hpos 0. So a snapshot is only a faithful round trip if it was taken at "
-         "vpos 0 too; taken anywhere else, the restored machine re-runs every scanline "
-         "between vpos 0 and where the beam actually was, on top of a CPU that already "
-         "executed them. Measured on one demo, restoring and running 5 frames: captured at "
-         "vpos 0, 0 bytes of RAM differ from an uninterrupted run; captured at vpos 3 (where "
-         "a frame step leaves the beam), 6,892 bytes; at vpos 150, 2,074. It is not a small "
-         "or self-correcting error — a beam-racing demo resumed from a mid-field snapshot "
-         "can break down and stay broken. Note that `end_frame` leaves the beam at vpos 3, "
-         "NOT vpos 0, so \"snapshot at a frame boundary\" is not sufficient on its own. "
+         "Snapshot the entire machine (CPU, chipset, RAM) under a name, so you can return to "
+         "this moment later instead of re-booting. Snapshots are frame-granular: what is saved "
+         "is the machine as it stood at the START of the current frame - beam vpos 0, at an "
+         "instruction boundary, captured by the core on every frame while the MCP server is up "
+         "- not the instant you are paused at. Paused at a breakpoint on line 150, the "
+         "snapshot is 150 lines earlier: whatever the program did since vpos 0 is not in it, "
+         "and it does that again after a restore. After step_frame or end_frame (beam at "
+         "vpos 3) the gap is three lines. In exchange the restore is exact: 0 bytes of RAM "
+         "differ from an uninterrupted run after 1 or 100 frames, beam-racing demos included. "
+         "The reply's `capturedAt` says which you got: \"frameStart\", or \"now\" when no "
+         "frame boundary has passed since the machine started (or the core predates the "
+         "capture) - a mid-field state whose restore re-runs the scanlines before it, with a "
+         "`warning` saying so; step a frame and save again. To snapshot one precise program "
+         "point, park the CPU there first - e.g. write `bra.s *` ($60FE) at it, step_frame, "
+         "then save - so the frame start finds it there. "
          "Kept in memory by default; pass persist:true to also write it to disk "
          "so it survives an app restart. The core build and mounted document are recorded and "
          "checked on restore.",
@@ -3495,33 +4730,73 @@ void McpToolHandler::BuildManifest()
             {"description", "also write the snapshot to disk"}}}},
          json::array({"name"}));
     tool("load_state",
-         "Restore a snapshot taken with save_state. The CPU comes back exactly — PC, registers "
-         "and RAM — but the restore is frame-granular, not cycle-exact: the machine always "
-         "resumes at the start of a frame (beam vpos 0), whatever the beam position was when the "
-         "snapshot was taken. So chipset state that the copper rewrites during a frame (colors, "
-         "BPLCON3, bitplane pointers) will legitimately differ either side of a round trip if the "
-         "snapshot was taken mid-frame — compare those at a frame boundary, not across a "
-         "restore, before concluding the chipset restore is broken. The same gap is a real "
-         "emulation error, not just a reporting one: everything between vpos 0 and the beam "
-         "position at capture time is executed a second time, so a program that races the beam "
-         "or does its work off the vertical blank interrupt can resume desynchronised and "
-         "degrade from there. Only a snapshot taken at vpos 0 resumes exactly; see save_state "
-         "for the measured numbers. "
+         "Restore a snapshot taken with save_state. It is frame-granular: the machine resumes at "
+         "beam vpos 0, exactly as it stood at the start of the frame save_state was called in "
+         "(CPU, registers, chipset, RAM) - see save_state's `capturedAt`. Anything the program "
+         "did between that vpos 0 and the moment you saved runs again after the restore, so "
+         "the PC and copper-written registers (colors, BPLCON3, bitplane pointers) need not "
+         "match what you saw when you saved; compare at a frame boundary before concluding "
+         "the restore is broken. "
          "This does not change the run/pause state: a restore made while paused (the usual case, "
          "since you snapshot at a stop) leaves the machine paused, and injected input from "
          "click_mouse / press_key is duration-based and does not advance until you resume. "
          "`frameCount` is a host-side counter and is NOT rewound by a restore; the snapshot's own "
          "frame comes back in the reply's `frame` field. Refuses a snapshot taken on a different "
          "core build or with a different document mounted. Breakpoint/watchpoint state is re-read "
-         "from the core afterwards.",
+         "from the core afterwards. To restore a snapshot and put a rebuilt program into it in "
+         "one call, use load_binary.",
          {{"name", {{"type", "string"}}}}, json::array({"name"}));
     tool("list_states", "List saved machine-state snapshots (name, size, frame, whether "
                         "persisted, core version, document, capture time), newest first.");
     tool("delete_state", "Delete a saved snapshot and its file.", {{"name", {{"type", "string"}}}},
          json::array({"name"}));
+    tool("load_binary",
+         "Put a program straight into memory and run it, without booting the disk it normally "
+         "comes from - the edit-build-test loop minus Kickstart and the floppy. Optionally "
+         "restores a snapshot first (`state`, from save_state), then writes the file at `addr`, "
+         "sets the PC to its entry and resumes, all while the machine is stopped. A raw binary "
+         "(assembled with ORG at addr, or linked absolute, e.g. vlink -brawbin1 -Ttext 0x10000) "
+         "is written byte for byte. A hunk executable (it starts with $000003F3) is laid out "
+         "the way LoadSeg would: hunks back to back from addr, each on an 8-byte boundary, BSS "
+         "zeroed, HUNK_RELOC32/RELOC32SHORT applied, entered at its first hunk; `sections` says "
+         "where each went. Nothing is allocated from exec - whatever the OS kept at addr is "
+         "overwritten - which suits a program that takes the machine over, not one that calls "
+         "the OS. A range that does not fit in one writable RAM region is refused before "
+         "anything is changed. Only the PC moves (and SR, if you pass `sr`): every other "
+         "register, the stack and the chipset are what the machine or snapshot held. Read "
+         "`ipl` in the reply: a snapshot can have the CPU inside an interrupt handler, and "
+         "jumping out of it leaves that level masked until the program lowers SR - pass "
+         "sr:\"$2000\" (or whatever your loader hands over) to start clean. jump:false keeps "
+         "the snapshot's PC, for one taken with the CPU parked at the entry point (see "
+         "save_state); run:false leaves the machine paused so breakpoints can go in first.",
+         {{"path", {{"type", "string"}, {"description", "host path of the program file"}}},
+          {"addr", addrSchema()},
+          {"state",
+           {{"type", "string"}, {"description", "snapshot to restore first (save_state name)"}}},
+          {"format",
+           {{"type", "string"},
+            {"enum", json::array({"auto", "raw", "hunk"})},
+            {"default", "auto"},
+            {"description", "auto: a hunk executable when the file starts with HUNK_HEADER"}}},
+          {"jump",
+           {{"type", "boolean"},
+            {"default", true},
+            {"description", "set the PC to the entry point (false keeps the current PC)"}}},
+          {"sr",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "status register to start with, e.g. \"$2000\" (default: unchanged)"}}},
+          {"run",
+           {{"type", "boolean"},
+            {"default", true},
+            {"description", "resume afterwards (false leaves the machine paused)"}}}},
+         json::array({"path", "addr"}));
     tool("add_breakpoint",
          "Add a PC breakpoint: the machine stops when the program counter EQUALS addr exactly, "
-         "at an instruction fetch. Optional register/operator/value/mask create a conditional "
+         "at an instruction fetch. Instead of addr, `location` names it in source terms - "
+         "`file.c:120`, `symbol` or `symbol+0x10` - from the sibling .elf: a line inlined into "
+         "several places gets a breakpoint on each (the reply lists them under `breakpoints`), "
+         "and a line with no code moves to the next one that has some. "
+         "Optional register/operator/value/mask create a conditional "
          "breakpoint; ignoreCount skips hits and oneShot removes it after the first stop.\n"
          "It is safe to set one while the emulator is paused, on an address that has not been "
          "written yet, and before the code that will occupy it has been loaded or decrunched - "
@@ -3536,14 +4811,16 @@ void McpToolHandler::BuildManifest()
          "breakpoint is held by the host and injected on start - and, on ok:false, a `reason` "
          "(all 20 of the core's breakpoint slots in use; a conditional one takes two).",
          {{"addr", addrSchema()},
+          {"location",
+           {{"type", "string"},
+            {"description", "file:line, symbol or symbol+offset (instead of addr)"}}},
           {"register", {{"type", "string"}, {"description", "D0-D7, A0-A7, PC, SR, ..."}}},
           {"operator",
            {{"type", "string"}, {"enum", json::array({"==", "!=", "<", ">", "<=", ">="})}}},
           {"value", addrSchema()},
           {"mask", addrSchema()},
           {"ignoreCount", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
-          {"oneShot", {{"type", "boolean"}, {"default", false}}}},
-         json::array({"addr"}));
+          {"oneShot", {{"type", "boolean"}, {"default", false}}}});
     tool("remove_breakpoint",
          "Remove the PC breakpoint at addr - also the one the machine is stopped on. ok:false "
          "with a `reason` when there is none there.",
@@ -3562,7 +4839,13 @@ void McpToolHandler::BuildManifest()
          "which tells you the moment control enters a range). `source` restricts which agent "
          "triggers it. With mode=\"log\" the hit is recorded and the machine keeps running — "
          "use that for wide read watchpoints, which would otherwise stop on every access — "
-         "then read the hits back with get_watchpoint_log. The core provides 20 slots.",
+         "then read the hits back with get_watchpoint_log, each with the beam position "
+         "(line, hpos) of the access. From core 1.106.0 a log watchpoint never stops the "
+         "machine at all: the core records every hit into a ring the host drains each frame, "
+         "so a watch over a buffer written thousands of times a frame costs no stops and does "
+         "not slow the emulated timing. From core 1.108.0 a watchpoint can also require the "
+         "old value (`oldValue`), a changed value, an access width, a value mask, or an "
+         "address pattern (`addrMask`) instead of a range. The core provides 20 slots.",
          {{"addr", addrSchema()},
           {"len",
            {{"type", json::array({"integer", "string"})},
@@ -3595,19 +4878,104 @@ void McpToolHandler::BuildManifest()
             {"minimum", 0},
             {"default", 0},
             {"description", "disarm after this many logged hits (0 = unlimited)"}}},
-          {"oneShot", {{"type", "boolean"}, {"default", false}}}},
+          {"oneShot", {{"type", "boolean"}, {"default", false}}},
+          {"oldValue",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "fire only when the value in memory BEFORE the write equals this "
+                            "(with `value`: a 3 -> 2 transition and nothing else). Never "
+                            "matches a custom-register write: there is no old value to read"}}},
+          {"changedOnly",
+           {{"type", "boolean"},
+            {"default", false},
+            {"description", "a write that leaves memory unchanged does not fire"}}},
+          {"accessSize",
+           {{"type", "integer"},
+            {"enum", json::array({1, 2, 4})},
+            {"description", "fire only on accesses of exactly this many bytes"}}},
+          {"valueMask",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "ANDed into the value and oldValue compares (default FFFFFFFF)"}}},
+          {"addrMask",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "address pattern instead of a range: fire when some byte of the "
+                            "access has (byte & addrMask) == (addr & addrMask). 0 watches every "
+                            "address - with oldValue + value that finds a lives counter"}}}},
          json::array({"addr"}));
     tool("remove_watchpoint", "Remove a watchpoint by slot, or by the address it watches.",
          {{"addr", addrSchema()}, {"slot", {{"type", "integer"}}}});
     tool("list_watchpoints", "List memory watchpoints with their slot, watched range, access, "
                              "source, mode and hit count.");
+    tool("guest_debug",
+         "ENGINE9000's guest debug registers, which Peekaboo answers too: what the running "
+         "program asked for through them. `sections` are the bases it reported ($FC0004-$FC000C, "
+         "or pushed one per hunk through $FC0014-$FC001C) and the ELF section each placed; "
+         "`breakpoints` the addresses it set ($FC0010, now in the Breakpoints window); `exit` "
+         "where it wrote $DEAD to $FC0024 (the machine pauses there, or the app quits when "
+         "started with --exit-on-guest-exit); `presents` how many frames it marked complete "
+         "($FC002C); `capture` its last start/pause write ($FC0028). `args` are the ten values it "
+         "reads at $B7E900 + n*4; pass `args` to set them (unlisted ones become 0). Its debug "
+         "text ($FC0000) is in the KPrintF log, not here.",
+         {{"args",
+           {{"type", "array"},
+            {"items", {{"type", json::array({"integer", "string"})}}},
+            {"description", "set the argument registers: up to 10 integers or hex strings"}}},
+          {"reset", {{"type", "boolean"}, {"description", "forget what was recorded so far"}}}});
+    tool("get_checkpoints",
+         "ENGINE9000's checkpoint profiler, as the Checkpoints window shows it. The program "
+         "writes a checkpoint number (0-63) to $FC0020 at each phase of its loop, 0 at the top; "
+         "a checkpoint's `cycles` are the colour clocks from its write to the next checkpoint "
+         "written (not 0), with `lines` the same time in scanlines (227 CCK) and "
+         "`writtenOnLine` the scanline it was written on. Once the program has written 0 after "
+         "another checkpoint, the numbers are from whole loops (`published`, `loops`). "
+         "`counters` are the values it wrote to $FC0300 + n*4, with their range. Names come "
+         "from the name registers ($FC0100 / $FC0200 + n*4, pointers to strings).",
+         {{"reset", {{"type", "boolean"}, {"description", "clear the table after reading it"}}}});
+    tool("get_frame_timing",
+         "ENGINE9000's frame timing with wait accounting. For each checkpoint phase of the frames "
+         "the program presents (checkpoint 0 at $FC0020 starts a frame's phases, the present at "
+         "$FC002C ends the frame), per frame on average: its time (`cck`, colour clocks; "
+         "`lines` = cck / 227), the part spent polling DMACONR for the blitter "
+         "(`blitterPolls`, with its share of the phase), the blits started in it and how long "
+         "they ran, the colour clocks the CPU lost to the blitter on the bus (`busStallCck`) "
+         "and to blitter-nasty (`nastyCck`), each also counted while polling. `pollSites` lists "
+         "the instructions that polled, by total time, with the symbol they are in; they belong "
+         "to the current capture. `mode`: on (from now), start (while the program's start "
+         "register $FC0028 is nonzero - ENGINE9000's --frame-timing), off. The program's exit "
+         "ends a capture.",
+         {{"mode", {{"type", "string"}, {"enum", json::array({"on", "start", "off"})}}},
+          {"reset", {{"type", "boolean"}, {"description", "clear the numbers after reading them"}}},
+          {"recent",
+           {{"type", "integer"},
+            {"description", "also return the raw records of the last N frames (at most 64)"}}}});
+    tool("list_symbols",
+         "The program's symbols, as the Symbols window lists them: every ELF symbol (functions, "
+         "data objects, assembler labels) of the sibling .elf, the HUNK_SYMBOL table of a hunk "
+         "executable loaded with the console's SYM LOAD, and the user's labels from the "
+         "Annotations window - each at its address in this run (`addr` null while the program "
+         "has not been found in memory; `link` is then its ELF address or hunk offset). Sorted "
+         "by address. With `addr`: the symbol that address belongs to, and the offset into it. "
+         "With `name`: that symbol (exact, then case-insensitive).",
+         {{"filter",
+           {{"type", "string"}, {"description", "case-insensitive substring of the name"}}},
+          {"kinds",
+           {{"type", "array"},
+            {"items",
+             {{"type", "string"}, {"enum", json::array({"function", "data", "label", "user"})}}},
+            {"description", "only these kinds (default: all)"}}},
+          {"limit",
+           {{"type", "integer"}, {"description", "at most this many (default 200; 0 = all)"}}},
+          {"addr", addrSchema()},
+          {"name", {{"type", "string"}}}});
     tool("get_watchpoint_log",
          "Read hits recorded by log-mode watchpoints: for each access, the PC that performed "
-         "it, the exact address and value, the access type and width, the emulated frame, and "
+         "it, the exact address and value, the access type and width, the emulated frame, the "
+         "beam position (`line`, `hpos` - the raster line and colour clock of the access), and "
          "the agent responsible (CPU/Copper/Blitter/DMA) — which is what tells you who really "
          "touched the memory, since a watchpoint stops at the next CPU instruction boundary "
          "and the PC alone would blame an unrelated instruction for a Copper or Blitter "
-         "access.",
+         "access. On a core before 1.106.0 the hit came from a stop, and the position is "
+         "where the machine stopped, one instruction later (`beamApprox`). The log keeps the "
+         "most recent 100,000 hits.",
          {{"slot", {{"type", "integer"}, {"description", "only this slot (default: all)"}}},
           {"limit",
            {{"type", "integer"},
@@ -4181,6 +5549,109 @@ void McpToolHandler::BuildManifest()
           {{"type", "integer"},
            {"description", "max writes returned, newest frame (default 64, max 2000, 0 = all)"}}}});
 
+    {
+        const json markSchema{
+            {"type", "object"},
+            {"description",
+             "a beam position {line, hpos}, or a register write from this frame's register log "
+             "{reg, value, nth}"},
+            {"properties",
+             {{"line", {{"type", "integer"}}},
+              {"hpos", {{"type", "integer"}, {"description", "colour clock (default 0)"}}},
+              {"reg",
+               {{"type", json::array({"integer", "string"})},
+                {"description", "\"COLOR00\", \"$1FE\" or \"$DFF1FE\""}}},
+              {"value",
+               {{"type", json::array({"integer", "string"})},
+                {"description", "only writes of this value"}}},
+              {"nth", {{"type", "integer"}, {"description", "the nth match (default 1)"}}}}}};
+        tool("get_dma_slots",
+             "Chip-bus slots by owner between two marks in one frame - how many colour-clock "
+             "slots the copper, blitter, CPU, bitplane, sprite, disk and audio DMA and refresh "
+             "took, and how many nobody used (idle) - so \"how much did the blitter take from "
+             "the plot\" is a number. A mark is a beam position {line, hpos} or a register "
+             "write from the same frame's register log {reg, value, nth}: reg by name "
+             "(\"COLOR00\") or offset (\"$1FE\", \"$DFF1FE\"), value to match only writes of "
+             "that value, nth for the nth match (default the first). `to` is searched after "
+             "`from`, so a program that writes the no-op $DFF1FE around a phase is measured "
+             "with from {reg:\"$1FE\", value:1} to {reg:\"$1FE\", value:2}; the reply echoes "
+             "each mark's line, hpos, PC and source. Defaults: the start of the frame to its "
+             "end. The range is half-open, [from, to). Paused at a frame boundary it counts the "
+             "frame just completed - the same frame get_register_log lists; stopped mid-frame "
+             "(breakpoint, beam break) it counts the frame so far, up to the beam. `cpu` is "
+             "chip-bus cycles the CPU won: code running from fast RAM, or between bus accesses, "
+             "takes none. Needs the core's DMA recording: the first call turns it on and asks "
+             "you to run a frame, and it stays on - roughly doubling the per-frame emulation "
+             "cost - until record:false. perLine:true adds a row per line.",
+             {{"from", markSchema},
+              {"to", markSchema},
+              {"perLine",
+               {{"type", "boolean"}, {"default", false}, {"description", "add one row per line"}}},
+              {"record",
+               {{"type", "boolean"},
+                {"description", "false turns DMA slot recording off (and counts nothing)"}}}});
+    }
+
+    tool("get_register_state",
+         "What the write-only custom registers held at a point in the frame - BPLCON1, "
+         "BPLCON2, the bitplane pointers, the colours, DIW/DDF and the rest - which "
+         "get_custom_registers (the value now) cannot tell you once the copper has moved on. "
+         "Built from the core's copy of the register write shadow at the frame's start (core "
+         "1.105.0) plus that frame's register log replayed up to `line`/`hpos` (exclusive: a "
+         "write at exactly that clock is not yet in effect). DMACON and INTENA are given as "
+         "the state they hold, built from their set/clear writes. Paused at a frame boundary "
+         "it answers for the frame just completed - the one get_register_log and "
+         "capture_frame show; stopped mid-frame, for the frame so far, refusing a point the "
+         "beam has not reached. `registers` picks which: a list of names or offsets, or "
+         "\"all\" (every register with a value); the default is the display set - DIWSTRT/"
+         "DIWSTOP/DDFSTRT/DDFSTOP, DMACON, INTENA, BPLCON0-4, BPL1MOD/BPL2MOD, DIWHIGH, FMODE "
+         "and COLOR00-31. `writtenThisFrame` names the write each came from (line, hpos, "
+         "source, pc); a register missing there was last written in an earlier frame. "
+         "`pointers` pairs the pointer registers as last written by the CPU or copper; the "
+         "bitplane DMA advances the live pointers as it fetches, so `bitplaneFetch` gives "
+         "the first and last address each plane actually fetched from on that line (needs "
+         "DMA recording - see get_dma_slots). Colours are the raw register words: on AGA, "
+         "BPLCON3's bank select decides which colour a COLORxx write reached.",
+         {{"line", {{"type", "integer"}, {"minimum", 0}, {"description", "scanline, decimal"}}},
+          {"hpos",
+           {{"type", "integer"},
+            {"minimum", 0},
+            {"default", 0},
+            {"description", "colour clock within the line (default 0, the line's start)"}}},
+          {"registers",
+           {{"type", json::array({"array", "string"})},
+            {"description", "names or offsets, or \"all\"; default the display set"}}}},
+         json::array({"line"}));
+
+    tool("get_index_frame",
+         "The picture as data: for every pixel Denise drew, the raw bitplane bits - the palette "
+         "index in a normal mode - on a canvas with a FIXED origin, uncropped. Column 0 is "
+         "display-window x 0 (DIWSTRT's lores units, times pixelsPerLores) and row r is line "
+         "index r (scanline = r / rowsPerScanline), so a pixel keeps its coordinates whatever "
+         "the program does to DIWSTRT - unlike screenshot, which the emulator centres and crops. "
+         "The core captures each line as it draws it (core 1.107.0), after scrolling, the "
+         "display window and dual-playfield setup and before HAM decoding, sprites and the "
+         "palette, so it is the same frame the screenshot shows, a partly drawn one included, "
+         "and it reads what the emulator did rather than a re-derivation. Values: 0-63 (0-255 "
+         "on AGA) are the bits of planes 1..n, bit 0 = plane 1; in dual playfield the planes "
+         "stay interleaved as fetched (odd planes playfield 1); in HAM they are the raw HAM "
+         "bits. noPlayfield (255) marks a pixel with no bitplane data - border, outside the "
+         "display window, or a line not drawn since capture began. Sprites are not in it. "
+         "resolution: auto (the finest any line uses), lores, hires or shres. encoding: raw "
+         "(data_base64, width*height bytes, row-major) or png (8-bit grayscale, the value as "
+         "the grey level). lineInfo:true adds each line's x, pixel count, resolution, planes, "
+         "BPLCON0 and HAM/dual-playfield flags. The first call turns capture on and asks you to "
+         "run a frame; it stays on until capture:false or the emulator is restarted.",
+         {{"resolution",
+           {{"type", "string"},
+            {"enum", json::array({"auto", "lores", "hires", "shres"})},
+            {"default", "auto"}}},
+          {"encoding",
+           {{"type", "string"}, {"enum", json::array({"raw", "png"})}, {"default", "raw"}}},
+          {"lineInfo",
+           {{"type", "boolean"}, {"default", false}, {"description", "add per-line details"}}},
+          {"capture", {{"type", "boolean"}, {"description", "false turns index capture off"}}}});
+
     tool("get_audio_stats",
          "Health of the emulator's audio path — the counters that say whether Peekaboo itself is "
          "corrupting the sound, as opposed to the emulated program producing bad audio. "
@@ -4318,6 +5789,7 @@ void McpToolHandler::BuildManifest()
     tool("remove_disk_breakpoint", "Disarm the disk DMA breakpoint set by add_disk_breakpoint.");
 
     AppendMcpReToolManifest(tools);
+    AppendMcpRipToolManifest(tools);
     AppendMcpUiToolManifest(tools);
     AppendMcpConsoleToolManifest(tools);
 

@@ -51,15 +51,17 @@ This README is the reference; the guides are the walkthroughs. Pick the one that
 
 The [Getting started guide](https://peekaboo.demoscene.au/docs/getting-started.html) covers the same steps with screenshots.
 
-1. Download the zip from [Releases](https://github.com/AdamKeher/peekaboo/releases) -
+1. Download the package from [Releases](https://github.com/AdamKeher/peekaboo/releases) -
    `Peekaboo-<version>-<commit>-public.zip` for Windows 10/11 (x64),
-   `Peekaboo-<version>-macos-arm64.zip` for macOS 14 or later on Apple Silicon - and unzip it
-   anywhere. Everything Peekaboo needs is in that folder, including the emulator core in
-   `emulation\`.
-2. Run `peekaboo.exe` on Windows, or `./peekaboo` from Terminal on macOS. Peekaboo is not
-   code-signed, so the first start needs a click on Windows and one command on macOS - see
-   [First start on Windows](#first-start-on-windows) and
-   [First start on macOS](#first-start-on-macos).
+   `Peekaboo-<version>-macos-arm64.zip` for macOS 14 or later on Apple Silicon,
+   `Peekaboo-<version>-linux-x86_64.tar.gz` for Linux (x86-64; Ubuntu 22.04, Debian 12,
+   Fedora 36 or later) - and unpack it anywhere. Everything Peekaboo needs is in that folder,
+   including the emulator core in `emulation\`.
+2. Run `peekaboo.exe` on Windows, or `./peekaboo` from a terminal on macOS and Linux. Peekaboo is
+   not code-signed, so the first start needs a click on Windows and one command on macOS - see
+   [First start on Windows](#first-start-on-windows),
+   [First start on macOS](#first-start-on-macos) and
+   [First start on Linux](#first-start-on-linux).
 3. Pick a screen profile (Lores or Hires layouts, for smaller and larger screens), then let the
    **setup wizard** find your Kickstart ROMs and Workbench media.
 4. Drag an `.adf` (or `.dms`, `.ipf`, `.scp`, `.zip`, ...) onto the window, or use
@@ -305,11 +307,37 @@ peekaboo.exe [options] [disk image]
 
 `peekaboo.exe --help` lists every option.
 
+### Headless
+
+`peekaboo-headless` is the emulator and the MCP tool server with no window, for an agent that
+starts Peekaboo as a child process, drives it through the tools and stops it. It needs no display,
+no OpenGL and no sound device, and builds without the GUI libraries (see *Building*).
+
+```text
+peekaboo-headless --mcp-token T [options] [disk image]
+  --mcp-port N          MCP tool server port; 0, the default, takes a free one
+  --mcp-token T         MCP token (required)
+  --profile DIR         keep annotations and saved states in DIR
+  --model ID            pick a machine preset (A500, A1200, ...)
+  --turbo               run flat out
+  --run                 start the machine at once
+```
+
+Once the server is up it prints one line to stdout, `peekaboo-headless: MCP listening on
+127.0.0.1:<port>`; the log goes to stderr. The disk image is the document the `start` tool boots
+from DF0, and `load_document` replaces it. `SIGINT`, `SIGTERM` and the `shutdown` tool end the
+process with status 0. Execution control and the breakpoints - PC and conditional breakpoints,
+watchpoints and their log, exception, beam, disk, Copper, KPrintF and DOS breakpoints - are the
+application's own code, so they behave as they do there. Tools that belong to one of the
+application's other windows - the profiler, the blitter / register / disk logs, frame history,
+Peekaboo's own UI - answer that they are unavailable.
+
 ## Emulator setup
 
-The emulator core (`puae_libretro.dll` on Windows, `puae_libretro.dylib` on macOS) lives in the
-`emulation` directory next to the application; the release packages ship it, and
-`scripts/build_puae.ps1` / `scripts/build_puae.sh` build it from source.
+The emulator core (`puae_libretro.dll` on Windows, `puae_libretro.dylib` on macOS,
+`puae_libretro.so` on Linux) lives in the `emulation` directory next to the application; the
+release packages ship it, and `scripts/build_puae.ps1` / `scripts/build_puae.sh` build it from
+source.
 
 **Kickstart ROMs and Workbench are not included** - they are copyrighted. Use your own: Amiga
 Forever, AmigaOS 3.2, or ROMs and disks dumped from your own Amiga. On the first start the
@@ -347,6 +375,23 @@ cd Peekaboo-<version>-macos-arm64
 xattr -dr com.apple.quarantine .
 ./peekaboo
 ```
+
+### First start on Linux
+The Linux package runs on x86-64 with glibc 2.35 or newer - Ubuntu 22.04, Debian 12, Fedora 36
+and anything later, or built on them - with OpenGL 3.3 and an X11 or Wayland desktop. Unpack it
+and start it from a terminal:
+
+```bash
+tar -xzf Peekaboo-<version>-linux-x86_64.tar.gz
+cd Peekaboo-<version>-linux-x86_64
+./peekaboo
+```
+
+The file dialogs go through the desktop's file chooser portal (`xdg-desktop-portal`), which GNOME,
+KDE and most desktops have. They need the session's D-Bus, which every desktop session has, and
+Peekaboo does not start without one. Started outside a desktop session (over SSH, say), run it as
+`dbus-run-session ./peekaboo`. `peekaboo-headless` (see [Headless](#headless)) is in the same
+folder and needs neither a display nor D-Bus.
 
 ## Building
 
@@ -405,10 +450,54 @@ have repeatedly shipped with an XML parser that cannot load, which stops glad's 
 "No module named expat"; the glad overlay port in `vcpkg-overlay-ports/` tries each `python3` it
 finds and uses the first whose parser works, so no particular Python needs installing.
 
+### Prerequisites and build (Linux)
+
+* A C++20 compiler (GCC 12 or newer), **CMake** 3.25 or newer, **Ninja**, `pkg-config`, `git`,
+  `curl`, `zip` and `unzip`.
+* The development packages for the window, OpenGL and the file dialogs. On Ubuntu and Debian:
+
+  ```bash
+  sudo apt install xorg-dev libgl-dev libglu1-mesa-dev libxkbcommon-dev libwayland-dev \
+      wayland-protocols libgtk-3-dev libdbus-1-dev
+  ```
+
+* **vcpkg**, cloned into the repository as `vcpkg/`, as on macOS.
+
+```bash
+cmake --preset default
+cmake --build build/default
+ctest --test-dir build/default --output-on-failure
+./build/default/peekaboo
+```
+
+The release packages are built by `.github/workflows/linux-release.yml` in an Ubuntu 22.04
+container, the oldest Linux they support, through `scripts/build_linux_release.sh`. That script's
+stages (`deps`, `build`, `collect`, `runtime-deps`, `smoke`) repeat any step of it in an
+`ubuntu:22.04` container.
+
+### Headless build
+
+The `headless` preset builds without the GUI: no GLFW, OpenGL, Dear ImGui or native file dialogs,
+so it works on a machine with no display and no GL headers, Linux included. vcpkg is not asked for
+those libraries (`ADM_BUILD_GUI=OFF` leaves out the manifest's default features).
+
+```bash
+cmake --preset headless
+cmake --build build/headless
+./build/headless/peekaboo-headless --mcp-token T
+```
+
+It builds `peekaboo-headless` and the emulator harnesses (`peekaboo_smoke`,
+`emulator_validation_tests`, `headless_mcp_test`); the application and the unit tests, which link
+Dear ImGui, are left out. `peekaboo-headless` is built by the other presets too.
+`ctest --test-dir build/headless -L headless` starts it as an agent would and drives a machine
+through the tools.
+
 ### The emulator core
 
 The application builds without the core but cannot emulate without it. Copy `puae_libretro.dll`
-(`puae_libretro.dylib` on macOS) from a release package into `emulation\`, or build it: `scripts\build_puae.ps1` (Windows, needs
+(`puae_libretro.dylib` on macOS, `puae_libretro.so` on Linux) from a release package into
+`emulation\`, or build it: `scripts\build_puae.ps1` (Windows, needs
 `make` from MinGW) or `scripts/build_puae.sh` (macOS / Linux) fetches libretro-uae at its pinned
 commit, applies everything in `patches/series.txt`, builds it and copies it into `emulation` and
 the build folders. [PATCHES.md](PATCHES.md) explains the patches.

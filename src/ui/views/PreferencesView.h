@@ -4,6 +4,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../../core/HostPorts.h"
@@ -52,6 +53,21 @@ public:
         m_setScreenProfile = std::move(set);
     }
 
+    /// xfd-native's and prowiz's state for the General tab, and what to call when their
+    /// settings change (Application looks for the tools again). Each line is a version and a
+    /// path, or why the tool cannot be used.
+    struct RipToolLine
+    {
+        std::string text;
+        bool usable = false;
+    };
+    void SetRipToolsHooks(std::function<std::pair<RipToolLine, RipToolLine>()> status,
+                          std::function<void()> changed)
+    {
+        m_ripToolsStatus = std::move(status);
+        m_ripToolsChanged = std::move(changed);
+    }
+
     bool IsOpen() const { return m_isOpen; }
 
     // Number of known Kickstart ROM entries in the static table
@@ -66,6 +82,14 @@ private:
     const FontManager* m_fontManager = nullptr;
     std::function<core::ScreenProfile()> m_getScreenProfile;
     std::function<void(core::ScreenProfile)> m_setScreenProfile;
+    std::function<std::pair<RipToolLine, RipToolLine>()> m_ripToolsStatus;
+    std::function<void()> m_ripToolsChanged;
+    // the General tab's rip tool paths while they are being edited
+    std::string m_ripXfdPath;
+    std::string m_ripProwizPath;
+    std::string m_ripSlavesDir;
+    bool m_ripLoaded = false;
+    void DrawRipToolsSettings();
 
     // Appearance tab
     bool m_selectAppearanceTab = false;

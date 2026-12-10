@@ -18,11 +18,18 @@ constexpr uint8_t kElfData2Msb = 2;
 
 constexpr uint32_t kShtSymtab = 2;
 constexpr uint32_t kShtStrtab = 3;
-constexpr int kSttFunc = 2; // st_info & 0xf
+constexpr int kSttNoType = 0; // st_info & 0xf
+constexpr int kSttObject = 1;
+constexpr int kSttFunc = 2;
+constexpr uint16_t kShnUndef = 0;
+constexpr uint16_t kShnLoReserve = 0xff00; // ABS, COMMON and the rest
 
 // Elf32_Shdr layout (40 bytes)
 constexpr size_t kShdrSize = 40;
+constexpr size_t kShName = 0;
 constexpr size_t kShType = 4;
+constexpr size_t kShFlags = 8;
+constexpr uint32_t kShfExecInstr = 0x4;
 constexpr size_t kShOffset = 16;
 constexpr size_t kShSize = 20;
 constexpr size_t kShLink = 24;
@@ -34,6 +41,7 @@ constexpr size_t kStName = 0;
 constexpr size_t kStValue = 4;
 constexpr size_t kStSize = 8;
 constexpr size_t kStInfo = 12;
+constexpr size_t kStShndx = 14;
 
 // Endian-aware fixed-width reads over a byte span. All ELF32 multi-byte fields
 // are read according to the file's declared endianness.
@@ -163,18 +171,63 @@ bool DebugSymbols::LoadFromElf(std::span<const uint8_t> data)
         return false;
     }
 
-    // Walk the symbol table, keeping FUNC symbols with a non-empty name.
+    // Section names, for the Symbols window. Best effort: a missing or broken section-name
+    // table just leaves them empty.
+    std::vector<std::string> sectionNames(shnum);
+    std::vector<bool> sectionIsCode(shnum, false);
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
+        sectionIsCode[i] = (r.U32(sh + kShFlags) & kShfExecInstr) != 0;
+    }
+    {
+        const uint16_t shstrndx = r.U16(0x32);
+        if (shstrndx < shnum) {
+            const size_t nsh = shoff + static_cast<size_t>(shstrndx) * shentsize;
+            const size_t nOff = r.U32(nsh + kShOffset);
+            const size_t nSize = r.U32(nsh + kShSize);
+            if (r.U32(nsh + kShType) == kShtStrtab && nOff <= data.size() &&
+                nSize <= data.size() - nOff) {
+                for (uint16_t i = 0; i < shnum; ++i) {
+                    const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
+                    sectionNames[i] = ReadStr(data, nOff, nSize, r.U32(sh + kShName));
+                }
+            }
+        }
+    }
+
+    // Walk the symbol table, keeping FUNC symbols with a non-empty name for the profiler, and
+    // every named defined symbol for the Symbols window.
     const size_t count = symSize / kSymSize;
     m_functions.reserve(count / 4 + 1);
     for (size_t i = 0; i < count; ++i) {
         const size_t se = symOff + i * kSymSize;
         const uint8_t info = data[se + kStInfo];
-        if ((info & 0xf) != kSttFunc) {
+        const int type = info & 0xf;
+        if (type != kSttFunc && type != kSttObject && type != kSttNoType) {
             continue;
         }
         const uint32_t nameOff = r.U32(se + kStName);
         std::string name = ReadStr(data, strOff, strSize, nameOff);
         if (name.empty()) {
+            continue;
+        }
+        const uint16_t shndx = r.U16(se + kStShndx);
+        if (shndx != kShnUndef && shndx < kShnLoReserve && name.rfind(".L", 0) != 0) {
+            ElfSymbol sym;
+            sym.address = r.U32(se + kStValue);
+            sym.size = r.U32(se + kStSize);
+            sym.name = name;
+            sym.kind = type == kSttFunc     ? ElfSymbol::Kind::Function
+                       : type == kSttObject ? ElfSymbol::Kind::Object
+                                            : ElfSymbol::Kind::Label;
+            sym.global = (info >> 4) == 1 || (info >> 4) == 2;
+            if (shndx < sectionNames.size()) {
+                sym.section = sectionNames[shndx];
+                sym.inCode = sectionIsCode[shndx];
+            }
+            m_all.push_back(std::move(sym));
+        }
+        if (type != kSttFunc) {
             continue;
         }
         FunctionSymbol fn;
@@ -193,13 +246,18 @@ bool DebugSymbols::LoadFromElf(std::span<const uint8_t> data)
                   }
                   return a.size > b.size;
               });
+    std::stable_sort(m_all.begin(), m_all.end(),
+                     [](const ElfSymbol& a, const ElfSymbol& b) { return a.address < b.address; });
 
-    return !m_functions.empty();
+    // An assembler's ELF has labels and no functions; it still counts as loaded, so its line
+    // info and its symbols reach the debugger.
+    return !m_functions.empty() || !m_all.empty();
 }
 
 void DebugSymbols::Clear()
 {
     m_functions.clear();
+    m_all.clear();
     m_sourcePath.clear();
 }
 

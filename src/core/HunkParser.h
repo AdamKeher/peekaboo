@@ -46,6 +46,7 @@ struct HunkInfo
     uint32_t dataOffset = 0;  // Offset in file
     int index = 0;            // Hunk index
     std::vector<std::string> symbols;
+    std::vector<uint32_t> symbolValues; // parallel to symbols: the offset into hunk `index`
     std::vector<uint32_t> relocations;
 };
 

@@ -108,6 +108,28 @@ public:
 
     void SetRoot(const adm::core::FileNode& root);
     const adm::core::FileNode& GetRoot() const { return m_root; }
+    // Changes nodes in place - packer names that arrive after the tree was built - without
+    // the reset of selection and sort that SetRoot does.
+    void UpdateNodes(const std::function<void(adm::core::FileNode&)>& visit);
+
+    // xfd-native's and prowiz's actions on a file (core/RipTools.h). The sector is the file's
+    // header block; ScanImage is for the whole image and passes 0.
+    enum class RipAction {
+        DecrunchToHost,
+        DecrunchInPlace,
+        UnlinkToHost,
+        ScanFile,
+        ScanImage,
+    };
+    void SetOnRipAction(std::function<void(RipAction, uint32_t, const std::string&)> callback)
+    {
+        m_onRipAction = std::move(callback);
+    }
+    void SetRipToolsAvailable(bool xfd, bool prowiz)
+    {
+        m_xfdAvailable = xfd;
+        m_prowizAvailable = prowiz;
+    }
     void SetCapabilities(adm::core::DocumentCapabilities capabilities)
     {
         m_capabilities = capabilities;
@@ -300,6 +322,11 @@ private:
     std::function<void(uint32_t, const std::string&)> m_onViewImage;
     std::function<void(uint32_t, const std::string&)> m_onListenAudio;
     std::function<void(uint32_t, const std::string&)> m_onViewHunks;
+    std::function<void(RipAction, uint32_t, const std::string&)> m_onRipAction;
+    bool m_xfdAvailable = false;
+    bool m_prowizAvailable = false;
+    // The decrunch / unlink / find-music items, for both context menus. `node` may be null.
+    void DrawRipMenuItems(const adm::core::FileNode* node);
     std::function<void(uint32_t, const std::string&)> m_onSaveFile;
     std::function<void(uint32_t, uint32_t, const std::string&, const std::string&)> m_onRenameFile;
     bool m_writeProtected = true;

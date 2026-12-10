@@ -855,4 +855,33 @@ std::optional<SourceLine> DebugLines::ResolveLine(uint32_t linkAddr) const
     return out;
 }
 
+std::optional<LineRowInfo> DebugLines::RowAt(uint32_t linkAddr) const
+{
+    if (m_rows.empty())
+        return std::nullopt;
+    auto it = std::upper_bound(m_rows.begin(), m_rows.end(), linkAddr,
+                               [](uint32_t a, const Row& r) { return a < r.address; });
+    if (it == m_rows.begin())
+        return std::nullopt;
+    --it;
+    if (it->endSequence)
+        return std::nullopt;
+    LineRowInfo out;
+    out.fileId = it->fileId;
+    out.file = it->fileId < m_files.size() ? m_files[it->fileId] : std::string();
+    out.line = it->line;
+    // Several rows can start at one address; any statement among them makes it a stop.
+    for (auto r = it;; --r) {
+        if (r->address != linkAddr)
+            break;
+        if (r->isStmt && !r->endSequence) {
+            out.stmtStart = true;
+            break;
+        }
+        if (r == m_rows.begin())
+            break;
+    }
+    return out;
+}
+
 } // namespace adm::core

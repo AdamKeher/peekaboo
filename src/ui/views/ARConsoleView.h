@@ -43,6 +43,27 @@ public:
     // Appends a line of plain output (used by DebuggerView facade callers).
     void AddOutputLine(const std::string& line);
 
+    // SYM: where the program's symbols come from (DebuggerView's Symbols window data).
+    struct SymbolHooks
+    {
+        std::function<std::vector<core::ProgramSymbol>()> list;
+        std::function<bool(const std::string& path, std::string& error)> load;
+        std::function<bool(std::string& error)> locate;
+        std::function<void()> unload;
+    };
+    void SetSymbolHooks(SymbolHooks hooks) { m_symbolHooks = std::move(hooks); }
+
+    // CP: the checkpoint profiler's table (DebuggerView's).
+    void SetCheckpointProfile(core::CheckpointProfile* profile) { m_checkpointProfile = profile; }
+    // FT: frame timing (DebuggerView's hooks).
+    void SetFrameTimingHooks(core::FrameTimingHooks hooks)
+    {
+        m_frameTimingHooks = std::move(hooks);
+    }
+
+    // STEP / NEXT / FINISH, PRINT, LOCALS and BS by name or file:line (Application's).
+    void SetSourceDebugHooks(core::SourceDebugHooks hooks) { m_sourceHooks = std::move(hooks); }
+
     // Prints the AR-style break banner (registers + disasm at PC).
     void OnDebugBreak();
 
@@ -50,6 +71,10 @@ public:
     // output, while also capturing the emitted line text and returning it. Used by the MCP
     // exec_console tool so Claude gets the text and the user watches it run. Main thread only.
     std::string RunCommandCapture(const std::string& cmd);
+    // XFD and RIP print when their tool finishes, frames after RunCommandCapture returned:
+    // while ToolJobsPending(), those lines collect for TakeLateOutput()
+    bool ToolJobsPending() const { return m_interp && m_interp->PendingToolJobs() > 0; }
+    std::string TakeLateOutput();
 
     // Runs an AR5/UAE command exactly as if typed (echoes + emits output). Used by the shared
     // address-actions menu for console-routed commands (memory dump, run-to, set-pc).
@@ -95,6 +120,10 @@ public:
     // All null -> the commands report the timeline as unavailable.
     std::function<core::ArHost::FrameHistoryInfo()> m_onFrameHistoryInfo;
     std::function<std::string(uint64_t frame)> m_onFrameHistorySeek;
+    SymbolHooks m_symbolHooks;
+    core::CheckpointProfile* m_checkpointProfile = nullptr;
+    core::FrameTimingHooks m_frameTimingHooks; // the interpreter keeps a pointer to it
+    core::SourceDebugHooks m_sourceHooks;
     std::function<std::string(uint64_t count)> m_onFrameHistoryRewind;
     std::function<std::string(uint64_t a, uint64_t b)> m_onFrameHistoryLoop;
     std::function<void()> m_onFrameHistoryClear;
@@ -105,6 +134,10 @@ public:
     std::function<std::string(uint64_t a, uint64_t b, std::vector<core::FrameDiffRun>& out,
                               size_t maxRuns, bool& truncated)>
         m_onFrameHistoryDiff;
+
+    // xfd-native and prowiz for DIR, XFD and RIP (Application::MakeArRipHost). Read when a
+    // command runs, so it can be set after the interpreter is built.
+    core::ArRipHost m_ripHost;
 
     // Called by DOCS (no arg) to list open documents; paths returned in display order.
     std::function<std::vector<std::string>()> m_onGetOpenDocuments;
@@ -191,6 +224,9 @@ private:
     // When non-null, the interpreter's emitLine sink also appends each emitted line's plain text
     // here (used by RunCommandCapture to return console output to the MCP server).
     std::string* m_captureSink = nullptr;
+    // Lines a captured command printed after it returned (see TakeLateOutput)
+    std::string m_lateOutput;
+    bool m_collectLate = false;
 
     // Address actions context menu state
     uint32_t m_ctxAddr = 0;     // address the actions menu targets

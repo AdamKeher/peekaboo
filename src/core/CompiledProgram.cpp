@@ -14,6 +14,7 @@
 #include "DebugInline.h"
 #include "DebugLines.h"
 #include "DebugSymbols.h"
+#include "DebugVariables.h"
 #include "Logger.h"
 #include "PeekabooHttpServer.h"
 #include "SegListResolver.h"
@@ -37,10 +38,12 @@ void CompiledProgram::Init(ui::EmulatorView* emulatorView, PeekabooHttpServer* h
 
 void CompiledProgram::ClearDebugInfo()
 {
+    ++m_debugEpoch;
     m_debugSymbols.reset();
     m_debugLines.reset();
     m_debugInline.reset();
     m_debugFrame.reset();
+    m_debugVariables.reset();
 }
 
 void CompiledProgram::BeginWaitForLoad(uint64_t generation)
@@ -57,6 +60,7 @@ ActiveDebugInfo CompiledProgram::Resolve(const ActiveDebugInfo& docFallback) con
     info.lines = m_debugLines.get();
     info.inlines = m_debugInline.get();
     info.frames = m_debugFrame.get();
+    info.variables = m_debugVariables.get();
     // Exactly the original condition: the document only wins when it actually has symbols, so a
     // compiled target with line info but no symbol table still gets its line info used.
     if (!info.symbols && docFallback.symbols)
@@ -154,14 +158,18 @@ bool CompiledProgram::AttachSymbols(const std::string& elfPath,
         return false;
     }
 
+    ++m_debugEpoch;
     m_debugSymbols = haveSymbols ? std::move(symbols) : nullptr;
     m_debugLines = haveLines ? std::move(lines) : nullptr;
     m_debugInline.reset();
     m_debugFrame.reset();
+    m_debugVariables.reset();
     if (auto inlines = std::make_unique<core::DebugInline>(); inlines->LoadFromElf(elfPath))
         m_debugInline = std::move(inlines);
     if (auto frames = std::make_unique<core::DebugFrame>(); frames->LoadFromElf(elfPath))
         m_debugFrame = std::move(frames);
+    if (auto vars = std::make_unique<core::DebugVariables>(); vars->LoadFromElf(elfPath))
+        m_debugVariables = std::move(vars);
     // Not a compile-and-run: nothing is waiting for a seglist that will never come.
     m_awaitingLoad = false;
 
@@ -227,12 +235,35 @@ bool CompiledProgram::AttachSymbols(const std::string& elfPath,
     return true;
 }
 
+std::string CompiledProgram::PlaceGuestSection(int kind, int ordinal, uint32_t base)
+{
+    const auto& sections = m_hunkMap.Sections();
+    auto kindOf = [](const MappedSection& s) {
+        if (s.bss)
+            return 2;
+        return s.name.rfind(".text", 0) == 0 ? 0 : 1;
+    };
+    std::vector<size_t> matching;
+    for (size_t i = 0; i < sections.size(); ++i)
+        if (kindOf(sections[i]) == kind)
+            matching.push_back(i);
+    if (matching.empty() || ordinal < 0)
+        return {};
+    const size_t index = matching[static_cast<size_t>(ordinal) % matching.size()];
+    m_hunkMap.Place(index, base);
+    // The views cache what they computed from the old addresses.
+    ++m_debugEpoch;
+    return sections[index].name;
+}
+
 void CompiledProgram::LoadDebugInfo(const std::string& programPath)
 {
+    ++m_debugEpoch;
     m_debugSymbols.reset();
     m_debugLines.reset();
     m_debugInline.reset();
     m_debugFrame.reset();
+    m_debugVariables.reset();
     m_hunkMap.Clear();
 
     auto elfPath = core::DebugSymbols::FindSiblingElf(programPath);
@@ -278,6 +309,13 @@ void CompiledProgram::LoadDebugInfo(const std::string& programPath)
         Logger::Info("Debugger: loaded {} call-frame descriptions from {}", frames->FdeCount(),
                      *elfPath);
         m_debugFrame = std::move(frames);
+    }
+
+    auto vars = std::make_unique<core::DebugVariables>();
+    if (vars->LoadFromElf(*elfPath)) {
+        Logger::Info("Debugger: loaded {} debug info entries ({} globals) from {}",
+                     vars->DieCount(), vars->GlobalCount(), *elfPath);
+        m_debugVariables = std::move(vars);
     }
 }
 

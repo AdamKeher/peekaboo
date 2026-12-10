@@ -15,12 +15,14 @@
 #include "Assembler.h"
 #include "AudioLogSnapshot.h"
 #include "BlitLogSnapshot.h"
+#include "CheckpointProfile.h"
 #include "CpuExtState.h"
 #include "Disassembler.h"
 #include "DiskLogSnapshot.h"
 #include "DisplayMasks.h"
 #include "ExecIntrospect.h"
 #include "FrameHistory.h"
+#include "FrameTiming.h"
 #include "HostMountService.h"
 #include "HostPorts.h"
 #include "KprintfBreakpoints.h"
@@ -28,9 +30,12 @@
 #include "MachineConfig.h"
 #include "PaulaStateSnapshot.h"
 #include "ProfileSnapshot.h"
+#include "ProgramSymbols.h"
 #include "RegLogSnapshot.h"
+#include "RipHost.h"
 #include "ScenarioRequest.h"
 #include "SegListResolver.h"
+#include "SourceDebugHooks.h"
 #include "WatchpointTypes.h"
 #include "WhdloadLaunch.h"
 
@@ -88,6 +93,26 @@ struct ArHost
     std::function<bool(uint32_t addr)> removeWatchpoint;
     std::function<std::vector<uint32_t>()> listWatchpoints;
     std::function<void()> clearAllWatchpoints;
+    // The full watchpoint API (range, access, source, value and access conditions, log mode),
+    // the one MCP add_watchpoint uses. MS with options and TRAIN go through it.
+    std::function<int(const WatchpointSpec& spec, std::string& outError)> addWatchpointFull;
+    std::function<bool(int slot)> removeWatchpointSlot;
+    std::function<std::vector<WatchpointInfo>()> listWatchpointsFull;
+    // SYM: the program's symbols (the Symbols window's list) and its hunk symbol table.
+    std::function<std::vector<ProgramSymbol>()> programSymbols;
+    std::function<bool(const std::string& path, std::string& error)> loadHunkSymbols;
+    std::function<bool(std::string& error)> locateHunkSymbols;
+    std::function<void()> unloadHunkSymbols;
+    // CP: the checkpoint profiler's table (the Checkpoints window's) and its reset.
+    std::function<const CheckpointProfile*()> checkpointProfile;
+    std::function<void()> resetCheckpoints;
+    // STEP / NEXT / FINISH, PRINT, LOCALS and BS by name or file:line. Null: unavailable.
+    const SourceDebugHooks* source = nullptr;
+    // FT: frame timing with wait accounting (DebuggerView's). Null: unavailable.
+    const FrameTimingHooks* frameTiming = nullptr;
+    // TRAIN IGNORE / CLEAR: see BreakpointsView::IgnoreLastWatchHit.
+    std::function<std::optional<uint32_t>(int slot)> ignoreLastWatchHit;
+    std::function<bool(int slot)> clearWatchIgnores;
 
     // Copper
     std::function<bool(int list /*1|2*/, uint32_t& lcAddr)> getCopperLc;
@@ -505,6 +530,9 @@ struct ArHost
     // writeDiskBytes: patches the disk image at the given ADF byte offset and re-inserts.
     std::function<bool(int drive, uint32_t byteOffset, const uint8_t* data, uint32_t len)>
         writeDiskBytes;
+
+    // xfd-native and prowiz: DIR's packer column, XFD and RIP.
+    ArRipHost rip;
 };
 
 // Action Replay 5 style monitor: parses lines from the type-over terminal,
@@ -552,6 +580,9 @@ public:
     void CancelInteractive();
     // Per-frame: pages MQ/NQ scrolling dumps.
     void Tick();
+
+    // XFD / RIP jobs still running on the tools' thread: their output comes later
+    size_t PendingToolJobs() const { return *m_toolJobs; }
 
     Mode GetMode() const { return m_mode; }
     bool IsScrolling() const { return m_mode == Mode::ScrollHex || m_mode == Mode::ScrollAscii; }
@@ -672,6 +703,16 @@ private:
     void CmdWatchDelete(const std::string& args);                // MD
     void CmdWatchList(const std::string& args);                  // MW
     void CmdWatchDeleteAll(const std::string& args);             // MDA
+    void CmdTrain(const std::string& args);                      // TRAIN
+    void CmdSymbols(const std::string& args);                    // SYM
+    void CmdCheckpoints(const std::string& args);                // CP
+    void CmdFrameTiming(const std::string& args);                // FT
+
+    // The source-level debugger: STEP / NEXT / FINISH, PRINT(/X|/D), LOCALS.
+    void CmdSourceStep(const std::string& args, SourceStepKind kind);
+    void CmdPrint(const std::string& cmd, const std::string& args);
+    void CmdLocals(const std::string& args);
+
     void CmdFind(const std::string& args, bool caseInsensitive); // F/FS
     void CmdFindRelative(const std::string& args);               // FR
     void CmdFindAccess(const std::string& args, bool quick);     // FA/FAQ
@@ -756,6 +797,16 @@ private:
     void CmdPaulaState(const std::string& args);                 // PAULA
     void CmdDiskLog(const std::string& args);                    // DSKLOG
     void CmdFloppyBridge(const std::string& args);               // LIVE
+    // DIR, XFD and RIP: the active disk's files with their packers, xfd-native and prowiz
+    // (ArCommandRipTools.cpp)
+    void CmdDir(const std::string& args);
+    void CmdXfd(const std::string& args);
+    void CmdRip(const std::string& args);
+    // Runs `work` on the tools' thread and `done` on this one later, if this interpreter is
+    // still there. False (with a message) when the tools are not set up.
+    bool PostRipJob(bool needsProwiz, std::function<void(RipToolRunner&)> work,
+                    std::function<void()> done);
+    void EmitRipFindings();
     // EXO/EXOCET: the Exocet sync tracker (ArCommandExocet.cpp)
     void CmdExocet(const std::string& args);
     void EmitExocetJson(const nlohmann::json& r);
@@ -891,6 +942,9 @@ private:
     };
     TrainerState m_trainer;
 
+    // TRAIN: the memwatch slot of the every-address old->new write watch, -1 when none.
+    int m_trainSlot = -1;
+
     // TDS/TDC deep trainer (changed-value search for energy-bar style counters)
     struct DeepTrainerState
     {
@@ -905,6 +959,15 @@ private:
         std::vector<Snap> snapshot; // one per writable region
     };
     DeepTrainerState m_deep;
+
+    // RIP's last findings, for RIP SAVE / RIP PLAY
+    std::vector<RipFinding> m_rips;
+    std::string m_ripsWhat;
+    uint32_t m_ripsBase = 0;
+    bool m_ripsMemory = false;
+    // Gone with this interpreter: a tool job that finishes later checks it before it prints
+    std::shared_ptr<bool> m_lifetime = std::make_shared<bool>(true);
+    std::shared_ptr<size_t> m_toolJobs = std::make_shared<size_t>(0);
 };
 
 } // namespace adm::core

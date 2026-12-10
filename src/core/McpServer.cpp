@@ -147,8 +147,22 @@ void McpServer::Start(int port, const std::string& token)
         }
     });
 
+    // Bound here rather than on the server thread, so that when Start() returns the port is
+    // known to be ours. Port 0 asks the system for a free one, which Port() then reports.
+    if (port == 0)
+        m_port = srv.bind_to_any_port("127.0.0.1");
+    else if (!srv.bind_to_port("127.0.0.1", port))
+        m_port = -1;
+    if (m_port <= 0) {
+        Logger::Error("McpServer: failed to bind port {}", port);
+        m_port = port;
+        return;
+    }
+
     m_running.store(true);
     m_thread = std::thread([this] { ServerLoop(); });
+    // Stop() only reaches a server that is already accepting.
+    srv.wait_until_ready();
 }
 
 void McpServer::Stop()
@@ -175,8 +189,8 @@ void McpServer::Stop()
 void McpServer::ServerLoop()
 {
     Logger::Info("McpServer: listening on http://127.0.0.1:{}", m_port);
-    if (!m_impl->server.listen("127.0.0.1", m_port)) {
-        Logger::Error("McpServer: failed to bind port {}", m_port);
+    if (!m_impl->server.listen_after_bind()) {
+        Logger::Error("McpServer: failed to listen on port {}", m_port);
         m_running.store(false);
     }
 }

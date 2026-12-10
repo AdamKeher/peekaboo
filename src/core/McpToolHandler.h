@@ -32,8 +32,11 @@
 #include "MemorySnapshotStore.h"
 #include "PaulaStateSnapshot.h"
 #include "ProfileSnapshot.h"
+#include "ProgramSymbols.h"
 #include "RegLogSnapshot.h"
 #include "ResidentScanner.h"
+#include "RipHost.h"
+#include "SourceDebugHooks.h"
 #include "UiLayoutSnapshot.h"
 #include "WatchpointTypes.h"
 
@@ -65,12 +68,18 @@ struct DebugSymbolsInfo
 
 // The mounted disk document the ADF filesystem tools read. All pointers may be
 // null, which the tools report as "no disk is open".
+struct PackerCache;
+
 struct DiskDocumentAccess
 {
     AdfHandler* volume = nullptr;
     DiskSearcher* searcher = nullptr;
     std::string path;       // host path of the image
     std::string volumeName; // Amiga volume label
+    // xfd-native's packer for each file (DocumentPackers.h); packersKnown is false when
+    // xfd-native is missing or naming packers is switched off
+    const PackerCache* packers = nullptr;
+    bool packersKnown = false;
 };
 
 // Callbacks the MCP tools use to reach the emulator, breakpoint store, console and documents.
@@ -135,6 +144,20 @@ struct McpHost
     // Recorded log-mode hits. slot < 0 means every slot, limit <= 0 means all of them.
     std::function<std::vector<WatchpointHit>(int slot, int limit, bool clear)> getWatchpointLog;
 
+    // The Symbols window's list: ELF symbols of every kind, a loaded hunk symbol table, and
+    // the user's labels, at this run's addresses.
+    std::function<std::vector<ProgramSymbol>()> programSymbols;
+    // guest_debug: what the program asked for through ENGINE9000's guest debug registers;
+    // {args: [...]} sets the argument registers, {reset: true} forgets what was recorded.
+    std::function<nlohmann::json(const nlohmann::json& args, std::string& error)> guestDebug;
+    // get_checkpoints: the checkpoint profiler's table (CheckpointProfileToJson); `reset`
+    // clears it after reading.
+    std::function<nlohmann::json(bool reset)> checkpoints;
+    // get_frame_timing: {mode, reset, recent} (Application's).
+    std::function<nlohmann::json(const nlohmann::json& args, std::string& error)> frameTiming;
+    // step_source, evaluate_expression, list_locals, add_breakpoint {location}.
+    SourceDebugHooks source;
+
     // Break-on-KPrintF-text (shared signatures with ArHost — same store behind both).
     // addKprintfBreakpoint returns the new rule id, or 0 for a duplicate / uncompilable regex.
     std::function<int(const std::string& text, KprintfMatch match, bool caseSensitive,
@@ -147,6 +170,10 @@ struct McpHost
     // Console passthrough: runs an AR5/UAE command, echoes it into the AR console view and
     // returns the captured text.
     std::function<std::string(const std::string& cmd)> execConsole;
+    // A console command that started a tool job (XFD, RIP) prints again when it finishes:
+    // exec_console waits while consoleBusy() and appends what takeConsoleLateOutput() gives
+    std::function<bool()> consoleBusy;
+    std::function<std::string()> takeConsoleLateOutput;
 
     // Source-level profiler snapshot (get_profile tool). null -> tool reports unavailable.
     std::function<ProfileSnapshot(const ProfileQuery&)> getProfile;
@@ -278,6 +305,8 @@ struct McpHost
     std::function<std::string(uint32_t offset)> customRegDesc;
     // The mounted ADF the disk filesystem tools read.
     std::function<DiskDocumentAccess()> activeDiskDocument;
+    // xfd-native and prowiz (McpRipTools.cpp): the same hooks the console's XFD and RIP use
+    ArRipHost rip;
 
     // --- Peekaboo's own UI (see McpUiTools.h) --------------------------------
     // These describe and drive the HOST application - its windows, docks, panels and workspaces -
@@ -413,6 +442,29 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     PendingFrameWait m_frameWait;
+
+    // In-flight step_source(wait: true): re-dispatched once per frame until the step ends.
+    struct PendingSourceStep
+    {
+        bool active = false;
+        uint64_t beforeSeq = 0; // lastStep's seq when the step began
+        int64_t timeoutMs = 0;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingSourceStep m_sourceStepWait;
+
+    // In-flight capture_frame: the beam break is armed and the machine is running to it. Re-
+    // dispatched once per frame like run_until_frame until the machine stops.
+    struct PendingCapture
+    {
+        bool active = false;
+        int line = 0;
+        int64_t timeoutMs = 0;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingCapture m_capture;
+    // Everything capture_frame returns, read at the stop.
+    nlohmann::json BuildFrameCapture(const nlohmann::json& args, AmigaEmulator* emu, int line);
 
     std::deque<ActivityEntry> m_activity;
     static constexpr size_t kMaxActivity = 500;

@@ -1,0 +1,30 @@
+diff --git a/src/win32_window.c b/src/win32_window.c
+index e6a9496..ef844b1 100644
+--- a/src/win32_window.c
++++ b/src/win32_window.c
+@@ -2136,7 +2136,24 @@ void _glfwPollEventsWin32(void)
+     handle = GetActiveWindow();
+     if (handle)
+     {
+-        window = GetPropW(handle, L"GLFW");
++        // PEEKABOO: GetActiveWindow can return another thread's window - another process's,
++        // even - while input queues are attached (AttachThreadInput, as focus-stealing apps
++        // do). Its "GLFW" property is then a pointer into that process. Only trust the
++        // property when it names one of our own windows; compare, never dereference.
++        _GLFWwindow* candidate = GetPropW(handle, L"GLFW");
++        window = NULL;
++        if (candidate)
++        {
++            _GLFWwindow* w;
++            for (w = _glfw.windowListHead;  w;  w = w->next)
++            {
++                if (w == candidate)
++                {
++                    window = w;
++                    break;
++                }
++            }
++        }
+         if (window)
+         {
+             int i;

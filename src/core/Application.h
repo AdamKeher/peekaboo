@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/OnboardingView.h"
 #include "../ui/views/PreferencesView.h"
+#include "../ui/views/RipScanView.h"
 #include "../ui/views/UpdateView.h"
 
 // Windows API macro pollution: glad/glad.h (pulled in by TextureManager.h) includes
@@ -69,6 +71,7 @@
 #include "FrameThumbnails.h"
 #include "FrameTimeline.h"
 #include "GdbServer.h"
+#include "GuestDebug.h"
 #include "ImageLoader.h"
 #include "IpfTypes.h"
 #include "LaunchOptions.h"
@@ -85,12 +88,14 @@
 #include "ScenarioRequest.h"
 #include "ScenarioRunner.h"
 #include "SessionSerializer.h"
+#include "SourceDebugHooks.h"
 #include "TimeTravel.h"
 #include "UserPreferences.h"
 #include "WorkspaceManager.h"
 // FloppyDrivesView::Config and ::Status are used by value below, so a forward
 // declaration is not enough. The header is light: <functional>/<string>/<vector>.
 #include "../ui/views/FloppyDrivesView.h"
+#include "RipToolsService.h"
 
 // Forward declarations to avoid header includes
 struct ImGuiIO;
@@ -135,6 +140,9 @@ class PanelView;
 class McpActivityView;
 } // namespace ui
 class AmigaEmulator;
+namespace core {
+struct ArRipHost;
+}
 } // namespace adm
 
 namespace adm {
@@ -719,6 +727,10 @@ public:
     void UpdateBootBlockPreview();
     void ShowAdvancedFind();
     bool* GetShowAdvancedFindPtr() { return &m_showAdvancedFind; }
+    bool* GetShowMusicAndPackersPtr()
+    {
+        return m_ripScanView ? m_ripScanView->GetOpenStatePtr() : nullptr;
+    }
     void ShowAbout();
     void ShowUpdateCheck();
     void ShowLog();
@@ -813,6 +825,11 @@ public:
     void ResetEmulator();
     void EjectEmulatorDisk();
     void StepOverEmulator();
+    // Source-level step (into calls), next (over them) or finish (out of the function). An
+    // error is printed to the debugger console.
+    void SourceStepEmulator(core::SourceStepKind kind);
+    // A line table is loaded for the running program: the source step commands can work.
+    bool HasSourceLines() const;
     bool IsEmulatorPaused() const;
     bool IsEmulatorTurbo() const;
     bool IsEmulatorMuted() const;
@@ -889,6 +906,40 @@ private:
     void LoadFonts(ImGuiIO& io, float scale = 1.0f);
     void UpdateDocumentViews(DiskDocument* doc, bool preserveNavigation = false);
     void PopulateDataTypes(DiskDocument* doc, FileNode& node);
+    // DataType column text and group for a file's bytes (what PopulateDataTypes does per file)
+    void IdentifyContentType(std::span<const uint8_t> data, std::string& type, std::string& group);
+
+    // --- xfd-native and prowiz (ApplicationRipTools.cpp, core/RipTools.h) ----------------------
+    // Looks for the tools again with the Preferences settings.
+    void ConfigureRipTools();
+    // Once a frame: finished tool jobs, and documents to identify again after the tools changed.
+    void ServiceRipTools();
+    // Names the packers of a document's files that are not known yet, then decrunches the
+    // crunched ones in the background (DocumentPackers.h).
+    void StartPackerJobs(DiskDocument* doc);
+    void StartDecrunchJobs(DiskDocument* doc);
+    void ApplyPackersToView(DiskDocument* doc);
+    // A file list context-menu action (ui::FileListView::RipAction).
+    void HandleRipAction(DiskDocument* doc, int action, uint32_t sector, const std::string& name);
+    void SetupRipTools();
+    void StartRipScan(const ui::RipScanView::ScanRequest& request);
+    void ScanBytesForRips(ui::RipScanView::Source source, const std::string& what, uint32_t base,
+                          std::vector<uint8_t> bytes);
+    // Decrunches bytes off the UI thread and offers to save the result.
+    void DecrunchBytesToHost(std::vector<uint8_t> bytes, const std::string& name);
+    void PlayModuleBytes(const std::vector<uint8_t>& bytes, const std::string& name);
+    void SaveBytesToHost(const std::vector<uint8_t>& bytes, const std::string& name);
+    DiskDocument* FindDocumentById(uint32_t id) const;
+    // A file's bytes, from the image or the host folder a document is.
+    std::vector<uint8_t> ReadDocumentFile(DiskDocument* doc, uint32_t sector) const;
+    // The whole image, block by block; empty for a host folder.
+    std::vector<uint8_t> ReadDocumentImage(DiskDocument* doc) const;
+    // Replaces a file's bytes in place, keeping its name and protection bits.
+    bool ReplaceDocumentFile(DiskDocument* doc, uint32_t sector, const std::vector<uint8_t>& data,
+                             std::string& error);
+    // The console's DIR, XFD and RIP and the MCP rip tools reach the tools through these
+    // (ArCommandInterpreter.h ArRipHost, McpToolHandler.h).
+    core::ArRipHost MakeArRipHost();
     void ScanDiskTemplates();
     void SwitchActiveDocument(DiskDocument* doc);
     void CloseDocument(DiskDocument* doc);
@@ -1057,6 +1108,14 @@ private:
     std::unique_ptr<ui::LogView> m_logView;
     std::unique_ptr<ui::AdvancedFindView> m_advancedFindView;
     bool m_showAdvancedFind = false;
+    // xfd-native and prowiz, run as child processes on their own thread
+    std::unique_ptr<core::RipToolsService> m_ripTools;
+    uint32_t m_ripToolsGeneration = 0; // the tools' generation the documents were built with
+    bool m_xfdUsable = false;
+    bool m_prowizUsable = false;
+    std::unique_ptr<ui::RipScanView> m_ripScanView;
+    // Players opened from a memory scan, with no document to belong to
+    std::vector<std::unique_ptr<ui::AudioPlayer>> m_looseAudioPlayers;
     std::unique_ptr<ui::TosecBrowserView> m_tosecBrowserView;
 
     // Permanent Documents panel — always present, hosts FileListViews by default
@@ -1162,9 +1221,77 @@ private:
     // decides which wins.
     core::ActiveDebugInfo GetActiveDebugInfo() const;
 
+    // The debugger views hold raw pointers into the active debug readers (SourceDebugContext).
+    // A compile-and-run, attach_symbols, or closing/switching the document frees those readers;
+    // the views must be handed the new ones before anything reads them again, which is not
+    // necessarily after the next core run (the machine may be paused). Push builds and hands
+    // over a fresh context; Sync pushes only when the readers changed since the last push, and is
+    // cheap enough to call before every MCP tool and every frame.
+    void PushSourceDebugContext();
+    void SyncSourceDebugContext();
+    core::ActiveDebugInfo m_pushedDebugInfo;
+    uint64_t m_pushedProgramDebugEpoch = 0;
+    uint64_t m_sourceDebugEpoch = 0;
+
     // Called from the debug-break filter. Returns true when the stop belonged to a DOS
     // breakpoint whose name predicate did not match, so execution should silently resume.
     bool ConsumeDosBreak();
+
+    // The source-level debugger (ApplicationSourceDebug.cpp): step/next/finish, breakpoint
+    // locations in source terms, print and locals.
+    core::SourceStepper m_sourceStepper;
+    bool m_sourceStepEndedByBreak = false; // the break pipeline already reported the stop
+    uint64_t m_sourceStepSeq = 0;
+    std::optional<core::SourceStepReport> m_lastSourceStep;
+    bool BeginSourceStep(core::SourceStepKind kind, std::string& error);
+    core::SourceStepMachine MakeSourceStepMachine();
+    // From the break filter, while a step is running the machine: true swallows the stop.
+    bool FilterSourceStepBreak();
+    // Another filter swallowed a stop during a step's run, which ends the run in the core.
+    void RearmSourceStep();
+    // Every frame: single-step the line on, notice a cancel, report a finished step.
+    void ServiceSourceStep();
+    // Abandon the step; one that is running the machine has its core trace disarmed too.
+    void CancelSourceStep(const std::string& why);
+    std::string DescribeSourceStep(const core::SourceStepResult& r);
+    std::optional<core::VariableFrame> MakeVariableFrame(std::string& error);
+    core::SourceDebugHooks MakeSourceDebugHooks();
+
+    // ENGINE9000's guest debug registers (ApplicationGuestDebug.cpp): what the running program
+    // asked for through them, for the guest_debug MCP tool.
+    struct GuestDebugState
+    {
+        struct Section
+        {
+            int kind = 0; // 0 text, 1 data, 2 bss
+            uint32_t base = 0;
+            std::optional<uint32_t> size; // given by the pushed form only
+            std::string placed;           // the ELF section put there, if any
+        };
+        struct Exit
+        {
+            uint64_t frame = 0;
+            uint32_t pc = 0;
+        };
+        std::vector<Section> sections;
+        std::array<int, core::kGuestSectionKinds> pushed{}; // pushed sections of each kind
+        std::vector<uint32_t> breakpoints;
+        std::optional<Exit> exit;
+        uint64_t presents = 0;
+        std::optional<bool> started; // the last write to $FC0028: capture on or off
+        uint64_t events = 0;
+        uint64_t dropped = 0;
+    };
+    GuestDebugState m_guestDebug;
+    // Every frame: act on the program's register writes (breakpoints, bases, exit).
+    void ServiceGuestDebug();
+    // Frame timing: records into the Checkpoints window's log, and --frame-timing's CSV.
+    void ServiceFrameTiming();
+    std::FILE* m_frameTimingCsv = nullptr;
+    bool m_frameTimingCsvFailed = false;
+    bool m_frameTimingWasCapturing = false;
+    void HandleGuestDebugEvent(const core::GuestDebugEvent& e);
+    nlohmann::json GuestDebugReport(const nlohmann::json& args, std::string& error);
     std::unique_ptr<core::McpToolHandler> m_mcpHandler;
     std::unique_ptr<ui::McpActivityView> m_mcpActivityView;
     // Builds the MCP tool handler + activity view and starts the server if enabled in prefs.

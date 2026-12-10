@@ -26,18 +26,26 @@
 
 // Platform specific includes for dynamic loading
 // Platform specific includes for dynamic loading
+// ADM_NO_GL: built without the GUI's libraries (ADM_BUILD_GUI off). There is no display
+// texture then, and no GLFW to read gamepads from.
 #ifdef _WIN32
+#ifndef ADM_NO_GL
 #include <glad/glad.h>
+#endif
 #include <windows.h>
 #undef CreateDirectory
 #undef DeleteFile
 #else
 #include <dlfcn.h>
+#ifndef ADM_NO_GL
 #include <glad/glad.h>
+#endif
 #include <unistd.h>
 #endif
 
+#ifndef ADM_NO_GL
 #include <GLFW/glfw3.h>
+#endif
 
 #include <stb_image_write.h> // declarations only; implementation in external/stb/stb_image_write_impl.cpp
 
@@ -408,10 +416,12 @@ static const char* const kRequiredCoreSymbols[] = {
 
 std::string AmigaEmulator::GetDefaultCorePath()
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     return "./emulation/puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     return "./emulation/puae_libretro.dylib";
+#else
+    return "./emulation/puae_libretro.so";
 #endif
 }
 
@@ -624,6 +634,7 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     m_adm_get_debug_break_pending =
         (adm_get_debug_break_pending_t)loadSym("adm_get_debug_break_pending");
     m_adm_arm_debug = (adm_arm_debug_t)loadSym("adm_arm_debug");
+    m_adm_cancel_trace = (adm_arm_debug_t)loadSym("adm_cancel_trace");
     m_adm_arm_oneshot_breakpoint =
         (adm_arm_oneshot_breakpoint_t)loadSym("adm_arm_oneshot_breakpoint");
     m_adm_cancel_oneshot_breakpoint =
@@ -745,6 +756,29 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     m_adm_get_beampos = (adm_get_beampos_t)loadSym("adm_get_beampos");
     m_adm_set_state_capture = (adm_set_state_capture_t)loadSym("adm_set_state_capture");
     m_adm_get_frame_start_state = (adm_get_frame_start_state_t)loadSym("adm_get_frame_start_state");
+    m_adm_get_frame_start_custom =
+        (adm_get_frame_start_custom_t)loadSym("adm_get_frame_start_custom");
+    m_adm_drain_memwatch_log = (adm_drain_memwatch_log_t)loadSym("adm_drain_memwatch_log");
+    m_adm_memwatch_set_ext = (adm_memwatch_set_ext_t)loadSym("adm_memwatch_set_ext");
+    // Optional, core 1.110.0: ENGINE9000's guest debug registers. A fresh DLL's argument
+    // registers are zero; give it the ones this session was told.
+    m_adm_drain_guestdbg_events = (adm_drain_guestdbg_events_t)loadSym("adm_drain_guestdbg_events");
+    m_adm_guestdbg_set_arg = (adm_guestdbg_set_arg_t)loadSym("adm_guestdbg_set_arg");
+    m_adm_guestdbg_get_name = (adm_guestdbg_get_name_t)loadSym("adm_guestdbg_get_name");
+    if (m_adm_guestdbg_set_arg)
+        for (int i = 0; i < core::kGuestDebugArgCount; ++i)
+            m_adm_guestdbg_set_arg(i, m_guestDebugArgs[static_cast<size_t>(i)]);
+    m_adm_set_frame_timing = (adm_set_frame_timing_t)loadSym("adm_set_frame_timing");
+    m_adm_get_frame_timing_state =
+        (adm_get_frame_timing_state_t)loadSym("adm_get_frame_timing_state");
+    m_adm_drain_frame_timing = (adm_drain_frame_timing_t)loadSym("adm_drain_frame_timing");
+    m_adm_get_frame_timing_sites =
+        (adm_get_frame_timing_sites_t)loadSym("adm_get_frame_timing_sites");
+    if (m_adm_set_frame_timing && m_frameTimingMode != core::FrameTimingMode::Off)
+        m_adm_set_frame_timing(static_cast<int>(m_frameTimingMode));
+    m_adm_set_index_capture = (adm_set_index_capture_t)loadSym("adm_set_index_capture");
+    m_adm_get_index_capture = (adm_get_index_capture_t)loadSym("adm_get_index_capture");
+    m_adm_get_index_frame = (adm_get_index_frame_t)loadSym("adm_get_index_frame");
 
     // Resolve display geometry query (crop/frame info for overlay coordinate mapping)
     m_adm_get_display_geometry = (adm_get_display_geometry_t)loadSym("adm_get_display_geometry");
@@ -921,6 +955,7 @@ void AmigaEmulator::UnloadCore()
         m_adm_debug_command = nullptr;
         m_adm_get_debug_break_pending = nullptr;
         m_adm_arm_debug = nullptr;
+        m_adm_cancel_trace = nullptr;
         m_adm_arm_oneshot_breakpoint = nullptr;
         m_adm_cancel_oneshot_breakpoint = nullptr;
         m_adm_get_oneshot_breakpoint_status = nullptr;
@@ -1024,6 +1059,19 @@ void AmigaEmulator::UnloadCore()
         m_adm_get_beampos = nullptr;
         m_adm_set_state_capture = nullptr;
         m_adm_get_frame_start_state = nullptr;
+        m_adm_get_frame_start_custom = nullptr;
+        m_adm_drain_memwatch_log = nullptr;
+        m_adm_memwatch_set_ext = nullptr;
+        m_adm_drain_guestdbg_events = nullptr;
+        m_adm_guestdbg_set_arg = nullptr;
+        m_adm_guestdbg_get_name = nullptr;
+        m_adm_set_frame_timing = nullptr;
+        m_adm_get_frame_timing_state = nullptr;
+        m_adm_drain_frame_timing = nullptr;
+        m_adm_get_frame_timing_sites = nullptr;
+        m_adm_set_index_capture = nullptr;
+        m_adm_get_index_capture = nullptr;
+        m_adm_get_index_frame = nullptr;
         m_lastFrameStartStateSeq = 0;
         m_stateCaptureArmed = false;
         m_restorableStateRequested = false;
@@ -1066,11 +1114,15 @@ void AmigaEmulator::UnloadCore()
         m_frameStartCycle = 0;
         ResetDemoPerformance();
 
+#ifndef ADM_NO_GL
         if (m_textureID) {
             glDeleteTextures(1, &m_textureID);
             m_textureID = 0;
         }
+#endif
         m_texAllocW = m_texAllocH = 0; // force reallocation when the texture is recreated
+        m_presentedFrame.clear();
+        m_presentedFrameW = m_presentedFrameH = 0;
     }
 
     if (m_libHandle) {
@@ -2384,6 +2436,12 @@ bool AmigaEmulator::GetLastKprintfHit(core::KprintfHit& out) const
     return true;
 }
 
+void AmigaEmulator::CancelDebugTrace() const
+{
+    if (m_coreLoaded && m_gameLoaded && m_adm_cancel_trace)
+        m_adm_cancel_trace();
+}
+
 void AmigaEmulator::ArmDebugTrace() const
 {
     // adm_arm_debug() clears the core's pending break; a latched copy of it goes too.
@@ -3538,7 +3596,8 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
         // Several refreshes in one frame fold together rather than the last one winning.
         s_instance->m_videoDigestPending = core::Fnv1a64Value(
             core::HashFramebuffer(data, width, height, pitch, bytesPerPixel,
-                                  static_cast<uint32_t>(s_instance->m_pixelFormat)),
+                                  static_cast<uint32_t>(s_instance->m_pixelFormat),
+                                  s_instance->m_digestExclusions),
             s_instance->m_videoDigestPending);
     }
 
@@ -3558,12 +3617,20 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
         s_instance->CaptureThumbnail(data, width, height, pitch);
     }
 
+#ifdef ADM_NO_GL
+    // No OpenGL in this build: the frame is kept in memory instead, for CaptureScreenshotPNG
+    // and CaptureFrameRGBA.
+    s_instance->KeepPresentedFrame(data, width, height, pitch);
+#else
     // Everything below uploads the frame into an OpenGL texture. glad only resolves the GL
     // entry points once a context has been made current, so a headless embedder (unit tests,
     // batch tooling) would call straight through a null function pointer. Dimensions above are
-    // still tracked; only the upload is skipped.
-    if (!glad_glGenTextures)
+    // still tracked; only the upload is skipped, and the frame is kept in memory instead so a
+    // screenshot still has a picture to return.
+    if (!glad_glGenTextures) {
+        s_instance->KeepPresentedFrame(data, width, height, pitch);
         return;
+    }
 
     if (s_instance->m_textureID == 0) {
         glGenTextures(1, &s_instance->m_textureID);
@@ -3608,6 +3675,37 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, data);
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+#endif // ADM_NO_GL
+}
+
+// The frame as the core delivered it, rows packed to the width. Converting it is left to the
+// capture that wants it: this runs for every presented frame, a screenshot only now and then.
+void AmigaEmulator::KeepPresentedFrame(const void* data, unsigned width, unsigned height,
+                                       size_t pitch)
+{
+    const size_t rowBytes =
+        static_cast<size_t>(width) * (m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2);
+    m_presentedFrame.resize(rowBytes * height);
+    const auto* base = static_cast<const uint8_t*>(data);
+    for (unsigned y = 0; y < height; ++y)
+        std::memcpy(m_presentedFrame.data() + rowBytes * y, base + static_cast<size_t>(y) * pitch,
+                    rowBytes);
+    m_presentedFrameW = width;
+    m_presentedFrameH = height;
+    m_presentedFrameFormat = m_pixelFormat;
+}
+
+bool AmigaEmulator::CopyPresentedFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) const
+{
+    if (m_presentedFrame.empty() || m_presentedFrameW == 0 || m_presentedFrameH == 0)
+        return false;
+    out.resize(static_cast<size_t>(m_presentedFrameW) * m_presentedFrameH * 4);
+    ConvertFramebufferToRGBA(m_presentedFrame.data(), m_presentedFrameW, m_presentedFrameH,
+                             m_presentedFrame.size() / m_presentedFrameH, m_presentedFrameFormat,
+                             out.data());
+    w = static_cast<int>(m_presentedFrameW);
+    h = static_cast<int>(m_presentedFrameH);
+    return true;
 }
 
 void AmigaEmulator::SetThumbnailCapture(bool enabled, int everyNFrames)
@@ -3628,19 +3726,13 @@ void AmigaEmulator::SetThumbnailCapture(bool enabled, int everyNFrames)
 
 // The core's framebuffer at native size, as RGBA top row first - what the capture sinks take. The
 // format handling mirrors CaptureThumbnail's, including its UNKNOWN-means-0RGB1555 default.
-void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned height,
-                                      size_t pitch)
+void AmigaEmulator::ConvertFramebufferToRGBA(const void* data, unsigned width, unsigned height,
+                                             size_t pitch, retro_pixel_format pixelFormat,
+                                             uint8_t* out)
 {
-    if (!data || width == 0 || height == 0)
-        return;
-    m_captureFrameScratch.resize(static_cast<size_t>(width) * height * 4);
-    m_captureFrameWidth = static_cast<int>(width);
-    m_captureFrameHeight = static_cast<int>(height);
-
     const auto* base = static_cast<const uint8_t*>(data);
-    uint8_t* out = m_captureFrameScratch.data();
-    const bool xrgb8888 = m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888;
-    const bool rgb565 = m_pixelFormat == RETRO_PIXEL_FORMAT_RGB565;
+    const bool xrgb8888 = pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888;
+    const bool rgb565 = pixelFormat == RETRO_PIXEL_FORMAT_RGB565;
 
     for (unsigned y = 0; y < height; ++y) {
         const uint8_t* row = base + static_cast<size_t>(y) * pitch;
@@ -3673,6 +3765,18 @@ void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned
             *out++ = 255; // opaque
         }
     }
+}
+
+void AmigaEmulator::CaptureVideoFrame(const void* data, unsigned width, unsigned height,
+                                      size_t pitch)
+{
+    if (!data || width == 0 || height == 0)
+        return;
+    m_captureFrameScratch.resize(static_cast<size_t>(width) * height * 4);
+    m_captureFrameWidth = static_cast<int>(width);
+    m_captureFrameHeight = static_cast<int>(height);
+    ConvertFramebufferToRGBA(data, width, height, pitch, m_pixelFormat,
+                             m_captureFrameScratch.data());
     m_captureFramePending = true;
 }
 
@@ -3746,22 +3850,37 @@ bool AmigaEmulator::CopyThumbnail(std::vector<uint8_t>& out, int& w, int& h) con
 bool AmigaEmulator::CaptureScreenshotPNG(std::vector<uint8_t>& out) const
 {
     out.clear();
-    if (m_textureID == 0)
-        return false;
-    int w = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
-    int h = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
-    if (w <= 0 || h <= 0)
-        return false;
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgb;
+    if (m_textureID == 0) {
+        // No display texture - a build without OpenGL, or no context: the frame
+        // VideoRefreshCallback kept in memory instead.
+        std::vector<uint8_t> rgba;
+        if (!CopyPresentedFrameRGBA(rgba, w, h))
+            return false;
+        const size_t pixels = static_cast<size_t>(w) * h;
+        rgb.resize(pixels * 3);
+        for (size_t i = 0; i < pixels; ++i)
+            std::memcpy(&rgb[i * 3], &rgba[i * 4], 3);
+    } else {
+#ifndef ADM_NO_GL
+        w = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
+        h = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
+        if (w <= 0 || h <= 0)
+            return false;
 
-    // Read the display texture back as 24-bit RGB. The texture's internal format is GL_RGB, so a
-    // GL_RGB/GL_UNSIGNED_BYTE read is a straight copy with no alpha noise. Rows are top-first,
-    // which is what PNG wants — no vertical flip needed.
-    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
-    glBindTexture(GL_TEXTURE_2D, m_textureID);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glBindTexture(GL_TEXTURE_2D, 0);
+        // Read the display texture back as 24-bit RGB. The texture's internal format is GL_RGB,
+        // so a GL_RGB/GL_UNSIGNED_BYTE read is a straight copy with no alpha noise. Rows are
+        // top-first, which is what PNG wants — no vertical flip needed.
+        rgb.resize(static_cast<size_t>(w) * h * 3);
+        glBindTexture(GL_TEXTURE_2D, m_textureID);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glBindTexture(GL_TEXTURE_2D, 0);
+#endif
+    }
 
     auto writeCb = [](void* ctx, void* data, int size) {
         auto* vec = static_cast<std::vector<uint8_t>*>(ctx);
@@ -3776,8 +3895,10 @@ bool AmigaEmulator::CaptureFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) 
 {
     out.clear();
     w = h = 0;
+    // No display texture: the frame kept in memory, as in CaptureScreenshotPNG.
     if (m_textureID == 0)
-        return false;
+        return CopyPresentedFrameRGBA(out, w, h);
+#ifndef ADM_NO_GL
     int tw = m_texAllocW > 0 ? m_texAllocW : static_cast<int>(m_width);
     int th = m_texAllocH > 0 ? m_texAllocH : static_cast<int>(m_height);
     if (tw <= 0 || th <= 0)
@@ -3794,6 +3915,9 @@ bool AmigaEmulator::CaptureFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) 
     w = tw;
     h = th;
     return true;
+#else
+    return false;
+#endif
 }
 
 void AmigaEmulator::AudioSampleCallback(int16_t left, int16_t right)
@@ -4093,6 +4217,7 @@ bool AmigaEmulator::StartEmpty()
         m_stateCaptureArmed = false;
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
+        m_frameStartsSinceRestore = 0;
 
         // Flush stale ring buffer data from previous session
         if (m_adm_clear_bplpt_events)
@@ -4190,6 +4315,7 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         m_stateCaptureArmed = false;
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
+        m_frameStartsSinceRestore = 0;
 
         if (m_adm_clear_bplpt_events)
             m_adm_clear_bplpt_events();
@@ -4411,6 +4537,7 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
         m_stateCaptureArmed = false;
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
+        m_frameStartsSinceRestore = 0;
 
         // Flush stale ring buffer data from previous session
         if (m_adm_clear_bplpt_events)
@@ -4866,6 +4993,12 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         m_adm_get_audio_channel_mask() != 0)
         m_adm_set_audio_channel_mask(0);
 
+    // DMA recording is switched between runs, never during one, so its state now holds for
+    // the whole run. See IsDmaRecordWholeFrame().
+    const bool dmaRecording = m_adm_get_debug_dma && m_adm_get_debug_dma() != 0;
+    if (!dmaRecording)
+        m_dmaFrameArmedFromStart = false;
+
     auto frameStart = std::chrono::steady_clock::now();
     m_acceptVideoRefresh = presentFrame;
     m_retro_run();
@@ -4947,6 +5080,20 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
     if (countFrame || frameBoundaryCrossed)
         m_totalFrameCount++;
+
+    if (frameBoundaryCrossed)
+        ++m_frameStartsSinceRestore;
+    if (frameBoundaryCrossed) {
+        // The frame that just ended was recorded whole only if recording was on when it began
+        // and stayed on; the one that just began, if it is on now.
+        m_dmaRecordWholeFrame = (dmaRecording && m_dmaFrameArmedFromStart) ? m_totalFrameCount : 0;
+        m_dmaFrameArmedFromStart = dmaRecording;
+    }
+
+    // After the frame count has moved, so each hit's frame maps onto the host's count.
+    DrainMemwatchLog();
+    DrainGuestDebugEvents();
+    DrainFrameTiming();
 
     // Close the frame's digest where the frame counter turns over, which is ahead of both
     // paths that fire m_onFrameComplete - so a consumer reading it from that callback is
@@ -5570,6 +5717,9 @@ bool AmigaEmulator::LoadState(const std::vector<uint8_t>& data) const
     // savestate_state clears), so the chipset is settled by the time we get here and the
     // shadow can be rebuilt straight away.
     RebuildCustomStorage(data);
+    m_frameStartsSinceRestore = 0;
+    m_dmaRecordWholeFrame = 0;
+    m_dmaFrameArmedFromStart = false;
     return true;
 }
 
@@ -5610,8 +5760,10 @@ bool AmigaEmulator::SaveStateForRestoreInto(std::vector<uint8_t>& out)
     return !out.empty();
 }
 
-std::vector<uint8_t> AmigaEmulator::SaveStateForRestore()
+std::vector<uint8_t> AmigaEmulator::SaveStateForRestore(bool* fromFrameStart)
 {
+    if (fromFrameStart)
+        *fromFrameStart = false;
     if (!m_coreLoaded || !m_gameLoaded)
         return {};
     // Latched only when the ask arrives with the capture unarmed, because that is the case
@@ -5630,6 +5782,8 @@ std::vector<uint8_t> AmigaEmulator::SaveStateForRestore()
             const size_t got = m_adm_get_frame_start_state(out.data(), out.size(), &seq);
             if (got == need) {
                 m_lastFrameStartStateSeq = seq;
+                if (fromFrameStart)
+                    *fromFrameStart = true;
                 return out;
             }
         }
@@ -5645,6 +5799,263 @@ std::vector<uint8_t> AmigaEmulator::SaveStateForRestore()
             m_adm_get_frame_start_state ? "capture not armed yet" : "core predates the capture");
     }
     return SaveState();
+}
+
+bool AmigaEmulator::SetMemwatchExt(int slot, const core::MemwatchExt& ext)
+{
+    if (!m_adm_memwatch_set_ext)
+        return false;
+    return m_adm_memwatch_set_ext(slot, ext.flags, ext.value, ext.oldValue, ext.valueMask,
+                                  ext.addrMask, ext.addrCompare, ext.size) != 0;
+}
+
+void AmigaEmulator::DrainMemwatchLog()
+{
+    if (!m_adm_drain_memwatch_log)
+        return;
+    if (m_memwatchWire.empty())
+        m_memwatchWire.resize(65536);
+    ActiveInstanceScope _g(this);
+    for (;;) {
+        uint32_t dropped = 0, frameNow = 0;
+        const int n = m_adm_drain_memwatch_log(
+            m_memwatchWire.data(), static_cast<int>(m_memwatchWire.size()), &dropped, &frameNow);
+        m_memwatchLogDropped += dropped;
+        if (n <= 0)
+            break;
+        for (int i = 0; i < n; ++i) {
+            const MemwatchLogWire& w = m_memwatchWire[static_cast<size_t>(i)];
+            MemwatchLogHit h;
+            h.pc = w.pc;
+            h.addr = w.addr;
+            h.value = w.value;
+            h.accessMask = w.accessMask;
+            // The core counts vsyncs; an entry's age in them is its age in host frames.
+            const uint32_t age = frameNow - w.frame;
+            h.frame = m_totalFrameCount >= age ? m_totalFrameCount - age : 0;
+            h.vpos = w.vpos;
+            h.hpos = w.hpos;
+            h.slot = w.slot;
+            h.rwi = w.rwi;
+            h.size = w.size;
+            if (m_memwatchLog.size() >= kMaxMemwatchLog) {
+                m_memwatchLog.pop_front();
+                ++m_memwatchLogDropped;
+            }
+            m_memwatchLog.push_back(h);
+        }
+        if (n < static_cast<int>(m_memwatchWire.size()))
+            break;
+    }
+}
+
+std::vector<AmigaEmulator::MemwatchLogHit> AmigaEmulator::TakeMemwatchLog(uint64_t* dropped)
+{
+    DrainMemwatchLog(); // anything a mid-frame stop left in the ring
+    std::vector<MemwatchLogHit> out(m_memwatchLog.begin(), m_memwatchLog.end());
+    m_memwatchLog.clear();
+    if (dropped)
+        *dropped = m_memwatchLogDropped;
+    m_memwatchLogDropped = 0;
+    return out;
+}
+
+void AmigaEmulator::DrainGuestDebugEvents()
+{
+    if (!m_adm_drain_guestdbg_events)
+        return;
+    if (m_guestDebugWire.empty())
+        m_guestDebugWire.resize(4096);
+    ActiveInstanceScope _g(this);
+    for (;;) {
+        uint32_t dropped = 0;
+        const int n = m_adm_drain_guestdbg_events(
+            m_guestDebugWire.data(), static_cast<int>(m_guestDebugWire.size()), &dropped);
+        m_guestDebugDropped += dropped;
+        if (n <= 0)
+            break;
+        for (int i = 0; i < n; ++i) {
+            const GuestDebugWire& w = m_guestDebugWire[static_cast<size_t>(i)];
+            core::GuestDebugEvent e;
+            e.type = static_cast<core::GuestDebugEventType>(w.type);
+            e.index = w.index;
+            e.value = w.value;
+            e.value2 = w.value2;
+            e.pc = w.pc;
+            e.cycle = (static_cast<uint64_t>(w.cycleHi) << 32) | w.cycleLo;
+            e.frame = m_totalFrameCount;
+            e.vpos = w.vpos;
+            e.hpos = w.hpos;
+            e.nextFrame = (w.flags & 1) != 0;
+            if (m_guestDebugEvents.size() >= kMaxGuestDebugEvents) {
+                m_guestDebugEvents.pop_front();
+                ++m_guestDebugDropped;
+            }
+            m_guestDebugEvents.push_back(e);
+        }
+        if (n < static_cast<int>(m_guestDebugWire.size()))
+            break;
+    }
+}
+
+std::vector<core::GuestDebugEvent> AmigaEmulator::TakeGuestDebugEvents(uint64_t* dropped)
+{
+    DrainGuestDebugEvents(); // anything a mid-frame stop left in the ring
+    std::vector<core::GuestDebugEvent> out(m_guestDebugEvents.begin(), m_guestDebugEvents.end());
+    m_guestDebugEvents.clear();
+    if (dropped)
+        *dropped = m_guestDebugDropped;
+    m_guestDebugDropped = 0;
+    return out;
+}
+
+void AmigaEmulator::SetGuestDebugArgs(const std::array<uint32_t, core::kGuestDebugArgCount>& args)
+{
+    m_guestDebugArgs = args;
+    if (!m_adm_guestdbg_set_arg)
+        return;
+    ActiveInstanceScope _g(this);
+    for (int i = 0; i < core::kGuestDebugArgCount; ++i)
+        m_adm_guestdbg_set_arg(i, m_guestDebugArgs[static_cast<size_t>(i)]);
+}
+
+std::string AmigaEmulator::GuestDebugName(bool counter, int index) const
+{
+    if (!m_adm_guestdbg_get_name)
+        return {};
+    char name[64] = {0};
+    const int n = m_adm_guestdbg_get_name(counter ? 1 : 0, index, name, sizeof(name));
+    return n > 0 ? std::string(name, static_cast<size_t>(n)) : std::string{};
+}
+
+void AmigaEmulator::SetFrameTimingMode(core::FrameTimingMode mode)
+{
+    m_frameTimingMode = mode;
+    if (!m_adm_set_frame_timing)
+        return;
+    ActiveInstanceScope _g(this);
+    m_adm_set_frame_timing(static_cast<int>(mode));
+}
+
+bool AmigaEmulator::FrameTimingCapturing() const
+{
+    return m_adm_get_frame_timing_state && (m_adm_get_frame_timing_state() & 4) != 0;
+}
+
+bool AmigaEmulator::FrameTimingSitesFull() const
+{
+    return m_adm_get_frame_timing_state && (m_adm_get_frame_timing_state() & 8) != 0;
+}
+
+void AmigaEmulator::DrainFrameTiming()
+{
+    if (!m_adm_drain_frame_timing)
+        return;
+    if (m_frameTimingWire.empty())
+        m_frameTimingWire.resize(2048);
+    ActiveInstanceScope _g(this);
+    for (;;) {
+        uint32_t dropped = 0;
+        const int n = m_adm_drain_frame_timing(
+            m_frameTimingWire.data(), static_cast<int>(m_frameTimingWire.size()), &dropped);
+        m_frameTimingDropped += dropped;
+        if (n <= 0)
+            break;
+        for (int i = 0; i < n; ++i) {
+            const FrameTimingWire& w = m_frameTimingWire[static_cast<size_t>(i)];
+            core::FrameTimingRecord r;
+            r.frame = w.frame;
+            r.flags = w.flags;
+            r.startLine = w.startLine;
+            r.firstLine = w.firstLine;
+            r.presentLine = w.presentLine;
+            r.phase = w.phase;
+            r.nextFrame = w.nextFrame != 0;
+            r.phaseCck = w.phaseCck;
+            r.polls = w.polls;
+            r.pollCck = w.pollCck;
+            r.blits = w.blits;
+            r.blitCck = w.blitCck;
+            r.stallCck = w.stallCck;
+            r.pollStallCck = w.pollStallCck;
+            r.nastyCck = w.nastyCck;
+            r.pollNastyCck = w.pollNastyCck;
+            if (m_frameTimingRecords.size() >= kMaxFrameTimingRecords) {
+                m_frameTimingRecords.pop_front();
+                ++m_frameTimingDropped;
+            }
+            m_frameTimingRecords.push_back(r);
+        }
+        if (n < static_cast<int>(m_frameTimingWire.size()))
+            break;
+    }
+}
+
+std::vector<core::FrameTimingRecord> AmigaEmulator::TakeFrameTiming(uint64_t* dropped)
+{
+    DrainFrameTiming();
+    std::vector<core::FrameTimingRecord> out(m_frameTimingRecords.begin(),
+                                             m_frameTimingRecords.end());
+    m_frameTimingRecords.clear();
+    if (dropped)
+        *dropped = m_frameTimingDropped;
+    m_frameTimingDropped = 0;
+    return out;
+}
+
+std::vector<core::FrameTimingSite> AmigaEmulator::FrameTimingSites() const
+{
+    if (!m_adm_get_frame_timing_sites)
+        return {};
+    std::vector<FrameTimingSiteWire> wire(128);
+    const int n = m_adm_get_frame_timing_sites(wire.data(), static_cast<int>(wire.size()));
+    std::vector<core::FrameTimingSite> out;
+    for (int i = 0; i < n; ++i) {
+        const FrameTimingSiteWire& w = wire[static_cast<size_t>(i)];
+        out.push_back({w.pc, static_cast<int>(w.phase), w.count, w.cycles, w.longest});
+    }
+    return out;
+}
+
+void AmigaEmulator::SetIndexCapture(bool on) const
+{
+    if (!m_coreLoaded || !m_adm_set_index_capture)
+        return;
+    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
+    m_adm_set_index_capture(on ? 1 : 0);
+}
+
+bool AmigaEmulator::IsIndexCaptureOn() const
+{
+    if (!m_coreLoaded || !m_adm_get_index_capture)
+        return false;
+    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
+    return m_adm_get_index_capture() != 0;
+}
+
+bool AmigaEmulator::GetIndexFrame(std::vector<IndexLineHeader>& headers,
+                                  std::vector<uint8_t>& pixels, int& lineShift) const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_index_frame)
+        return false;
+    headers.resize(kIndexMaxLines);
+    pixels.resize(static_cast<size_t>(kIndexMaxLines) * kIndexLineBytes);
+    lineShift = 0;
+    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
+    return m_adm_get_index_frame(headers.data(), kIndexMaxLines, pixels.data(), kIndexLineBytes,
+                                 &lineShift) == kIndexMaxLines;
+}
+
+bool AmigaEmulator::GetFrameStartCustom(bool previous, uint16_t (&out)[256]) const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_frame_start_custom)
+        return false;
+    // The core keeps the two most recent frame starts. Before the first boundary after a load
+    // or restore it still holds the previous timeline's, so count them here.
+    if (m_frameStartsSinceRestore < (previous ? 2u : 1u))
+        return false;
+    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
+    return m_adm_get_frame_start_custom(previous ? 1 : 0, out, 256) == 256;
 }
 
 bool AmigaEmulator::RebuildCustomStorage(const std::vector<uint8_t>& state) const
@@ -6541,6 +6952,7 @@ void AmigaEmulator::PollGamepad()
         }
     }
 
+#ifndef ADM_NO_GL
     for (int joyId : m_connectedJoystickIds) {
         GLFWgamepadstate gpState;
         if (glfwGetGamepadState(joyId, &gpState)) {
@@ -6613,11 +7025,13 @@ void AmigaEmulator::PollGamepad()
             mapButton(RETRO_DEVICE_ID_JOYPAD_START, GLFW_GAMEPAD_BUTTON_START);
         }
     }
+#endif
 }
 
 std::vector<AmigaEmulator::ConnectedController> AmigaEmulator::GetConnectedControllers() const
 {
     std::vector<ConnectedController> controllers;
+#ifndef ADM_NO_GL
     controllers.reserve(m_connectedJoystickIds.size());
     for (int id : m_connectedJoystickIds) {
         ConnectedController c;
@@ -6633,16 +7047,19 @@ std::vector<AmigaEmulator::ConnectedController> AmigaEmulator::GetConnectedContr
         }
         controllers.push_back(c);
     }
+#endif
     return controllers;
 }
 
 void AmigaEmulator::RefreshConnectedControllers()
 {
     m_connectedJoystickIds.clear();
+#ifndef ADM_NO_GL
     for (int id = GLFW_JOYSTICK_1; id <= GLFW_JOYSTICK_LAST; ++id) {
         if (glfwJoystickPresent(id))
             m_connectedJoystickIds.push_back(id);
     }
+#endif
 }
 
 void AmigaEmulator::SetControllerType(const std::string& controllerName, ControllerType type)
@@ -6781,6 +7198,9 @@ std::string AmigaEmulator::TempImageTag() const
 
 void AmigaEmulator::InitAudio()
 {
+    if (!m_audioDeviceEnabled)
+        return;
+
     // Reloading a game does not change the host audio device. Tearing down and
     // recreating the CoreAudio device on every reload exhausts the macOS audio HAL
     // after a handful of cycles (e.g. flicking through boot-block previews crashed

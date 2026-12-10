@@ -24,10 +24,12 @@
 // heap with a pattern. If any byte of emulated RAM is host garbage, the two runs differ there.
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 std::filesystem::path SourceRoot()

@@ -1,0 +1,434 @@
+memory.c + libretro-core.c: ENGINE9000's guest debug registers
+
+A program instrumented for ENGINE9000 talks to its debugger through writes to the ROM at
+$FC0000 and reads from $B7E900. Peekaboo now answers the same registers, so such a program
+runs in either debugger: debug text, section bases, breakpoints, checkpoints and counters
+with names, guest exit, the present marker and smoke start, ten host-set argument longs
+and a colour-clock / 4 counter.
+
+The write block is served by the kickmem put handlers, and only where the write would
+otherwise be dropped (a writable ROM or an A1000 loading its WCS still gets every byte).
+The read block is a bank laid over $B70000 that passes every other address in it to the
+bank it covered. The 68000 makes a long write as two word writes: a long register is
+assembled from them, and a register that acts on every write (checkpoint, start, present)
+takes the pair as one write - ENGINE9000 does not, so a long write of 1 to the start
+register reads there as a pause and then a start. Debug text joins the serial output ring
+KPrintF uses; everything else is
+an event in a 16,384-entry ring stamped with the colour-clock count, beam and frame, which
+the host drains with adm_drain_guestdbg_events(). adm_guestdbg_set_arg() sets the argument
+registers; adm_guestdbg_get_name() returns a checkpoint's or counter's name, read from
+guest memory when its pointer was written.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -12110,3 +12110,279 @@
+     if (cloanto_out) *cloanto_out = rd->cloanto;
+     return 1;
+ }
++
++/* --- ADM guest debug registers (ENGINE9000's map) -------------------------------------
++   A program instrumented for ENGINE9000 talks to its debugger through writes to the ROM at
++   $FC0000 (dropped by real hardware) and reads from $B7E900; memory.c routes both here.
++
++     $FC0000          text: every byte written is a character of debug output. It joins the
++                      serial stream KPrintF output goes to, so it is logged, break-on-text
++                      sees it and an agent reads it the same way.
++     $FC0004/8/C      long: base of the .text / .data / .bss section
++     $FC0010          long: set a breakpoint at this address
++     $FC0014/18/1C    long: a section's base, then its type (0 text, 1 data, 2 bss), then
++                      its size, which commits it: one per hunk, in order
++     $FC0020          checkpoint index 0-63
++     $FC0024          word $DEAD: the program has finished
++     $FC0028          start (nonzero) or pause (zero) smoke capture and profiling
++     $FC002C          present: the frame is complete (flags as written)
++     $FC0100+n*4      long: pointer to checkpoint n's name
++     $FC0200+n*4      long: pointer to counter n's name
++     $FC0300+n*4      long: counter n's value
++     $B7E900+n*4      read: argument n (0-9), set by the host
++     $B7E928          read: colour clocks since power-on / 4
++
++   A long register may arrive whole or a byte or word at a time (the 68000's cycle-exact
++   path splits a long write in two); it takes effect when its fourth byte lands. A register
++   that acts on every write (checkpoint, start, present) takes such a pair as one write. Everything
++   but the text goes into a ring of events stamped with the colour-clock count, the beam
++   and the frame, which the host drains once a frame. */
++#define ADM_GD_BLOCK 0x00FC0000u
++#define ADM_GD_BLOCK_SIZE 0x400u
++#define ADM_GD_ARGS 0x00B7E900u
++#define ADM_GD_ARG_COUNT 10u
++#define ADM_GD_CLOCK 0x00B7E928u
++#define ADM_GD_SLOTS 64
++#define ADM_GD_NAME_MAX 64
++enum {
++    ADM_GD_SET_BASE = 1,
++    ADM_GD_PUSH_BASE = 2,
++    ADM_GD_BREAKPOINT = 3,
++    ADM_GD_EXIT = 4,
++    ADM_GD_PRESENT = 5,
++    ADM_GD_START = 6,
++    ADM_GD_CHECKPOINT = 7,
++    ADM_GD_CHECKPOINT_NAME = 8,
++    ADM_GD_COUNTER = 9,
++    ADM_GD_COUNTER_NAME = 10
++};
++/* PRESENT: the picture the program just finished is not in the frame being output now
++   (the beam was already showing the old one) but in the frame after it. ENGINE9000's rule. */
++#define ADM_GD_FLAG_NEXT_FRAME 1
++typedef struct {
++    uint32_t cycle_lo;    /* colour clocks (get_cycles() / CYCLE_UNIT), low word */
++    uint32_t cycle_hi;
++    uint32_t value;       /* the register's value */
++    uint32_t value2;      /* PUSH_BASE: the section's size */
++    uint32_t pc;          /* the instruction that wrote it */
++    uint32_t frame;       /* adm_vsync_count */
++    uint16_t vpos;
++    uint16_t hpos;
++    uint8_t type;         /* ADM_GD_* */
++    uint8_t index;        /* checkpoint / counter slot; section type */
++    uint8_t flags;        /* ADM_GD_FLAG_* */
++    uint8_t pad;
++} adm_guestdbg_event_t; /* 32 bytes */
++#define ADM_GD_RING_CAP 16384
++static adm_guestdbg_event_t adm_gd_ring[ADM_GD_RING_CAP];
++static uint32_t adm_gd_ring_write = 0;
++static uint32_t adm_gd_ring_read = 0;
++static uint8_t adm_gd_bytes[ADM_GD_BLOCK_SIZE];
++static uint8_t adm_gd_mask[ADM_GD_BLOCK_SIZE / 4];
++static uint32_t adm_gd_push_base = 0;
++static uint32_t adm_gd_push_type = 0;
++static uint32_t adm_gd_args[ADM_GD_ARG_COUNT];
++static char adm_gd_names[2][ADM_GD_SLOTS][ADM_GD_NAME_MAX];
++
++static void adm_gd_event(int type, int index, uint32_t value, uint32_t value2, int flags) {
++    adm_guestdbg_event_t *e = &adm_gd_ring[adm_gd_ring_write % ADM_GD_RING_CAP];
++    const uint64_t cck = (uint64_t)(get_cycles() / CYCLE_UNIT);
++    e->cycle_lo = (uint32_t)cck;
++    e->cycle_hi = (uint32_t)(cck >> 32);
++    e->value = value;
++    e->value2 = value2;
++    e->pc = regs.instruction_pc;
++    e->frame = adm_vsync_count;
++    e->vpos = (uint16_t)vpos;
++    e->hpos = (uint16_t)current_hpos();
++    e->type = (uint8_t)type;
++    e->index = (uint8_t)index;
++    e->flags = (uint8_t)flags;
++    e->pad = 0;
++    adm_gd_ring_write++;
++}
++
++/* A name is read when its pointer is written: it may be on the stack a moment later. Only
++   from memory with no side effects to reading it (RAM, ROM), never the chipset. */
++static void adm_gd_read_name(char *out, uint32_t ptr) {
++    int i = 0;
++    for (; ptr && i < ADM_GD_NAME_MAX - 1; i++, ptr++) {
++        if (!valid_address(ptr, 1))
++            break;
++        const uae_u8 c = (uae_u8)get_byte(ptr);
++        if (!c)
++            break;
++        out[i] = (char)c;
++    }
++    out[i] = 0;
++}
++
++static void adm_gd_commit(uint32_t reg) {
++    const uint8_t *p = &adm_gd_bytes[reg * 4];
++    const uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++    switch (reg) {
++    case 1: case 2: case 3:
++        adm_gd_event(ADM_GD_SET_BASE, (int)reg - 1, v & 0x00ffffffu, 0, 0);
++        return;
++    case 4:
++        adm_gd_event(ADM_GD_BREAKPOINT, 0, v & 0x00ffffffu, 0, 0);
++        return;
++    case 5:
++        adm_gd_push_base = v;
++        return;
++    case 6:
++        adm_gd_push_type = v;
++        return;
++    case 7:
++        if (adm_gd_push_type <= 2)
++            adm_gd_event(ADM_GD_PUSH_BASE, (int)adm_gd_push_type, adm_gd_push_base & 0x00ffffffu, v, 0);
++        return;
++    default:
++        break;
++    }
++    if (reg >= 0x40 && reg < 0x80) {
++        adm_gd_read_name(adm_gd_names[0][reg - 0x40], v);
++        adm_gd_event(ADM_GD_CHECKPOINT_NAME, (int)(reg - 0x40), v, 0, 0);
++    } else if (reg >= 0x80 && reg < 0xc0) {
++        adm_gd_read_name(adm_gd_names[1][reg - 0x80], v);
++        adm_gd_event(ADM_GD_COUNTER_NAME, (int)(reg - 0x80), v, 0, 0);
++    } else if (reg >= 0xc0) {
++        adm_gd_event(ADM_GD_COUNTER, (int)(reg - 0xc0), v, 0, 0);
++    }
++}
++
++/* The first word of a write to a register that acts on every write (checkpoint, start,
++   present). The 68000 makes a long write as two word writes, and the second must amend the
++   event the first made rather than make another: `move.l #1,$FC0028` is one start, not a
++   pause and then a start. */
++static uint32_t adm_gd_split_pc = 0xffffffffu;
++static uint32_t adm_gd_split_off = 0;
++static uint32_t adm_gd_split_hi = 0;
++static uint32_t adm_gd_split_slot = 0;
++
++static void adm_gd_first_word(uint32_t off, uint32_t value, int size) {
++    if (size != 2)
++        return;
++    adm_gd_split_pc = regs.instruction_pc;
++    adm_gd_split_off = off;
++    adm_gd_split_hi = value & 0xffffu;
++    adm_gd_split_slot = adm_gd_ring_write - 1;
++}
++
++/* memory.c: a write the ROM would drop. Returns 1 when it was a guest debug register. */
++int adm_guestdbg_write(uaecptr addr, uae_u32 value, int size) {
++    const uint32_t a = (uint32_t)addr & 0x00ffffffu;
++    if (a < ADM_GD_BLOCK || a >= ADM_GD_BLOCK + ADM_GD_BLOCK_SIZE)
++        return 0;
++    const uint32_t off = a - ADM_GD_BLOCK;
++    if (size == 2 && adm_gd_split_pc == regs.instruction_pc && off == adm_gd_split_off + 2 &&
++        adm_gd_split_slot + 1 == adm_gd_ring_write) {
++        adm_guestdbg_event_t *e = &adm_gd_ring[adm_gd_split_slot % ADM_GD_RING_CAP];
++        const uint32_t v = (adm_gd_split_hi << 16) | (value & 0xffffu);
++        if (e->type == ADM_GD_CHECKPOINT) {
++            e->index = (uint8_t)(v & 0xffu);
++            e->value = v & 0xffu;
++        } else {
++            e->value = v;
++        }
++        adm_gd_split_pc = 0xffffffffu;
++        return 1;
++    }
++    adm_gd_split_pc = 0xffffffffu;
++    if (off == 0x00) {
++        extern void adm_capture_serial_output(int c);
++        for (int i = size - 1; i >= 0; i--)
++            adm_capture_serial_output((int)((value >> (i * 8)) & 0xffu));
++        return 1;
++    }
++    if (off == 0x20) {
++        adm_gd_event(ADM_GD_CHECKPOINT, (int)(value & 0xffu), value & 0xffu, 0, 0);
++        adm_gd_first_word(off, value, size);
++        return 1;
++    }
++    if (off >= 0x24 && off < 0x28) {
++        const uint32_t word = size == 4 ? value >> 16 : value & 0xffffu;
++        if (off == 0x24 && size >= 2 && word == 0xdeadu)
++            adm_gd_event(ADM_GD_EXIT, 0, word, 0, 0);
++        return 1;
++    }
++    if (off >= 0x28 && off < 0x2c) {
++        adm_gd_event(ADM_GD_START, 0, value, 0, 0);
++        adm_gd_first_word(off, value, size);
++        return 1;
++    }
++    if (off == 0x2c) {
++        extern bool libretro_frame_end;
++        const int next = libretro_frame_end || vpos <= maxvpos_display_vsync + 1 || vpos >= minfirstline;
++        adm_gd_event(ADM_GD_PRESENT, 0, value, 0, next ? ADM_GD_FLAG_NEXT_FRAME : 0);
++        adm_gd_first_word(off, value, size);
++        return 1;
++    }
++    for (int i = 0; i < size; i++) {
++        const uint32_t o = off + (uint32_t)i;
++        if (o >= ADM_GD_BLOCK_SIZE || o < 4 || (o >= 0x20 && o < 0x30))
++            continue;
++        const uint32_t reg = o >> 2;
++        adm_gd_bytes[o] = (uint8_t)(value >> ((size - 1 - i) * 8));
++        adm_gd_mask[reg] |= (uint8_t)(1u << (o & 3u));
++        if (adm_gd_mask[reg] == 0x0fu) {
++            adm_gd_mask[reg] = 0;
++            adm_gd_commit(reg);
++        }
++    }
++    return 1;
++}
++
++/* memory.c: a read in the $B70000 bank. Returns 0 for any address that is not a register. */
++int adm_guestdbg_read(uaecptr addr, int size, uae_u32 *value) {
++    const uint32_t a = (uint32_t)addr & 0x00ffffffu;
++    if (a < ADM_GD_ARGS || a + (uint32_t)size > ADM_GD_CLOCK + 4)
++        return 0;
++    uae_u32 v = 0;
++    for (int i = 0; i < size; i++) {
++        const uint32_t b = a + (uint32_t)i;
++        const uint32_t reg = (b & ~3u);
++        const uint32_t word = reg == ADM_GD_CLOCK ? (uint32_t)((uint64_t)(get_cycles() / CYCLE_UNIT) / 4u)
++                                                  : adm_gd_args[(reg - ADM_GD_ARGS) >> 2];
++        v = (v << 8) | ((word >> ((3u - (b & 3u)) * 8u)) & 0xffu);
++    }
++    *value = v;
++    return 1;
++}
++
++/* The host's values for the argument registers ($B7E900 + index * 4). */
++RETRO_API void adm_guestdbg_set_arg(int index, uint32_t value) {
++    if (index >= 0 && index < (int)ADM_GD_ARG_COUNT)
++        adm_gd_args[index] = value;
++}
++
++/* Moves up to max events, oldest first, into out and returns how many; dropped receives
++   the events lost to overwriting since the last drain. With out NULL it only counts. */
++RETRO_API int adm_drain_guestdbg_events(void *out, int max, uint32_t *dropped) {
++    uint32_t avail = adm_gd_ring_write - adm_gd_ring_read;
++    uint32_t lost = 0;
++    if (avail > ADM_GD_RING_CAP) {
++        lost = avail - ADM_GD_RING_CAP;
++        adm_gd_ring_read += lost;
++        avail = ADM_GD_RING_CAP;
++    }
++    if (dropped) *dropped = lost;
++    if (!out || max <= 0) return (int)avail;
++    const uint32_t n = (uint32_t)max < avail ? (uint32_t)max : avail;
++    for (uint32_t i = 0; i < n; i++)
++        ((adm_guestdbg_event_t *)out)[i] = adm_gd_ring[(adm_gd_ring_read + i) % ADM_GD_RING_CAP];
++    adm_gd_ring_read += n;
++    return (int)n;
++}
++
++/* The name the program gave checkpoint (kind 0) or counter (kind 1) `index`, as read when
++   its pointer was written. Returns its length; empty when none was given. */
++RETRO_API int adm_guestdbg_get_name(int kind, int index, char *out, int cap) {
++    if (!out || cap <= 0)
++        return 0;
++    out[0] = 0;
++    if (kind < 0 || kind > 1 || index < 0 || index >= ADM_GD_SLOTS)
++        return 0;
++    strlcpy(out, adm_gd_names[kind][index], (size_t)cap);
++    return (int)strlen(out);
++}
+--- a/sources/src/memory.c
++++ b/sources/src/memory.c
+@@ -1084,6 +1084,71 @@
+ static void REGPARAM3 kickmem_wput (uaecptr, uae_u32) REGPARAM;
+ static void REGPARAM3 kickmem_bput (uaecptr, uae_u32) REGPARAM;
+ 
++#ifdef __LIBRETRO__
++/* ADM: ENGINE9000's guest debug registers, so a program instrumented for one debugger runs
++   in the other. The write block at $FC0000 is served by the kickmem put handlers below, and
++   only where the write would otherwise be dropped: a writable ROM, or an A1000 loading its
++   WCS, still gets every byte. The read block at $B7E900 needs a bank of its own, laid over
++   $B70000; every other address in that 64K goes to the bank it covered (the CIA mirror on
++   most machines), so nothing else there changes. The registers are in libretro-core.c. */
++int adm_guestdbg_write (uaecptr addr, uae_u32 value, int size);
++int adm_guestdbg_read (uaecptr addr, int size, uae_u32 *value);
++static addrbank *adm_guestdbg_under;
++static uae_u32 REGPARAM2 adm_guestdbg_lget (uaecptr addr)
++{
++	uae_u32 v;
++	return adm_guestdbg_read (addr, 4, &v) ? v : adm_guestdbg_under->lget (addr);
++}
++static uae_u32 REGPARAM2 adm_guestdbg_wget (uaecptr addr)
++{
++	uae_u32 v;
++	return adm_guestdbg_read (addr, 2, &v) ? v : adm_guestdbg_under->wget (addr);
++}
++static uae_u32 REGPARAM2 adm_guestdbg_bget (uaecptr addr)
++{
++	uae_u32 v;
++	return adm_guestdbg_read (addr, 1, &v) ? v : adm_guestdbg_under->bget (addr);
++}
++static void REGPARAM2 adm_guestdbg_lput (uaecptr addr, uae_u32 v)
++{
++	adm_guestdbg_under->lput (addr, v);
++}
++static void REGPARAM2 adm_guestdbg_wput (uaecptr addr, uae_u32 v)
++{
++	adm_guestdbg_under->wput (addr, v);
++}
++static void REGPARAM2 adm_guestdbg_bput (uaecptr addr, uae_u32 v)
++{
++	adm_guestdbg_under->bput (addr, v);
++}
++static uae_u32 REGPARAM2 adm_guestdbg_lgeti (uaecptr addr)
++{
++	return adm_guestdbg_under->lgeti ? adm_guestdbg_under->lgeti (addr) : dummy_lgeti (addr);
++}
++static uae_u32 REGPARAM2 adm_guestdbg_wgeti (uaecptr addr)
++{
++	return adm_guestdbg_under->wgeti ? adm_guestdbg_under->wgeti (addr) : dummy_wgeti (addr);
++}
++static addrbank adm_guestdbg_bank = {
++	adm_guestdbg_lget, adm_guestdbg_wget, adm_guestdbg_bget,
++	adm_guestdbg_lput, adm_guestdbg_wput, adm_guestdbg_bput,
++	default_xlate, dummy_check, NULL, NULL, _T("Guest debug registers"),
++	adm_guestdbg_lgeti, adm_guestdbg_wgeti,
++	ABFLAG_IO, S_READ, S_WRITE
++};
++static void adm_guestdbg_map (void)
++{
++	addrbank *cur = mem_banks[bankindex (0xB70000)];
++	if (cur && cur != &adm_guestdbg_bank)
++		adm_guestdbg_under = cur;
++	if (!adm_guestdbg_under)
++		return;
++	/* Keep the CIA's E-clock access timing for the addresses passed through. */
++	adm_guestdbg_bank.flags = ABFLAG_IO | (adm_guestdbg_under->flags & ABFLAG_CIA);
++	map_banks (&adm_guestdbg_bank, 0xB7, 1, 0);
++}
++#endif
++
+ MEMORY_BGET(kickmem);
+ MEMORY_WGET(kickmem);
+ MEMORY_LGET(kickmem);
+@@ -1111,6 +1176,10 @@
+ 			return;
+ 		} else
+ 			a1000_handle_kickstart (0);
++#ifdef __LIBRETRO__
++	} else if (adm_guestdbg_write (addr, b, 4)) {
++		/* ADM: a guest debug register (ENGINE9000's map at $FC0000) */
++#endif
+ 	} else if (currprefs.illegal_mem) {
+ 		write_log (_T("Illegal kickmem lput at %08x PC=%08x\n"), addr, M68K_GETPC);
+ 	}
+@@ -1131,6 +1200,10 @@
+ 			return;
+ 		} else
+ 			a1000_handle_kickstart (0);
++#ifdef __LIBRETRO__
++	} else if (adm_guestdbg_write (addr, b, 2)) {
++		/* ADM: a guest debug register (ENGINE9000's map at $FC0000) */
++#endif
+ 	} else if (currprefs.illegal_mem) {
+ 		write_log (_T("Illegal kickmem wput at %08x PC=%08x\n"), addr, M68K_GETPC);
+ 	}
+@@ -1148,6 +1221,10 @@
+ 			return;
+ 		} else
+ 			a1000_handle_kickstart (0);
++#ifdef __LIBRETRO__
++	} else if (adm_guestdbg_write (addr, b, 1)) {
++		/* ADM: a guest debug register (ENGINE9000's map at $FC0000) */
++#endif
+ 	} else if (currprefs.illegal_mem) {
+ 		write_log (_T("Illegal kickmem bput at %08x PC=%08x\n"), addr, M68K_GETPC);
+ 	}
+@@ -2999,6 +3076,9 @@
+ 	last_address_space_24 = currprefs.address_space_24;
+ 	cpuboard_map();
+ 	map_banks_set(&kickmem_bank, 0xF8, 8, 0);
++#ifdef __LIBRETRO__
++	adm_guestdbg_map ();
++#endif
+ }
+ 
+ static void kickmem_init(void)
+@@ -3271,6 +3351,10 @@
+ 		}
+ 	}
+ 
++#ifdef __LIBRETRO__
++	adm_guestdbg_map ();
++#endif
++
+ 	if (mem_hardreset) {
+ 		memory_clear ();
+ 	}

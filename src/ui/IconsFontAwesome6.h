@@ -95,6 +95,11 @@
 #define ICON_FA_IMAGE        "\xef\x80\xbe" // U+f03e
 #define ICON_FA_EYE_DROPPER  "\xef\x87\xbb" // U+f1fb
 
+// Source stepping icons
+#define ICON_FA_ARROW_TURN_UP   "\xef\x85\x88" // U+f148
+#define ICON_FA_ARROW_TURN_DOWN "\xef\x85\x89" // U+f149
+#define ICON_FA_SHARE           "\xef\x81\xa4" // U+f064
+
 // Disk menu window icons
 #define ICON_FA_HARD_DRIVE        "\xef\x82\xa0" // U+f0a0
 #define ICON_FA_FOLDER            "\xef\x81\xbb" // U+f07b

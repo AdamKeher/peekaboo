@@ -1,7 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Shared description of a memory watchpoint, so the MCP layer, the AR console and the
 // Breakpoints window all talk about the same thing.
@@ -11,6 +15,130 @@
 // and source names which agents (CPU, Copper, Blitter, DMA) can trigger it.
 
 namespace adm::core {
+
+// Conditions judged against each ACCESS rather than the watched range (core 1.108.0,
+// adm_memwatch_set_ext). UAE's own V compare builds its mask from the range length, which is
+// meaningless for a range wider than a long; these use the access width instead.
+struct WatchCondition
+{
+    // A write that leaves the value in memory unchanged does not fire (UAE's "C" flag).
+    bool changedOnly = false;
+    // The value in memory before the write must equal oldValue. Only memory that can be read
+    // back has one: a custom-register write never matches an old-value condition.
+    bool oldEnabled = false;
+    uint32_t oldValue = 0;
+    // ANDed into both the value and the old-value compare.
+    uint32_t valueMask = 0xFFFFFFFFu;
+    // 0 = any width; otherwise only accesses of exactly 1, 2 or 4 bytes fire.
+    int accessSize = 0;
+    // Address pattern instead of a range: fires when some byte of the access has
+    // (byte & addrMask) == (addr & addrMask). addrMask 0 matches every address, which is what
+    // TRAIN uses to find whichever variable goes from 3 lives to 2.
+    bool addrMaskEnabled = false;
+    uint32_t addrMask = 0xFFFFFFFFu;
+    // Host-side: a break caused by an access to one of these addresses resumes at once
+    // (TRAIN IGNORE - "not that one, keep looking").
+    std::vector<uint32_t> ignoreAddrs;
+
+    // Needs adm_memwatch_set_ext: anything beyond what the "w" command can carry.
+    [[nodiscard]] bool NeedsCoreExt() const
+    {
+        return oldEnabled || accessSize != 0 || addrMaskEnabled || valueMask != 0xFFFFFFFFu;
+    }
+    [[nodiscard]] bool Any() const { return changedOnly || NeedsCoreExt() || !ignoreAddrs.empty(); }
+    [[nodiscard]] bool Ignores(uint32_t addr) const
+    {
+        return std::find(ignoreAddrs.begin(), ignoreAddrs.end(), addr) != ignoreAddrs.end();
+    }
+    // The span the core has to watch for an address pattern: every 24-bit address that can
+    // match it, [lo, hi] inclusive. The pattern itself then filters each access.
+    [[nodiscard]] std::pair<uint32_t, uint32_t> MaskedSpan(uint32_t addr) const
+    {
+        const uint32_t lo = addr & addrMask & 0x00FFFFFFu;
+        return {lo, lo | (~addrMask & 0x00FFFFFFu)};
+    }
+};
+
+// What adm_memwatch_set_ext() takes for one slot. Flag values match ADM_MWX_* in
+// patches/series/1440-memwatch-conditions.patch.
+struct MemwatchExt
+{
+    static constexpr uint32_t kValue = 0x01;
+    static constexpr uint32_t kOld = 0x02;
+    static constexpr uint32_t kSize = 0x04;
+    static constexpr uint32_t kAddrMask = 0x08;
+    uint32_t flags = 0;
+    uint32_t value = 0;
+    uint32_t oldValue = 0;
+    uint32_t valueMask = 0xFFFFFFFFu;
+    uint32_t addrMask = 0xFFFFFFFFu;
+    uint32_t addrCompare = 0;
+    int size = 0;
+};
+
+// The core-side half of a watchpoint's conditions. A value condition rides along whenever the
+// extension is in use at all: once the slot judges by access width, UAE's V must not also judge
+// by range length.
+inline MemwatchExt BuildMemwatchExt(const WatchCondition& c, bool valueEnabled, uint32_t value,
+                                    uint32_t addr)
+{
+    MemwatchExt x;
+    x.valueMask = c.valueMask;
+    if (valueEnabled) {
+        x.flags |= MemwatchExt::kValue;
+        x.value = value;
+    }
+    if (c.oldEnabled) {
+        x.flags |= MemwatchExt::kOld;
+        x.oldValue = c.oldValue;
+    }
+    if (c.accessSize == 1 || c.accessSize == 2 || c.accessSize == 4) {
+        x.flags |= MemwatchExt::kSize;
+        x.size = c.accessSize;
+    }
+    if (c.addrMaskEnabled) {
+        x.flags |= MemwatchExt::kAddrMask;
+        x.addrMask = c.addrMask;
+        x.addrCompare = addr;
+    }
+    return x;
+}
+
+// One line for tables, tooltips and the console: "old=$3 val=$2 .b changed mask=$0".
+inline std::string DescribeWatchCondition(const WatchCondition& c, bool valueEnabled,
+                                          uint32_t value)
+{
+    std::string s;
+    auto hex = [](uint32_t v) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "$%X", v);
+        return std::string(buf);
+    };
+    auto add = [&s](const std::string& part) {
+        if (!s.empty())
+            s += ' ';
+        s += part;
+    };
+    if (c.oldEnabled)
+        add("old=" + hex(c.oldValue));
+    if (valueEnabled)
+        add("val=" + hex(value));
+    if (c.valueMask != 0xFFFFFFFFu)
+        add("vmask=" + hex(c.valueMask));
+    if (c.changedOnly)
+        add("changed");
+    if (c.accessSize == 1)
+        add(".b");
+    else if (c.accessSize == 2)
+        add(".w");
+    else if (c.accessSize == 4)
+        add(".l");
+    if (c.addrMaskEnabled)
+        add("amask=" + hex(c.addrMask));
+    if (!c.ignoreAddrs.empty())
+        add("ignoring " + std::to_string(c.ignoreAddrs.size()));
+    return s;
+}
 
 struct WatchpointSpec
 {
@@ -36,6 +164,8 @@ struct WatchpointSpec
     uint32_t maxHits = 0;
     // Remove the watchpoint after it first fires (host-side).
     bool oneShot = false;
+    // Old value, access width, address pattern, value mask, changed-only, ignored addresses.
+    WatchCondition cond;
 
     // "r", "w", "rw", "x", "rwx", ... in the order read/write/exec. Empty if nothing is set.
     std::string AccessString() const
@@ -85,6 +215,12 @@ struct WatchpointHit
     int size = 0;       // access width in bytes
     std::string source; // resolved agent name (CPU/Copper/Blitter/...) when known
     uint64_t frame = 0; // emulated frame the hit was recorded on
+    // Beam position of the access: exact from the core's log ring (core 1.106.0), or where
+    // the machine stopped - one instruction later - on the older stop-and-resume path.
+    // -1 when unknown.
+    int vpos = -1;
+    int hpos = -1;
+    bool beamExact = false;
 };
 
 } // namespace adm::core

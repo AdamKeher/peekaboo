@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "FrameDigest.h"
 #include "FrameInput.h"
 
 namespace adm::core {
@@ -42,6 +43,18 @@ struct ScenarioManifest
     // September goldens. Empty in a file blessed before these existed.
     std::string blessedCore;
     std::string blessedCoreHash;
+    // Rows and columns left out of every video digest, goldens and replays alike. Changing
+    // them means blessing again: the spans are folded into the digests.
+    DigestExclusions exclusions;
+    // ENGINE9000's cooperative smoke mode: compare only the pictures the program marks as
+    // complete through its present register ($FC002C), in order, not every frame - so a
+    // change that moves the timing but not the output still passes. Audio and RAM are not
+    // compared in this mode.
+    bool presentMarkers = false;
+    // Present mode starts paused, until the program writes nonzero to $FC0028.
+    bool startOnWrite = false;
+    // What the program reads at $B7E900 + n*4 (its guest debug arguments) during the replay.
+    std::vector<uint32_t> debugArgs;
 };
 
 // What one frame is expected to look like. `audioSamples` is kept out of the audio hash on
@@ -66,6 +79,15 @@ struct ScenarioRamDigest
 // A PNG of the frame as it looked when the scenario was blessed. Sparse - one every N
 // frames - because the point is to give a divergence somewhere to be looked at, not to
 // store a film.
+// A picture the program marked as complete (present mode): the frame it appeared in, and
+// that frame's video digest.
+struct ScenarioPresent
+{
+    uint64_t frame = 0;
+    uint64_t video = 0;
+    bool operator==(const ScenarioPresent&) const = default;
+};
+
 struct ScenarioKeyframe
 {
     uint64_t frame = 0;
@@ -77,7 +99,9 @@ struct ScenarioGolden
     std::vector<ScenarioFrameDigest> frames;
     std::vector<ScenarioRamDigest> ram;
     std::vector<ScenarioKeyframe> keyframes;
-
+    // Present mode's pictures, in the order the program marked them. Stored in a chunk of
+    // its own (PRES), so an older reader skips it.
+    std::vector<ScenarioPresent> presents;
     bool Empty() const { return frames.empty(); }
     // The blessed PNG nearest to (at or before) `frame`, or nullptr when there is none.
     const ScenarioKeyframe* NearestKeyframe(uint64_t frame) const;
@@ -93,8 +117,8 @@ struct ScenarioGolden
  *   'P' 'K' 'S' 'C' | uint32 version | { char tag[4], uint64 length, bytes } ...
  *
  * MANI (JSON manifest, required), SEED (save state, absent = cold boot), INPT (frameCount x
- * FrameInput in FrameInputCodec's layout), GOLD (the digest table). Unknown chunks are
- * skipped, so a newer writer's file still loads.
+ * FrameInput in FrameInputCodec's layout), GOLD (the digest table), PRES (present mode's
+ * pictures). Unknown chunks are skipped, so a newer writer's file still loads.
  *
  * Input is indexed BY POSITION, not by frame number. Frame numbers are not dense - a frame
  * the machine never completed leaves a hole, a mid-frame breakpoint stop being the usual

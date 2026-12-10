@@ -9,6 +9,7 @@
 #include <nfd.h>
 #include <stb_image.h>
 
+#include "core/GuestDebug.h"
 #include "core/LaunchOptions.h"
 #include "core/Logger.h"
 #include "core/PrivateFeatures.h"
@@ -269,6 +270,15 @@ int main(int argc, char** argv)
             fmt::print("  --dh0-ro       Make the command-line DH0 mount read-only.\n");
             fmt::print("  --dh1-ro       Make the command-line DH1 mount read-only.\n");
             fmt::print("  --play-scenario PATH  Replay a .pkscn scenario file.\n");
+            fmt::print("  --debug-arg VALUE     A guest debug argument: the program reads the\n"
+                       "                        first at $B7E900, the next at $B7E904, up to\n"
+                       "                        ten (decimal, 0x or $ hex).\n");
+            fmt::print("  --exit-on-guest-exit  Quit, without asking to save, when the program\n"
+                       "                        writes $DEAD to $FC0024 (it pauses otherwise).\n");
+            fmt::print(
+                "  --frame-timing FILE   Time the program's checkpoint phases while it has\n"
+                "                        written nonzero to $FC0028, and write ENGINE9000's\n"
+                "                        CSV records (colour clocks) to FILE.\n");
             fmt::print("\nRunning several instances side by side (each defaults to a plain "
                        "launch):\n");
             fmt::print(
@@ -321,6 +331,24 @@ int main(int argc, char** argv)
                 launch.hidden = true;
             } else if (arg == "--private-features") {
                 launch.privateFeatures = true;
+            } else if (arg == "--exit-on-guest-exit") {
+                launch.exitOnGuestExit = true;
+            } else if ((arg == "--frame-timing" && hasValue) ||
+                       arg.rfind("--frame-timing=", 0) == 0) {
+                launch.frameTimingPath = arg == "--frame-timing" ? argv[++i] : arg.substr(15);
+            } else if ((arg == "--debug-arg" && hasValue) || arg.rfind("--debug-arg=", 0) == 0) {
+                const std::string value = arg == "--debug-arg" ? argv[++i] : arg.substr(12);
+                const auto parsed = adm::core::ParseGuestDebugArg(value);
+                if (!parsed) {
+                    fmt::print(stderr, "--debug-arg: '{}' is not a 32-bit integer\n", value);
+                    return 1;
+                }
+                if (launch.debugArgs.size() >= adm::core::kGuestDebugArgCount) {
+                    fmt::print(stderr, "--debug-arg: at most {} values\n",
+                               adm::core::kGuestDebugArgCount);
+                    return 1;
+                }
+                launch.debugArgs.push_back(*parsed);
             }
         }
         if (!launch.profileDir.empty()) {
@@ -640,7 +668,8 @@ int main(int argc, char** argv)
         } else if (arg == "--exit-after-record") {
             exitAfterRecord = true;
         } else if (arg == "--profile" || arg == "--http-port" || arg == "--mcp-port" ||
-                   arg == "--gdb-port" || arg == "--mcp-token" || arg == "--model") {
+                   arg == "--gdb-port" || arg == "--mcp-token" || arg == "--model" ||
+                   arg == "--debug-arg" || arg == "--frame-timing") {
             ++i; // read before Application was made
         } else if (i == 1 && arg.rfind("-", 0) != 0) {
             // Legacy/Drag-and-drop: First argument is a file if not a flag
@@ -666,6 +695,14 @@ int main(int argc, char** argv)
             if (!found)
                 adm::core::Logger::Error("Startup: unknown machine model '{}'", launch.model);
         }
+        if (!launch.debugArgs.empty()) {
+            std::array<uint32_t, adm::core::kGuestDebugArgCount> args{};
+            std::copy(launch.debugArgs.begin(), launch.debugArgs.end(), args.begin());
+            emulatorView->GetEmulator()->SetGuestDebugArgs(args);
+        }
+        if (!launch.frameTimingPath.empty())
+            emulatorView->GetEmulator()->SetFrameTimingMode(
+                adm::core::FrameTimingMode::FollowStart);
     }
 
     // Load gathered files
@@ -998,6 +1035,7 @@ int main(int argc, char** argv)
             ctx.onFindNext = [&]() { app.TriggerFindNext(); };
             ctx.onFindPrev = [&]() { app.TriggerFindPrevious(); };
             ctx.showAdvancedFind = app.GetShowAdvancedFindPtr();
+            ctx.showMusicAndPackers = app.GetShowMusicAndPackersPtr();
             // Status
             ctx.hasUnsavedChanges = app.HasUnsavedChanges();
             ctx.hasFile = app.HasFileLoaded();
@@ -1068,6 +1106,10 @@ int main(int argc, char** argv)
                 };
             }
             ctx.onStepOver = [&]() { app.StepOverEmulator(); };
+            ctx.onSourceStep = [&](adm::core::SourceStepKind kind) {
+                app.SourceStepEmulator(kind);
+            };
+            ctx.hasSourceLines = app.HasSourceLines();
             ctx.onStepFrame = [&]() { app.StepFrameEmulator(); };
             ctx.onStepFrameBack = [&]() { app.StepFrameBackEmulator(); };
             ctx.frameHistory = app.GetFrameHistoryMenuState();

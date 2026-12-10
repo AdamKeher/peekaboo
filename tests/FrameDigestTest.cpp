@@ -151,3 +151,92 @@ TEST(Fnv1a64Test, ScalarFoldIsEndianIndependentByConstruction)
         le[i] = static_cast<uint8_t>(value >> (8 * i));
     EXPECT_EQ(Fnv1a64Value(value), Fnv1a64(le, 8));
 }
+
+// ---- Smoke exclusions ---------------------------------------------------------------
+
+TEST(FrameDigestExclusionsTest, NoExclusionsIsTheOriginalDigest)
+{
+    // Every golden blessed before exclusions existed has to keep matching.
+    const auto a = MakeFrame(64, 32, 2, 8, 3, 0xAA);
+    EXPECT_EQ(HashFramebuffer(a.data(), 64, 32, 136, 2, 0, DigestExclusions{}),
+              HashFramebuffer(a.data(), 64, 32, 136, 2, 0));
+}
+
+TEST(FrameDigestExclusionsTest, AnExcludedRowDoesNotReachTheDigest)
+{
+    DigestExclusions ex;
+    ex.rows = {{4, 6}};
+    auto a = MakeFrame(64, 32, 2, 0, 3, 0);
+    const uint64_t before = HashFramebuffer(a.data(), 64, 32, 128, 2, 0, ex);
+    a[5 * 128 + 10] ^= 0xFF; // row 5: excluded
+    EXPECT_EQ(HashFramebuffer(a.data(), 64, 32, 128, 2, 0, ex), before);
+    a[7 * 128 + 10] ^= 0xFF; // row 7: kept
+    EXPECT_NE(HashFramebuffer(a.data(), 64, 32, 128, 2, 0, ex), before);
+}
+
+TEST(FrameDigestExclusionsTest, AnExcludedColumnDoesNotReachTheDigest)
+{
+    DigestExclusions ex;
+    ex.columns = {{0, 1}, {60, 63}};
+    auto a = MakeFrame(64, 32, 4, 0, 9, 0);
+    const uint64_t before = HashFramebuffer(a.data(), 64, 32, 256, 4, 0, ex);
+    a[3 * 256 + 61 * 4 + 2] ^= 0x55; // column 61: excluded
+    a[9 * 256 + 1 * 4] ^= 0x55;      // column 1: excluded
+    EXPECT_EQ(HashFramebuffer(a.data(), 64, 32, 256, 4, 0, ex), before);
+    a[9 * 256 + 2 * 4] ^= 0x55; // column 2: kept
+    EXPECT_NE(HashFramebuffer(a.data(), 64, 32, 256, 4, 0, ex), before);
+}
+
+TEST(FrameDigestExclusionsTest, DifferentExclusionsGiveDifferentDigests)
+{
+    // A golden blessed with one set must not quietly match a run with another, even when
+    // the excluded pixels happen to agree.
+    const auto a = MakeFrame(64, 32, 2, 0, 1, 0);
+    DigestExclusions one;
+    one.rows = {{0, 0}};
+    DigestExclusions two;
+    two.rows = {{0, 0}, {40, 50}}; // beyond the frame: same pixels hashed
+    EXPECT_NE(HashFramebuffer(a.data(), 64, 32, 128, 2, 0, one),
+              HashFramebuffer(a.data(), 64, 32, 128, 2, 0, two));
+}
+
+TEST(FrameDigestExclusionsTest, ExcludingEverythingStillDigestsTheGeometry)
+{
+    DigestExclusions ex;
+    ex.rows = {{0, 1000}};
+    const auto a = MakeFrame(64, 32, 2, 0, 1, 0);
+    EXPECT_NE(HashFramebuffer(a.data(), 64, 32, 128, 2, 0, ex), 0u);
+    EXPECT_NE(HashFramebuffer(a.data(), 64, 32, 128, 2, 0, ex),
+              HashFramebuffer(a.data(), 64, 16, 128, 2, 0, ex));
+}
+
+TEST(FrameDigestExclusionsTest, ParsesEngine9000Pairs)
+{
+    std::vector<DigestExclusions::Span> spans;
+    std::string error;
+    ASSERT_TRUE(DigestExclusions::ParseSpans("0,9, 250,255", spans, error)) << error;
+    ASSERT_EQ(spans.size(), 2u);
+    EXPECT_EQ(spans[0].first, 0u);
+    EXPECT_EQ(spans[0].last, 9u);
+    EXPECT_EQ(spans[1].first, 250u);
+    EXPECT_EQ(spans[1].last, 255u);
+    EXPECT_EQ(DigestExclusions::FormatSpans(spans), "0-9,250-255");
+
+    EXPECT_FALSE(DigestExclusions::ParseSpans("1,2,3", spans, error)); // odd count
+    EXPECT_FALSE(DigestExclusions::ParseSpans("9,1", spans, error));   // backwards
+    EXPECT_FALSE(DigestExclusions::ParseSpans("a,b", spans, error));
+    EXPECT_FALSE(DigestExclusions::ParseSpans("1,,2", spans, error));
+    EXPECT_EQ(spans.size(), 2u); // a failed parse leaves the list alone
+
+    ASSERT_TRUE(DigestExclusions::ParseSpans("none", spans, error));
+    EXPECT_TRUE(spans.empty());
+}
+
+TEST(FrameDigestExclusionsTest, DescribesBothAxes)
+{
+    DigestExclusions ex;
+    EXPECT_EQ(ex.Describe(), "none");
+    ex.rows = {{0, 9}};
+    ex.columns = {{300, 300}};
+    EXPECT_EQ(ex.Describe(), "rows 0-9, columns 300");
+}

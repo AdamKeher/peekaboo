@@ -143,6 +143,7 @@ void PreferencesView::Open()
 {
     m_isOpen = true;
     m_needsLoad = true;
+    m_ripLoaded = false;
 }
 
 void PreferencesView::OpenAppearance()
@@ -299,6 +300,78 @@ void PreferencesView::ScanKickstartRoms()
     m_romScanRan = true;
     if (m_romScanSupported)
         m_scannedRoms = core::KickstartRoms::Scan(*m_emulator, m_kickstartRomDir);
+}
+
+void PreferencesView::DrawRipToolsSettings()
+{
+    ImGui::Spacing();
+    ImGui::SeparatorText("Packers & Music Rips (xfd-native, prowiz)");
+    ImGui::Spacing();
+
+    const auto& p = m_userPrefs->Get();
+    if (!m_ripLoaded) {
+        m_ripXfdPath = p.xfdnativePath;
+        m_ripProwizPath = p.prowizPath;
+        m_ripSlavesDir = p.xfdSlavesDir;
+        m_ripLoaded = true;
+    }
+    bool identify = p.identifyPackers;
+    bool changed = false;
+
+    const float browseW = ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2;
+    const float labelW = Em(110);
+    // One path row: a label, the text (applied when editing ends) and a Browse button.
+    auto pathRow = [&](const char* label, const char* id, std::string& value, bool folder) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine(labelW);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browseW -
+                                ImGui::GetStyle().ItemSpacing.x);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s", value.c_str());
+        if (ImGui::InputTextWithHint(id, folder ? "none" : "find it", buf, sizeof(buf)))
+            value = buf;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            changed = true;
+        ImGui::SameLine();
+        ImGui::PushID(id);
+        if (ImGui::Button("Browse...")) {
+            nfdchar_t* outPath = nullptr;
+            const nfdresult_t result = folder ? NFD_PickFolder(&outPath, nullptr)
+                                              : NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+            ImGui::GetIO().ClearInputKeys();
+            if (result == NFD_OKAY) {
+                value = outPath;
+                NFD_FreePath(outPath);
+                changed = true;
+            }
+        }
+        ImGui::PopID();
+    };
+    pathRow("xfdnative", "##xfdnative", m_ripXfdPath, false);
+    pathRow("prowiz", "##prowiz", m_ripProwizPath, false);
+    pathRow("xfd slaves", "##xfdslaves", m_ripSlavesDir, true);
+    HelpMarker("Empty paths find the programs in the tools folder beside Peekaboo, then on PATH. "
+               "The slaves folder adds external xfd slaves (LIBS:xfd) to the ones built into "
+               "xfdnative; leave it empty for the built-in ones only.");
+
+    if (ImGui::Checkbox("Name the packer of every file when a disk opens", &identify))
+        changed = true;
+
+    if (m_ripToolsStatus) {
+        const auto [xfd, prowiz] = m_ripToolsStatus();
+        for (const auto* line : {&xfd, &prowiz}) {
+            if (line->usable)
+                ImGui::TextDisabled("%s", line->text.c_str());
+            else
+                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", line->text.c_str());
+        }
+    }
+
+    if (changed &&
+        m_userPrefs->SetRipTools(m_ripXfdPath, m_ripProwizPath, m_ripSlavesDir, identify) &&
+        m_ripToolsChanged)
+        m_ripToolsChanged();
 }
 
 void PreferencesView::LoadSettings()
@@ -575,6 +648,8 @@ void PreferencesView::DrawGeneralTab()
 
     if (changed)
         m_userPrefs->SetMcpSettings(enabled, port, token);
+
+    DrawRipToolsSettings();
 
     ImGui::Spacing();
     ImGui::SeparatorText("GDB Server (VS Code / source-level debugging)");

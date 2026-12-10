@@ -23,6 +23,30 @@ struct FunctionSymbol
 };
 
 /**
+ * @brief Any named, defined symbol from an ELF symbol table, for the Symbols window.
+ *
+ * Functions, data objects (STT_OBJECT) and plain labels (STT_NOTYPE - what an assembler
+ * emits for every label it keeps). Undefined, absolute and common symbols, section and file
+ * symbols, and the compiler's ".L" locals are left out. Addresses are link-time, like
+ * FunctionSymbol's.
+ */
+struct ElfSymbol
+{
+    enum class Kind : uint8_t {
+        Function,
+        Object,
+        Label,
+    };
+    uint32_t address = 0;
+    uint32_t size = 0;
+    std::string name;
+    Kind kind = Kind::Label;
+    bool global = false; // STB_GLOBAL or STB_WEAK
+    std::string section; // ".text", ".data", ... (empty if the ELF names none)
+    bool inCode = false; // its section is executable (SHF_EXECINSTR)
+};
+
+/**
  * @brief Reads function symbols from an ELF file's .symtab section.
  *
  * This is Stage 1 of the source-level profiler: it answers "which function is
@@ -57,11 +81,14 @@ public:
     /// Clear all loaded symbols.
     void Clear();
 
-    [[nodiscard]] bool IsLoaded() const { return !m_functions.empty(); }
+    [[nodiscard]] bool IsLoaded() const { return !m_functions.empty() || !m_all.empty(); }
     [[nodiscard]] size_t FunctionCount() const { return m_functions.size(); }
 
     /// Functions sorted ascending by link-time address.
     [[nodiscard]] const std::vector<FunctionSymbol>& Functions() const { return m_functions; }
+    /// Every named symbol of every kind ElfSymbol keeps, sorted by address. Filled by the same
+    /// load. An ELF with labels and no functions (what an assembler produces) loads too.
+    [[nodiscard]] const std::vector<ElfSymbol>& AllSymbols() const { return m_all; }
 
     /// Path this was loaded from (empty for in-memory loads).
     [[nodiscard]] const std::string& SourcePath() const { return m_sourcePath; }
@@ -99,6 +126,7 @@ public:
 
 private:
     std::vector<FunctionSymbol> m_functions; // sorted ascending by address
+    std::vector<ElfSymbol> m_all;            // sorted ascending by address
     std::string m_sourcePath;
 };
 

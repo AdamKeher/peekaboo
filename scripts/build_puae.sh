@@ -50,7 +50,7 @@ WINUAE_DIR="$EXTERNAL_DIR/winuae-picasso96"
 
 # The ADM patch revision, reported by adm_get_version() and logged by the host on core load.
 # Bump this on every rebuild so a stale DLL is visible. Keep it identical in build_puae.ps1.
-ADM_VERSION="1.104.0+$UPSTREAM_SHA7"
+ADM_VERSION="1.111.1+$UPSTREAM_SHA7"
 
 # Ensure directories exist
 mkdir -p "$EXTERNAL_DIR"
@@ -454,17 +454,22 @@ echo "Building libretro-uae..."
 # present. set -e catches a failed make; it cannot catch "make did nothing and an old DLL is
 # still lying here".
 BUILD_MARKER="$(mktemp)"
-if [[ "$OSTYPE" == "darwin"* ]]; then
+if [[ "$OSTYPE" == "darwin"* || "$OSTYPE" == "linux"* ]]; then
     make -f Makefile -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 else
+    # MinGW: a DLL exports nothing unless told to, and the application looks the adm_* entry
+    # points up by name. (ELF and Mach-O export default-visibility symbols already, and GNU ld
+    # for ELF rejects the option.)
     make -f Makefile LDFLAGS="-Wl,--export-all-symbols" -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 fi
 
 # determine extension based on OS
 if [[ "$OSTYPE" == "darwin"* ]]; then
     LIB_EXT="dylib"
+elif [[ "$OSTYPE" == "linux"* ]]; then
+    LIB_EXT="so"
 else
-    LIB_EXT="dll" # Assuming Windows for non-mac, simplifying for now
+    LIB_EXT="dll" # MinGW / MSYS
 fi
 
 TARGET_LIB="puae_libretro.${LIB_EXT}"

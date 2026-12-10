@@ -1,5 +1,6 @@
 #include "DebuggerView.h"
 #include "../../core/DebugFrame.h"
+#include "../../core/DebugSymbols.h"
 #include "../../core/MemoryAnnotations.h"
 #include "../../core/MemoryLocks.h"
 #include "../../core/SegListResolver.h"
@@ -25,6 +26,11 @@
 #include "EmulatorView.h"
 #include "MemoryAnnotationsView.h"
 
+#include <nfd.h>
+
+#include <filesystem>
+#include <fstream>
+
 namespace adm::ui {
 
 DebuggerView::DebuggerView(EmulatorView* emulatorView)
@@ -40,6 +46,8 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
       m_audioView(std::make_unique<DebuggerAudioView>(emulatorView)),
       m_scrubberView(std::make_unique<DebuggerFrameScrubberView>()),
       m_callStackView(std::make_unique<DebuggerCallStackView>()),
+      m_symbolsView(std::make_unique<DebuggerSymbolsView>()),
+      m_checkpointsView(std::make_unique<DebuggerCheckpointsView>()),
       m_annotations(std::make_unique<core::MemoryAnnotations>()),
       m_locks(std::make_unique<core::MemoryLocks>()),
       m_breakpointsView(std::make_unique<BreakpointsView>(emulatorView)),
@@ -243,6 +251,193 @@ void DebuggerView::BuildAddressContext()
     });
     m_callStackView->SetOnOpenSource(
         [this](const std::string& file, uint32_t line) { m_disasmView->OpenSource(file, line); });
+
+    // Symbols window: the address links, and the hunk symbol table it can load.
+    m_symbolsView->SetAddressContext(&m_addrCtx);
+    m_symbolsView->onLoadExecutable = [this]() {
+        nfdchar_t* outPath = nullptr;
+        const nfdresult_t r = NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+        ImGui::GetIO().ClearInputKeys(); // the dialog blocks and can swallow key-up events
+        if (r != NFD_OKAY || !outPath)
+            return;
+        const std::string path(outPath);
+        NFD_FreePath(outPath);
+        std::string error;
+        if (!LoadHunkSymbols(path, error))
+            m_consoleView->AddOutputLine("Symbols: " + error);
+    };
+    m_symbolsView->onLocate = [this]() {
+        std::string error;
+        if (!LocateHunkSymbols(error))
+            m_consoleView->AddOutputLine("Symbols: " + error);
+    };
+    m_symbolsView->onUnloadExecutable = [this]() { UnloadHunkSymbols(); };
+
+    // Checkpoints window and CP share the profile.
+    m_checkpointsView->onReset = [this]() { m_checkpointProfile.Reset(); };
+    m_consoleView->SetCheckpointProfile(&m_checkpointProfile);
+
+    // Frame timing: the same hooks for the window, FT and get_frame_timing.
+    auto emulator = [this]() -> AmigaEmulator* {
+        return m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    };
+    m_frameTimingHooks.log = [this]() -> const core::FrameTimingLog* { return &m_frameTimingLog; };
+    m_frameTimingHooks.sites = [emulator]() {
+        AmigaEmulator* emu = emulator();
+        return emu ? emu->FrameTimingSites() : std::vector<core::FrameTimingSite>{};
+    };
+    m_frameTimingHooks.mode = [emulator]() {
+        AmigaEmulator* emu = emulator();
+        return emu ? emu->GetFrameTimingMode() : core::FrameTimingMode::Off;
+    };
+    m_frameTimingHooks.capturing = [emulator]() {
+        AmigaEmulator* emu = emulator();
+        return emu && emu->FrameTimingCapturing();
+    };
+    m_frameTimingHooks.setMode = [emulator](core::FrameTimingMode mode) {
+        AmigaEmulator* emu = emulator();
+        if (!emu || !emu->HasFrameTiming())
+            return false;
+        emu->SetFrameTimingMode(mode);
+        return true;
+    };
+    m_frameTimingHooks.reset = [this]() { m_frameTimingLog.Reset(); };
+    m_frameTimingHooks.phaseName = [this](int phase) {
+        if (phase < 0 || phase >= core::CheckpointProfile::kSlots)
+            return std::string("?");
+        return core::CheckpointLabel(m_checkpointProfile.Checkpoints()[static_cast<size_t>(phase)],
+                                     phase);
+    };
+    m_frameTimingHooks.where = [this](uint32_t pc) {
+        uint32_t offset = 0;
+        const core::ProgramSymbol* sym =
+            core::FindSymbolForAddress(GetProgramSymbols(), pc, offset);
+        if (!sym)
+            return std::string{};
+        return offset ? fmt::format("{}+${:X}", sym->name, offset) : sym->name;
+    };
+    m_consoleView->SetFrameTimingHooks(m_frameTimingHooks);
+    m_checkpointsView->SetAddressContext(&m_addrCtx);
+
+    ARConsoleView::SymbolHooks hooks;
+    hooks.list = [this]() { return GetProgramSymbols(true); };
+    hooks.load = [this](const std::string& path, std::string& error) {
+        return LoadHunkSymbols(path, error);
+    };
+    hooks.locate = [this](std::string& error) { return LocateHunkSymbols(error); };
+    hooks.unload = [this]() { UnloadHunkSymbols(); };
+    m_consoleView->SetSymbolHooks(std::move(hooks));
+}
+
+std::vector<core::AmigaSegment> DebuggerView::WalkActiveSeglist() const
+{
+    if (!m_emulatorView || !m_emulatorView->IsRunning())
+        return {};
+    const auto regions = m_emulatorView->GetFreshMemoryRegions();
+    auto find = [&regions](uint32_t addr, uint32_t len) -> const uint8_t* {
+        for (const auto& r : regions)
+            if (r.hostPtr && addr >= r.amigaAddr &&
+                static_cast<uint64_t>(addr) + len <= static_cast<uint64_t>(r.amigaAddr) + r.size)
+                return r.hostPtr + (addr - r.amigaAddr);
+        return nullptr;
+    };
+    auto readLong = [&find](uint32_t addr, bool& ok) -> uint32_t {
+        const uint8_t* p = find(addr, 4);
+        if (!p) {
+            ok = false;
+            return 0;
+        }
+        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    };
+    auto readByte = [&find](uint32_t addr, bool& ok) -> uint8_t {
+        const uint8_t* p = find(addr, 1);
+        if (!p) {
+            ok = false;
+            return 0;
+        }
+        return *p;
+    };
+    return core::SegListResolver::ResolveActiveProcess(readLong, readByte);
+}
+
+bool DebuggerView::LocateHunkSymbols(std::string& error)
+{
+    if (m_hunkSymbols.Empty()) {
+        error = "no executable loaded";
+        return false;
+    }
+    auto segments = WalkActiveSeglist();
+    if (segments.empty()) {
+        error = "no running program found (start it, then Locate)";
+        return false;
+    }
+    // A seglist with a different number of segments belongs to some other program - the
+    // shell, typically, before the program has started.
+    if (segments.size() != m_hunkSymbols.hunkKinds.size()) {
+        error = "the running process has " + std::to_string(segments.size()) +
+                " segment(s), the executable " + std::to_string(m_hunkSymbols.hunkKinds.size()) +
+                " hunk(s): it is not the one running";
+        return false;
+    }
+    m_hunkSymbols.segments = std::move(segments);
+    GetProgramSymbols(true);
+    return true;
+}
+
+bool DebuggerView::LoadHunkSymbols(const std::string& path, std::string& error)
+{
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f) {
+        error = "cannot open " + path;
+        return false;
+    }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                     std::istreambuf_iterator<char>());
+    core::HunkSymbolSet set;
+    if (!core::HunkSymbolSet::FromExecutable(bytes, set, error))
+        return false;
+    set.path = path;
+    m_hunkSymbols = std::move(set);
+    std::string locateError;
+    LocateHunkSymbols(locateError); // not an error yet: the program may start later
+    GetProgramSymbols(true);
+    return true;
+}
+
+void DebuggerView::UnloadHunkSymbols()
+{
+    m_hunkSymbols = core::HunkSymbolSet{};
+    GetProgramSymbols(true);
+}
+
+const std::vector<core::ProgramSymbol>& DebuggerView::GetProgramSymbols(bool force)
+{
+    const double now = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0.0;
+    if (!force && m_programSymbolsAt >= 0.0 && now - m_programSymbolsAt < 1.0)
+        return m_programSymbols;
+    m_programSymbolsAt = now;
+
+    // A loaded table that has not been placed yet keeps trying, quietly, once a second.
+    if (!m_hunkSymbols.Empty() && !m_hunkSymbols.Placed()) {
+        auto segments = WalkActiveSeglist();
+        if (!segments.empty() && segments.size() == m_hunkSymbols.hunkKinds.size())
+            m_hunkSymbols.segments = std::move(segments);
+    }
+
+    auto fresh = core::CollectProgramSymbols(&m_sourceDebug, &m_hunkSymbols,
+                                             m_annotations ? &m_annotations->All() : nullptr);
+    const bool same =
+        fresh.size() == m_programSymbols.size() &&
+        std::equal(fresh.begin(), fresh.end(), m_programSymbols.begin(),
+                   [](const core::ProgramSymbol& a, const core::ProgramSymbol& b) {
+                       return a.address == b.address && a.kind == b.kind && a.name == b.name;
+                   });
+    if (!same) {
+        m_programSymbols = std::move(fresh);
+        ++m_programSymbolsGen;
+    }
+    return m_programSymbols;
 }
 
 DebuggerView::~DebuggerView() = default;
@@ -302,6 +497,21 @@ void DebuggerView::Draw()
         m_callStackView->SetStack(m_scrubberView->GetCallStackAt(lRef), lRef, TraceStackState());
     }
     m_callStackView->Draw();
+    if (m_symbolsView->IsOpen()) {
+        const auto& symbols = GetProgramSymbols();
+        std::string source;
+        if (m_sourceDebug.symbols)
+            source =
+                std::filesystem::u8path(m_sourceDebug.symbols->SourcePath()).filename().string();
+        if (!m_hunkSymbols.Empty()) {
+            const std::string exe = std::filesystem::u8path(m_hunkSymbols.path).filename().string();
+            source += (source.empty() ? "" : " + ") + exe;
+        }
+        m_symbolsView->SetSymbols(&symbols, std::move(source), m_programSymbolsGen);
+        m_symbolsView->SetHunkState(!m_hunkSymbols.Empty(), m_hunkSymbols.Placed());
+    }
+    m_symbolsView->Draw();
+    m_checkpointsView->Draw(m_checkpointProfile, &m_frameTimingHooks);
     m_trainerView->Draw();
     m_consoleView->Draw();
     m_annotationsView->Draw();
@@ -381,10 +591,19 @@ void DebuggerView::SetCpuTraceData(const adm::AmigaEmulator::CpuTraceEntry* entr
 
 void DebuggerView::SetSourceDebugContext(adm::core::SourceDebugContext context)
 {
+    // A new epoch means the readers were replaced, and the replacements can sit at the old
+    // addresses (the same ELF loaded again allocates the same sizes). The child views detect a
+    // change by comparing pointers, so take them through "no symbols" first: otherwise they
+    // keep caches built from the program that is gone.
+    const bool replaced = context.epoch != m_sourceDebug.epoch;
     m_sourceDebug = std::move(context);
     // Any change to the program or its load address invalidates a cached unwind.
     m_liveStackValid = false;
     m_liveStackRun = UINT64_MAX;
+    if (replaced) {
+        m_disasmView->SetFunctionSymbols(nullptr, nullptr, {});
+        m_scrubberView->SetFunctionSymbols(nullptr, nullptr, nullptr, {});
+    }
     m_disasmView->SetFunctionSymbols(m_sourceDebug.symbols, m_sourceDebug.lines,
                                      m_sourceDebug.segments);
     m_scrubberView->SetFunctionSymbols(m_sourceDebug.symbols, m_sourceDebug.lines,
@@ -1096,6 +1315,17 @@ void DebuggerView::AddConsoleOutputLine(const std::string& line)
 }
 
 void DebuggerView::MarkMemoryRegionsDirty() { m_memoryView->MarkRegionsDirty(); }
+
+void DebuggerView::NotifySourceStep()
+{
+    if (m_disasmView)
+        m_disasmView->RequestScrollToPc();
+}
+
+std::optional<std::string> DebuggerView::SourceLineText(const std::string& dwarfPath, uint32_t line)
+{
+    return m_disasmView ? m_disasmView->SourceLineText(dwarfPath, line) : std::nullopt;
+}
 
 void DebuggerView::NotifyDebugBreak()
 {

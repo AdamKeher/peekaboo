@@ -96,6 +96,7 @@
 #include "DebugInline.h"
 #include "DebugLines.h"
 #include "DebugSymbols.h"
+#include "DebugVariables.h"
 #include "DiskSearcher.h"
 #include "DiskValidator.h"
 #include "ExocetPack.h"
@@ -202,6 +203,16 @@ Application::Application()
     };
     viewerOps.updateHostDirectoryDocument = [this](DiskDocument* doc) {
         UpdateHostDirectoryDocument(doc);
+    };
+    viewerOps.decrunched = [](DiskDocument* doc, uint32_t sector, std::string content,
+                              std::string& packer) {
+        const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(content.data()),
+                                             content.size());
+        const auto decrunched = doc->packers.Decrunched(sector, core::ContentHash(bytes));
+        if (!decrunched)
+            return content;
+        packer = doc->packers.Find(sector)->identify.PackerChain();
+        return std::string(decrunched->begin(), decrunched->end());
     };
     m_viewerLauncher.Init(&m_fontManager, &m_textureManager, &m_audioEngine, &m_userPrefs,
                           std::move(viewerOps));
@@ -440,6 +451,10 @@ void Application::Shutdown()
     m_logView.reset();
     m_advancedFindView.reset();
     m_tosecBrowserView.reset();
+    // Ends a tool still running and joins its thread; the jobs only hold their own bytes
+    m_ripTools.reset();
+    m_looseAudioPlayers.clear();
+    m_ripScanView.reset();
 
     // Free any remaining textures
     m_textureManager.ReleaseAll();
@@ -548,10 +563,18 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
         if (m_debugSession.ConsumeStopOnEntryWatch())
             return true;
         auto* bps = m_debuggerView->GetBreakpointsView();
-        if (bps && bps->ConsumeLogModeBreak())
+        // An access to an address the watchpoint was told to ignore (TRAIN IGNORE) is the
+        // second; a DOS breakpoint whose predicate did not match the third.
+        if ((bps && bps->ConsumeLogModeBreak()) || (bps && bps->ConsumeIgnoredWatchBreak()) ||
+            ConsumeDosBreak()) {
+            RearmSourceStep(); // the stop ended a source step's run in the core
             return true;
-        return ConsumeDosBreak();
+        }
+        // A source step running over a call or to a return: its own stops are swallowed.
+        return FilterSourceStepBreak();
     });
+    if (auto* console = m_debuggerView->GetConsoleView())
+        console->SetSourceDebugHooks(MakeSourceDebugHooks());
 
     // Every whole emulated frame, at its boundary. The frame-history recorder hangs off
     // this rather than sampling once per redraw because Update() runs a catch-up batch of
@@ -1160,6 +1183,8 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
     root.entryId = core::DocumentEntryId{};
     doc->hostEntryIds.clear();
     doc->hostEntryIds.emplace(0, core::DocumentEntryId{});
+    doc->packers.pending.clear();
+    const bool identifyPackers = m_ripTools && m_userPrefs.Get().identifyPackers;
 
     const auto& scan = doc->hostDirectory->GetScan();
     uint32_t nextId = 1;
@@ -1190,6 +1215,12 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
                     node.dataType = type.name;
                     node.dataTypeGroup = type.group;
                 }
+                // xfd-native needs the whole file; a host folder's big files are not crunched
+                // Amiga programs, so they are left alone
+                constexpr uint64_t kMaxPackerFile = 2u * 1024 * 1024;
+                if (identifyPackers && entry.size > 0 && entry.size <= kMaxPackerFile &&
+                    doc->hostDirectory->ReadFile(entry.id, bytes, error))
+                    core::VisitPackerNode(doc->packers, m_ripToolsGeneration, node, bytes);
             }
             if (node.isDir && !entry.isSymlink)
                 appendChildren(node, entry.id, number);
@@ -1199,6 +1230,8 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
     appendChildren(root, core::DocumentEntryId{}, 0);
     doc->fileListView->SetRoot(root);
     doc->fileListView->SetCapabilities(doc->hostDirectory->GetCapabilities());
+    doc->fileListView->SetRipToolsAvailable(m_xfdUsable, m_prowizUsable);
+    StartPackerJobs(doc);
 }
 
 bool Application::LoadAdfImpl(const std::string& pathRef, bool force, bool interactive,
@@ -1503,6 +1536,14 @@ bool Application::LoadAdfInternal(const std::string& path)
                 Logger::Info("Debugger: loaded {} call-frame descriptions from {}",
                              frames->FdeCount(), *elfPath);
                 doc->debugFrame = std::move(frames);
+            }
+
+            // Variables and types (DWARF .debug_info) for print and the locals list.
+            auto vars = std::make_shared<core::DebugVariables>();
+            if (vars->LoadFromElf(*elfPath)) {
+                Logger::Info("Debugger: loaded {} debug info entries ({} globals) from {}",
+                             vars->DieCount(), vars->GlobalCount(), *elfPath);
+                doc->debugVariables = std::move(vars);
             }
         } else {
             Logger::Warn("Debugger: found sibling .elf but could not parse its symbol table: {}",
@@ -2225,42 +2266,15 @@ void Application::PollDownloads()
 
 void Application::PopulateDataTypes(DiskDocument* doc, FileNode& node)
 {
-    // For files, read enough bytes to identify the data type
+    // For files, read the bytes to identify the data type (and, with xfd-native, the packer)
     if (!node.isDir && node.size > 0) {
         std::string content = doc->volume.ReadFileContent(static_cast<uint32_t>(node.startSector));
         if (!content.empty()) {
-            size_t headerSize = std::min(content.size(), static_cast<size_t>(2048));
-            std::span<const uint8_t> headerData(reinterpret_cast<const uint8_t*>(content.data()),
-                                                headerSize);
-
-            auto result = m_dataTypeManager.Identify(headerData);
-            if (result.IsValid()) {
-                node.dataType = result.name;
-                node.dataTypeGroup = result.group;
-
-                // For executables, scan for RomTag to determine if it's a library/device/etc.
-                if (result.group == "Executable") {
-                    std::vector<uint8_t> fileData(content.begin(), content.end());
-                    ResidentType resType = HunkParser::DetectResidentType(fileData);
-
-                    switch (resType) {
-                        case ResidentType::Library:
-                            node.dataType = "Amiga Library";
-                            break;
-                        case ResidentType::Device:
-                            node.dataType = "Amiga Device";
-                            break;
-                        case ResidentType::Handler:
-                            node.dataType = "Amiga Handler";
-                            break;
-                        case ResidentType::Resource:
-                            node.dataType = "Amiga Resource";
-                            break;
-                        default:
-                            break;
-                    }
-                }
-            }
+            const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(content.data()),
+                                                 content.size());
+            IdentifyContentType(bytes, node.dataType, node.dataTypeGroup);
+            if (m_ripTools && m_userPrefs.Get().identifyPackers)
+                core::VisitPackerNode(doc->packers, m_ripToolsGeneration, node, bytes);
         }
     }
 
@@ -2364,7 +2378,8 @@ void Application::UpdateDocumentViews(DiskDocument* doc, bool preserveNavigation
 
     auto root = doc->volume.GetFileTree();
 
-    // Populate data types for all files
+    // Populate data types for all files; the packers not known yet queue up on the way
+    doc->packers.pending.clear();
     PopulateDataTypes(doc, root);
 
     // Add deleted files as a special folder
@@ -2387,6 +2402,8 @@ void Application::UpdateDocumentViews(DiskDocument* doc, bool preserveNavigation
     }
 
     doc->fileListView->SetRoot(root);
+    doc->fileListView->SetRipToolsAvailable(m_xfdUsable, m_prowizUsable);
+    StartPackerJobs(doc);
 
     // Only update shared views if this is the active document
     if (doc == m_activeDocument) {
@@ -2653,6 +2670,9 @@ void Application::RunFramePumpIntegrations()
     // Keep MemorySearcher regions up to date with the live emulator memory
     UpdateMemorySearcherRegions();
 
+    // Finished xfd-native / prowiz jobs, and documents to identify again after a tool change
+    ServiceRipTools();
+
     // Dispatch any load request from the Peekaboo Chrome extension (HTTP server thread)
     if (auto ev = m_httpServer.PopPendingLoad())
         OnPeekabooLoadRequested(*ev);
@@ -2665,12 +2685,22 @@ void Application::RunFramePumpIntegrations()
     // emulator and GL context live.
     if (m_mcpServer.IsRunning() && m_mcpHandler) {
         m_mcpServer.DrainPending([this](const std::string& name, const nlohmann::json& args) {
+            // Tools such as get_profile read through the debugger views, which hold pointers
+            // into the debug readers. The run request above, or an attach_symbols earlier in
+            // this batch, may have replaced them.
+            SyncSourceDebugContext();
             return m_mcpHandler->Handle(name, args);
         });
     }
 
     // Halt a stop-on-entry launch as soon as its seglist appears.
     m_debugSession.ServiceStopOnEntry();
+    // Carry a source step on, and report it when it ends.
+    ServiceSourceStep();
+    // Breakpoints, section bases and the exit the program asked for through ENGINE9000's
+    // guest debug registers.
+    ServiceGuestDebug();
+    ServiceFrameTiming();
 
     // Tell anyone polling /api/status whether the launched program is in memory yet.
     m_compiledProgram.PublishRunState();
@@ -2678,6 +2708,9 @@ void Application::RunFramePumpIntegrations()
     // Service any GDB packets queued by the RSP socket thread. Must run on this thread: it is
     // the only one allowed to touch the emulator. While the target is halted this drains a whole
     // burst within one frame, which is what keeps a GDB stack unwind from costing a second.
+    // The sync first: a run request or the last MCP tool above may have replaced the debug
+    // readers, and monitor commands reach the debugger console.
+    SyncSourceDebugContext();
     m_gdbServer.Pump();
 
     // Convert + mount any download documents whose transfer has finished.
@@ -2982,6 +3015,11 @@ void Application::RunFrameHarvestTelemetry()
     // after the first lookup per document.
     MaybeDiscoverTrainer();
 
+    // Before anything below can draw the debugger views: a compile-and-run, attach_symbols or a
+    // document change may have freed the readers they point into, and a paused machine does not
+    // reach the per-run push below.
+    SyncSourceDebugContext();
+
     // Feed debugger data only after a core run. ImGui may redraw several times between emulated
     // frames; the run serial also catches instruction steps and mid-frame breakpoint returns.
     if (m_emulatorView->IsRunning()) {
@@ -3083,51 +3121,11 @@ void Application::RunFrameHarvestTelemetry()
                                               emu->GetTotalFrameCount(), emu->GetFrameStartCycle());
             }
 
-            // Source-level debug info: when the active document has symbols from a sibling .elf,
-            // recover the running program's load base by walking the AmigaDOS seglist.
-            // Pushed every frame regardless of CPU tracing: the Disassembly window's
-            // interleaved source needs the line table in Live mode, where no trace exists.
-            const auto debugInfo = GetActiveDebugInfo();
-            const core::DebugSymbols* functionSymbols = debugInfo.symbols;
-            if (functionSymbols) {
-                const auto regions = m_emulatorView->GetFreshMemoryRegions();
-                auto readLong = [&regions](uint32_t addr, bool& ok) -> uint32_t {
-                    for (const auto& r : regions) {
-                        if (r.hostPtr && addr >= r.amigaAddr &&
-                            static_cast<uint64_t>(addr) + 4 <= r.amigaAddr + r.size) {
-                            const uint8_t* p = r.hostPtr + (addr - r.amigaAddr);
-                            return (static_cast<uint32_t>(p[0]) << 24) |
-                                   (static_cast<uint32_t>(p[1]) << 16) |
-                                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-                        }
-                    }
-                    ok = false;
-                    return 0;
-                };
-                auto readByte = [&regions](uint32_t addr, bool& ok) -> uint8_t {
-                    for (const auto& r : regions) {
-                        if (r.hostPtr && addr >= r.amigaAddr && addr < r.amigaAddr + r.size) {
-                            return r.hostPtr[addr - r.amigaAddr];
-                        }
-                    }
-                    ok = false;
-                    return 0;
-                };
-                core::SourceDebugContext ctx;
-                ctx.symbols = functionSymbols;
-                ctx.lines = debugInfo.lines;
-                ctx.inlines = debugInfo.inlines;
-                ctx.frames = debugInfo.frames;
-                // Only offer the hunk map once it has been relocated; before that its
-                // link->runtime answers would be the ELF's own addresses, not this run's.
-                ctx.hunkMap = m_compiledProgram.HunkMap().IsRelocated()
-                                  ? &m_compiledProgram.HunkMap()
-                                  : nullptr;
-                ctx.segments = core::SegListResolver::ResolveActiveProcess(readLong, readByte);
-                m_debuggerView->SetSourceDebugContext(std::move(ctx));
-            } else {
-                m_debuggerView->SetSourceDebugContext({});
-            }
+            // Source-level debug info, re-pushed after every run so the seglist walk follows
+            // the program's load base. Pushed regardless of CPU tracing: the Disassembly
+            // window's interleaved source needs the line table in Live mode, where no trace
+            // exists. (A change of readers between runs is SyncSourceDebugContext's job.)
+            PushSourceDebugContext();
 
             // Forward DMA record data to the frame scrubber. At a mid-frame breakpoint stop, use
             // the in-progress (live) buffer so the DMA heatmap matches the partial frame the rest
@@ -3221,6 +3219,27 @@ void Application::RunFrameFinishFrame()
     if (m_mcpActivityView)
         m_mcpActivityView->Draw();
     m_advancedFindView->Draw(&m_showAdvancedFind);
+    if (m_ripScanView) {
+        m_ripScanView->SetSourcesAvailable(
+            m_activeDocument && m_activeDocument->kind != DocumentKind::HostDirectory &&
+                m_activeDocument->volume.IsMounted(),
+            m_emulatorView && m_emulatorView->IsRunning());
+        if (auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr) {
+            for (const auto& r : emu->GetMemoryRegions())
+                if (r.amigaAddr == 0 && r.size > 0) {
+                    m_ripScanView->SetChipRange(0, r.size);
+                    break;
+                }
+        }
+        m_ripScanView->Draw();
+    }
+    for (auto it = m_looseAudioPlayers.begin(); it != m_looseAudioPlayers.end();) {
+        (*it)->Draw();
+        if (!(*it)->IsOpen())
+            it = m_looseAudioPlayers.erase(it);
+        else
+            ++it;
+    }
     m_tosecBrowserView->Draw();
 
     // Finish deferred document opens queued by the "Run" callback (insert, activate, boot),
@@ -3901,6 +3920,7 @@ void Application::WireDebuggerCallbacks()
     m_diskIoView->m_onJumpToLRef = [this](uint32_t lRef) { m_debuggerView->JumpToLRef(lRef); };
 
     SetupExocet();
+    SetupRipTools();
 
     // Wire blitter minterm click → open the Minterm window populated from the selected blit
     m_blitterView->m_onOpenMinterm = [this](uint16_t bltcon0, uint16_t bltcon1) {
@@ -4568,22 +4588,7 @@ bool Application::ArmDiskBreak(int access, int cyl, int side, int sector, uint32
                                uint32_t addrHi) const
 {
     auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
-    if (!bps)
-        return false;
-    if (m_emulatorView && m_emulatorView->IsRunning()) {
-        auto* emu = m_emulatorView->GetEmulator();
-        if (!emu || !emu->HasDiskBreak())
-            return false; // core predates the disk breakpoint exports
-    }
-    ui::BreakpointsView::DiskBreak db;
-    db.access = access;
-    db.cyl = cyl;
-    db.side = side;
-    db.sector = sector;
-    db.addrLo = addrLo;
-    db.addrHi = addrHi;
-    bps->SetDiskBreak(db);
-    return true;
+    return bps && bps->ArmDiskBreak(access, cyl, side, sector, addrLo, addrHi);
 }
 
 core::ActiveDebugInfo Application::GetActiveDebugInfo() const
@@ -4594,8 +4599,83 @@ core::ActiveDebugInfo Application::GetActiveDebugInfo() const
         fromDocument.lines = m_activeDocument->debugLines.get();
         fromDocument.inlines = m_activeDocument->debugInline.get();
         fromDocument.frames = m_activeDocument->debugFrame.get();
+        fromDocument.variables = m_activeDocument->debugVariables.get();
     }
     return m_compiledProgram.Resolve(fromDocument);
+}
+
+namespace {
+bool SameDebugReaders(const core::ActiveDebugInfo& a, const core::ActiveDebugInfo& b)
+{
+    return a.symbols == b.symbols && a.lines == b.lines && a.inlines == b.inlines &&
+           a.frames == b.frames && a.variables == b.variables;
+}
+} // namespace
+
+void Application::PushSourceDebugContext()
+{
+    const core::ActiveDebugInfo debugInfo = GetActiveDebugInfo();
+    const uint64_t programEpoch = m_compiledProgram.DebugInfoEpoch();
+    if (!SameDebugReaders(debugInfo, m_pushedDebugInfo) ||
+        programEpoch != m_pushedProgramDebugEpoch) {
+        ++m_sourceDebugEpoch;
+    }
+    m_pushedDebugInfo = debugInfo;
+    m_pushedProgramDebugEpoch = programEpoch;
+
+    core::SourceDebugContext ctx;
+    ctx.epoch = m_sourceDebugEpoch;
+    // Without a symbol table there is nothing to hand the views (as before: line info alone
+    // is not pushed).
+    if (debugInfo.symbols) {
+        ctx.symbols = debugInfo.symbols;
+        ctx.lines = debugInfo.lines;
+        ctx.inlines = debugInfo.inlines;
+        ctx.frames = debugInfo.frames;
+        ctx.variables = debugInfo.variables;
+        // Only offer the hunk map once it has been relocated; before that its
+        // link->runtime answers would be the ELF's own addresses, not this run's.
+        ctx.hunkMap =
+            m_compiledProgram.HunkMap().IsRelocated() ? &m_compiledProgram.HunkMap() : nullptr;
+        // Recover the running program's load base by walking the AmigaDOS seglist. Needs a
+        // machine; without one the views get the readers and no segments.
+        if (m_emulatorView->IsRunning()) {
+            const auto regions = m_emulatorView->GetFreshMemoryRegions();
+            auto readLong = [&regions](uint32_t addr, bool& ok) -> uint32_t {
+                for (const auto& r : regions) {
+                    if (r.hostPtr && addr >= r.amigaAddr &&
+                        static_cast<uint64_t>(addr) + 4 <= r.amigaAddr + r.size) {
+                        const uint8_t* p = r.hostPtr + (addr - r.amigaAddr);
+                        return (static_cast<uint32_t>(p[0]) << 24) |
+                               (static_cast<uint32_t>(p[1]) << 16) |
+                               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+                    }
+                }
+                ok = false;
+                return 0;
+            };
+            auto readByte = [&regions](uint32_t addr, bool& ok) -> uint8_t {
+                for (const auto& r : regions) {
+                    if (r.hostPtr && addr >= r.amigaAddr && addr < r.amigaAddr + r.size) {
+                        return r.hostPtr[addr - r.amigaAddr];
+                    }
+                }
+                ok = false;
+                return 0;
+            };
+            ctx.segments = core::SegListResolver::ResolveActiveProcess(readLong, readByte);
+        }
+    }
+    m_debuggerView->SetSourceDebugContext(std::move(ctx));
+}
+
+void Application::SyncSourceDebugContext()
+{
+    if (SameDebugReaders(GetActiveDebugInfo(), m_pushedDebugInfo) &&
+        m_compiledProgram.DebugInfoEpoch() == m_pushedProgramDebugEpoch) {
+        return;
+    }
+    PushSourceDebugContext();
 }
 
 bool Application::ConsumeDosBreak()
@@ -4609,21 +4689,8 @@ bool Application::ConsumeDosBreak()
     if (!emu->GetCpuState(cpu))
         return false;
 
-    auto readReg = [&cpu](const std::string& name, uint32_t& out) {
-        if (name.size() != 2 || name[1] < '0' || name[1] > '7')
-            return false;
-        const char kind = static_cast<char>(std::tolower(static_cast<unsigned char>(name[0])));
-        const int idx = name[1] - '0';
-        if (kind == 'd')
-            out = cpu.d[idx];
-        else if (kind == 'a')
-            out = cpu.a[idx];
-        else
-            return false;
-        return true;
-    };
-
-    auto decision = m_dosBreakpoints.OnBreak(cpu.pc, readReg, MakeExecReaders());
+    auto decision = m_dosBreakpoints.OnBreak(
+        cpu.pc, core::DosBreakpoints::CpuRegisterReader(cpu.d, cpu.a), MakeExecReaders());
     if (!decision.ours)
         return false;
     if (decision.resume)
@@ -4631,55 +4698,14 @@ bool Application::ConsumeDosBreak()
 
     // A real stop: say which rule and what it carried, so the break banner is
     // not just an address.
-    if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr) {
-        for (const auto& r : m_dosBreakpoints.List())
-            if (r.id == decision.ruleId) {
-                console->AddOutputLine(decision.value.empty()
-                                           ? fmt::format("*** {}/{}() ***", r.library, r.function)
-                                           : fmt::format("*** {}/{}(\"{}\") ***", r.library,
-                                                         r.function, decision.value));
-                break;
-            }
-    }
+    if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr)
+        console->AddOutputLine(core::DosBreakpoints::StopBanner(decision));
     return false;
 }
 
 core::exec::Readers Application::MakeExecReaders()
 {
-    // Snapshot the region table once per call: the tools that use these do a
-    // bounded walk, and re-reading the map per byte would dominate the cost.
-    auto regions = std::make_shared<std::vector<adm::AmigaEmulator::MemoryRegion>>();
-    if (auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr)
-        *regions = emu->GetMemoryRegions();
-
-    auto find = [regions](uint32_t addr) -> const uint8_t* {
-        for (const auto& r : *regions)
-            if (r.hostPtr && addr >= r.amigaAddr && addr - r.amigaAddr < r.size)
-                return r.hostPtr + (addr - r.amigaAddr);
-        return nullptr;
-    };
-
-    core::exec::Readers readers;
-    readers.readByte = [find](uint32_t addr, bool& ok) -> uint8_t {
-        const uint8_t* p = find(addr);
-        ok = p != nullptr;
-        return ok ? *p : uint8_t{0};
-    };
-    readers.readLong = [find](uint32_t addr, bool& ok) -> uint32_t {
-        uint32_t v = 0;
-        ok = true;
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t* p = find(addr + static_cast<uint32_t>(i));
-            if (!p) {
-                ok = false;
-                return 0;
-            }
-            v = (v << 8) | *p;
-        }
-        return v;
-    };
-    readers.isMapped = [find](uint32_t addr) { return find(addr) != nullptr; };
-    return readers;
+    return core::MakeEmulatorExecReaders(m_emulatorView ? m_emulatorView->GetEmulator() : nullptr);
 }
 
 ui::UiSources Application::MakeUiSources()
@@ -4798,6 +4824,11 @@ void Application::SetupDocumentCallbacks(DiskDocument* doc)
     doc->fileListView->SetOnViewHunks([this, doc](uint32_t sector, const std::string& filename) {
         m_viewerLauncher.OpenHunkViewer(doc, sector, filename);
     });
+
+    doc->fileListView->SetOnRipAction(
+        [this, doc](ui::FileListView::RipAction action, uint32_t sector, const std::string& name) {
+            HandleRipAction(doc, static_cast<int>(action), sector, name);
+        });
 
     doc->fileListView->SetOnRunFile([this, doc](uint32_t sector, const std::string& filename) {
         std::string content = doc->volume.ReadFileContent(sector);
@@ -7753,6 +7784,10 @@ void Application::FocusWindow()
 {
     if (!m_window)
         return;
+    // A --hidden instance (an agent's test harness) has no business taking the foreground from
+    // whatever the user is doing - and activating an invisible window is how it used to.
+    if (!glfwGetWindowAttrib(m_window, GLFW_VISIBLE))
+        return;
     // glfwRestoreWindow also changes a maximized window back to its normal size. Only call it when
     // the application is actually minimized; the focus logic below handles foreground activation.
     if (glfwGetWindowAttrib(m_window, GLFW_ICONIFIED))
@@ -7760,10 +7795,19 @@ void Application::FocusWindow()
 #ifdef _WIN32
     // Windows blocks SetForegroundWindow for background apps (just flashes taskbar).
     // Temporarily attach to the foreground thread to gain permission.
+    //
+    // Never when the foreground window is a GLFW window - another Peekaboo, typically. While the
+    // input queues are attached, that thread's GetActiveWindow() returns OUR window, and GLFW's
+    // glfwPollEvents dereferences the window's "GLFW" property: a pointer into this process.
+    // That killed whichever Peekaboo was in front each time an agent's /api/run (focus:true)
+    // reached another instance (WER: _glfwPollEventsWin32, 8 Dec 2026). Our own GLFW is patched
+    // against it (vcpkg-overlay-ports/glfw3); other builds and other GLFW apps are not.
     HWND hwnd = glfwGetWin32Window(m_window);
-    DWORD foreThread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    HWND foreground = GetForegroundWindow();
+    DWORD foreThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
     DWORD appThread = GetCurrentThreadId();
-    if (foreThread != appThread) {
+    const bool foregroundIsGlfw = foreground && GetPropW(foreground, L"GLFW") != nullptr;
+    if (foreThread != 0 && foreThread != appThread && !foregroundIsGlfw) {
         AttachThreadInput(foreThread, appThread, TRUE);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
@@ -7965,6 +8009,10 @@ std::vector<ui::WindowState> Application::GetWindowStates()
          "Frame Scrubber##debugger"},
         {"Call Stack", m_debuggerView->GetCallStackOpenPtr(), false, "Debugger",
          ICON_FA_LAYER_GROUP, "Call Stack"},
+        {"Symbols", m_debuggerView->GetSymbolsOpenPtr(), false, "Debugger",
+         ICON_FA_MAGNIFYING_GLASS, "Symbols##debugger"},
+        {"Checkpoints", m_debuggerView->GetCheckpointsOpenPtr(), false, "Debugger", ICON_FA_CLOCK,
+         "Checkpoints##debugger"},
         {"Debugger Console", m_debuggerView->GetConsoleOpenPtr(), false, "Debugger",
          ICON_FA_TERMINAL, "Debugger Console##debugger"},
         {"Breakpoints", m_debuggerView->GetBreakpointsOpenPtr(), false, "Debugger",
@@ -8001,6 +8049,7 @@ std::vector<ui::WindowState> Application::GetWindowStates()
         // the registry because workspaces and the MCP UI tools address it by name.
         {"Advanced Find", &m_showAdvancedFind, false, "Search", ICON_FA_MAGNIFYING_GLASS,
          "Advanced Find"},
+
         {"Log", m_logView->GetOpenStatePtr(), false, "", ICON_FA_FILE_LINES, "Log"},
     };
 
@@ -8012,6 +8061,10 @@ std::vector<ui::WindowState> Application::GetWindowStates()
     if (m_mcpActivityView)
         states.push_back({"MCP Activity", m_mcpActivityView->GetOpenStatePtr(), false, "Debugger",
                           ICON_FA_MICROCHIP, "McpActivity"});
+    // Grouped like Advanced Find: its menu home is Search > Music & Packers...
+    if (m_ripScanView)
+        states.push_back({"Music & Packers", m_ripScanView->GetOpenStatePtr(), false, "Search",
+                          ICON_FA_VOLUME_HIGH, "Music & Packers"});
 
     return states;
 }
@@ -8456,6 +8509,23 @@ void Application::RenderToolbar(float dpi_scale)
         m_emulatorView->StepOver();
     }
     ImGui::SetItemTooltip("Step Over");
+    ImGui::EndDisabled();
+
+    // Source-level stepping: needs a line table for the running program.
+    const bool sourceStepOk = emuRunning && m_emulatorView->IsPaused() && HasSourceLines();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!sourceStepOk);
+    if (ImGui::Button(ICON_FA_ARROW_TURN_DOWN "##StepLine", btnSize))
+        SourceStepEmulator(core::SourceStepKind::Into);
+    ImGui::SetItemTooltip("Step Line (F11)");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_FA_SHARE "##NextLine", btnSize))
+        SourceStepEmulator(core::SourceStepKind::Over);
+    ImGui::SetItemTooltip("Next Line (F10)");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_FA_ARROW_TURN_UP "##StepOut", btnSize))
+        SourceStepEmulator(core::SourceStepKind::Out);
+    ImGui::SetItemTooltip("Step Out (Shift+F11)");
     ImGui::EndDisabled();
 
     ImGui::SameLine();

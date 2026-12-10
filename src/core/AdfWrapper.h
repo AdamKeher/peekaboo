@@ -52,6 +52,12 @@ struct FileNode
     int32_t parentSector;
     std::string dataType;      // Identified file format (e.g., "IFF ILBM Picture")
     std::string dataTypeGroup; // Format category (e.g., "Image", "Audio", "Executable")
+    // What xfd-native made of the file (core/DocumentPackers.h): the cruncher that packed it,
+    // outermost first ("Imploder > PowerPacker 4.0"), and the linker that joined it from two
+    // programs. Both empty when it is neither, or not identified yet. A crunched file's
+    // dataType is its decrunched content's, once that is known.
+    std::string packer;
+    std::string linker;
     std::vector<FileNode> children;
 };
 

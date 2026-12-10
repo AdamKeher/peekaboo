@@ -17,6 +17,15 @@ struct SourceLine
     uint32_t line = 0;
 };
 
+/// The line-table row an address falls in, for stepping by source line.
+struct LineRowInfo
+{
+    std::string file;
+    uint32_t fileId = 0;
+    uint32_t line = 0;      // 0: code the compiler attributes to no line
+    bool stmtStart = false; // the address starts an is_stmt row: a place a line step stops
+};
+
 /// One contiguous stretch of machine code a source line produced.
 struct LineSite
 {
@@ -81,6 +90,14 @@ public:
      *         by any line-program row (or falls in an end-of-sequence gap).
      */
     [[nodiscard]] std::optional<SourceLine> ResolveLine(uint32_t linkAddr) const;
+
+    /**
+     * @brief The row an address falls in, and whether the address starts a statement.
+     *
+     * A source-level step stops only where a different line's statement begins (GDB's rule):
+     * the middle of a line, or a non-statement row, is somewhere it passes through.
+     */
+    [[nodiscard]] std::optional<LineRowInfo> RowAt(uint32_t linkAddr) const;
 
     /**
      * @brief The reverse direction: every address range a source line generated.

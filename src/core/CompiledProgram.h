@@ -18,6 +18,7 @@ namespace adm::core {
 
 class DebugFrame;
 class DebugInline;
+class DebugVariables;
 class DebugLines;
 class DebugSymbols;
 class PeekabooHttpServer;
@@ -35,6 +36,7 @@ struct ActiveDebugInfo
     const DebugLines* lines = nullptr;
     const DebugInline* inlines = nullptr;
     const DebugFrame* frames = nullptr;
+    const DebugVariables* variables = nullptr;
 };
 
 /**
@@ -107,10 +109,29 @@ public:
      */
     ActiveDebugInfo Resolve(const ActiveDebugInfo& docFallback) const;
 
+    /**
+     * @brief Advances every time the readers Resolve() hands out are freed or replaced.
+     *
+     * Anything that keeps those pointers across frames (the debugger views do) must re-fetch
+     * when this moves: the old readers are gone. Comparing the pointers alone is not enough -
+     * loading the same ELF again allocates the same sizes, and the new readers can land at
+     * the old addresses.
+     */
+    uint64_t DebugInfoEpoch() const { return m_debugEpoch; }
+
     /// The hunk map, handed out by reference: it is a self-contained component with its own API
     /// and several callers drive it directly.
     ElfHunkMap& HunkMap() { return m_hunkMap; }
     const ElfHunkMap& HunkMap() const { return m_hunkMap; }
+
+    /**
+     * @brief Put a section where the running program says it is (ENGINE9000's base registers).
+     *
+     * `kind` is 0 text (a `.text*` section), 1 data (any other with bytes), 2 bss; `ordinal`
+     * counts that kind's sections in the ELF's order, wrapping, so a program run again starts
+     * over. Returns the section's name, or empty when the ELF has none of that kind.
+     */
+    std::string PlaceGuestSection(int kind, int ordinal, uint32_t base);
 
     /// What attach_symbols did with one section of the ELF.
     struct AttachedSection
@@ -153,6 +174,9 @@ private:
     std::unique_ptr<DebugLines> m_debugLines;
     std::unique_ptr<DebugInline> m_debugInline;
     std::unique_ptr<DebugFrame> m_debugFrame;
+    std::unique_ptr<DebugVariables> m_debugVariables;
+    // See DebugInfoEpoch(). Bumped before the readers above are freed or replaced.
+    uint64_t m_debugEpoch = 0;
 
     // ELF section <-> AmigaDOS hunk map for the compile-and-run target, so GDB can be
     // told where each independently allocated hunk actually landed.

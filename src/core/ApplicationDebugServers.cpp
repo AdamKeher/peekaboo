@@ -513,29 +513,56 @@ void Application::SetupMcpServer()
         return emu ? emu->GetTotalFrameCount() : 0;
     };
 
-    // Full watchpoint API (range / read / execute / log mode). Only McpHost carries these,
-    // so they are wired here rather than in the shared WireEmulatorHostHooks template.
-    host.addWatchpointFull = [this](const core::WatchpointSpec& spec,
-                                    std::string& outError) -> int {
-        auto* bps = m_debuggerView->GetBreakpointsView();
-        if (!bps) {
-            outError = "breakpoints window unavailable";
-            return -1;
-        }
-        return bps->AddWatchpoint(spec, outError);
-    };
-    host.removeWatchpointSlot = [this](int slot) {
-        auto* bps = m_debuggerView->GetBreakpointsView();
-        return bps && bps->RemoveWatchpointSlot(slot);
-    };
-    host.listWatchpointsFull = [this]() {
-        auto* bps = m_debuggerView->GetBreakpointsView();
-        return bps ? bps->ListWatchpoints() : std::vector<core::WatchpointInfo>{};
-    };
+    // Full watchpoint API (range / read / execute / log mode), shared with the console and
+    // with peekaboo-headless.
+    core::WireWatchpointHostHooks(host, m_debuggerView->GetBreakpointsView());
     host.getWatchpointLog = [this](int slot, int limit, bool clear) {
         auto* bps = m_debuggerView->GetBreakpointsView();
         return bps ? bps->GetWatchpointLog(slot, limit, clear) : std::vector<core::WatchpointHit>{};
     };
+    host.programSymbols = [this]() { return m_debuggerView->GetProgramSymbols(true); };
+    host.frameTiming = [this](const nlohmann::json& args, std::string& error) -> nlohmann::json {
+        ServiceGuestDebug();
+        ServiceFrameTiming();
+        const core::FrameTimingHooks& ft = m_debuggerView->GetFrameTimingHooks();
+        if (args.contains("mode")) {
+            const auto mode = args["mode"].is_string()
+                                  ? core::ParseFrameTimingMode(args["mode"].get<std::string>())
+                                  : std::nullopt;
+            if (!mode) {
+                error = "mode must be on, start or off";
+                return {};
+            }
+            if (!ft.setMode(*mode)) {
+                error = "this core has no frame timing (it needs 1.111.0)";
+                return {};
+            }
+        }
+        const int recent = std::clamp(args.value("recent", 0), 0, 64);
+        nlohmann::json out =
+            core::FrameTimingToJson(*ft.log(), ft.sites(), ft.phaseName, ft.where, recent);
+        out["mode"] = core::FrameTimingModeName(ft.mode());
+        out["capturing"] = ft.capturing();
+        if (args.value("reset", false)) {
+            ft.reset();
+            out["reset"] = true;
+        }
+        return out;
+    };
+    host.checkpoints = [this](bool reset) {
+        ServiceGuestDebug(); // the events of the frames since the UI last ran
+        core::CheckpointProfile& profile = m_debuggerView->GetCheckpointProfile();
+        nlohmann::json out = core::CheckpointProfileToJson(profile);
+        if (reset) {
+            profile.Reset();
+            out["reset"] = true;
+        }
+        return out;
+    };
+    host.guestDebug = [this](const nlohmann::json& args, std::string& error) {
+        return GuestDebugReport(args, error);
+    };
+    host.source = MakeSourceDebugHooks();
 
     host.states = &m_stateStore;
     host.activeDocumentPath = [this]() -> std::string {
@@ -551,6 +578,14 @@ void Application::SetupMcpServer()
         if (auto* console = m_debuggerView->GetConsoleView())
             return console->RunCommandCapture(cmd);
         return "console unavailable";
+    };
+    host.consoleBusy = [this]() {
+        auto* console = m_debuggerView->GetConsoleView();
+        return console && console->ToolJobsPending();
+    };
+    host.takeConsoleLateOutput = [this]() -> std::string {
+        auto* console = m_debuggerView->GetConsoleView();
+        return console ? console->TakeLateOutput() : std::string();
     };
 
     host.getProfile = [this](const core::ProfileQuery& q) {
@@ -938,9 +973,12 @@ void Application::SetupMcpServer()
             access.path = doc->currentFilePath;
             access.volumeName =
                 doc->volume.IsMounted() ? doc->volume.GetDiskInfo().name : std::string{};
+            access.packers = &doc->packers;
+            access.packersKnown = m_xfdUsable && m_userPrefs.Get().identifyPackers;
         }
         return access;
     };
+    host.rip = MakeArRipHost();
 
     // Session control (mirror the AR console START/STOP/EF commands).
     host.startEmulator = [this]() { RunAdf(); };

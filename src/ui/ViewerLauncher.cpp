@@ -123,6 +123,16 @@ void ViewerLauncher::OpenFileViewer(core::DiskDocument* doc, uint32_t sector,
     doc->fileViewers.push_back(std::move(view));
 }
 
+std::string ViewerLauncher::Decrunched(core::DiskDocument* doc, uint32_t sector,
+                                       std::string& content)
+{
+    if (!m_ops.decrunched || content.empty())
+        return {};
+    std::string packer;
+    content = m_ops.decrunched(doc, sector, std::move(content), packer);
+    return packer.empty() ? std::string() : " (decrunched: " + packer + ")";
+}
+
 void ViewerLauncher::OpenImageViewer(core::DiskDocument* doc, uint32_t sector,
                                      const std::string& filename)
 {
@@ -142,6 +152,7 @@ void ViewerLauncher::OpenImageViewer(core::DiskDocument* doc, uint32_t sector,
         m_ops.reportError("Failed to read file: " + filename);
         return;
     }
+    const std::string decrunchedNote = Decrunched(doc, sector, content);
 
     auto image = m_imageLoader.Decode(content, filename);
     if (!image.IsValid()) {
@@ -151,7 +162,7 @@ void ViewerLauncher::OpenImageViewer(core::DiskDocument* doc, uint32_t sector,
     }
 
     auto viewer = std::make_unique<ui::ImageViewer>(m_textureManager);
-    viewer->SetTitle("Image - " + filename);
+    viewer->SetTitle("Image - " + filename + decrunchedNote);
     viewer->SetImage(image);
     viewer->Open();
     doc->imageViewers.push_back(std::move(viewer));
@@ -176,6 +187,7 @@ void ViewerLauncher::OpenAudioPlayer(core::DiskDocument* doc, uint32_t sector,
         m_ops.reportError("Failed to read file: " + filename);
         return;
     }
+    const std::string decrunchedNote = Decrunched(doc, sector, content);
 
     std::vector<uint8_t> data(content.begin(), content.end());
 
@@ -190,7 +202,7 @@ void ViewerLauncher::OpenAudioPlayer(core::DiskDocument* doc, uint32_t sector,
     }
 
     auto player = std::make_unique<ui::AudioPlayer>(m_audioEngine);
-    player->SetTitle("Audio Player - " + filename);
+    player->SetTitle("Audio Player - " + filename + decrunchedNote);
     player->SetModule(std::move(module));
     player->Open();
     doc->audioPlayers.push_back(std::move(player));
@@ -215,6 +227,7 @@ void ViewerLauncher::OpenHunkViewer(core::DiskDocument* doc, uint32_t sector,
         m_ops.reportError("Failed to read file: " + filename);
         return;
     }
+    const std::string decrunchedNote = Decrunched(doc, sector, content);
 
     std::vector<uint8_t> data(content.begin(), content.end());
 
@@ -227,7 +240,7 @@ void ViewerLauncher::OpenHunkViewer(core::DiskDocument* doc, uint32_t sector,
     auto result = core::HunkParser::Parse(data);
 
     auto viewer = std::make_unique<ui::HunkViewer>();
-    viewer->SetTitle("Hunk Viewer - " + filename);
+    viewer->SetTitle("Hunk Viewer - " + filename + decrunchedNote);
     viewer->SetData(result, filename);
     viewer->Open();
     doc->hunkViewers.push_back(std::move(viewer));

@@ -40,23 +40,37 @@ if(NOT DEFINED VCPKG_TARGET_TRIPLET)
     endif()
 endif()
 
+# The GUI application needs a window system and OpenGL: GLFW, glad, Dear ImGui and a native file
+# dialog. OFF builds adm_core without them, and only the executables that link nothing else -
+# peekaboo-headless and the emulator harnesses - for a machine with no display and no GL headers.
+#
+# Declared before project(), which is where the vcpkg toolchain reads the manifest: the GUI
+# libraries (and gtest, whose unit_tests link Dear ImGui) are vcpkg.json's default features, and a
+# headless configure must not ask vcpkg to build them.
+option(ADM_BUILD_GUI "Build the GUI application (needs GLFW, OpenGL and Dear ImGui)" ON)
+if(NOT ADM_BUILD_GUI)
+    set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+endif()
+
 project(peekaboo VERSION 0.9.3 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # --- Dependencies (via vcpkg) ---
-find_package(imgui CONFIG REQUIRED)
+if(ADM_BUILD_GUI)
+    find_package(imgui CONFIG REQUIRED)
+    find_package(glfw3 CONFIG REQUIRED)
+    find_package(glad CONFIG REQUIRED)
+    find_package(nfd CONFIG REQUIRED)
+    find_package(md4c CONFIG REQUIRED)
+endif()
 find_package(tinyxml2 CONFIG REQUIRED)
-find_package(glfw3 CONFIG REQUIRED)
-find_package(glad CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
-find_package(nfd CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(Crc32c CONFIG REQUIRED)
 find_package(libzip CONFIG REQUIRED)
 find_package(cpr CONFIG REQUIRED)
-find_package(md4c CONFIG REQUIRED)
 # zlib for the ZMBV capture codec. Already installed with libzip; declared so the capture code does
 # not depend on libzip keeping it.
 find_package(ZLIB REQUIRED)
@@ -67,6 +81,8 @@ include(FetchContent)
 
 # Exocet's kits: a bundled Python with the pinned lz4, and salvador (release presets)
 include(${CMAKE_SOURCE_DIR}/cmake/ExocetBundle.cmake)
+# xfd-native and prowiz in tools/: packers, decrunching and music rips (release presets)
+include(${CMAKE_SOURCE_DIR}/cmake/RipToolsBundle.cmake)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
 FetchContent_Declare(
   adflib
@@ -252,6 +268,21 @@ add_library(adm_core STATIC
     src/core/DebugLines.h
     src/core/DebugInline.cpp
     src/core/DebugInline.h
+    src/core/DebugVariables.cpp
+    src/core/DebugVariables.h
+    src/core/DwarfReader.cpp
+    src/core/DwarfReader.h
+    src/core/SourceStepper.cpp
+    src/core/SourceStepper.h
+    src/core/CodeLocation.cpp
+    src/core/CodeLocation.h
+    src/core/GuestDebug.cpp
+    src/core/CheckpointProfile.cpp
+    src/core/CheckpointProfile.h
+    src/core/FrameTiming.cpp
+    src/core/FrameTiming.h
+    src/core/GuestDebug.h
+    src/core/SourceDebugHooks.h
     src/core/DebugFrame.cpp
     src/core/DebugFrame.h
     src/core/StackUnwinder.cpp
@@ -265,6 +296,8 @@ add_library(adm_core STATIC
     src/core/GdbPacketHandler.cpp
     src/core/SegListResolver.cpp
     src/core/SegListResolver.h
+    src/core/ProgramSymbols.cpp
+    src/core/ProgramSymbols.h
     src/core/FunctionProfiler.cpp
     src/core/FunctionProfiler.h
     src/core/CallStackProfiler.cpp
@@ -287,9 +320,13 @@ add_library(adm_core STATIC
     src/core/ArConsoleTypes.h
     src/core/ArMemoryAccess.cpp
     src/core/ArMemoryAccess.h
+    src/core/EmulatorMemoryAccess.h
     src/core/ArCommandExocet.cpp
+    src/core/ArCommandRipTools.cpp
     src/core/ArCommandInterpreter.cpp
     src/core/ArCommandInterpreter.h
+    src/core/ArHostWiring.cpp
+    src/core/ArHostWiring.h
     src/core/Assembler.h
     src/core/UaeAssembler.cpp
     src/core/UaeAssembler.h
@@ -343,6 +380,13 @@ add_library(adm_core STATIC
     src/core/WasapiPushOutput.h
     src/core/HunkParser.cpp
     src/core/HunkParser.h
+    src/core/ProgramImage.cpp
+    src/core/ProgramImage.h
+    src/core/DmaSlotCount.cpp
+    src/core/DmaSlotCount.h
+    src/core/RegisterReplay.h
+    src/core/IndexFrame.cpp
+    src/core/IndexFrame.h
     src/core/DiskValidator.cpp
     src/core/DiskValidator.h
     src/core/BrainFile.cpp
@@ -359,8 +403,13 @@ add_library(adm_core STATIC
     src/core/DiskCompare.h
     src/core/Subprocess.cpp
     src/core/Subprocess.h
-    src/core/FileOperationService.cpp
-    src/core/FileOperationService.h
+    src/core/RipTools.cpp
+    src/core/RipTools.h
+    src/core/RipHost.h
+    src/core/RipToolsService.cpp
+    src/core/RipToolsService.h
+    src/core/DocumentPackers.cpp
+    src/core/DocumentPackers.h
     src/core/SafeReader.h
     src/core/BigEndian.h
     src/core/JsonRead.h
@@ -429,15 +478,19 @@ add_library(adm_core STATIC
     src/core/UaeSavestate.h
     src/core/EmulatorStateOps.cpp
     src/core/EmulatorStateOps.h
+    src/core/BreakpointModel.cpp
+    src/core/BreakpointModel.h
     src/core/DosBreakpoints.cpp
     src/core/DosBreakpoints.h
+    src/core/MachineRunControl.cpp
+    src/core/MachineRunControl.h
     src/core/McpReTools.cpp
+    src/core/McpRipTools.cpp
     src/core/McpReTools.h
+    src/core/McpRipTools.h
     src/core/McpUiTools.cpp
     src/core/McpUiTools.h
     src/core/UiLayoutSnapshot.h
-    src/core/AppCapture.cpp
-    src/core/AppCapture.h
     src/core/McpToolHandler.cpp
     src/core/McpToolHandler.h
     src/core/RetroKeyNames.cpp
@@ -462,10 +515,26 @@ add_library(adm_core STATIC
     src/core/validation/ValidationSuite.cpp
     src/core/validation/ValidationSuite.h
 )
+# The parts of adm_core that only the GUI application uses, and that need its libraries to
+# compile: the application-window capture reads the GL framebuffer, the file operations open
+# native file dialogs. Without them (ADM_NO_GL) AmigaEmulator.cpp leaves out its texture upload
+# and its GLFW gamepads, and a screenshot comes from a copy of the frame kept in memory.
+set(ADM_CORE_GUI_LIBS "")
+if(ADM_BUILD_GUI)
+    target_sources(adm_core PRIVATE
+        src/core/FileOperationService.cpp
+        src/core/FileOperationService.h
+        src/core/AppCapture.cpp
+        src/core/AppCapture.h
+    )
+    set(ADM_CORE_GUI_LIBS glad::glad glfw)
+else()
+    target_compile_definitions(adm_core PUBLIC ADM_NO_GL)
+endif()
 # Note: adflib target is defined in external/adflib/CMakeLists.txt (likely 'adflib' or 'ADFlib')
 # We verified external/adflib/CMakeLists.txt defines project(adflib).
 # Usually verification of source cmake is required, but standard is 'adflib'.
-target_link_libraries(adm_core PUBLIC ZLIB::ZLIB adf fmt::fmt nlohmann_json::nlohmann_json xdms_lib recoil stb_image miniaudio PkgConfig::OPENMPT Crc32c::crc32c cpr::cpr tinyxml2::tinyxml2 glad::glad glfw httplib::httplib ${CMAKE_DL_LIBS})
+target_link_libraries(adm_core PUBLIC ZLIB::ZLIB adf fmt::fmt nlohmann_json::nlohmann_json xdms_lib recoil stb_image miniaudio PkgConfig::OPENMPT Crc32c::crc32c cpr::cpr tinyxml2::tinyxml2 ${ADM_CORE_GUI_LIBS} httplib::httplib ${CMAKE_DL_LIBS})
 if(WIN32)
     # SecureRandom.cpp uses BCryptGenRandom for the OS CSPRNG.
     target_link_libraries(adm_core PUBLIC bcrypt winmm ole32)
@@ -521,6 +590,9 @@ target_compile_features(adm_core PUBLIC cxx_std_20)
 set(APP_SOURCES
     src/core/Application.cpp
     src/core/ApplicationDebugServers.cpp
+    src/core/ApplicationRipTools.cpp
+    src/core/ApplicationSourceDebug.cpp
+    src/core/ApplicationGuestDebug.cpp
     src/core/Application.h
     src/ui/MainLayout.h
     src/ui/MainLayout.cpp
@@ -582,6 +654,10 @@ set(APP_SOURCES
     src/ui/views/AudioChannelsView.cpp
     src/ui/views/DebuggerCallStackView.h
     src/ui/views/DebuggerCallStackView.cpp
+    src/ui/views/DebuggerSymbolsView.h
+    src/ui/views/DebuggerSymbolsView.cpp
+    src/ui/views/DebuggerCheckpointsView.h
+    src/ui/views/DebuggerCheckpointsView.cpp
     src/ui/views/DebuggerTrainerView.h
     src/ui/views/DebuggerTrainerView.cpp
     src/ui/views/SpritesView.h
@@ -635,6 +711,8 @@ set(APP_SOURCES
     src/ui/views/BlitterMintermView.h
     src/ui/views/BlitterMintermView.cpp
     src/ui/views/DmaStatsView.cpp
+    src/ui/views/RipScanView.cpp
+    src/ui/views/RipScanView.h
     src/ui/views/DebuggerFrameScrubberView.h
     src/ui/views/DebuggerFrameScrubberView.cpp
     src/ui/views/ARConsoleTerminal.h
@@ -728,50 +806,52 @@ set(APP_SOURCES
     src/ui/views/McpActivityView.cpp
 )
 
-# Application + the whole ui layer as a static library: APP_SOURCES used to live only inside
-# the executable, which left ~7,800 lines of the most central logic (Application.cpp alone)
-# with no linkable test surface. unit_tests may now link adm_app when a test needs it.
-add_library(adm_app STATIC
-    ${APP_SOURCES}
-)
+if(ADM_BUILD_GUI)
+    # Application + the whole ui layer as a static library: APP_SOURCES used to live only inside
+    # the executable, which left ~7,800 lines of the most central logic (Application.cpp alone)
+    # with no linkable test surface. unit_tests may now link adm_app when a test needs it.
+    add_library(adm_app STATIC
+        ${APP_SOURCES}
+    )
 
-target_include_directories(adm_app PUBLIC
-    src/vendor/imgui_hex
-    src/vendor/imgui_text_edit
-    external/imgui_md
-)
+    target_include_directories(adm_app PUBLIC
+        src/vendor/imgui_hex
+        src/vendor/imgui_text_edit
+        external/imgui_md
+    )
 
-target_link_libraries(adm_app PUBLIC
-    imgui::imgui
-    glfw
-    glad::glad
-    adm_core
-    nfd::nfd
-    nlohmann_json::nlohmann_json
-    libzip::zip
-    stb_image
-    nanosvg
-    md4c::md4c
-    httplib::httplib
-)
+    target_link_libraries(adm_app PUBLIC
+        imgui::imgui
+        glfw
+        glad::glad
+        adm_core
+        nfd::nfd
+        nlohmann_json::nlohmann_json
+        libzip::zip
+        stb_image
+        nanosvg
+        md4c::md4c
+        httplib::httplib
+    )
 
-set(EXE_SOURCES src/main.cpp)
-if(WIN32)
-    list(APPEND EXE_SOURCES src/peekaboo.rc)
-    # windres leaves Ninja no depfile, so the #include of the generated header is not tracked:
-    # a version bump left the exe's version resource (and the package's zip name) on the old one.
-    set_source_files_properties(src/peekaboo.rc PROPERTIES
-        OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/generated_version/PeekabooVersion.h)
-endif()
+    set(EXE_SOURCES src/main.cpp)
+    if(WIN32)
+        list(APPEND EXE_SOURCES src/peekaboo.rc)
+        # windres leaves Ninja no depfile, so the #include of the generated header is not tracked:
+        # a version bump left the exe's version resource (and the package's zip name) on the old one.
+        set_source_files_properties(src/peekaboo.rc PROPERTIES
+            OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/generated_version/PeekabooVersion.h)
+    endif()
 
-add_executable(peekaboo
-    ${EXE_SOURCES}
-)
+    add_executable(peekaboo
+        ${EXE_SOURCES}
+    )
 
-target_link_libraries(peekaboo PRIVATE adm_app)
+    target_link_libraries(peekaboo PRIVATE adm_app)
 
-if(APPLE)
-    target_link_libraries(peekaboo PRIVATE "-framework Cocoa")
+    if(APPLE)
+        target_link_libraries(peekaboo PRIVATE "-framework Cocoa")
+    endif()
 endif()
 
 # Strict warning flags for better code quality — one INTERFACE target linked by every
@@ -785,50 +865,56 @@ if(MSVC)
     target_compile_options(adm_warnings INTERFACE /W4)
 endif()
 target_link_libraries(adm_core PRIVATE adm_warnings)
-target_link_libraries(adm_app PRIVATE adm_warnings)
-target_link_libraries(peekaboo PRIVATE adm_warnings)
+if(ADM_BUILD_GUI)
+    target_link_libraries(adm_app PRIVATE adm_warnings)
+    target_link_libraries(peekaboo PRIVATE adm_warnings)
+endif()
 
-# Copy assets to build directory
-add_custom_command(TARGET peekaboo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/assets
-        $<TARGET_FILE_DIR:peekaboo>/assets
-    COMMENT "Copying assets to build directory"
-)
+if(ADM_BUILD_GUI)
+    # Copy assets to build directory
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/assets
+            $<TARGET_FILE_DIR:peekaboo>/assets
+        COMMENT "Copying assets to build directory"
+    )
 
-# Copy datatypes to build directory
-add_custom_command(TARGET peekaboo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/datatypes
-        $<TARGET_FILE_DIR:peekaboo>/datatypes
-    COMMENT "Copying datatypes to build directory"
-)
+    # Copy datatypes to build directory
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/datatypes
+            $<TARGET_FILE_DIR:peekaboo>/datatypes
+        COMMENT "Copying datatypes to build directory"
+    )
 
-# Copy images to build directory
-add_custom_command(TARGET peekaboo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/images
-        $<TARGET_FILE_DIR:peekaboo>/images
-    COMMENT "Copying images to build directory"
-)
+    # Copy images to build directory
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/images
+            $<TARGET_FILE_DIR:peekaboo>/images
+        COMMENT "Copying images to build directory"
+    )
 
-# Copy emulation files (ROMs) to build directory
-add_custom_command(TARGET peekaboo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/emulation
-        $<TARGET_FILE_DIR:peekaboo>/emulation
-    COMMENT "Copying emulation files to build directory"
-)
+    # Copy emulation files (ROMs) to build directory
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/emulation
+            $<TARGET_FILE_DIR:peekaboo>/emulation
+        COMMENT "Copying emulation files to build directory"
+    )
+endif()
 
 # Track the patched PuAE core independently of the executable. A POST_BUILD command
 # does not run when only the source DLL changes, which can otherwise leave a stale
 # core in an existing build directory after scripts/build_puae.* is run.
 # The core file name must match AmigaEmulator::GetDefaultCorePath(): .dll on
-# Windows, .dylib everywhere else.
+# Windows, .dylib on macOS, .so everywhere else.
 if(WIN32)
     set(PUAE_CORE_NAME "puae_libretro.dll")
-else()
+elseif(APPLE)
     set(PUAE_CORE_NAME "puae_libretro.dylib")
+else()
+    set(PUAE_CORE_NAME "puae_libretro.so")
 endif()
 set(PUAE_CORE_SOURCE "${CMAKE_SOURCE_DIR}/emulation/${PUAE_CORE_NAME}")
 set(PUAE_CORE_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/emulation/${PUAE_CORE_NAME}")
@@ -850,75 +936,110 @@ else()
                    "(run scripts/build_puae.* to produce it; emulator features need it)")
     add_custom_target(deploy_puae_core)
 endif()
-add_dependencies(peekaboo deploy_puae_core)
+if(ADM_BUILD_GUI)
+    add_dependencies(peekaboo deploy_puae_core)
+endif()
 
-# Copy TOSEC data to build directory.
-# Named files rather than the whole folder: tosec/ also holds the build-time inputs
-# (the source DATs, the Turran FTP index, the pre-2026 backup under archive/), which
-# together run to several hundred MB and are not needed at runtime.
-set(TOSEC_RUNTIME_FILES
-    tosec.json
-    categories.json
-    hacked.json
-    modified.json
+# --- Headless executable ---
+# The emulator and the MCP tool server with no window: nothing but adm_core, so it builds with
+# ADM_BUILD_GUI off, on a machine with no display. See src/headless/main.cpp.
+add_executable(peekaboo-headless
+    src/headless/main.cpp
+    src/headless/HeadlessConsole.cpp
+    src/headless/HeadlessConsole.h
+    src/headless/HeadlessMachine.cpp
+    src/headless/HeadlessMachine.h
 )
-# Driven by a custom target rather than POST_BUILD so that regenerating tosec.json
-# (scripts in tosec/) redeploys it on the next build. A POST_BUILD step only runs
-# when the target relinks, which a data-only change does not trigger — the stale
-# database would be picked up silently.
-set(_tosec_deployed "")
-foreach(_tosec_file IN LISTS TOSEC_RUNTIME_FILES)
-    if(EXISTS ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file})
-        set(_tosec_dst $<TARGET_FILE_DIR:peekaboo>/tosec/${_tosec_file})
-        add_custom_command(
-            OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file} ${_tosec_dst}
-            COMMAND ${CMAKE_COMMAND} -E touch
-                ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp
-            DEPENDS ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file}
-            COMMENT "Copying tosec/${_tosec_file} to build directory"
-            VERBATIM
-        )
-        list(APPEND _tosec_deployed ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp)
-    endif()
-endforeach()
-add_custom_target(deploy_tosec_data DEPENDS ${_tosec_deployed})
-add_dependencies(peekaboo deploy_tosec_data)
+target_link_libraries(peekaboo-headless PRIVATE adm_core adm_warnings)
+add_dependencies(peekaboo-headless deploy_puae_core)
+# It runs from its own directory, as peekaboo does, and reads assets/ (register and library
+# tables) and emulation/ (the core and the Kickstart ROMs) there. peekaboo's POST_BUILD steps
+# above put both in the same directory when the GUI is built; without it they are copied here.
+if(NOT ADM_BUILD_GUI)
+    add_custom_command(TARGET peekaboo-headless POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/assets
+            $<TARGET_FILE_DIR:peekaboo-headless>/assets
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/emulation
+            $<TARGET_FILE_DIR:peekaboo-headless>/emulation
+        COMMENT "Copying assets and emulation files to build directory"
+    )
+endif()
 
-# Copy boot block library + brainfile to build directory (the brainfile.json
-# database lives alongside the .bin library and is resolved from this folder).
-add_custom_command(TARGET peekaboo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/bootblocks
-        $<TARGET_FILE_DIR:peekaboo>/bootblocks
-    COMMENT "Copying boot blocks to build directory"
-)
-
-# On MinGW, copy runtime DLLs next to the executable so it can run outside of
-# the MSYS2 shell (e.g. from an IDE run button). Git for Windows ships its own
-# incompatible copies of these DLLs which would otherwise be found first.
-if(MINGW)
-    get_filename_component(_MINGW_BIN_DIR ${CMAKE_CXX_COMPILER} DIRECTORY)
-    foreach(_dll libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll)
-        add_custom_command(TARGET peekaboo POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_MINGW_BIN_DIR}/${_dll}"
-                $<TARGET_FILE_DIR:peekaboo>
-            COMMENT "Copying ${_dll}"
-        )
+if(ADM_BUILD_GUI)
+    # Copy TOSEC data to build directory.
+    # Named files rather than the whole folder: tosec/ also holds the build-time inputs
+    # (the source DATs, the Turran FTP index, the pre-2026 backup under archive/), which
+    # together run to several hundred MB and are not needed at runtime.
+    set(TOSEC_RUNTIME_FILES
+        tosec.json
+        categories.json
+        hacked.json
+        modified.json
+    )
+    # Driven by a custom target rather than POST_BUILD so that regenerating tosec.json
+    # (scripts in tosec/) redeploys it on the next build. A POST_BUILD step only runs
+    # when the target relinks, which a data-only change does not trigger — the stale
+    # database would be picked up silently.
+    set(_tosec_deployed "")
+    foreach(_tosec_file IN LISTS TOSEC_RUNTIME_FILES)
+        if(EXISTS ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file})
+            set(_tosec_dst $<TARGET_FILE_DIR:peekaboo>/tosec/${_tosec_file})
+            add_custom_command(
+                OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file} ${_tosec_dst}
+                COMMAND ${CMAKE_COMMAND} -E touch
+                    ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp
+                DEPENDS ${CMAKE_SOURCE_DIR}/tosec/${_tosec_file}
+                COMMENT "Copying tosec/${_tosec_file} to build directory"
+                VERBATIM
+            )
+            list(APPEND _tosec_deployed ${CMAKE_CURRENT_BINARY_DIR}/tosec_stamp/${_tosec_file}.stamp)
+        endif()
     endforeach()
+    add_custom_target(deploy_tosec_data DEPENDS ${_tosec_deployed})
+    add_dependencies(peekaboo deploy_tosec_data)
+
+    # Copy boot block library + brainfile to build directory (the brainfile.json
+    # database lives alongside the .bin library and is resolved from this folder).
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/bootblocks
+            $<TARGET_FILE_DIR:peekaboo>/bootblocks
+        COMMENT "Copying boot blocks to build directory"
+    )
+
+    # On MinGW, copy runtime DLLs next to the executable so it can run outside of
+    # the MSYS2 shell (e.g. from an IDE run button). Git for Windows ships its own
+    # incompatible copies of these DLLs which would otherwise be found first.
+    if(MINGW)
+        get_filename_component(_MINGW_BIN_DIR ${CMAKE_CXX_COMPILER} DIRECTORY)
+        foreach(_dll libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll)
+            add_custom_command(TARGET peekaboo POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_MINGW_BIN_DIR}/${_dll}"
+                    $<TARGET_FILE_DIR:peekaboo>
+                COMMENT "Copying ${_dll}"
+            )
+        endforeach()
+    endif()
 endif()
 
 # --- Testing ---
 enable_testing()
 
+# unit_tests link Dear ImGui, so they are built with the GUI only. The emulator harnesses below
+# link nothing but adm_core and are built either way.
+if(ADM_BUILD_GUI)
 find_package(GTest CONFIG REQUIRED)
 
 add_executable(unit_tests 
     tests/main_test.cpp 
     tests/AdfWrapperTest.cpp
     tests/UpdateCheckerTest.cpp
+    tests/RipToolsTest.cpp
     tests/AdfPartitionTest.cpp
     tests/DefinitionManagerTest.cpp
     tests/BrokenChainTest.cpp
@@ -958,8 +1079,10 @@ add_executable(unit_tests
     tests/M68kCyclesTest.cpp
     tests/McpToolHandlerTest.cpp
     tests/BreakpointCommandTest.cpp
+    tests/WatchConditionTest.cpp
     tests/KprintfBreakpointsTest.cpp
     tests/DebugSymbolsTest.cpp
+    tests/ProgramSymbolsTest.cpp
     tests/ElfHunkMapTest.cpp
     tests/LineCoverageTest.cpp
     tests/TimeTravelTest.cpp
@@ -970,12 +1093,22 @@ add_executable(unit_tests
     tests/DebugLinesTest.cpp
     tests/CallStackProfilerTest.cpp
     tests/DebugInlineTest.cpp
+    tests/DebugVariablesTest.cpp
+    tests/SourceStepperTest.cpp
+    tests/CodeLocationTest.cpp
+    tests/GuestDebugTest.cpp
+    tests/CheckpointProfileTest.cpp
+    tests/FrameTimingTest.cpp
     tests/DebugFrameTest.cpp
     tests/StackUnwinderTest.cpp
     tests/LoggerTest.cpp
     tests/PeekabooHttpServerTest.cpp
     tests/McpServerCorsTest.cpp
     tests/HostExecutableLauncherTest.cpp
+    tests/ProgramImageTest.cpp
+    tests/DmaSlotCountTest.cpp
+    tests/RegisterReplayTest.cpp
+    tests/IndexFrameTest.cpp
     tests/HardfileInspectorTest.cpp
     tests/WhdloadLaunchTest.cpp
     tests/CdMediaTest.cpp
@@ -985,6 +1118,7 @@ add_executable(unit_tests
     tests/AmigaModelConfigurationTest.cpp
     tests/ExceptionBreakTest.cpp
     tests/BreakpointLifecycleTest.cpp
+    tests/MachineRunControlTest.cpp
     tests/RamDigestDeterminismTest.cpp
     tests/SymbolAttachTest.cpp
     tests/EndFrameTest.cpp
@@ -1061,6 +1195,7 @@ if(MINGW)
 else()
     gtest_discover_tests(unit_tests)
 endif()
+endif() # ADM_BUILD_GUI
 
 add_executable(emulator_validation_tests
     tests/emulator_validation/ValidationMain.cpp
@@ -1195,4 +1330,23 @@ if(EXISTS "${PUAE_CORE_SOURCE}")
             TIMEOUT 300
         )
     endif()
+endif()
+
+# peekaboo-headless end to end: launched as an agent launches it, then driven over MCP - the
+# stdout contract, the token, a real machine stopping on a breakpoint and logging a watchpoint,
+# the shutdown tool and exit status 0. Built in every preset, the headless one included; run
+# where the core is.
+add_executable(headless_mcp_test
+    tests/headless/HeadlessMcpTest.cpp
+)
+target_link_libraries(headless_mcp_test PRIVATE adm_core adm_warnings)
+add_dependencies(headless_mcp_test peekaboo-headless)
+if(EXISTS "${PUAE_CORE_SOURCE}")
+    add_test(NAME headless_mcp_roundtrip
+        COMMAND headless_mcp_test $<TARGET_FILE:peekaboo-headless>
+    )
+    set_tests_properties(headless_mcp_roundtrip PROPERTIES
+        LABELS "emulator-real;headless"
+        TIMEOUT 180
+    )
 endif()

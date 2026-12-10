@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace adm::core {
 
@@ -35,6 +37,15 @@ struct LaunchOptions
     // Exocet and the crAss engine's tools for this launch, whatever the prefs say
     // (core/PrivateFeatures.h). Only turns them on.
     bool privateFeatures = false;
+    // The guest debug argument registers ($B7E900 + n*4, ENGINE9000's map), in order. At most
+    // core::kGuestDebugArgCount; the rest read zero.
+    std::vector<uint32_t> debugArgs;
+    // Quit, without asking to save, when the program writes $DEAD to $FC0024. Otherwise the
+    // machine pauses there.
+    bool exitOnGuestExit = false;
+    // --frame-timing FILE: frame timing follows the program's start register from launch,
+    // and ENGINE9000's CSV records (E9K-PHASE, E9K-SITE) go to FILE.
+    std::string frameTimingPath;
 };
 
 inline LaunchOptions& GetLaunchOptions()

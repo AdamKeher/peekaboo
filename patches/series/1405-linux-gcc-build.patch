@@ -1,0 +1,44 @@
+The core builds on Linux (GCC, libstdc++)
+
+The POSIX half of bsdsocket.library's host layer came in with the macOS port and had only met
+clang and libc++. Two things in it do not survive GCC 15 with libstdc++ and glibc. Both hunks are
+code MinGW never compiles, so the Windows core is unchanged; macOS is unchanged in behaviour.
+
+- bsdsocket_host.cpp: the standard headers the POSIX half uses are now included before
+  sysdeps.h. They were included some 2700 lines down, after sysdeps.h had defined min() and
+  max() as macros, and libstdc++'s <limits> (reached through <chrono>) does not parse with
+  those in force. The same block supplies <cstring>, which nothing else brought in there.
+- bsdsocket_host.cpp: the socket thread handle is cleared with uae_thread_id{} rather than
+  nullptr. pthread_t is a pointer on Darwin and an unsigned long in glibc.
+
+diff --git a/sources/src/bsdsocket_host.cpp b/sources/src/bsdsocket_host.cpp
+--- a/sources/src/bsdsocket_host.cpp
++++ b/sources/src/bsdsocket_host.cpp
+@@ -34,6 +34,18 @@
+ #include <iphlpapi.h>
+ #endif
+ 
++#ifndef _WIN32
++/* PEEKaboo: the standard headers the POSIX half below uses, before sysdeps.h. Its min() and
++ * max() macros break <chrono> (through <limits>) under libstdc++, and nothing it includes
++ * brings in <cstring> there. The macOS build (clang, libc++) did not trip over either. */
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <new>
++#include <thread>
++#include <vector>
++#endif
++
+ #include "sysconfig.h"
+ #include "sysdeps.h"
+ #include <atomic>
+@@ -4560,7 +4572,7 @@
+ 		 * pthreads, it always creates joinable threads - and we can't do anything
+ 		 * about that. */
+ 		uae_wait_thread (thread);
+-		sb->thread = nullptr;
++		sb->thread = uae_thread_id{};   /* pthread_t: a pointer on macOS, an integer on Linux */
+ 	}
+ 
+ 	if (sb->sem.sem) {

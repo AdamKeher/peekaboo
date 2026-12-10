@@ -182,6 +182,12 @@ Copy-Tree (Join-Path $repo "definitions") (Join-Path $stage "definitions")
 # sample is a copy of Adam's WinUAE setup - his ROM path and devices - so not for the public.
 Copy-Tree (Join-Path $build "uae") (Join-Path $stage "uae") -excludeDirs @("custom") `
     -excludeFiles $(if ($Public) { @("sample.uae") } else { @() })
+# xfd-native and prowiz (cmake/RipToolsBundle.cmake), when the build has them; the stamp files
+# that say which release was unpacked stay behind.
+$shipRipTools = Test-Path (Join-Path $build "tools")
+if ($shipRipTools) {
+    Copy-Tree (Join-Path $build "tools") (Join-Path $stage "tools") -excludeFiles @(".*")
+}
 # The licences of everything Peekaboo is built on, and its own.
 Copy-One (Join-Path $repo "THIRD_PARTY_NOTICES.md") $stage
 Copy-One (Join-Path $repo "COPYING") $stage
@@ -421,6 +427,9 @@ $hdfHint = if ($shipHdf) {
 $pythonListing = if ($Private -and -not $NoPython) {
     "`n  python\        Private Python used only by the Exocet sync tracker"
 } else { "" }
+if ($shipRipTools) {
+    $pythonListing += "`n  tools\         xfd-native and prowiz: crunched files, decrunching, music rips"
+}
 $contents = if ($Public) {
 @"
   emulation\     Patched PuAE emulator core (Kickstart ROMs are not included - see below)$pythonListing

@@ -26,10 +26,12 @@ std::unique_ptr<adm::AmigaEmulator> MakeEmulator()
 
 std::filesystem::path BundledCorePath()
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     constexpr const char* coreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
     constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
 #endif
     return std::filesystem::absolute("emulation") / coreName;
 }

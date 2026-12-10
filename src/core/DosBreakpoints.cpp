@@ -1,7 +1,9 @@
 #include "DosBreakpoints.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <iterator>
 
 namespace adm::core {
 
@@ -103,6 +105,8 @@ DosBreakpoints::Decision DosBreakpoints::OnBreak(uint32_t pc, const ReadRegister
 
     d.ours = true;
     d.ruleId = it->id;
+    d.library = it->library;
+    d.function = it->function;
     ++it->hits;
 
     if (!it->nameMatch.empty()) {
@@ -129,6 +133,36 @@ DosBreakpoints::Decision DosBreakpoints::OnBreak(uint32_t pc, const ReadRegister
     if (it->oneShot)
         m_rules.erase(it);
     return d;
+}
+
+DosBreakpoints::ReadRegisterFn DosBreakpoints::CpuRegisterReader(const uint32_t (&d)[8],
+                                                                 const uint32_t (&a)[8])
+{
+    std::array<uint32_t, 8> dregs{};
+    std::array<uint32_t, 8> aregs{};
+    std::copy(std::begin(d), std::end(d), dregs.begin());
+    std::copy(std::begin(a), std::end(a), aregs.begin());
+    return [dregs, aregs](const std::string& name, uint32_t& out) {
+        if (name.size() != 2 || name[1] < '0' || name[1] > '7')
+            return false;
+        const char kind = static_cast<char>(std::tolower(static_cast<unsigned char>(name[0])));
+        const auto idx = static_cast<size_t>(name[1] - '0');
+        if (kind == 'd')
+            out = dregs[idx];
+        else if (kind == 'a')
+            out = aregs[idx];
+        else
+            return false;
+        return true;
+    };
+}
+
+std::string DosBreakpoints::StopBanner(const Decision& decision)
+{
+    std::string line = "*** " + decision.library + "/" + decision.function + "(";
+    if (!decision.value.empty())
+        line += "\"" + decision.value + "\"";
+    return line + ") ***";
 }
 
 } // namespace adm::core

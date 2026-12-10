@@ -199,6 +199,32 @@ ExecutableType HunkParser::GetExecutableType(const std::vector<uint8_t>& data)
     }
 }
 
+namespace {
+
+// RELOC32SHORT: 16-bit words - count, target hunk, that many offsets - until a zero count, the
+// whole block then padded to a longword. (Not padded per group, and not 32-bit counts.)
+void ParseShortRelocations(SafeReader& reader, HunkInfo& info, HunkParseResult& result)
+{
+    size_t words = 0;
+    for (;;) {
+        const uint16_t numOffsets = reader.ReadU16BE();
+        ++words;
+        if (numOffsets == 0)
+            break;
+        (void)reader.ReadU16BE(); // target hunk
+        ++words;
+        for (uint16_t i = 0; i < numOffsets; ++i) {
+            info.relocations.push_back(reader.ReadU16BE());
+            ++words;
+        }
+        result.totalRelocations += numOffsets;
+    }
+    if (words & 1)
+        reader.Skip(2);
+}
+
+} // namespace
+
 HunkParseResult HunkParser::Parse(const std::vector<uint8_t>& data)
 {
     HunkParseResult result;
@@ -316,10 +342,18 @@ HunkParseResult HunkParser::Parse(const std::vector<uint8_t>& data)
                         break;
                     }
 
+                    case HunkTypes::HUNK_DREL32:
+                        // In an executable, LoadSeg (V37+) reads $3F7 as RELOC32SHORT, and that
+                        // is what vasm and others write there. Only an object file means the
+                        // data-relative relocation by it.
+                        if (result.executableType == ExecutableType::Executable) {
+                            ParseShortRelocations(reader, info, result);
+                            break;
+                        }
+                        [[fallthrough]];
                     case HunkTypes::HUNK_RELOC32:
                     case HunkTypes::HUNK_RELOC16:
                     case HunkTypes::HUNK_RELOC8:
-                    case HunkTypes::HUNK_DREL32:
                     case HunkTypes::HUNK_DREL16:
                     case HunkTypes::HUNK_DREL8: {
                         while (!reader.AtEnd()) {
@@ -337,23 +371,9 @@ HunkParseResult HunkParser::Parse(const std::vector<uint8_t>& data)
                         break;
                     }
 
-                    case HunkTypes::HUNK_RELOC32SHORT: {
-                        while (!reader.AtEnd()) {
-                            uint32_t numOffsets = reader.ReadU32BE();
-                            if (numOffsets == 0) {
-                                break;
-                            }
-                            reader.ReadU32BE(); // targetHunk
-                            // Short relocations use 16-bit offsets
-                            reader.Skip(static_cast<size_t>(numOffsets) * 2);
-                            // Align to longword
-                            if (numOffsets & 1) {
-                                reader.Skip(2);
-                            }
-                            result.totalRelocations += numOffsets;
-                        }
+                    case HunkTypes::HUNK_RELOC32SHORT:
+                        ParseShortRelocations(reader, info, result);
                         break;
-                    }
 
                     case HunkTypes::HUNK_SYMBOL: {
                         while (!reader.AtEnd()) {
@@ -362,8 +382,9 @@ HunkParseResult HunkParser::Parse(const std::vector<uint8_t>& data)
                                 break;
                             }
                             std::string symName = reader.ReadStringLW(nameLen);
-                            reader.ReadU32BE(); // Symbol value
+                            const uint32_t symValue = reader.ReadU32BE();
                             info.symbols.push_back(symName);
+                            info.symbolValues.push_back(symValue);
                             result.totalSymbols++;
                         }
                         break;

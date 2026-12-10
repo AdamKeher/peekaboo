@@ -1,0 +1,103 @@
+debug.c: per-slot watchpoint conditions the memwatch command cannot express
+
+Peekaboo's watchpoints can now fire on the value in memory before a write (old value), on
+the access width, on an address pattern (some byte of the access matching addr & mask - mask
+0 watches every address, which is what TRAIN uses to find a lives counter), and on a value
+under a mask. The host sets them per slot with adm_memwatch_set_ext() after the "w" command
+created the slot; the "w" parser clears them whenever it (re)creates one. They are judged
+against the access itself: memwatch's own V compare builds its mask from the watched range's
+length, which is meaningless for a range wider than a long.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/debug.c
++++ b/sources/src/debug.c
+@@ -3838,6 +3838,65 @@ static void memwatch_hit_msg(int mw)
+ uae_u32 adm_memwatch_hit_pc, adm_memwatch_hit_addr, adm_memwatch_hit_val;
+ int adm_memwatch_hit_rwi, adm_memwatch_hit_size, adm_memwatch_hit_valid;
+ uae_u32 adm_memwatch_hit_access_mask, adm_memwatch_hit_reg;
++
++/* ADM: conditions UAE's memwatch command cannot express, set per slot by the host through
++   adm_memwatch_set_ext() after the "w" command has created the slot. They are judged against
++   the ACCESS (its size and the value already in memory) rather than the watched range:
++   memwatch's own V compare builds its mask from the range length, which is meaningless for a
++   range wider than a long. The "w" parser clears a slot's conditions whenever it (re)creates
++   it, so a slot never inherits another watchpoint's. */
++#define ADM_MWX_VALUE    0x01 /* written/read value: (v & vmask) == (value & vmask) */
++#define ADM_MWX_OLD      0x02 /* value in memory before the write: (old & vmask) == (old_value & vmask) */
++#define ADM_MWX_SIZE     0x04 /* access width must equal size (1, 2 or 4 bytes) */
++#define ADM_MWX_ADDRMASK 0x08 /* some byte of the access: (a & amask) == (compare & amask) */
++struct adm_memwatch_ext {
++	uae_u32 flags, value, old_value, value_mask, addr_mask, addr_compare;
++	int size;
++};
++static struct adm_memwatch_ext adm_mwx[MEMWATCH_TOTAL];
++
++int adm_memwatch_set_ext(int slot, uae_u32 flags, uae_u32 value, uae_u32 old_value,
++	uae_u32 value_mask, uae_u32 addr_mask, uae_u32 addr_compare, int size)
++{
++	if (slot < 0 || slot >= MEMWATCH_TOTAL)
++		return 0;
++	if ((flags & ADM_MWX_SIZE) && size != 1 && size != 2 && size != 4)
++		return 0;
++	adm_mwx[slot].flags = flags;
++	adm_mwx[slot].value = value;
++	adm_mwx[slot].old_value = old_value;
++	adm_mwx[slot].value_mask = value_mask;
++	adm_mwx[slot].addr_mask = addr_mask;
++	adm_mwx[slot].addr_compare = addr_compare;
++	adm_mwx[slot].size = size;
++	return 1;
++}
++
++static int adm_memwatch_ext_match(int slot, uaecptr addr, int size, uae_u32 val, uae_u32 oldval, int isoldval)
++{
++	const struct adm_memwatch_ext *x = &adm_mwx[slot];
++	const uae_u32 width = size == 4 ? 0xffffffff : (size == 2 ? 0xffff : 0xff);
++	if ((x->flags & ADM_MWX_SIZE) && size != x->size)
++		return 0;
++	if (x->flags & ADM_MWX_ADDRMASK) {
++		int hit = 0;
++		for (int b = 0; b < size && !hit; b++)
++			hit = (((addr + b) & x->addr_mask) == (x->addr_compare & x->addr_mask));
++		if (!hit)
++			return 0;
++	}
++	if ((x->flags & ADM_MWX_VALUE) && ((val & width & x->value_mask) != (x->value & width & x->value_mask)))
++		return 0;
++	if (x->flags & ADM_MWX_OLD) {
++		/* Only memory that can be read back has an old value: a write to a custom register
++		   or to unmapped space never matches an old-value condition. */
++		if (!isoldval)
++			return 0;
++		if ((oldval & width & x->value_mask) != (x->old_value & width & x->value_mask))
++			return 0;
++	}
++	return 1;
++}
+ #endif
+ static int memwatch_func (uaecptr addr, int rwi, int size, uae_u32 *valp, uae_u32 accessmask, uae_u32 reg)
+ {
+@@ -3909,6 +3968,11 @@ static int memwatch_func (uaecptr addr, int rwi, int size, uae_u32 *valp, uae_u3
+ 				continue;
+ 		}
+ 
++#ifdef __LIBRETRO__
++		if (adm_mwx[i].flags && !adm_memwatch_ext_match(i, addr, size, val, oldval, isoldval))
++			continue;
++#endif
++
+ 		if (!m->frozen && m->val_enabled) {
+ 			int trigger = 0;
+ 			uae_u32 mask = m->size == 4 ? 0xffffffff : (1 << (m->size * 8)) - 1;
+@@ -4652,6 +4716,9 @@ static void memwatch (TCHAR **c)
+ 	mwn->bus_error = 0;
+ 	mwn->reportonly = false;
+ 	mwn->nobreak = false;
++#ifdef __LIBRETRO__
++	adm_mwx[num].flags = 0;
++#endif
+ 	ignore_ws (c);
+ 	if (more_params (c)) {
+ 		mwn->size = readhex(c, NULL);

@@ -11,6 +11,7 @@
 #include "AdfWrapper.h"
 #include "BrainFile.h"
 #include "DiskIdentifier.h"
+#include "DocumentPackers.h"
 #include "DownloadManager.h"
 #include "HostDirectoryDocument.h"
 #include "HostMountService.h"
@@ -35,6 +36,7 @@ class DebugSymbols;
 class DebugLines;
 class DebugInline;
 class DebugFrame;
+class DebugVariables;
 class ExocetPack;
 
 struct DemosceneSource
@@ -133,6 +135,9 @@ struct DiskDocument
     // DWARF call-frame info from the same .elf: what lets the Call Stack window unwind the
     // live stack at a halted PC without a gdb session. May be null.
     std::unique_ptr<core::DebugFrame> debugFrame;
+    // DWARF variables and types (.debug_info) from the same .elf, for print/locals. Shared, not
+    // unique: a document is destroyed in many places, and only this needs the complete type.
+    std::shared_ptr<core::DebugVariables> debugVariables;
     std::string debugElfPath; // path the symbols were loaded from (for UI/logging)
     // The Exocet sync pack's `.exocet`, discovered beside the loaded file by the .elf's rules.
     // Null when there is none; exocetError says why
@@ -146,6 +151,8 @@ struct DiskDocument
     // Trainer auto-discovery runs once, after the identifier has produced an MD5. The flag is
     // set even when nothing matched, so a document with no trainer does not re-scan every frame.
     bool trainerLookupDone = false;
+    // What xfd-native said about each file: its packer, linker and decrunched bytes.
+    PackerCache packers;
     std::unique_ptr<ui::FileListView> fileListView;
 
     // A hard-disk image (.hdf/.hdz): `volume` shows one RDB partition at a time.

@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -82,6 +83,12 @@ public:
     // if the user had navigated away. Called when execution stops at a breakpoint / FB
     // bootblock trap so the listing shows where the CPU stopped.
     void RequestScrollToPc() { m_forceGoToPc = true; }
+    // One line of a source file the line table names, as the Source column shows it.
+    std::optional<std::string> SourceLineText(const std::string& dwarfPath, uint32_t line)
+    {
+        auto text = m_sourceCache.GetLine(dwarfPath, line);
+        return text ? std::optional<std::string>(std::string(*text)) : std::nullopt;
+    }
 
     // Set the current scrubber L-Ref so entries past it are shown dimmed
     void SetScrubberLRef(uint32_t lRef) { m_scrubberLRef = lRef; }

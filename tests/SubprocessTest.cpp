@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,4 +56,29 @@ TEST(SubprocessTest, CancelEndsTheChildAndItsChildren)
     canceller.join();
     EXPECT_EQ(rc, 1);
     EXPECT_LT(seconds, 5.0);
+}
+
+// A JSON report on stdout must not be broken by a warning on stderr: with stderrFile set the two
+// go their own ways
+TEST(SubprocessTest, StderrFileKeepsStderrOutOfTheLines)
+{
+#ifdef _WIN32
+    const std::vector<std::string> args = {"cmd", "/c", "echo out& echo err 1>&2"};
+#else
+    const std::vector<std::string> args = {"sh", "-c", "echo out; echo err 1>&2"};
+#endif
+    const auto errFile = std::filesystem::temp_directory_path() / "peekaboo-subprocess-err.txt";
+    adm::core::SubprocessOptions options;
+    options.stderrFile = errFile;
+    Subprocess p;
+    std::string out;
+    EXPECT_EQ(p.Run(args, [&](const std::string& l) { out += l; }, options), 0);
+    EXPECT_NE(out.find("out"), std::string::npos);
+    EXPECT_EQ(out.find("err"), std::string::npos);
+    std::ifstream in(errFile);
+    std::string err((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    EXPECT_NE(err.find("err"), std::string::npos);
+    std::error_code ec;
+    std::filesystem::remove(errFile, ec);
 }

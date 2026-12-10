@@ -110,8 +110,11 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
          "Set, remove, list, or clear PC breakpoints with full conditional, mask, ignored-hit, "
          "and one-shot syntax."},
         {"manage_watchpoints",
-         {"MS", "MD", "MW", "MDA"},
-         "Set, remove, list, or clear memory write watchpoints."},
+         {"MS", "MD", "MW", "MDA", "TRAIN"},
+         "Set, remove, list, or clear memory watchpoints. MS <addr> [LEN n] [R|W|RW|X] "
+         "[SRC CPU|COP|BLT|DMA|ALL] [VAL v] [OLD v] [CHANGED] [SIZE B|W|L] [VMASK m] [AMASK m] "
+         "[LOG]; TRAIN <from> <to> [B|W|L] breaks on any CPU write turning <from> into <to>, "
+         "TRAIN IGNORE / CLEAR / OFF manage it."},
         {"find_memory",
          {"F", "FS", "FR"},
          "Search memory. F is exact, FS is case-insensitive, and FR is relative. Arguments use "

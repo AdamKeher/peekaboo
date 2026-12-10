@@ -28,6 +28,11 @@ struct ViewerLauncherOps
     std::function<void(const std::string& message)> reportError;
     std::function<void(core::DiskDocument* doc, bool preserveNavigation)> updateDocumentViews;
     std::function<void(core::DiskDocument* doc)> updateHostDirectoryDocument;
+    // A crunched file's decrunched bytes, when xfd-native has them (core/DocumentPackers.h);
+    // otherwise `content` unchanged. `packer` gets the cruncher's name when it swaps them.
+    std::function<std::string(core::DiskDocument* doc, uint32_t sector, std::string content,
+                              std::string& packer)>
+        decrunched;
 };
 
 /**
@@ -56,6 +61,10 @@ public:
     void OpenHunkViewer(core::DiskDocument* doc, uint32_t sector, const std::string& filename);
 
 private:
+    // `content` decrunched when it is crunched and the bytes are known; " (decrunched: X)" for
+    // the window title then, else "".
+    std::string Decrunched(core::DiskDocument* doc, uint32_t sector, std::string& content);
+
     // The three non-text handlers open with the same read-from-volume-or-host-directory block.
     // Left duplicated: this extraction is code motion, and de-duplicating them is a separate
     // change with its own risk.

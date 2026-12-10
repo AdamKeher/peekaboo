@@ -19,6 +19,8 @@ using adm::core::ArHost;
 using adm::core::ArLine;
 using adm::core::ArMemoryAccess;
 using adm::core::Disassembler;
+using adm::core::WatchpointInfo;
+using adm::core::WatchpointSpec;
 
 using LineKind = ArCommandInterpreter::LineKind;
 
@@ -3123,6 +3125,520 @@ TEST_F(ArCpuExtFixture, EditingTheStackLineWritesA7ForTheActiveStack)
     m_interp->ExecuteLine("USP=00001000 SSP=00C70000");
     ASSERT_EQ(m_setRegs.size(), 1u);
     EXPECT_EQ(m_setRegs[0].first, "A7"); // supervisor mode: SSP is A7
+}
+
+} // namespace
+
+namespace {
+
+// MS with options and TRAIN go through the full watchpoint API (the one MCP uses).
+class ArWatchFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.addWatchpointFull = [this](const WatchpointSpec& spec, std::string& err) {
+            if (!m_failWith.empty()) {
+                err = m_failWith;
+                return -1;
+            }
+            m_added.push_back(spec);
+            WatchpointInfo info;
+            static_cast<WatchpointSpec&>(info) = spec;
+            info.slot = m_nextSlot++;
+            m_list.push_back(info);
+            return info.slot;
+        };
+        host.removeWatchpointSlot = [this](int slot) {
+            for (auto it = m_list.begin(); it != m_list.end(); ++it) {
+                if (it->slot == slot) {
+                    m_list.erase(it);
+                    m_removed.push_back(slot);
+                    return true;
+                }
+            }
+            return false;
+        };
+        host.listWatchpointsFull = [this]() { return m_list; };
+        host.ignoreLastWatchHit = [this](int slot) -> std::optional<uint32_t> {
+            for (auto& w : m_list) {
+                if (w.slot == slot && m_lastHit) {
+                    w.cond.ignoreAddrs.push_back(*m_lastHit);
+                    return m_lastHit;
+                }
+            }
+            return std::nullopt;
+        };
+        host.clearWatchIgnores = [this](int slot) {
+            for (auto& w : m_list) {
+                if (w.slot == slot) {
+                    w.cond.ignoreAddrs.clear();
+                    return true;
+                }
+            }
+            return false;
+        };
+        host.clearAllWatchpoints = [this]() { m_list.clear(); };
+    }
+
+    std::vector<WatchpointSpec> m_added;
+    std::vector<WatchpointInfo> m_list;
+    std::vector<int> m_removed;
+    std::optional<uint32_t> m_lastHit;
+    std::string m_failWith;
+    int m_nextSlot = 0;
+};
+
+TEST_F(ArWatchFixture, MsWithOptionsBuildsAFullSpec)
+{
+    m_interp->ExecuteLine("MS $DFF096 LEN 2 SRC COP VAL $8100 SIZE W CHANGED");
+    ASSERT_EQ(m_added.size(), 1u);
+    const auto& s = m_added[0];
+    EXPECT_EQ(s.addr, 0xDFF096u);
+    EXPECT_EQ(s.len, 2u);
+    EXPECT_TRUE(s.write);
+    EXPECT_FALSE(s.read);
+    EXPECT_EQ(s.source, "COP");
+    EXPECT_TRUE(s.valueEnabled);
+    EXPECT_EQ(s.value, 0x8100u);
+    EXPECT_EQ(s.cond.accessSize, 2);
+    EXPECT_TRUE(s.cond.changedOnly);
+    EXPECT_NE(AllOutput().find("Watchpoint 0 set"), std::string::npos);
+}
+
+TEST_F(ArWatchFixture, MsParsesOldMasksAndAccess)
+{
+    m_interp->ExecuteLine("MS 4000 RW OLD 3 VMASK FF AMASK FFFF00 LOG");
+    ASSERT_EQ(m_added.size(), 1u);
+    const auto& s = m_added[0];
+    EXPECT_TRUE(s.read);
+    EXPECT_TRUE(s.write);
+    EXPECT_TRUE(s.cond.oldEnabled);
+    EXPECT_EQ(s.cond.oldValue, 3u);
+    EXPECT_EQ(s.cond.valueMask, 0xFFu);
+    EXPECT_TRUE(s.cond.addrMaskEnabled);
+    EXPECT_EQ(s.cond.addrMask, 0xFFFF00u);
+    EXPECT_TRUE(s.logOnly);
+}
+
+TEST_F(ArWatchFixture, MsRejectsUnknownOptionsAndSurfacesHostErrors)
+{
+    m_interp->ExecuteLine("MS 4000 SIZE Q");
+    m_interp->ExecuteLine("MS 4000 FROB");
+    m_interp->ExecuteLine("MS 4000 OLD");
+    EXPECT_TRUE(m_added.empty());
+    m_failWith = "needs core 1.108.0";
+    m_interp->ExecuteLine("MS 4000 OLD 3");
+    EXPECT_NE(AllOutput().find("needs core 1.108.0"), std::string::npos);
+}
+
+TEST_F(ArWatchFixture, MwListsConditions)
+{
+    m_interp->ExecuteLine("MS 4000 OLD 3 VAL 2 SIZE B");
+    m_output.clear();
+    m_interp->ExecuteLine("MW");
+    EXPECT_NE(AllOutput().find("old=$3 val=$2 .b"), std::string::npos) << AllOutput();
+}
+
+TEST_F(ArWatchFixture, TrainWatchesEveryAddressForTheTransition)
+{
+    m_interp->ExecuteLine("TRAIN 3 2 B");
+    ASSERT_EQ(m_added.size(), 1u);
+    const auto& s = m_added[0];
+    EXPECT_TRUE(s.write);
+    EXPECT_FALSE(s.read);
+    EXPECT_EQ(s.source, "CPU");
+    EXPECT_TRUE(s.valueEnabled);
+    EXPECT_EQ(s.value, 2u);
+    EXPECT_TRUE(s.cond.oldEnabled);
+    EXPECT_EQ(s.cond.oldValue, 3u);
+    EXPECT_EQ(s.cond.accessSize, 1);
+    EXPECT_TRUE(s.cond.addrMaskEnabled);
+    EXPECT_EQ(s.cond.addrMask, 0u);
+
+    // A second TRAIN replaces the first instead of stacking.
+    m_interp->ExecuteLine("TRAIN 5 4");
+    ASSERT_EQ(m_added.size(), 2u);
+    ASSERT_EQ(m_removed.size(), 1u);
+    EXPECT_EQ(m_removed[0], 0);
+    EXPECT_EQ(m_list.size(), 1u);
+    EXPECT_EQ(m_added[1].cond.accessSize, 0);
+}
+
+TEST_F(ArWatchFixture, TrainIgnoreClearAndOff)
+{
+    m_interp->ExecuteLine("TRAIN IGNORE");
+    EXPECT_NE(AllOutput().find("no TRAIN watchpoint"), std::string::npos);
+
+    m_interp->ExecuteLine("TRAIN 3 2");
+    m_interp->ExecuteLine("TRAIN IGNORE");
+    EXPECT_NE(AllOutput().find("did not stop on a TRAIN hit"), std::string::npos);
+
+    m_lastHit = 0x1F00;
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN IGNORE");
+    EXPECT_NE(AllOutput().find("Ignoring $001F00"), std::string::npos) << AllOutput();
+    ASSERT_EQ(m_list.size(), 1u);
+    EXPECT_EQ(m_list[0].cond.ignoreAddrs.size(), 1u);
+
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN");
+    EXPECT_NE(AllOutput().find("1 address(es) ignored"), std::string::npos) << AllOutput();
+
+    m_interp->ExecuteLine("TRAIN CLEAR");
+    EXPECT_TRUE(m_list[0].cond.ignoreAddrs.empty());
+
+    m_interp->ExecuteLine("TRAIN OFF");
+    EXPECT_TRUE(m_list.empty());
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN OFF");
+    EXPECT_NE(AllOutput().find("no TRAIN watchpoint"), std::string::npos);
+}
+
+TEST_F(ArWatchFixture, TrainForgetsASlotRemovedElsewhere)
+{
+    m_interp->ExecuteLine("TRAIN 3 2");
+    m_list.clear(); // MDA, or removed in the Breakpoints window
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN IGNORE");
+    EXPECT_NE(AllOutput().find("no TRAIN watchpoint"), std::string::npos);
+    m_interp->ExecuteLine("TRAIN 3 2");
+    EXPECT_TRUE(m_removed.empty()); // nothing stale to remove
+}
+
+} // namespace
+
+namespace {
+
+class ArSymbolsFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.programSymbols = [this]() { return m_symbols; };
+        host.loadHunkSymbols = [this](const std::string& path, std::string& error) {
+            if (path == "bad") {
+                error = "no HUNK_SYMBOL entries";
+                return false;
+            }
+            m_loaded = path;
+            return true;
+        };
+        host.locateHunkSymbols = [](std::string& error) {
+            error = "not running";
+            return false;
+        };
+        host.unloadHunkSymbols = [this]() { m_loaded.clear(); };
+    }
+    void SetUp() override
+    {
+        ArInterpreterFixture::SetUp();
+        adm::core::ProgramSymbol main;
+        main.name = "main";
+        main.address = 0x20000;
+        main.size = 0x40;
+        main.kind = adm::core::ProgramSymbol::Kind::Function;
+        main.section = ".text";
+        adm::core::ProgramSymbol counter;
+        counter.name = "lives";
+        counter.address = 0x30010;
+        counter.size = 2;
+        counter.kind = adm::core::ProgramSymbol::Kind::Data;
+        adm::core::ProgramSymbol unplaced;
+        unplaced.name = "mainLoop";
+        unplaced.link = 0x24;
+        unplaced.kind = adm::core::ProgramSymbol::Kind::Label;
+        m_symbols = {main, counter, unplaced};
+    }
+    std::vector<adm::core::ProgramSymbol> m_symbols;
+    std::string m_loaded;
+};
+
+TEST_F(ArSymbolsFixture, CountsListsAndLooksUp)
+{
+    m_interp->ExecuteLine("SYM");
+    EXPECT_NE(AllOutput().find("3 symbols: 1 functions, 1 data, 1 labels, 0 user labels; 2 placed"),
+              std::string::npos)
+        << AllOutput();
+
+    m_output.clear();
+    m_interp->ExecuteLine("SYM main");
+    EXPECT_NE(AllOutput().find("$00020000  function   main  (.text, 64 bytes)"), std::string::npos)
+        << AllOutput();
+    EXPECT_NE(AllOutput().find("+$24"), std::string::npos) << AllOutput(); // mainLoop, unplaced
+
+    m_output.clear();
+    m_interp->ExecuteLine("SYM @20024");
+    EXPECT_NE(AllOutput().find("$00020024 = main+$24"), std::string::npos) << AllOutput();
+
+    m_output.clear();
+    m_interp->ExecuteLine("SYM nothing");
+    EXPECT_NE(AllOutput().find("No symbol matches"), std::string::npos);
+}
+
+TEST_F(ArSymbolsFixture, LoadLocateUnload)
+{
+    m_interp->ExecuteLine("SYM LOAD C:/work/demo");
+    EXPECT_EQ(m_loaded, "C:/work/demo");
+    m_interp->ExecuteLine("SYM LOAD bad");
+    EXPECT_NE(AllOutput().find("no HUNK_SYMBOL entries"), std::string::npos);
+    m_interp->ExecuteLine("SYM LOCATE");
+    EXPECT_NE(AllOutput().find("not running"), std::string::npos);
+    m_interp->ExecuteLine("SYM UNLOAD");
+    EXPECT_TRUE(m_loaded.empty());
+}
+
+} // namespace
+
+namespace {
+
+// STEP / NEXT / FINISH, PRINT, LOCALS and BS by name or file:line.
+class ArSourceFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        m_hooks.step = [this](adm::core::SourceStepKind kind, std::string& error) {
+            if (m_refuseStep) {
+                error = "no line information at $00FC0000";
+                return false;
+            }
+            m_steps.push_back(kind);
+            return true;
+        };
+        m_hooks.resolveLocation = [](const std::string& spec) {
+            adm::core::CodeLocation loc;
+            if (spec == "draw.c:12") {
+                loc.ok = true;
+                loc.addresses = {0x20010, 0x20400};
+                loc.description = "draw.c:12, 2 places";
+            } else if (spec == "add") {
+                loc.ok = true;
+                loc.addresses = {0x21000};
+                loc.description = "add";
+            } else {
+                loc.error = "no symbol named \"" + spec + "\"";
+            }
+            return loc;
+        };
+        m_hooks.evaluate = [](const std::string& expr, adm::core::ValueFormat format) {
+            adm::core::VariableValue v;
+            if (expr == "lives") {
+                v.ok = true;
+                v.type = "WORD";
+                v.value = format == adm::core::ValueFormat::Hex ? "0x3" : "3";
+                v.location = "$00030010";
+            } else if (expr == "n") {
+                v.ok = true;
+                v.type = "int";
+                v.value = "7";
+                v.location = "d2";
+            } else {
+                v.error = "no symbol \"" + expr + "\" in the current context";
+            }
+            return v;
+        };
+        m_hooks.locals = [](std::string& function, std::vector<adm::core::LocalVariable>& out,
+                            std::string&) {
+            function = "draw";
+            adm::core::LocalVariable n;
+            n.name = "n";
+            n.type = "int";
+            n.parameter = true;
+            adm::core::LocalVariable gone;
+            gone.name = "tmp";
+            gone.type = "short";
+            gone.available = false;
+            out = {n, gone};
+            return true;
+        };
+        host.source = &m_hooks;
+        host.addBreakpoint = [this](uint32_t addr) {
+            m_breaks.push_back(addr);
+            return true;
+        };
+        host.removeBreakpoint = [](uint32_t) { return false; };
+    }
+    adm::core::SourceDebugHooks m_hooks;
+    std::vector<adm::core::SourceStepKind> m_steps;
+    std::vector<uint32_t> m_breaks;
+    bool m_refuseStep = false;
+};
+
+TEST_F(ArSourceFixture, StepNextFinish)
+{
+    m_interp->ExecuteLine("STEP");
+    m_interp->ExecuteLine("next");
+    m_interp->ExecuteLine("FINISH");
+    ASSERT_EQ(m_steps.size(), 3u);
+    EXPECT_EQ(m_steps[0], adm::core::SourceStepKind::Into);
+    EXPECT_EQ(m_steps[1], adm::core::SourceStepKind::Over);
+    EXPECT_EQ(m_steps[2], adm::core::SourceStepKind::Out);
+
+    m_refuseStep = true;
+    m_interp->ExecuteLine("NEXT");
+    EXPECT_NE(AllOutput().find("no line information at $00FC0000"), std::string::npos)
+        << AllOutput();
+}
+
+TEST_F(ArSourceFixture, PrintAndLocals)
+{
+    m_interp->ExecuteLine("PRINT lives");
+    EXPECT_NE(AllOutput().find("lives = 3"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("(WORD, $00030010)"), std::string::npos) << AllOutput();
+    m_output.clear();
+    m_interp->ExecuteLine("PRINT/X lives");
+    EXPECT_NE(AllOutput().find("lives = 0x3"), std::string::npos) << AllOutput();
+    m_output.clear();
+    m_interp->ExecuteLine("PRINT nothing");
+    EXPECT_NE(AllOutput().find("no symbol \"nothing\""), std::string::npos) << AllOutput();
+
+    m_output.clear();
+    m_interp->ExecuteLine("LOCALS");
+    const std::string out = AllOutput();
+    EXPECT_NE(out.find("draw()"), std::string::npos) << out;
+    EXPECT_NE(out.find("Arguments"), std::string::npos) << out;
+    EXPECT_NE(out.find("n = 7"), std::string::npos) << out;
+    EXPECT_NE(out.find("tmp = <optimized out>"), std::string::npos) << out;
+}
+
+TEST_F(ArSourceFixture, BreakpointByLineSymbolOrNumber)
+{
+    m_interp->ExecuteLine("BS draw.c:12");
+    EXPECT_EQ(m_breaks, (std::vector<uint32_t>{0x20010, 0x20400}));
+    EXPECT_NE(AllOutput().find("Breakpoint set at $00020400 (draw.c:12, 2 places)"),
+              std::string::npos)
+        << AllOutput();
+
+    // `add` is a symbol here, so it wins over the hex number.
+    m_breaks.clear();
+    m_interp->ExecuteLine("BS add");
+    EXPECT_EQ(m_breaks, (std::vector<uint32_t>{0x21000}));
+
+    // `bad` is no symbol, but it is hex: the number.
+    m_breaks.clear();
+    m_interp->ExecuteLine("BS bad");
+    EXPECT_EQ(m_breaks, (std::vector<uint32_t>{0xBAD}));
+
+    // Neither: say which symbol is missing.
+    m_breaks.clear();
+    m_output.clear();
+    m_interp->ExecuteLine("BS player_tick");
+    EXPECT_TRUE(m_breaks.empty());
+    EXPECT_NE(AllOutput().find("no symbol named \"player_tick\""), std::string::npos)
+        << AllOutput();
+}
+
+class ArCheckpointsFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.checkpointProfile = [this]() -> const adm::core::CheckpointProfile* {
+            return &m_profile;
+        };
+        host.resetCheckpoints = [this]() { m_profile.Reset(); };
+    }
+    void Write(int index, uint64_t cycle, int vpos)
+    {
+        adm::core::GuestDebugEvent e;
+        e.type = adm::core::GuestDebugEventType::Checkpoint;
+        e.index = index;
+        e.cycle = cycle;
+        e.vpos = vpos;
+        m_profile.OnEvent(e);
+    }
+    adm::core::CheckpointProfile m_profile;
+};
+
+TEST_F(ArCheckpointsFixture, ListsAndResets)
+{
+    m_interp->ExecuteLine("CP");
+    EXPECT_NE(AllOutput().find("No checkpoints"), std::string::npos) << AllOutput();
+
+    m_profile.SetName(false, 1, "draw");
+    Write(0, 0, 20);
+    Write(1, 1000, 24);
+    Write(2, 1000 + 2270, 40);
+    Write(0, 71000, 20);
+    adm::core::GuestDebugEvent counter;
+    counter.type = adm::core::GuestDebugEventType::Counter;
+    counter.index = 2;
+    counter.value = 17;
+    m_profile.OnEvent(counter);
+
+    m_output.clear();
+    m_interp->ExecuteLine("CP");
+    const std::string out = AllOutput();
+    EXPECT_NE(out.find("1 loops"), std::string::npos) << out;
+    EXPECT_NE(out.find(" 1  draw"), std::string::npos) << out;
+    EXPECT_NE(out.find("2270"), std::string::npos) << out;
+    EXPECT_NE(out.find("10.0"), std::string::npos) << out; // 2270 CCK = 10 lines
+    EXPECT_NE(out.find("counter  2  counter 2 = 17"), std::string::npos) << out;
+
+    m_output.clear();
+    m_interp->ExecuteLine("CP RESET");
+    EXPECT_TRUE(m_profile.Empty());
+    m_interp->ExecuteLine("CP BOGUS");
+    EXPECT_NE(AllOutput().find("Usage: CP"), std::string::npos) << AllOutput();
+}
+
+class ArFrameTimingFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        m_hooks.log = [this]() -> const adm::core::FrameTimingLog* { return &m_log; };
+        m_hooks.sites = []() {
+            return std::vector<adm::core::FrameTimingSite>{{0xC0D0E4, 2, 50, 123456, 4000}};
+        };
+        m_hooks.mode = [this]() { return m_mode; };
+        m_hooks.capturing = []() { return true; };
+        m_hooks.setMode = [this](adm::core::FrameTimingMode m) {
+            m_mode = m;
+            return true;
+        };
+        m_hooks.reset = [this]() { m_log.Reset(); };
+        m_hooks.phaseName = [](int phase) {
+            return phase == 2 ? std::string("draw") : std::string("x");
+        };
+        m_hooks.where = [](uint32_t) { return std::string("WaitBlit+$6"); };
+        host.frameTiming = &m_hooks;
+    }
+    adm::core::FrameTimingHooks m_hooks;
+    adm::core::FrameTimingLog m_log;
+    adm::core::FrameTimingMode m_mode = adm::core::FrameTimingMode::Off;
+};
+
+TEST_F(ArFrameTimingFixture, SetsTheModeAndSummarises)
+{
+    m_interp->ExecuteLine("FT START");
+    EXPECT_EQ(m_mode, adm::core::FrameTimingMode::FollowStart);
+    m_interp->ExecuteLine("FT");
+    EXPECT_NE(AllOutput().find("No frames timed"), std::string::npos) << AllOutput();
+
+    adm::core::FrameTimingRecord r;
+    r.frame = 1;
+    r.phase = 2;
+    r.phaseCck = 4540;
+    r.pollCck = 1000;
+    r.polls = 2;
+    r.blits = 3;
+    r.blitCck = 2000;
+    m_log.Add(r);
+    m_output.clear();
+    m_interp->ExecuteLine("FT");
+    const std::string out = AllOutput();
+    EXPECT_NE(out.find("Frame timing start, capturing; 1 frames"), std::string::npos) << out;
+    EXPECT_NE(out.find(" 2  draw"), std::string::npos) << out;
+    EXPECT_NE(out.find("4540"), std::string::npos) << out;
+    EXPECT_NE(out.find("20.0"), std::string::npos) << out; // 4540 / 227 lines
+    EXPECT_NE(out.find("$00C0D0E4  WaitBlit+$6"), std::string::npos) << out;
+
+    m_interp->ExecuteLine("FT RESET");
+    EXPECT_TRUE(m_log.Empty());
+    m_interp->ExecuteLine("FT SIDEWAYS");
+    EXPECT_NE(AllOutput().find("Usage: FT"), std::string::npos) << AllOutput();
 }
 
 } // namespace

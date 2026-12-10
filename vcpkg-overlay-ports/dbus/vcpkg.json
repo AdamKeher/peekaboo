@@ -1,0 +1,6 @@
+{
+  "name": "dbus",
+  "version": "0",
+  "description": "Stand-in for vcpkg's dbus port: use the system's D-Bus client library (libdbus-1) instead of building D-Bus and systemd from source. See portfile.cmake.",
+  "supports": "linux"
+}

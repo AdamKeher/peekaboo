@@ -85,6 +85,19 @@ The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands 
   (https://github.com/BartmanAbyss/vscode-amiga-debug).
 - The TOSEC data is the **TOSEC** project's (https://www.tosecdev.org).
 
+## Separate programs in `tools/`
+
+Peekaboo runs these as programs and reads their reports; it does not link them. Each keeps its
+own licence, and its licence files are in `tools/licenses/`. A newer release can replace either.
+
+| Program | Licence | Where |
+|---|---|---|
+| xfd-native: xfdmaster's decrunchers run by a built-in 68000 emulator (Musashi), with its built-in XPK, Imploder, Shrinkler and other decoders | LGPL-2.1-or-later, the parts it carries under their own licences (its `LICENSES/`) | https://github.com/AdamKeher/xfd-native |
+| prowiz: Pro-Wizard for PC, the module ripper and converter | GPL-2.0 | https://github.com/AdamKeher/prowiz |
+
+xfd-native's external slaves (the Wanted Team's and others) are not included; Preferences >
+General can point at a folder of them.
+
 ## Not included, used if you provide them
 
 - **FFmpeg**, for video capture in codecs other than the built-in AVI: Peekaboo runs an

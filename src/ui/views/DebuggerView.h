@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "../../core/AmigaEmulator.h"
 #include "../../core/AmigaScreenMap.h"
@@ -15,6 +16,7 @@
 #include "../../core/MemorySearcher.h"
 #include "../../core/PaulaStateSnapshot.h"
 #include "../../core/ProfileSnapshot.h"
+#include "../../core/ProgramSymbols.h"
 #include "../../core/RasterFrameMap.h"
 #include "../../core/SegListResolver.h"
 #include "../../core/SourceDebugContext.h"
@@ -23,6 +25,8 @@
 #include "../RasterOverlaySettings.h"
 #include "AddressActions.h"
 #include "DebuggerCallStackView.h"
+#include "DebuggerCheckpointsView.h"
+#include "DebuggerSymbolsView.h"
 
 namespace adm::core {
 class ExocetSession;
@@ -80,6 +84,24 @@ public:
     bool* GetAudioOpenPtr();
     bool* GetScrubberOpenPtr();
     bool* GetCallStackOpenPtr();
+    bool* GetSymbolsOpenPtr() { return m_symbolsView->GetOpenPtr(); }
+    bool* GetCheckpointsOpenPtr() { return m_checkpointsView->GetOpenPtr(); }
+    // The checkpoint profiler's table, fed from the guest debug events by Application.
+    core::CheckpointProfile& GetCheckpointProfile() { return m_checkpointProfile; }
+    // Frame timing's records (fed by Application) and how the window, FT and
+    // get_frame_timing reach the timing.
+    core::FrameTimingLog& GetFrameTimingLog() { return m_frameTimingLog; }
+    const core::FrameTimingHooks& GetFrameTimingHooks() const { return m_frameTimingHooks; }
+
+    // Every symbol of the program being debugged (ELF, a loaded hunk symbol table, user
+    // labels), at this run's addresses. Refreshed at most once a second; `force` rebuilds now.
+    const std::vector<core::ProgramSymbol>& GetProgramSymbols(bool force = false);
+    // Read an executable's HUNK_SYMBOL table and try to place it at the running process.
+    bool LoadHunkSymbols(const std::string& path, std::string& error);
+    // Walk the running process's seglist again for the loaded table.
+    bool LocateHunkSymbols(std::string& error);
+    void UnloadHunkSymbols();
+    const core::HunkSymbolSet& GetHunkSymbols() const { return m_hunkSymbols; }
     // True when any debugger window is open. Gates the frame-history recorder: capturing a
     // save state every frame is only worth paying for while something is looking at it.
     bool IsAnyWindowOpen();
@@ -403,6 +425,13 @@ public:
 
     // Prints the AR break banner in the console (registers + disasm at PC)
     void NotifyDebugBreak();
+    // A source step ended in a pause that no break reported: bring the listing to the pc.
+    void NotifySourceStep();
+    [[nodiscard]] const adm::core::SourceDebugContext& GetSourceDebugContext() const
+    {
+        return m_sourceDebug;
+    }
+    std::optional<std::string> SourceLineText(const std::string& dwarfPath, uint32_t line);
 
     void MarkMemoryRegionsDirty();
 
@@ -421,7 +450,20 @@ private:
     std::unique_ptr<DebuggerAudioView> m_audioView;
     std::unique_ptr<DebuggerFrameScrubberView> m_scrubberView;
     std::unique_ptr<DebuggerCallStackView> m_callStackView;
+    std::unique_ptr<DebuggerSymbolsView> m_symbolsView;
+    std::unique_ptr<DebuggerCheckpointsView> m_checkpointsView;
+    core::CheckpointProfile m_checkpointProfile;
+    core::FrameTimingLog m_frameTimingLog;
+    core::FrameTimingHooks m_frameTimingHooks;
     std::unique_ptr<DebuggerTrainerView> m_trainerView;
+
+    // The Symbols window's data, shared with SYM and list_symbols.
+    core::HunkSymbolSet m_hunkSymbols;
+    std::vector<core::ProgramSymbol> m_programSymbols;
+    uint64_t m_programSymbolsGen = 0;
+    double m_programSymbolsAt = -1.0;
+    // The running process's seglist, or nothing when no machine runs.
+    std::vector<core::AmigaSegment> WalkActiveSeglist() const;
 
     // Source-level debug info for the running program, refreshed by Application.
     adm::core::SourceDebugContext m_sourceDebug;

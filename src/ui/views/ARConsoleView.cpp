@@ -1,5 +1,7 @@
 #include "ARConsoleView.h"
 
+#include <utility>
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -9,6 +11,7 @@
 #include <nfd.h>
 
 #include "../../core/AmigaEmulator.h"
+#include "../../core/ArHostWiring.h"
 #include "../../core/Constants.h"
 #include "../../core/CopperDisassembler.h"
 #include "../../core/HexUtil.h"
@@ -213,72 +216,16 @@ void ARConsoleView::BuildInterpreter()
         auto readByte = [this](uint32_t a, bool& ok) { return m_mem.ReadByte(a, &ok); };
         return core::SegListResolver::ResolveActiveProcess(readLong, readByte);
     };
-    host.supportsProtections = [emulator]() {
-        auto* emu = emulator();
-        return emu && emu->SupportsProtections();
-    };
 
     // Execution control + breakpoint/watchpoint hooks are shared verbatim with the
-    // MCP host (see EmulatorHostHooks.h); the AR-console-specific hooks follow.
+    // MCP host (see EmulatorHostHooks.h), and the hooks that reach nothing but the emulator
+    // with peekaboo-headless's console (core/ArHostWiring.h); the rest follow.
     WireEmulatorHostHooks(host, view, bps);
+    core::WireArEmulatorHooks(host, emulator);
+    core::WireArBreakpointHooks(host, bps, emulator);
 
-    host.getCpuState = [emulator](core::ArCpuState& out) {
-        auto* emu = emulator();
-        if (!emu)
-            return false;
-        adm::AmigaEmulator::CpuState st;
-        if (!emu->GetCpuState(st))
-            return false;
-        memcpy(out.d, st.d, sizeof(out.d));
-        memcpy(out.a, st.a, sizeof(out.a));
-        out.pc = st.pc;
-        out.sr = st.sr;
-        return true;
-    };
-    host.getCpuExtState = [emulator](core::CpuExtendedState& out) {
-        auto* emu = emulator();
-        return emu && emu->GetCpuExtState(out);
-    };
-    host.setCpuRegister = [emulator](const std::string& reg, uint32_t value) {
-        auto* emu = emulator();
-        if (!emu || !emu->HasDebugCommand())
-            return false;
-        // UAE matches SR, USP, VBR ... case-sensitively; only D/A/P are case-blind.
-        std::string name = reg;
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-        std::string out;
-        return emu->ExecuteDebugCommand(fmt::format("r {} {:x}", name, value), out);
-    };
     host.disassembleOne = [this](uint32_t addr, core::Disassembler::Line& out) {
         return m_disassembler.DisassembleOne(addr, out);
-    };
-    host.execUaeCommand = [emulator](const std::string& cmd, std::string& out) {
-        auto* emu = emulator();
-        if (!emu || !emu->HasDebugCommand())
-            return false;
-        return emu->ExecuteDebugCommand(cmd, out);
-    };
-
-    // Breakpoint/watchpoint add/remove/list/clear hooks are wired by WireEmulatorHostHooks
-    // above; the AR console additionally clears every watchpoint by class.
-    host.clearAllWatchpoints = [bps]() {
-        if (bps) {
-            bps->ClearAllByType("Read");
-            bps->ClearAllByType("Write");
-            bps->ClearAllByType("R+W");
-        }
-    };
-
-    host.getCopperLc = [emulator](int list, uint32_t& lcAddr) {
-        auto* emu = emulator();
-        if (!emu)
-            return false;
-        core::Custom regs{};
-        if (!emu->GetCustomRegisters(regs))
-            return false;
-        lcAddr = core::DecodeAmigaPtr((list == 1) ? regs.cop1lc : regs.cop2lc);
-        return true;
     };
     host.disasmCopperIns = [this](uint16_t w1, uint16_t w2) {
         auto ins = core::CopperDisassembler::Disassemble(w1, w2, m_customRegsDef);
@@ -348,6 +295,37 @@ void ARConsoleView::BuildInterpreter()
     host.listStates = [this]() -> std::vector<core::ArHost::StateEntry> {
         return m_onListStates ? m_onListStates() : std::vector<core::ArHost::StateEntry>{};
     };
+
+    host.programSymbols = [this]() {
+        return m_symbolHooks.list ? m_symbolHooks.list() : std::vector<core::ProgramSymbol>{};
+    };
+    host.loadHunkSymbols = [this](const std::string& path, std::string& error) {
+        if (!m_symbolHooks.load) {
+            error = "symbols unavailable";
+            return false;
+        }
+        return m_symbolHooks.load(path, error);
+    };
+    host.locateHunkSymbols = [this](std::string& error) {
+        if (!m_symbolHooks.locate) {
+            error = "symbols unavailable";
+            return false;
+        }
+        return m_symbolHooks.locate(error);
+    };
+    host.unloadHunkSymbols = [this]() {
+        if (m_symbolHooks.unload)
+            m_symbolHooks.unload();
+    };
+    host.checkpointProfile = [this]() -> const core::CheckpointProfile* {
+        return m_checkpointProfile;
+    };
+    host.resetCheckpoints = [this]() {
+        if (m_checkpointProfile)
+            m_checkpointProfile->Reset();
+    };
+    host.source = &m_sourceHooks;
+    host.frameTiming = &m_frameTimingHooks;
 
     host.frameHistoryInfo = [this]() -> core::ArHost::FrameHistoryInfo {
         return m_onFrameHistoryInfo ? m_onFrameHistoryInfo() : core::ArHost::FrameHistoryInfo{};
@@ -770,169 +748,36 @@ void ARConsoleView::BuildInterpreter()
             m_onCloseDocumentByIndex(idx);
     };
 
-    host.assembler = std::make_shared<core::UaeAssembler>(
-        [emulator](const std::string& src, uint32_t addr, uint16_t* words, int maxWords) {
-            auto* emu = emulator();
-            return emu ? emu->Assemble(src, addr, words, maxWords) : -2;
-        });
-
-    host.getAppVersion = []() -> std::string {
-        return std::string(adm::core::constants::AppVersion);
+    // Each hook looks at m_ripHost when the command runs
+    host.rip.service = [this]() -> core::RipToolsService* {
+        return m_ripHost.service ? m_ripHost.service() : nullptr;
     };
-    host.getCoreVersion = [emulator]() -> std::string {
-        auto* emu = emulator();
-        return emu ? emu->GetCoreVersion() : std::string();
+    host.rip.listDisk = [this](core::ArDiskListing& out, std::string& error) {
+        return m_ripHost.listDisk && m_ripHost.listDisk(out, error);
     };
-    host.getFrameCount = [emulator]() -> uint64_t {
-        auto* emu = emulator();
-        return emu ? emu->GetTotalFrameCount() : 0;
+    host.rip.readDiskFile = [this](const std::string& path, std::vector<uint8_t>& out,
+                                   std::string& error) {
+        return m_ripHost.readDiskFile && m_ripHost.readDiskFile(path, out, error);
     };
-
-    host.setCpuTrace = [emulator](bool on) {
-        if (auto* emu = emulator())
-            emu->SetCpuTraceEnabled(on);
+    host.rip.readDiskImage = [this](std::vector<uint8_t>& out, std::string& error) {
+        return m_ripHost.readDiskImage && m_ripHost.readDiskImage(out, error);
     };
-    host.isCpuTrace = [emulator]() {
-        auto* emu = emulator();
-        return emu && emu->IsCpuTraceEnabled();
-    };
-
-    // BPL / SPR / PF / DISPLAY. The emulator owns the masks (shared with the Display and
-    // Sprites windows and MCP) and re-renders the frame itself when they change.
-    host.getDisplayMasks = [emulator]() -> core::DisplayMasks {
-        auto* emu = emulator();
-        return emu ? emu->GetDisplayMasks() : core::DisplayMasks{};
-    };
-    host.setDisplayMasks = [emulator](const core::DisplayMasks& masks) {
-        if (auto* emu = emulator())
-            emu->SetDisplayMasks(masks);
-    };
-    host.getCustomRegisters = [emulator](core::Custom& regs) {
-        auto* emu = emulator();
-        return emu && emu->GetCustomRegisters(regs);
-    };
-
-    host.readDiskTrack = [emulator](int drive, int track, uint8_t* buf, int len) {
-        auto* emu = emulator();
-        if (!emu)
-            return -1;
-        return emu->ReadDiskTrack(drive, track, buf, len);
-    };
-    host.writeDiskBytes = [emulator](int drive, uint32_t byteOffset, const uint8_t* data,
-                                     uint32_t len) {
-        auto* emu = emulator();
-        if (!emu)
+    host.rip.replaceDiskFile = [this](const std::string& path, const std::vector<uint8_t>& data,
+                                      std::string& error) {
+        if (!m_ripHost.replaceDiskFile) {
+            error = "No disk document that can be written";
             return false;
-        return emu->WriteDiskBytes(drive, byteOffset, data, len);
+        }
+        return m_ripHost.replaceDiskFile(path, data, error);
     };
-
-    host.armBootblockBreak = [emulator](bool on) {
-        if (auto* e = emulator())
-            e->ArmBreakOnBootblock(on);
+    host.rip.playModule = [this](const std::vector<uint8_t>& bytes, const std::string& name) {
+        if (m_ripHost.playModule)
+            m_ripHost.playModule(bytes, name);
     };
-    host.isBootblockArmed = [emulator]() {
-        auto* e = emulator();
-        return e && e->IsBootblockArmed();
-    };
-    host.consumeBootblockHit = [emulator]() {
-        auto* e = emulator();
-        return e && e->ConsumeBootblockHit();
-    };
-    host.bootblockEntry = [emulator]() -> uint32_t {
-        auto* e = emulator();
-        return e ? e->BootblockEntry() : 0u;
-    };
-    host.consumeWatchpointHit = [emulator]() -> std::optional<core::ArHost::WatchpointHit> {
-        auto* e = emulator();
-        if (!e)
-            return std::nullopt;
-        adm::AmigaEmulator::MemwatchHit hit;
-        if (!e->GetLastMemwatchHit(hit))
-            return std::nullopt;
-        core::ArHost::WatchpointHit out;
-        out.pc = hit.pc;
-        out.addr = hit.addr;
-        out.val = hit.val;
-        out.rwi = hit.rwi;
-        out.size = hit.size;
-        out.accessMask = hit.accessMask;
-        return out;
-    };
-
-    // Break-on-KPrintF-text: read-clear the matched line so the break banner names it exactly
-    // once. (The rule store itself is wired by WireEmulatorHostHooks, shared with MCP.)
-    host.consumeKprintfHit = [emulator]() -> std::optional<core::KprintfHit> {
-        auto* e = emulator();
-        core::KprintfHit hit;
-        if (e && e->ConsumeKprintfHit(hit))
-            return hit;
-        return std::nullopt;
-    };
-
-    // Break-on-CPU-exception (EB): arm via the Breakpoints view so the mask persists + re-arms.
-    host.armExceptionBreak = [bps](uint64_t mask) {
-        if (bps)
-            bps->SetExceptionMask(mask);
-    };
-    host.consumeExceptionHit = [emulator]() -> std::optional<int> {
-        auto* e = emulator();
-        if (!e)
-            return std::nullopt;
-        int vec = -1;
-        if (e->ConsumeExceptionHit(vec))
-            return vec;
-        return std::nullopt;
-    };
-    // Break-on-beam-position (BL).
-    host.armBeamBreak = [bps](int vpos, int hpos) {
-        if (bps)
-            bps->SetBeamBreak(vpos, hpos);
-    };
-    host.consumeBeamHit = [emulator]() {
-        auto* e = emulator();
-        return e && e->ConsumeBeamHit();
-    };
-    // Break-on-disk-DMA (BDSK).
-    host.armDiskBreak = [bps, emulator](int access, int cyl, int side, int sector, uint32_t addrLo,
-                                        uint32_t addrHi) {
-        if (!bps)
-            return false;
-        auto* e = emulator();
-        if (e && !e->HasDiskBreak())
-            return false; // core predates the disk breakpoint exports
-        ui::BreakpointsView::DiskBreak db;
-        db.access = access;
-        db.cyl = cyl;
-        db.side = side;
-        db.sector = sector;
-        db.addrLo = addrLo;
-        db.addrHi = addrHi;
-        bps->SetDiskBreak(db);
-        return true;
-    };
-    host.consumeDiskHit = [emulator]() -> std::optional<core::ArHost::DiskBreakHit> {
-        auto* e = emulator();
-        if (!e)
-            return std::nullopt;
-        adm::AmigaEmulator::DiskDmaEvent ev{};
-        if (!e->ConsumeDiskBreakHit(ev))
-            return std::nullopt;
-        core::ArHost::DiskBreakHit h;
-        h.isWrite = ev.direction == 3;
-        h.drive = ev.drive;
-        h.cyl = ev.cyl;
-        h.side = ev.side;
-        h.pc = ev.pc;
-        h.dskpt = ev.dskptStart;
-        // The break fires at arm time, before any bytes have moved, so report the
-        // programmed length rather than the (still zero) captured payload.
-        h.bytes = static_cast<uint32_t>(ev.words) * 2u;
-        return h;
-    };
-    // Break-on-copper-instruction (BC).
-    host.toggleCopperBreakpoint = [bps](uint32_t addr) {
-        if (bps)
-            bps->ToggleCopperBreakpointAt(addr);
+    host.rip.showRips = [this](bool memory, const std::string& what, uint32_t base,
+                               const std::vector<core::RipFinding>& findings) {
+        if (m_ripHost.showRips)
+            m_ripHost.showRips(memory, what, base, findings);
     };
 
     m_interp = std::make_unique<core::ArCommandInterpreter>(&m_mem, std::move(host));
@@ -942,6 +787,10 @@ void ARConsoleView::BuildInterpreter()
             if (!m_captureSink->empty())
                 *m_captureSink += '\n';
             *m_captureSink += line.text;
+        } else if (m_collectLate) {
+            if (!m_lateOutput.empty())
+                m_lateOutput += '\n';
+            m_lateOutput += line.text;
         }
         m_terminal.PutLine(line);
     };
@@ -1189,7 +1038,15 @@ std::string ARConsoleView::RunCommandCapture(const std::string& cmd)
     m_captureSink = &captured;
     ExecuteCommandLine(cmd);
     m_captureSink = nullptr;
+    m_lateOutput.clear();
+    m_collectLate = ToolJobsPending();
     return captured;
+}
+
+std::string ARConsoleView::TakeLateOutput()
+{
+    m_collectLate = false;
+    return std::exchange(m_lateOutput, std::string());
 }
 
 } // namespace adm::ui

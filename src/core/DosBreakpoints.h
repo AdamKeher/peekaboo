@@ -73,11 +73,20 @@ public:
         bool resume = false; // silently continue: the predicate did not match
         int ruleId = 0;
         std::string value; // the argument string the call carried
+        // The rule's function, kept here because a one-shot rule is gone once it has fired.
+        std::string library;
+        std::string function;
     };
 
     // Call from the debug-break filter. Updates hit counters and removes
     // one-shot rules that fired.
     Decision OnBreak(uint32_t pc, const ReadRegisterFn& readReg, const exec::Readers& readers);
+
+    // The reader OnBreak wants, over a stopped CPU's data and address registers ("d0".."a7",
+    // either case). Copies the sixteen values.
+    static ReadRegisterFn CpuRegisterReader(const uint32_t (&d)[8], const uint32_t (&a)[8]);
+    // The line a real stop is reported with: "*** dos.library/Open("name") ***".
+    static std::string StopBanner(const Decision& decision);
 
     static bool ParseMatchMode(const std::string& text, DosNameMatch& out);
     static bool Matches(const std::string& haystack, const std::string& needle, DosNameMatch mode,

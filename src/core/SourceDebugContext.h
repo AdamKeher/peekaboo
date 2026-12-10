@@ -12,6 +12,7 @@ class DebugFrame;
 class DebugInline;
 class DebugLines;
 class DebugSymbols;
+class DebugVariables;
 class ElfHunkMap;
 
 /**
@@ -31,6 +32,7 @@ struct SourceDebugContext
     const DebugLines* lines = nullptr;
     const DebugInline* inlines = nullptr;
     const DebugFrame* frames = nullptr;
+    const DebugVariables* variables = nullptr;
 
     /// Exact per-section mapping, when the ELF could be paired with its hunks and the
     /// seglist walked. Preferred over `segments`: a bartman build has several hunks
@@ -39,6 +41,10 @@ struct SourceDebugContext
 
     /// Fallback from walking the AmigaDOS seglist. segments[0] is the code hunk.
     std::vector<AmigaSegment> segments;
+
+    /// Changes whenever the readers above were replaced, even by new ones at the same
+    /// addresses (the same ELF loaded again). Consumers that cache by pointer compare this.
+    uint64_t epoch = 0;
 
     [[nodiscard]] bool HasSymbols() const { return symbols != nullptr; }
     [[nodiscard]] bool CanUnwind() const;

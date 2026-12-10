@@ -7,6 +7,7 @@
 
 #include "../core/DiskDocumentInfo.h"
 #include "../core/ScreenProfile.h"
+#include "../core/SourceStepper.h"
 
 namespace adm {
 namespace ui {
@@ -159,6 +160,7 @@ public:
         SearchCallback onFindNext;
         SearchCallback onFindPrev;
         bool* showAdvancedFind = nullptr;
+        bool* showMusicAndPackers = nullptr; // prowiz's window (RipScanView)
 
         // Status
         bool hasUnsavedChanges = false;
@@ -220,6 +222,9 @@ public:
         // Empty enables the item; otherwise it is disabled and this is the tooltip.
         std::string copyFileToGuestUnavailableReason;
         std::function<void()> onStepOver;
+        // Source-level step / next / finish, enabled when a line table is loaded.
+        std::function<void(core::SourceStepKind)> onSourceStep;
+        bool hasSourceLines = false;
         StepFrameCallback onStepFrame;
         // Step *backwards* one frame through the recorded frame history, re-running the
         // frame so its debugger telemetry is regenerated. Null when nothing is recorded.

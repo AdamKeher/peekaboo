@@ -46,6 +46,22 @@ nlohmann::json ManifestToJson(const ScenarioManifest& m, uint64_t frameCount)
         j["blessedCore"] = m.blessedCore;
     if (!m.blessedCoreHash.empty())
         j["blessedCoreHash"] = m.blessedCoreHash;
+    auto spans = [](const std::vector<DigestExclusions::Span>& list) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& s : list)
+            arr.push_back({s.first, s.last});
+        return arr;
+    };
+    if (!m.exclusions.rows.empty())
+        j["ignoreRows"] = spans(m.exclusions.rows);
+    if (!m.exclusions.columns.empty())
+        j["ignoreColumns"] = spans(m.exclusions.columns);
+    if (m.presentMarkers)
+        j["presentMarkers"] = true;
+    if (m.startOnWrite)
+        j["startOnWrite"] = true;
+    if (!m.debugArgs.empty())
+        j["debugArgs"] = m.debugArgs;
 
     nlohmann::json media = nlohmann::json::array();
     for (const auto& item : m.media) {
@@ -92,6 +108,24 @@ void ReadManifestFields(const nlohmann::json& j, ScenarioManifest& m)
     m.blessedCoreHash = j.value("blessedCoreHash", "");
     m.frameCount = j.value("frameCount", 0ull);
     m.coldBoot = j.value("seed", "coldboot") != "savestate";
+
+    auto readSpans = [&j](const char* key, std::vector<DigestExclusions::Span>& out) {
+        out.clear();
+        const auto it = j.find(key);
+        if (it == j.end() || !it->is_array())
+            return;
+        for (const auto& pair : *it)
+            if (pair.is_array() && pair.size() == 2)
+                out.push_back({pair[0].get<uint32_t>(), pair[1].get<uint32_t>()});
+    };
+    readSpans("ignoreRows", m.exclusions.rows);
+    readSpans("ignoreColumns", m.exclusions.columns);
+    m.presentMarkers = j.value("presentMarkers", false);
+    m.startOnWrite = j.value("startOnWrite", false);
+    m.debugArgs.clear();
+    if (const auto it = j.find("debugArgs"); it != j.end() && it->is_array())
+        for (const auto& v : *it)
+            m.debugArgs.push_back(v.get<uint32_t>());
 
     m.userVariables.clear();
     if (const auto it = j.find("userVariables"); it != j.end() && it->is_object())
@@ -176,6 +210,15 @@ std::vector<uint8_t> ScenarioFile::Serialize() const
             body.insert(body.end(), kf.png.begin(), kf.png.end());
         }
         PutChunk(out, "GOLD", body);
+    }
+    if (!golden.presents.empty()) {
+        std::vector<uint8_t> body;
+        PutLE<uint64_t>(body, static_cast<uint64_t>(golden.presents.size()));
+        for (const auto& p : golden.presents) {
+            PutLE<uint64_t>(body, p.frame);
+            PutLE<uint64_t>(body, p.video);
+        }
+        PutChunk(out, "PRES", body);
     }
 
     return out;
@@ -296,6 +339,21 @@ bool ScenarioFile::Deserialize(const uint8_t* data, size_t size, std::string& er
                 error = "truncated golden table";
                 Clear();
                 return false;
+            }
+        } else if (is("PRES")) {
+            ByteReader pr(body, static_cast<size_t>(length));
+            const uint64_t count = pr.Get<uint64_t>();
+            if (!pr.Ok() || count > pr.Remaining() / 16) {
+                error = "malformed present table";
+                Clear();
+                return false;
+            }
+            golden.presents.reserve(static_cast<size_t>(count));
+            for (uint64_t i = 0; i < count; ++i) {
+                ScenarioPresent p;
+                p.frame = pr.Get<uint64_t>();
+                p.video = pr.Get<uint64_t>();
+                golden.presents.push_back(p);
             }
         }
         // Anything else is a chunk from a newer writer: skipped, already consumed.

@@ -12,6 +12,7 @@
 #include "AmigaEmulator.h"
 #include "DiskFileIndex.h"
 #include "DiskSearcher.h"
+#include "DocumentPackers.h"
 #include "EmulatorOptions.h"
 #include "HexUtil.h"
 #include "HunkParser.h"
@@ -675,7 +676,7 @@ bool OpenDisk(const McpHost& host, DiskDocumentAccess& out, DiskFileIndex& index
     return true;
 }
 
-json EntryToJson(const DiskFileEntry& e)
+json EntryToJson(const DiskFileEntry& e, const DiskDocumentAccess& disk)
 {
     json j{{"name", e.name},
            {"path", e.path},
@@ -695,6 +696,20 @@ json EntryToJson(const DiskFileEntry& e)
         j["dataTypeGroup"] = e.dataTypeGroup;
     }
     j["protection"] = e.protection;
+    // xfd-native's verdict, named in the background when the disk opened
+    if (disk.packers && disk.packersKnown && !e.isDir && !e.isDeleted && e.size > 0) {
+        if (const auto* info = disk.packers->Find(e.headerBlock)) {
+            if (info->identify.Crunched()) {
+                j["packer"] = info->identify.PackerChain();
+                if (!info->decrunchedType.empty())
+                    j["decrunchedType"] = info->decrunchedType;
+            }
+            if (!info->identify.linker.empty())
+                j["linker"] = info->identify.linker;
+        } else if (disk.packers->identifying || !disk.packers->pending.empty()) {
+            j["packerPending"] = true;
+        }
+    }
     return j;
 }
 
@@ -736,7 +751,7 @@ json HandleListDiskFiles(const json& args, const McpHost& host)
             truncated = true;
             continue;
         }
-        files.push_back(EntryToJson(e));
+        files.push_back(EntryToJson(e, disk));
     }
 
     return json{{"available", true},   {"volume", disk.volumeName}, {"image", disk.path},

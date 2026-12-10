@@ -20,10 +20,12 @@
 // only an end-to-end capture shows they line up.
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 std::vector<uint8_t> ReadAll(const std::filesystem::path& path)

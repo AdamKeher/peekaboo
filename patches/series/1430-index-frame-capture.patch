@@ -1,0 +1,133 @@
+drawing.c: capture each drawn line's raw bitplane bits (the index frame)
+
+pfield_draw_line() decodes a line's bitplane data into pixdata.apixels with pfield_doline()
+before HAM decoding, sprites and the palette turn it into colours. When the host turns
+adm_set_index_capture() on, adm_index_capture_line() copies that line's pixels - the raw
+bitplane bits, so the palette index in a normal mode - with the DIW-coordinate x of its
+first pixel (in 1/4 lores pixels), the pixel size, HAM/dual-playfield flags and the
+framebuffer row it went to. adm_index_begin_line() marks every line actually drawn, so a
+border line reads as having no playfield. It runs before palette-vis, so that debug view
+never reaches it. One record per line index, rewritten whenever the line is drawn, which
+keeps it in step with the RGB picture, a partly drawn frame included;
+adm_get_index_frame() copies them out (get_index_frame).
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/drawing.c
++++ b/sources/src/drawing.c
+@@ -3912,6 +3912,97 @@ enum double_how {
+    declared, because it reads drawing.c file statics. */
+ #include "adm_palette_vis.inc"
+ 
++/* ADM index frame (get_index_frame): the raw bitplane bits for every pixel Denise drew,
++   captured per line from pixdata.apixels straight after pfield_doline() - after scrolling,
++   DIW clipping and dual-playfield setup, before HAM decoding, sprites and the palette. One
++   record per line index, rewritten whenever that line is drawn, so it always agrees with the
++   RGB picture, a partly drawn frame included. Off unless the host turns it on. */
++#define ADM_IDX_MAX_LINES 1024
++#define ADM_IDX_LINE_BYTES 2304
++typedef struct {
++	int16_t x0_shres;  /* DIW-coordinate x of the first pixel, in 1/4 lores pixels */
++	uint16_t count;    /* pixels captured; 0 for a border line */
++	uint8_t px_shres;  /* 1/4 lores pixels per pixel: 4 lores, 2 hires, 1 superhires */
++	uint8_t flags;     /* bit0 playfield, bit1 HAM, bit2 dual playfield, bit3 drawn */
++	int16_t gfx_y;     /* framebuffer row it was drawn to, before any crop */
++	uint16_t planes;
++	uint16_t bplcon0;
++} adm_idx_line_t; /* 12 bytes */
++static adm_idx_line_t adm_idx_lines[ADM_IDX_MAX_LINES];
++static uae_u8 adm_idx_pixels[ADM_IDX_MAX_LINES][ADM_IDX_LINE_BYTES];
++static int adm_idx_enabled = 0;
++
++static void adm_index_begin_line(int lineno, int gfx_ypos)
++{
++	adm_idx_line_t *h;
++	if (!adm_idx_enabled || lineno < 0 || lineno >= ADM_IDX_MAX_LINES)
++		return;
++	h = &adm_idx_lines[lineno];
++	memset(h, 0, sizeof(*h));
++	h->flags = 8;
++	h->gfx_y = (int16_t)gfx_ypos;
++}
++
++static void adm_index_capture_line(int lineno)
++{
++	adm_idx_line_t *h;
++	int start = src_pixel;
++	int width;
++	if (!adm_idx_enabled || lineno < 0 || lineno >= ADM_IDX_MAX_LINES || bplres < 0 || bplres > 2)
++		return;
++	width = res_shift_from_window(playfield_end - playfield_start);
++	if (width <= 0 || start < 0 || start >= MAX_PIXELS_PER_LINE * 2)
++		return;
++	if (start + width > MAX_PIXELS_PER_LINE * 2)
++		width = MAX_PIXELS_PER_LINE * 2 - start;
++	if (width > ADM_IDX_LINE_BYTES)
++		width = ADM_IDX_LINE_BYTES;
++	h = &adm_idx_lines[lineno];
++	memcpy(adm_idx_pixels[lineno], pixdata.apixels + start, width);
++	h->count = (uint16_t)width;
++	/* The inverse of coord_diw_lores_to_window_x(), which placed the window: DIWSTRT $81
++	   with DDFSTRT $38 puts the first pixel at $81. (coord_window_to_diw_x() is one lores
++	   pixel off from it.) */
++	h->x0_shres = (int16_t)((playfield_start << 2) >> lores_shift);
++	h->px_shres = (uint8_t)(4 >> bplres);
++	h->flags = 8 | 1 | (bplham ? 2 : 0) | (bpldualpf ? 4 : 0);
++	h->planes = (uint16_t)bplplanecnt;
++	h->bplcon0 = dp_for_drawing->bplcon0;
++}
++
++void adm_set_index_capture(int on)
++{
++	adm_idx_enabled = on ? 1 : 0;
++	if (!adm_idx_enabled)
++		memset(adm_idx_lines, 0, sizeof(adm_idx_lines));
++}
++
++int adm_get_index_capture(void)
++{
++	return adm_idx_enabled;
++}
++
++/* Copies the headers of line indices [0, max_lines) and, when pixels is given, each line's
++   pixels into rows of line_bytes. line_shift receives the doubling shift that turns a line
++   index into a scanline (1 when lines are doubled for interlace). Returns the lines copied. */
++int adm_get_index_frame(void *headers, int max_lines, uae_u8 *pixels, int line_bytes,
++	int *line_shift)
++{
++	int n = max_lines < ADM_IDX_MAX_LINES ? max_lines : ADM_IDX_MAX_LINES;
++	if (n < 0)
++		n = 0;
++	if (line_shift)
++		*line_shift = linedbl;
++	if (headers)
++		memcpy(headers, adm_idx_lines, n * sizeof(adm_idx_line_t));
++	if (pixels && line_bytes > 0) {
++		int b = line_bytes < ADM_IDX_LINE_BYTES ? line_bytes : ADM_IDX_LINE_BYTES;
++		for (int i = 0; i < n; i++)
++			memcpy(pixels + (size_t)i * line_bytes, adm_idx_pixels[i], b);
++	}
++	return n;
++}
++
+ static void pfield_draw_line(struct vidbuffer *vb, int lineno, int gfx_ypos, int follow_ypos)
+ {
+ 	struct vidbuf_description *vidinfo = &adisplays[0].gfxvidinfo;
+@@ -3978,6 +4069,7 @@ static void pfield_draw_line(struct vidbuffer *vb, int lineno, int gfx_ypos, int
+ 
+ 	/* ADM blitter-vis: install this line's source/native line context. */
+ 	{ extern void adm_blitvis_begin_line(int, int); adm_blitvis_begin_line(lineno, gfx_ypos); }
++	adm_index_begin_line(lineno, gfx_ypos);
+ 
+ 	have_color_changes = is_color_changes(dip_for_drawing);
+ 	if (vb_state != dp_for_drawing->vb) {
+@@ -4006,6 +4098,8 @@ static void pfield_draw_line(struct vidbuffer *vb, int lineno, int gfx_ypos, int
+ 		adjust_drawing_colors(dp_for_drawing->ctable, dp_for_drawing->ham_seen || bplehb || ecsshres, true);
+ 		pfield_init_linetoscr(false);
+ 		pfield_doline(lineno);
++		/* ADM index frame: the real pen data, before palette-vis can replace it. */
++		adm_index_capture_line(lineno);
+ 		/* ADM palette-vis: after the real pen data is decoded and the line's colour
+ 		   table is latched, but before HAM decoding and sprites. */
+ 		adm_palette_vis_apply_scanline();

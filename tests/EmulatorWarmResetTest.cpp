@@ -10,10 +10,12 @@
 
 namespace {
 
-#ifdef _WIN32
+#if defined(_WIN32)
 constexpr const char* kCoreName = "puae_libretro.dll";
-#else
+#elif defined(__APPLE__)
 constexpr const char* kCoreName = "puae_libretro.dylib";
+#else
+constexpr const char* kCoreName = "puae_libretro.so";
 #endif
 
 // TRAP #0's exception vector. Kickstart rewrites the whole vector table while it comes up, so a

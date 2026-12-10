@@ -1,0 +1,511 @@
+custom.c + newcpu.c + libretro-core.c: frame timing with wait accounting
+
+ENGINE9000's --frame-timing. For each checkpoint phase of each frame the program presents:
+the time spent in it, the part of that spent polling DMACONR for the blitter (and from which
+instruction), the blits started in it and how long they ran, and the cycles the CPU lost to
+the blitter on the bus or to blitter-nasty. Checkpoint 0 starts a frame's phases and the
+present register ends the frame with one record per phase; poll sites are kept per capture.
+Capture runs from when the host turns it on, or follows the program's start register as
+ENGINE9000's does; the program's exit ends it. Times are colour clocks.
+
+Hooks: DMACONR reads in custom_wget_1, a CPU kept off the bus by the blitter in dma_cycle,
+the blitter-nasty loop in do_specialties, and the blit log's own start/end hooks. All of them
+cost one test of a global while no capture runs.
+
+The 68000 makes a long write as two word writes, and the first word of a long checkpoint
+write reads as checkpoint 0, which would clear the frame; so a word write to the checkpoint,
+start or present register is held, with its time, until the next word shows whether it was
+half of a long.
+
+Exports (patches/link.T): adm_set_frame_timing, adm_get_frame_timing_state,
+adm_drain_frame_timing, adm_get_frame_timing_sites.
+
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -10372,6 +10372,11 @@
+     adm_pending_blit.data_words++;
+ }
+ 
++/* ADM frame timing (below): blits are timed from the blit log's own hooks. */
++extern int adm_ft_live;
++void adm_ft_blit_start(void);
++void adm_ft_blit_done(void);
++
+ // Called from custom.c BLTSIZE/BLTSIZH write handlers right before do_blitter().
+ void adm_record_blit(uint16_t vpos_v, uint16_t hpos_v,
+                      uint32_t bltapt_v, uint32_t bltbpt_v,
+@@ -10385,6 +10390,8 @@
+                      uint16_t bltadat_v, uint16_t bltbdat_v, uint16_t bltcdat_v,
+                      uint8_t from_copper) {
+     adm_blit_event_t *ev = &adm_pending_blit;
++    if (adm_ft_live)
++        adm_ft_blit_start();
+     /* Allocate the provenance id the blitter-vis map stamps chip RAM with.
+        Runs whether or not the visualiser is on, so blitId is always valid. */
+     { extern uint32_t adm_blitvis_begin_blit(void); ev->blitId = adm_blitvis_begin_blit(); }
+@@ -10411,6 +10418,8 @@
+ // UAE's blitter is single-instance, so one pending_blit works perfectly.
+ // Called from blitter_done_all() and blitter_done_except_d() in blitter.c.
+ void adm_record_blit_end(void) {
++    if (adm_ft_live)
++        adm_ft_blit_done();
+     adm_pending_blit.end_cycle = (uint32_t)(get_cycles() / 512);
+     adm_blit_events[adm_blit_write_pos % ADM_MAX_BLIT_EVENTS] = adm_pending_blit;
+     adm_blit_write_pos++;
+@@ -12269,6 +12278,344 @@
+     adm_gd_split_slot = adm_gd_ring_write - 1;
+ }
+ 
++/* ---- ADM: frame timing with wait accounting (ENGINE9000's --frame-timing) --------------
++   For each checkpoint phase of each presented frame: the time spent in it; how much of that
++   the CPU spent polling DMACONR for the blitter, and from which instruction; the blits started
++   in it and how long they ran; and the cycles the CPU lost to the blitter on the bus (a 68000
++   waiting for a slot in cycle-exact mode) or to blitter-nasty. ENGINE9000's rules: checkpoint
++   0 starts a frame's phases, a phase's time runs until the next checkpoint or the present, and
++   the present ($FC002C) emits one record per phase seen and ends the frame. A poll is a run of
++   DMACONR reads with BBUSY set from one instruction that ends when the same instruction reads
++   it clear. Capture runs from when the host turns it on (mode 1) or follows the program's
++   start register (mode 2, ENGINE9000's), and the program's exit ends it. Times are colour
++   clocks.
++
++   The 68000 makes a long write as two word writes, and the first word of `move.l #3,$FC0020`
++   reads as checkpoint 0 - which would clear the frame. So a word write to the checkpoint,
++   start or present register is held, with its time and beam position, until the next word
++   shows whether it was half of a long; anything else the timing sees first applies it as it
++   was. */
++#define ADM_FT_PHASES 64
++#define ADM_FT_SITES 128
++#define ADM_FT_RING_CAP 16384
++
++typedef struct {
++    uint64_t phase, poll, blit, stall, poll_stall, nasty, poll_nasty; /* get_cycles() units */
++    uint32_t polls, blits;
++    uint16_t first_line;
++    uint8_t seen;
++} adm_ft_phase_t;
++
++typedef struct {
++    uint32_t pc, phase, count, pad;
++    uint64_t cycles, longest; /* colour clocks */
++} adm_ft_site_t;
++
++typedef struct {
++    uint32_t frame;        /* presents since the capture began, from 1 */
++    uint32_t flags;        /* the value written to the present register */
++    uint16_t start_line;   /* vpos at checkpoint 0 */
++    uint16_t first_line;   /* vpos when the phase was first entered this frame */
++    uint16_t present_line; /* vpos at the present */
++    uint8_t phase;
++    uint8_t next_frame;    /* the picture is the next frame's (the present marker's rule) */
++    uint32_t phase_cck, polls, poll_cck, blits, blit_cck, stall_cck, poll_stall_cck;
++    uint32_t nasty_cck, poll_nasty_cck;
++    uint32_t reserved;
++} adm_ft_record_t; /* 56 bytes */
++
++int adm_ft_live = 0;
++static int adm_ft_mode = 0; /* 0 off, 1 on, 2 while the program's start register is set */
++static adm_ft_phase_t adm_ft_phases[ADM_FT_PHASES];
++static uint64_t adm_ft_site_cycles[ADM_FT_SITES], adm_ft_site_longest[ADM_FT_SITES];
++static uint32_t adm_ft_site_pc[ADM_FT_SITES], adm_ft_site_phase[ADM_FT_SITES];
++static uint32_t adm_ft_site_count_of[ADM_FT_SITES];
++static uint32_t adm_ft_site_count = 0;
++static int adm_ft_site_overflow = 0;
++static int adm_ft_cur = -1;
++static uint32_t adm_ft_frame = 0;
++static uint16_t adm_ft_start_line = 0;
++static uint64_t adm_ft_phase_start = 0, adm_ft_poll_start = 0, adm_ft_blit_start_at = 0;
++static uint32_t adm_ft_poll_pc = 0;
++static int adm_ft_poll_phase = 0, adm_ft_blit_phase = 0;
++static adm_ft_record_t adm_ft_ring[ADM_FT_RING_CAP];
++static uint32_t adm_ft_ring_write = 0, adm_ft_ring_read = 0;
++static int adm_ft_pending = 0; /* 1 checkpoint, 2 start, 3 present */
++static uint32_t adm_ft_pending_value = 0;
++static uint64_t adm_ft_pending_cycle = 0;
++static int adm_ft_pending_line = 0, adm_ft_pending_next = 0;
++static uint32_t adm_ft_pending_pc = 0;
++
++static uint64_t adm_ft_since(uint64_t start, uint64_t now) {
++    return now >= start ? now - start : 0;
++}
++
++static uint32_t adm_ft_cck(uint64_t cycles) {
++    const uint64_t c = cycles / CYCLE_UNIT;
++    return c > 0xffffffffu ? 0xffffffffu : (uint32_t)c;
++}
++
++static void adm_ft_set_capture(int on) {
++    on = on ? 1 : 0;
++    if (on == adm_ft_live)
++        return;
++    if (on) {
++        /* The poll sites belong to one capture; they stay readable after it ends. */
++        adm_ft_site_count = 0;
++        adm_ft_site_overflow = 0;
++        adm_ft_frame = 0;
++    }
++    adm_ft_live = on;
++    adm_ft_cur = -1;
++    adm_ft_poll_start = 0;
++    adm_ft_blit_start_at = 0;
++    adm_ft_pending = 0;
++}
++
++static void adm_ft_checkpoint_at(uint32_t index, uint64_t now, int line) {
++    if (!adm_ft_live || index >= ADM_FT_PHASES)
++        return;
++    if (index == 0) {
++        memset(adm_ft_phases, 0, sizeof(adm_ft_phases));
++        adm_ft_poll_start = 0;
++        adm_ft_blit_start_at = 0;
++        adm_ft_start_line = (uint16_t)line;
++    } else if (adm_ft_cur < 0) {
++        return;
++    } else {
++        adm_ft_phases[adm_ft_cur].phase += adm_ft_since(adm_ft_phase_start, now);
++    }
++    adm_ft_phase_t *p = &adm_ft_phases[index];
++    if (!p->seen) {
++        p->first_line = (uint16_t)line;
++        p->seen = 1;
++    }
++    adm_ft_cur = (int)index;
++    adm_ft_phase_start = now;
++}
++
++static void adm_ft_present_at(uint32_t flags, int next, uint64_t now, int line) {
++    if (!adm_ft_live || adm_ft_cur < 0)
++        return;
++    adm_ft_phases[adm_ft_cur].phase += adm_ft_since(adm_ft_phase_start, now);
++    ++adm_ft_frame;
++    for (int i = 0; i < ADM_FT_PHASES; i++) {
++        const adm_ft_phase_t *p = &adm_ft_phases[i];
++        if (!p->seen)
++            continue;
++        adm_ft_record_t *r = &adm_ft_ring[adm_ft_ring_write % ADM_FT_RING_CAP];
++        memset(r, 0, sizeof(*r));
++        r->frame = adm_ft_frame;
++        r->flags = flags;
++        r->start_line = adm_ft_start_line;
++        r->first_line = p->first_line;
++        r->present_line = (uint16_t)line;
++        r->phase = (uint8_t)i;
++        r->next_frame = next ? 1 : 0;
++        r->phase_cck = adm_ft_cck(p->phase);
++        r->polls = p->polls;
++        r->poll_cck = adm_ft_cck(p->poll);
++        r->blits = p->blits;
++        r->blit_cck = adm_ft_cck(p->blit);
++        r->stall_cck = adm_ft_cck(p->stall);
++        r->poll_stall_cck = adm_ft_cck(p->poll_stall);
++        r->nasty_cck = adm_ft_cck(p->nasty);
++        r->poll_nasty_cck = adm_ft_cck(p->poll_nasty);
++        adm_ft_ring_write++;
++    }
++    adm_ft_cur = -1;
++}
++
++static void adm_ft_start_write(uint32_t value) {
++    if (adm_ft_mode == 2)
++        adm_ft_set_capture(value != 0);
++}
++
++/* Apply a held word write as it was: it was not half of a long. */
++static void adm_ft_flush(void) {
++    const int kind = adm_ft_pending;
++    if (!kind)
++        return;
++    adm_ft_pending = 0;
++    if (kind == 1)
++        adm_ft_checkpoint_at(adm_ft_pending_value & 0xffu, adm_ft_pending_cycle, adm_ft_pending_line);
++    else if (kind == 2)
++        adm_ft_start_write(adm_ft_pending_value);
++    else
++        adm_ft_present_at(adm_ft_pending_value, adm_ft_pending_next, adm_ft_pending_cycle,
++                          adm_ft_pending_line);
++}
++
++/* From a hook: apply a held write only once the CPU has moved on. Between the two words of
++   one long write the CPU can wait for the bus (the blitter has it), and that wait must not
++   apply the first word as if it were the whole write. */
++static void adm_ft_flush_hook(void) {
++    if (adm_ft_pending && regs.instruction_pc != adm_ft_pending_pc)
++        adm_ft_flush();
++}
++
++/* A write to the checkpoint (1), start (2) or present (3) register. */
++static void adm_ft_register(int kind, uint32_t value, int size, int next) {
++    if (!adm_ft_mode)
++        return;
++    const uint64_t now = get_cycles();
++    if (size == 2) {
++        adm_ft_pending = kind;
++        adm_ft_pending_value = value;
++        adm_ft_pending_cycle = now;
++        adm_ft_pending_line = vpos;
++        adm_ft_pending_next = next;
++        adm_ft_pending_pc = regs.instruction_pc;
++        return;
++    }
++    if (kind == 1)
++        adm_ft_checkpoint_at(value & 0xffu, now, vpos);
++    else if (kind == 2)
++        adm_ft_start_write(value);
++    else
++        adm_ft_present_at(value, next, now, vpos);
++}
++
++/* The second word of a long write whose first word was held: apply it as one long. */
++static void adm_ft_second_word(uint32_t merged) {
++    if (!adm_ft_pending)
++        return;
++    adm_ft_pending_value = merged;
++    adm_ft_flush();
++}
++
++static void adm_ft_exit(void) {
++    adm_ft_flush();
++    adm_ft_set_capture(0);
++}
++
++void adm_ft_poll(uint32_t pc, uint32_t status) {
++    adm_ft_flush_hook();
++    if (adm_ft_cur < 0)
++        return;
++    const uint64_t now = get_cycles();
++    if (status & 0x4000) {
++        if (adm_ft_poll_start == 0 || pc != adm_ft_poll_pc) {
++            adm_ft_poll_start = now;
++            adm_ft_poll_pc = pc;
++            adm_ft_poll_phase = adm_ft_cur;
++        }
++        return;
++    }
++    if (adm_ft_poll_start == 0 || pc != adm_ft_poll_pc)
++        return;
++    const uint64_t duration = adm_ft_since(adm_ft_poll_start, now);
++    adm_ft_poll_start = 0;
++    const int phase = adm_ft_poll_phase;
++    adm_ft_phases[phase].poll += duration;
++    adm_ft_phases[phase].polls++;
++    uint32_t i = 0;
++    for (; i < adm_ft_site_count; i++)
++        if (adm_ft_site_pc[i] == pc && adm_ft_site_phase[i] == (uint32_t)phase)
++            break;
++    if (i == adm_ft_site_count) {
++        if (i >= ADM_FT_SITES) {
++            adm_ft_site_overflow = 1;
++            return;
++        }
++        adm_ft_site_count++;
++        adm_ft_site_pc[i] = pc;
++        adm_ft_site_phase[i] = (uint32_t)phase;
++        adm_ft_site_cycles[i] = 0;
++        adm_ft_site_longest[i] = 0;
++        adm_ft_site_count_of[i] = 0;
++    }
++    adm_ft_site_cycles[i] += duration;
++    adm_ft_site_count_of[i]++;
++    if (duration > adm_ft_site_longest[i])
++        adm_ft_site_longest[i] = duration;
++}
++
++void adm_ft_bus_stall(uint32_t pc) {
++    adm_ft_flush_hook();
++    if (adm_ft_cur < 0)
++        return;
++    adm_ft_phase_t *p = &adm_ft_phases[adm_ft_cur];
++    p->stall += CYCLE_UNIT;
++    if (adm_ft_poll_start && pc == adm_ft_poll_pc)
++        p->poll_stall += CYCLE_UNIT;
++}
++
++void adm_ft_nasty(uint32_t cycles) {
++    adm_ft_flush_hook();
++    if (adm_ft_cur < 0)
++        return;
++    adm_ft_phase_t *p = &adm_ft_phases[adm_ft_cur];
++    p->nasty += cycles;
++    if (adm_ft_poll_start)
++        p->poll_nasty += cycles;
++}
++
++void adm_ft_blit_start(void) {
++    adm_ft_flush_hook();
++    if (adm_ft_cur < 0)
++        return;
++    adm_ft_blit_start_at = get_cycles();
++    adm_ft_blit_phase = adm_ft_cur;
++    adm_ft_phases[adm_ft_cur].blits++;
++}
++
++void adm_ft_blit_done(void) {
++    adm_ft_flush_hook();
++    if (adm_ft_blit_start_at == 0)
++        return;
++    adm_ft_phases[adm_ft_blit_phase].blit += adm_ft_since(adm_ft_blit_start_at, get_cycles());
++    adm_ft_blit_start_at = 0;
++}
++
++/* Frame timing: 0 off, 1 capture from now, 2 capture while the program's start register
++   ($FC0028) is nonzero (ENGINE9000's --frame-timing). Either way the program's exit ends it. */
++RETRO_API void adm_set_frame_timing(int mode) {
++    adm_ft_mode = (mode == 1 || mode == 2) ? mode : 0;
++    adm_ft_set_capture(0);
++    adm_ft_set_capture(adm_ft_mode == 1);
++}
++
++/* bit 0-1 the mode, bit 2 capturing now, bit 3 the poll-site table filled up. */
++RETRO_API int adm_get_frame_timing_state(void) {
++    return adm_ft_mode | (adm_ft_live ? 4 : 0) | (adm_ft_site_overflow ? 8 : 0);
++}
++
++/* Phase records (adm_ft_record_t), oldest first. `dropped`: records the ring overwrote. */
++RETRO_API int adm_drain_frame_timing(void *out, int max, uint32_t *dropped) {
++    uint32_t avail = adm_ft_ring_write - adm_ft_ring_read;
++    uint32_t lost = 0;
++    if (avail > ADM_FT_RING_CAP) {
++        lost = avail - ADM_FT_RING_CAP;
++        adm_ft_ring_read += lost;
++        avail = ADM_FT_RING_CAP;
++    }
++    if (dropped) *dropped = lost;
++    if (!out || max <= 0) return (int)avail;
++    const uint32_t n = (uint32_t)max < avail ? (uint32_t)max : avail;
++    for (uint32_t i = 0; i < n; i++)
++        ((adm_ft_record_t *)out)[i] = adm_ft_ring[(adm_ft_ring_read + i) % ADM_FT_RING_CAP];
++    adm_ft_ring_read += n;
++    return (int)n;
++}
++
++/* The blitter-poll sites of the current (or last) capture: where the CPU waited, in which
++   phase, how often and for how long in all and at most. Returns how many were copied. */
++RETRO_API int adm_get_frame_timing_sites(void *out, int max) {
++    if (!out || max <= 0) return (int)adm_ft_site_count;
++    const uint32_t n = (uint32_t)max < adm_ft_site_count ? (uint32_t)max : adm_ft_site_count;
++    for (uint32_t i = 0; i < n; i++) {
++        adm_ft_site_t *s = &((adm_ft_site_t *)out)[i];
++        s->pc = adm_ft_site_pc[i];
++        s->phase = adm_ft_site_phase[i];
++        s->count = adm_ft_site_count_of[i];
++        s->pad = 0;
++        s->cycles = adm_ft_site_cycles[i] / CYCLE_UNIT;
++        s->longest = adm_ft_site_longest[i] / CYCLE_UNIT;
++    }
++    return (int)n;
++}
++
+ /* memory.c: a write the ROM would drop. Returns 1 when it was a guest debug register. */
+ int adm_guestdbg_write(uaecptr addr, uae_u32 value, int size) {
+     const uint32_t a = (uint32_t)addr & 0x00ffffffu;
+@@ -12286,9 +12633,11 @@
+             e->value = v;
+         }
+         adm_gd_split_pc = 0xffffffffu;
++        adm_ft_second_word(v);
+         return 1;
+     }
+     adm_gd_split_pc = 0xffffffffu;
++    adm_ft_flush();
+     if (off == 0x00) {
+         extern void adm_capture_serial_output(int c);
+         for (int i = size - 1; i >= 0; i--)
+@@ -12298,17 +12647,21 @@
+     if (off == 0x20) {
+         adm_gd_event(ADM_GD_CHECKPOINT, (int)(value & 0xffu), value & 0xffu, 0, 0);
+         adm_gd_first_word(off, value, size);
++        adm_ft_register(1, value, size, 0);
+         return 1;
+     }
+     if (off >= 0x24 && off < 0x28) {
+         const uint32_t word = size == 4 ? value >> 16 : value & 0xffffu;
+-        if (off == 0x24 && size >= 2 && word == 0xdeadu)
++        if (off == 0x24 && size >= 2 && word == 0xdeadu) {
+             adm_gd_event(ADM_GD_EXIT, 0, word, 0, 0);
++            adm_ft_exit();
++        }
+         return 1;
+     }
+     if (off >= 0x28 && off < 0x2c) {
+         adm_gd_event(ADM_GD_START, 0, value, 0, 0);
+         adm_gd_first_word(off, value, size);
++        adm_ft_register(2, value, size, 0);
+         return 1;
+     }
+     if (off == 0x2c) {
+@@ -12316,6 +12669,7 @@
+         const int next = libretro_frame_end || vpos <= maxvpos_display_vsync + 1 || vpos >= minfirstline;
+         adm_gd_event(ADM_GD_PRESENT, 0, value, 0, next ? ADM_GD_FLAG_NEXT_FRAME : 0);
+         adm_gd_first_word(off, value, size);
++        adm_ft_register(3, value, size, next);
+         return 1;
+     }
+     for (int i = 0; i < size; i++) {
+--- a/sources/src/custom.c
++++ b/sources/src/custom.c
+@@ -15436,6 +15436,13 @@
+ 	return custom_lget (addr);
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM: frame timing with wait accounting (libretro-core.c). Called only while a capture runs. */
++extern int adm_ft_live;
++void adm_ft_poll (uae_u32 pc, uae_u32 status);
++void adm_ft_bus_stall (uae_u32 pc);
++void adm_ft_nasty (uae_u32 cycles);
++#endif
+ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool isbyte)
+ {
+ 	uae_u16 v;
+@@ -15451,7 +15458,13 @@
+ 	addr &= 0xfff;
+ 
+ 	switch (addr & 0x1fe) {
+-	case 0x002: v = DMACONR(hpos); break;
++	case 0x002:
++		v = DMACONR(hpos);
++#ifdef __LIBRETRO__
++		if (adm_ft_live)
++			adm_ft_poll(regs.instruction_pc, v);
++#endif
++		break;
+ 	case 0x004: v = VPOSR(); break;
+ 	case 0x006: v = VHPOSR(); break;
+ 
+@@ -17028,6 +17041,10 @@
+ 			alloc_cycle(hpos_old, CYCLE_CPU);
+ 			break;
+ 		}
++#ifdef __LIBRETRO__
++		if (adm_ft_live && !bpldma && (cycle_line_slot[hpos_old] & CYCLE_MASK) == CYCLE_BLITTER)
++			adm_ft_bus_stall(regs.instruction_pc);
++#endif
+ 		if (blt_info.nasty_cnt > 0) {
+ 			blt_info.nasty_cnt++;
+ 		}
+--- a/sources/src/newcpu.c
++++ b/sources/src/newcpu.c
+@@ -4787,6 +4787,13 @@
+ #endif
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM: frame timing with wait accounting (libretro-core.c). Called only while a capture runs. */
++extern int adm_ft_live;
++void adm_ft_poll (uae_u32 pc, uae_u32 status);
++void adm_ft_bus_stall (uae_u32 pc);
++void adm_ft_nasty (uae_u32 cycles);
++#endif
+ static int do_specialties (int cycles)
+ {
+ 	uaecptr pc = m68k_getpc();
+@@ -4894,6 +4901,10 @@
+ 		} else {
+ 			c = 4;
+ 		}
++#ifdef __LIBRETRO__
++		if (adm_ft_live)
++			adm_ft_nasty(c * CYCLE_UNIT);
++#endif
+ 		x_do_cycles(c * CYCLE_UNIT);
+ 		spcflags = regs.spcflags;
+ 		if (spcflags & SPCFLAG_COPPER)

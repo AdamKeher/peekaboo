@@ -1,0 +1,27 @@
+debug.c: adm_cancel_trace, to disarm a trace the host no longer wants
+
+Peekaboo's source stepper runs the machine over a call with "f <lo> <hi>" (or to a return
+with "fi"). When the user pauses in the middle, the step is abandoned, but trace_mode is
+only cleared by a debugger stop, so the next resume stopped at the old target. The host
+calls adm_cancel_trace() when it abandons such a run. Breakpoints are untouched.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/debug.c
++++ b/sources/src/debug.c
+@@ -7310,6 +7310,14 @@ void adm_arm_breakpoint_trace(void) {
+ 			adm_skip_bp_check = 1;
+ 	}
+ }
++/* ADM: disarm a trace the host set (f <lo> <hi>, fi, z) and no longer wants - a source
++   step's run over a call, abandoned because the user paused. Only a debugger stop clears
++   trace_mode, so without this the next resume would stop at the old target. Breakpoints
++   are untouched. */
++void adm_cancel_trace(void) {
++	trace_mode = 0;
++	adm_skip_bp_check = 0;
++}
+ #endif
+ static void debug_1 (void)
+ {

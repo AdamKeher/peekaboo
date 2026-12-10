@@ -5,6 +5,7 @@
 
 #include "core/FrameInputCodec.h"
 #include "core/ScenarioFile.h"
+#include "core/ScenarioRunner.h"
 
 using namespace adm::core;
 
@@ -155,6 +156,25 @@ TEST(ScenarioFileTest, RoundTripsManifestInputAndGolden)
     EXPECT_EQ(restored.golden.ram[1].digest, 0xfeedfaceull);
     ASSERT_EQ(restored.golden.keyframes.size(), 2u);
     EXPECT_EQ(restored.golden.keyframes[1].png, original.golden.keyframes[1].png);
+}
+
+TEST(ScenarioFileTest, RoundTripsSmokeExclusions)
+{
+    ScenarioFile original = MakeScenario(3, true);
+    original.manifest.exclusions.rows = {{0, 9}, {250, 255}};
+    original.manifest.exclusions.columns = {{300, 319}};
+    const std::vector<uint8_t> bytes = original.Serialize();
+
+    ScenarioFile restored;
+    std::string error;
+    ASSERT_TRUE(restored.Deserialize(bytes.data(), bytes.size(), error)) << error;
+    EXPECT_EQ(restored.manifest.exclusions, original.manifest.exclusions);
+
+    // A file without them (every scenario blessed before they existed) reads as none.
+    ScenarioFile plain = MakeScenario(3, true);
+    const std::vector<uint8_t> plainBytes = plain.Serialize();
+    ASSERT_TRUE(restored.Deserialize(plainBytes.data(), plainBytes.size(), error)) << error;
+    EXPECT_TRUE(restored.manifest.exclusions.Empty());
 }
 
 // The frame count in the manifest is written from the input stream, not from whatever the
@@ -363,4 +383,141 @@ TEST(ScenarioGoldenTest, NearestKeyframeWalksBackwards)
 
     const ScenarioGolden empty;
     EXPECT_EQ(empty.NearestKeyframe(10), nullptr);
+}
+
+// ------------------------------------------------- present mode (ENGINE9000's cooperative smoke)
+
+TEST(ScenarioFileTest, RoundTripsPresentModeAndItsPictures)
+{
+    ScenarioFile original = MakeScenario(4, true);
+    original.manifest.presentMarkers = true;
+    original.manifest.startOnWrite = true;
+    original.manifest.debugArgs = {0x1234, 0xFFFFFFFF};
+    original.golden.presents = {{1, 0xAAAAull}, {3, 0xBBBBull}};
+    const std::vector<uint8_t> bytes = original.Serialize();
+
+    ScenarioFile restored;
+    std::string error;
+    ASSERT_TRUE(restored.Deserialize(bytes.data(), bytes.size(), error)) << error;
+    EXPECT_TRUE(restored.manifest.presentMarkers);
+    EXPECT_TRUE(restored.manifest.startOnWrite);
+    EXPECT_EQ(restored.manifest.debugArgs, original.manifest.debugArgs);
+    EXPECT_EQ(restored.golden.presents, original.golden.presents);
+
+    // A scenario from before present mode reads as the per-frame kind, with no pictures.
+    const ScenarioFile plain = MakeScenario(4, true);
+    const std::vector<uint8_t> plainBytes = plain.Serialize();
+    ASSERT_TRUE(restored.Deserialize(plainBytes.data(), plainBytes.size(), error)) << error;
+    EXPECT_FALSE(restored.manifest.presentMarkers);
+    EXPECT_FALSE(restored.manifest.startOnWrite);
+    EXPECT_TRUE(restored.manifest.debugArgs.empty());
+    EXPECT_TRUE(restored.golden.presents.empty());
+}
+
+namespace {
+
+GuestDebugEvent Guest(GuestDebugEventType type, uint32_t value = 0, bool nextFrame = false)
+{
+    GuestDebugEvent e;
+    e.type = type;
+    e.value = value;
+    e.nextFrame = nextFrame;
+    return e;
+}
+
+} // namespace
+
+TEST(PresentTrackerTest, APresentLateInTheFrameTakesTheNextFramesPicture)
+{
+    PresentTracker t(false);
+    t.OnFrame(0, 0x100, {Guest(GuestDebugEventType::Present, 1)});
+    t.OnFrame(1, 0x101, {Guest(GuestDebugEventType::Present, 1, true)});
+    t.OnFrame(2, 0x102, {});
+    const std::vector<ScenarioPresent> want = {{0, 0x100}, {2, 0x102}};
+    EXPECT_EQ(t.Presents(), want);
+}
+
+TEST(PresentTrackerTest, StartOnWriteCountsOnlyBetweenStartAndPause)
+{
+    PresentTracker t(true);
+    t.OnFrame(0, 0x100, {Guest(GuestDebugEventType::Present, 1)});
+    t.OnFrame(1, 0x101,
+              {Guest(GuestDebugEventType::Start, 1), Guest(GuestDebugEventType::Present, 1)});
+    t.OnFrame(2, 0x102,
+              {Guest(GuestDebugEventType::Present, 1), Guest(GuestDebugEventType::Start, 0)});
+    t.OnFrame(3, 0x103, {Guest(GuestDebugEventType::Present, 1)});
+    const std::vector<ScenarioPresent> want = {{1, 0x101}, {2, 0x102}};
+    EXPECT_EQ(t.Presents(), want);
+}
+
+TEST(PresentTrackerTest, NothingAfterTheExitCounts)
+{
+    PresentTracker t(false);
+    t.OnFrame(0, 0x100,
+              {Guest(GuestDebugEventType::Present, 1, true),
+               Guest(GuestDebugEventType::Exit, 0xDEAD), Guest(GuestDebugEventType::Present, 1)});
+    t.OnFrame(1, 0x101, {Guest(GuestDebugEventType::Present, 1)});
+    // The picture marked before the exit still lands in the frame after it.
+    const std::vector<ScenarioPresent> want = {{1, 0x101}};
+    EXPECT_EQ(t.Presents(), want);
+    ASSERT_TRUE(t.ExitFrame());
+    EXPECT_EQ(*t.ExitFrame(), 0u);
+}
+
+namespace {
+
+ScenarioGolden PresentGolden()
+{
+    ScenarioGolden g;
+    g.frames = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}};
+    g.presents = {{0, 0xA}, {2, 0xB}};
+    return g;
+}
+
+ScenarioPlayer::Result PresentRun(std::vector<ScenarioPresent> presents)
+{
+    ScenarioPlayer::Result r;
+    r.ok = true;
+    r.frames = {{7, 7, 7}, {8, 8, 8}, {9, 9, 9}}; // every frame differs from the golden
+    r.presents = std::move(presents);
+    return r;
+}
+
+} // namespace
+
+TEST(ScenarioComparisonTest, PresentModeComparesThePicturesInOrderNotTheFrames)
+{
+    // The same pictures, presented a frame later each: the timing moved, the output did not.
+    const ScenarioComparison cmp =
+        CompareToGolden(PresentGolden(), PresentRun({{1, 0xA}, {3, 0xB}}), true);
+    EXPECT_TRUE(cmp.matched) << cmp.summary;
+
+    // The per-frame comparison of the same run fails at once.
+    EXPECT_FALSE(CompareToGolden(PresentGolden(), PresentRun({{1, 0xA}, {3, 0xB}})).matched);
+}
+
+TEST(ScenarioComparisonTest, PresentModeReportsTheFirstPictureThatDiffers)
+{
+    const ScenarioComparison cmp =
+        CompareToGolden(PresentGolden(), PresentRun({{0, 0xA}, {2, 0xC}}), true);
+    EXPECT_FALSE(cmp.matched);
+    EXPECT_EQ(cmp.lane, "present");
+    EXPECT_EQ(cmp.frame, 2u);
+    EXPECT_EQ(cmp.expected, 0xBu);
+    EXPECT_EQ(cmp.actual, 0xCu);
+    EXPECT_EQ(cmp.videoMatchedThrough, 1u);
+}
+
+TEST(ScenarioComparisonTest, PresentModeFailsOnAMissingOrExtraPicture)
+{
+    const ScenarioComparison fewer = CompareToGolden(PresentGolden(), PresentRun({{0, 0xA}}), true);
+    EXPECT_FALSE(fewer.matched);
+    EXPECT_EQ(fewer.lane, "present count");
+    EXPECT_EQ(fewer.expected, 2u);
+    EXPECT_EQ(fewer.actual, 1u);
+
+    const ScenarioComparison more =
+        CompareToGolden(PresentGolden(), PresentRun({{0, 0xA}, {2, 0xB}, {2, 0xB}}), true);
+    EXPECT_FALSE(more.matched);
+    EXPECT_EQ(more.lane, "present count");
 }

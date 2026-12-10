@@ -1,0 +1,182 @@
+name: Linux build
+
+# Builds Peekaboo, peekaboo-headless and the PuAE core for Linux (x86-64), and makes the Linux
+# download with scripts/package_linux.sh from the Windows public package of the same release, as
+# the macOS build does.
+#
+# The programs are built in an Ubuntu 22.04 container - the oldest Linux a release supports, as
+# its glibc and C++ runtime are what the programs link against - and the finished package is
+# then unpacked and run on a stock Ubuntu 22.04 before anything is attached. Every step is a
+# stage of scripts/build_linux_release.sh, so a failure here can be repeated in any ubuntu:22.04
+# container.
+#
+# - A published release: builds its tag and attaches Peekaboo-<version>-linux-x86_64.tar.gz to
+#   it. The release must carry the Windows ...-public.zip (gh release create uploads it first).
+# - Run by hand with a tag: the same, for a release that is already out.
+# - A push to a ci/ branch: a test build against the latest release's Windows package, kept as
+#   a workflow artifact.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach the Linux archive to (e.g. v0.9.4)
+        required: true
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build on Ubuntu 22.04
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 240
+    steps:
+      # actions/checkout makes a clone only when git is there.
+      - name: Git
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || '' }}
+
+      - name: The release matches the source
+        if: env.TAG != ''
+        run: |
+          version=$(sed -nE 's/^project\(peekaboo VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)
+          echo "CMakeLists.txt says $version, the tag is $TAG"
+          [ "v$version" = "$TAG" ]
+
+      - name: Compilers, tools and libraries
+        run: bash scripts/build_linux_release.sh deps
+
+      # vcpkg's binary cache, so a rebuild does not compile every dependency again.
+      - name: Restore the vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-ubuntu2204-x64-gcc12-${{ hashFiles('vcpkg.json', 'vcpkg-overlay-ports/**') }}
+          restore-keys: vcpkg-ubuntu2204-x64-gcc12-
+
+      - name: Build the core, peekaboo and peekaboo-headless; the headless preset and its tests
+        run: bash scripts/build_linux_release.sh build
+
+      - name: Save the vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Collect the programs
+        run: bash scripts/build_linux_release.sh collect "$PWD/linux-programs.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-programs
+          path: linux-programs.tar.gz
+          retention-days: 3
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || '' }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-programs
+
+      - name: The Windows package to build on
+        run: |
+          tag="$TAG"
+          [ -n "$tag" ] || tag=$(gh release view --json tagName -q .tagName)
+          echo "base release: $tag"
+          mkdir -p base
+          # gh release create uploads its assets before it publishes, but allow for a slow one.
+          for i in 1 2 3 4 5 6; do
+            gh release download "$tag" --pattern '*-public.zip' --dir base --clobber && break
+            echo "no ...-public.zip on $tag yet; waiting"; sleep 60
+          done
+          ls -l base
+
+      - name: Package
+        run: |
+          mkdir -p programs
+          tar -xzf linux-programs.tar.gz -C programs
+          any=""
+          [ -n "$TAG" ] || any="--any-version"
+          tgz=$(bash scripts/package_linux.sh $any base/*-public.zip programs dist)
+          ls -l "$tgz"
+          sha256sum "$tgz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peekaboo-linux-x86_64
+          path: dist/*.tar.gz
+          retention-days: 14
+
+  verify:
+    name: Run on a stock Ubuntu 22.04
+    needs: package
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    steps:
+      # No git here, so checkout fetches the files over the API: a stock system plus only what
+      # the programs need to run.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || '' }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: peekaboo-linux-x86_64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-programs
+
+      - name: What the programs need to run
+        run: bash scripts/build_linux_release.sh runtime-deps
+
+      - name: Unpack the package and run both programs
+        run: |
+          mkdir -p pkg programs
+          tar -xzf Peekaboo-*-linux-x86_64*.tar.gz -C pkg
+          tar -xzf linux-programs.tar.gz -C programs headless_mcp_test
+          bash scripts/build_linux_release.sh smoke pkg/Peekaboo-* programs/headless_mcp_test
+
+  attach:
+    name: Attach to the release
+    needs: verify
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: peekaboo-linux-x86_64
+
+      - name: Attach
+        run: gh release upload "$TAG" Peekaboo-*-linux-x86_64.tar.gz --clobber --repo "$GITHUB_REPOSITORY"

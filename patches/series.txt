@@ -191,6 +191,19 @@ series/1390-breakpoint-fr-clears-node.patch
 # --- macOS (arm64) build ----------------------------------------------------------
 # Only code MinGW never compiles; the Windows core is unchanged by it.
 series/1400-macos-build.patch
+# The same for Linux (GCC, libstdc++, glibc). Again only code MinGW never compiles.
+series/1405-linux-gcc-build.patch
+
+# --- agent tooling (get_register_state, log-mode watch ring, get_index_frame) -------
+series/1410-frame-start-custom-shadow.patch
+series/1420-memwatch-log-ring.patch
+series/1430-index-frame-capture.patch
+
+# --- e9k parity (watchpoint conditions, guest debug registers, frame timing) -------
+series/1440-memwatch-conditions.patch
+series/1450-cancel-trace.patch
+series/1460-guest-debug-registers.patch
+series/1470-frame-timing.patch
 
 # --- finishing steps ---------------------------------------------------------
 @install-link-t

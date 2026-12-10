@@ -1397,6 +1397,110 @@ TEST(McpToolHandlerTest, AddWatchpointRejectsBadArguments)
     EXPECT_TRUE(s.added.empty());
 }
 
+TEST(McpToolHandlerTest, AddWatchpointParsesAccessConditions)
+{
+    WatchpointHostState s;
+    McpToolHandler handler(MakeWatchpointHost(&s));
+
+    // TRAIN's shape: any address, a byte going from 3 to 2.
+    json r = handler.Handle("add_watchpoint", json{{"addr", 0},
+                                                   {"value", 2},
+                                                   {"oldValue", "0x3"},
+                                                   {"accessSize", 1},
+                                                   {"addrMask", 0},
+                                                   {"valueMask", "0xFF"},
+                                                   {"changedOnly", true}});
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    ASSERT_EQ(s.added.size(), 1u);
+    const auto& c = s.added[0].cond;
+    EXPECT_TRUE(c.oldEnabled);
+    EXPECT_EQ(c.oldValue, 3u);
+    EXPECT_EQ(c.accessSize, 1);
+    EXPECT_TRUE(c.addrMaskEnabled);
+    EXPECT_EQ(c.addrMask, 0u);
+    EXPECT_EQ(c.valueMask, 0xFFu);
+    EXPECT_TRUE(c.changedOnly);
+    EXPECT_EQ(r.value("conditions", std::string{}), "old=$3 val=$2 vmask=$FF changed .b amask=$0");
+
+    EXPECT_TRUE(
+        handler.Handle("add_watchpoint", json{{"addr", 0}, {"accessSize", 3}}).contains("error"));
+    EXPECT_TRUE(
+        handler.Handle("add_watchpoint", json{{"addr", 0}, {"oldValue", "x"}}).contains("error"));
+    EXPECT_TRUE(handler.Handle("add_watchpoint", json{{"addr", 0}, {"changedOnly", "yes"}})
+                    .contains("error"));
+    EXPECT_EQ(s.added.size(), 1u);
+}
+
+TEST(McpToolHandlerTest, ListWatchpointsReportsConditions)
+{
+    WatchpointHostState s;
+    adm::core::WatchpointInfo w;
+    w.slot = 4;
+    w.addr = 0;
+    w.cond.oldEnabled = true;
+    w.cond.oldValue = 3;
+    w.cond.addrMaskEnabled = true;
+    w.cond.addrMask = 0;
+    w.cond.ignoreAddrs = {0x1F00};
+    s.list.push_back(w);
+    McpToolHandler handler(MakeWatchpointHost(&s));
+
+    json r = handler.Handle("list_watchpoints", json::object());
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    const json& first = r["watchpoints"][0];
+    EXPECT_EQ(first["oldValue"], "00000003");
+    EXPECT_EQ(first["addrMask"], "00000000");
+    EXPECT_EQ(first["accessSize"], 0);
+    ASSERT_EQ(first["ignored"].size(), 1u);
+    EXPECT_EQ(first["ignored"][0], "00001F00");
+}
+
+TEST(McpToolHandlerTest, ListSymbolsFiltersAndLooksUp)
+{
+    McpHost host = MakeHost(nullptr);
+    std::vector<adm::core::ProgramSymbol> syms(3);
+    syms[0].name = "main";
+    syms[0].address = 0x20000;
+    syms[0].size = 0x40;
+    syms[0].kind = adm::core::ProgramSymbol::Kind::Function;
+    syms[1].name = "copperList";
+    syms[1].address = 0x30000;
+    syms[1].kind = adm::core::ProgramSymbol::Kind::Data;
+    syms[1].source = adm::core::ProgramSymbol::Source::Hunk;
+    syms[1].section = "hunk 1 DATA";
+    syms[2].name = "COLOR00";
+    syms[2].address = 0xDFF180;
+    syms[2].kind = adm::core::ProgramSymbol::Kind::UserLabel;
+    syms[2].source = adm::core::ProgramSymbol::Source::Annotation;
+    host.programSymbols = [syms]() { return syms; };
+    McpToolHandler handler(std::move(host));
+
+    json all = handler.Handle("list_symbols", json::object());
+    ASSERT_FALSE(all.contains("error")) << all.dump();
+    EXPECT_EQ(all["total"], 3);
+    EXPECT_EQ(all["symbols"].size(), 3u);
+
+    json data = handler.Handle("list_symbols", json{{"kinds", json::array({"data"})}});
+    ASSERT_EQ(data["symbols"].size(), 1u);
+    EXPECT_EQ(data["symbols"][0]["name"], "copperList");
+    EXPECT_EQ(data["symbols"][0]["source"], "hunk");
+    EXPECT_EQ(data["symbols"][0]["section"], "hunk 1 DATA");
+
+    json byText = handler.Handle("list_symbols", json{{"filter", "COPPER"}, {"limit", 0}});
+    EXPECT_EQ(byText["matched"], 1);
+
+    json at = handler.Handle("list_symbols", json{{"addr", "0x20010"}});
+    EXPECT_EQ(at["symbol"]["name"], "main");
+    EXPECT_EQ(at["offset"], 0x10);
+
+    json named = handler.Handle("list_symbols", json{{"name", "color00"}});
+    EXPECT_EQ(named["symbol"]["addr"], "00DFF180");
+    EXPECT_EQ(named["symbol"]["kind"], "user label");
+
+    EXPECT_TRUE(
+        handler.Handle("list_symbols", json{{"kinds", json::array({"x"})}}).contains("error"));
+}
+
 TEST(McpToolHandlerTest, AddWatchpointSurfacesHostError)
 {
     WatchpointHostState s;
@@ -1871,6 +1975,54 @@ TEST(McpToolHandlerTest, StateSnapshotDescriptionsMatchTheRestoreGranularity)
     const std::string save = DescriptionOf(manifest, "save_state");
     ASSERT_FALSE(save.empty());
     EXPECT_NE(save.find("frame-granular"), std::string::npos) << save;
+    // What is saved is the frame start the core captured, not the paused instant. The old
+    // text warned that a snapshot taken at vpos 3 was 6,892 bytes off, which stopped being
+    // true when save_state moved onto the vpos-0 capture.
+    EXPECT_NE(save.find("START of the current frame"), std::string::npos) << save;
+    EXPECT_NE(save.find("capturedAt"), std::string::npos) << save;
+    EXPECT_EQ(save.find("6,892"), std::string::npos) << save;
+    EXPECT_NE(load.find("start of the frame save_state was called in"), std::string::npos) << load;
+}
+
+TEST(McpToolHandlerTest, ScreenshotDescribesItsFrameAndOrigin)
+{
+    // An agent compared a screenshot with memory read a frame later, and lost most of a day
+    // to the picture re-centring whenever DIWSTRT moved. The reply now names the frame and
+    // pins the image to hardware coordinates; the description has to say how to read them.
+    McpToolHandler handler(MakeHost(nullptr));
+    const std::string shot = DescriptionOf(handler.Manifest(), "screenshot");
+    ASSERT_FALSE(shot.empty());
+    for (const char* key : {"frameCount", "frameSession", "origin.x", "origin.line",
+                            "pixelsPerLores", "rowsPerLine", "beamCCK", "displayWindow"})
+        EXPECT_NE(shot.find(key), std::string::npos) << key;
+}
+
+TEST(McpToolHandlerTest, CaptureFrameRefusesWithoutAMachine)
+{
+    // capture_frame runs the machine to a beam position; with nothing running there is no
+    // beam to wait for, and it must say so instead of deferring forever.
+    McpToolHandler handler(MakeHost(nullptr));
+    const json r = handler.Handle("capture_frame", json::object());
+    EXPECT_TRUE(r.contains("error")) << r.dump();
+    const std::string desc = DescriptionOf(handler.Manifest(), "capture_frame");
+    for (const char* key : {"line 0", "partialFrame", "stoppedEarly", "decimal"})
+        EXPECT_NE(desc.find(key), std::string::npos) << key;
+}
+
+TEST(McpToolHandlerTest, CoreBackedAgentToolsDescribeWhatTheyNeed)
+{
+    // get_register_state, get_index_frame and the log ring need core patches; a caller on an
+    // older DLL has to be able to tell from the description why a tool refuses.
+    McpToolHandler handler(MakeHost(nullptr));
+    const json manifest = handler.Manifest();
+    EXPECT_NE(DescriptionOf(manifest, "get_register_state").find("1.105.0"), std::string::npos);
+    EXPECT_NE(DescriptionOf(manifest, "get_watchpoint_log").find("1.106.0"), std::string::npos);
+    const std::string idx = DescriptionOf(manifest, "get_index_frame");
+    EXPECT_NE(idx.find("1.107.0"), std::string::npos);
+    EXPECT_NE(idx.find("FIXED origin"), std::string::npos);
+    EXPECT_NE(idx.find("Sprites are not in it"), std::string::npos);
+    for (const char* tool : {"get_register_state", "get_index_frame", "get_dma_slots"})
+        EXPECT_TRUE(handler.Handle(tool, json{{"line", 1}}).contains("error")) << tool;
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,4 +2317,172 @@ TEST(McpToolHandlerTest, ExtendedCpuRegistersCarryOnlyWhatTheCpuHas)
     EXPECT_EQ(fpu["fpu"]["FP0"]["value"], "1.000000e+00");
     EXPECT_EQ(fpu["fpu"]["FPCR"]["decoded"], "prec X round RN enable -");
     EXPECT_EQ(fpu["cpu"]["fpu"], "68040 internal");
+}
+
+TEST(McpToolHandlerTest, StepSourceWaitsForTheStepToLand)
+{
+    McpHost host = MakeHost(nullptr);
+    struct State
+    {
+        bool active = false;
+        std::optional<adm::core::SourceStepReport> last;
+        adm::core::SourceStepKind kind = adm::core::SourceStepKind::Into;
+    };
+    auto st = std::make_shared<State>();
+    host.source.step = [st](adm::core::SourceStepKind kind, std::string&) {
+        st->kind = kind;
+        st->active = true;
+        return true;
+    };
+    host.source.stepActive = [st]() { return st->active; };
+    host.source.lastStep = [st]() { return st->last; };
+    McpToolHandler handler(std::move(host));
+
+    json r = handler.Handle("step_source", json{{"kind", "finish"}});
+    EXPECT_EQ(st->kind, adm::core::SourceStepKind::Out);
+    ASSERT_TRUE(r.value(adm::core::McpServer::kRetryKey, false)) << r.dump();
+
+    // Still running: deferred again.
+    r = handler.Handle("step_source", json{{"kind", "finish"}});
+    ASSERT_TRUE(r.value(adm::core::McpServer::kRetryKey, false)) << r.dump();
+
+    // It lands.
+    adm::core::SourceStepReport rep;
+    rep.seq = 1;
+    rep.result.kind = adm::core::SourceStepKind::Out;
+    rep.result.stop = adm::core::SourceStepStop::Finished;
+    rep.result.pc = 0x20108;
+    rep.result.where = adm::core::SourcePosition{"C:/src/main.c", 1, 42, true};
+    rep.text = "main.c:42  x = f(y);";
+    st->last = rep;
+    st->active = false;
+    r = handler.Handle("step_source", json{{"kind", "finish"}});
+    ASSERT_FALSE(r.contains(adm::core::McpServer::kRetryKey)) << r.dump();
+    EXPECT_EQ(r["stop"], "finished");
+    EXPECT_EQ(r["line"], 42);
+    EXPECT_EQ(r["pc"], "00020108");
+    EXPECT_EQ(r["text"], "main.c:42  x = f(y);");
+
+    json bad = handler.Handle("step_source", json{{"kind", "over"}});
+    EXPECT_TRUE(bad.contains("error"));
+}
+
+TEST(McpToolHandlerTest, EvaluateAndLocals)
+{
+    McpHost host = MakeHost(nullptr);
+    host.source.evaluate = [](const std::string& expr, adm::core::ValueFormat) {
+        adm::core::VariableValue v;
+        if (expr == "lives") {
+            v.ok = true;
+            v.type = "WORD";
+            v.value = "3";
+            v.location = "$00030010";
+            v.address = 0x30010;
+        } else {
+            v.error = "no symbol \"" + expr + "\" in the current context";
+        }
+        return v;
+    };
+    host.source.locals = [](std::string& function, std::vector<adm::core::LocalVariable>& out,
+                            std::string&) {
+        function = "draw";
+        adm::core::LocalVariable v;
+        v.name = "lives";
+        v.type = "WORD";
+        out = {v};
+        return true;
+    };
+    McpToolHandler handler(std::move(host));
+
+    json r = handler.Handle("evaluate_expression", json{{"expression", "lives"}});
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_EQ(r["value"], "3");
+    EXPECT_EQ(r["type"], "WORD");
+    EXPECT_EQ(r["address"], "00030010");
+    r = handler.Handle("evaluate_expression", json{{"expression", "nope"}});
+    EXPECT_TRUE(r.contains("error"));
+
+    r = handler.Handle("list_locals", json::object());
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_EQ(r["function"], "draw");
+    ASSERT_EQ(r["locals"].size(), 1u);
+    EXPECT_EQ(r["locals"][0]["value"], "3");
+}
+
+TEST(McpToolHandlerTest, AddBreakpointAtASourceLine)
+{
+    McpHost host = MakeHost(nullptr);
+    auto added = std::make_shared<std::vector<uint32_t>>();
+    host.addBreakpoint = [added](uint32_t a) {
+        added->push_back(a);
+        return true;
+    };
+    host.source.resolveLocation = [](const std::string& spec) {
+        adm::core::CodeLocation loc;
+        if (spec == "draw.c:12") {
+            loc.ok = true;
+            loc.addresses = {0x20010, 0x20400};
+            loc.description = "draw.c:12, 2 places";
+        } else {
+            loc.error = "no file matching \"x.c\" in the line table";
+        }
+        return loc;
+    };
+    McpToolHandler handler(std::move(host));
+
+    json r = handler.Handle("add_breakpoint", json{{"location", "draw.c:12"}});
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_TRUE(r["ok"]);
+    EXPECT_EQ(r["location"], "draw.c:12, 2 places");
+    ASSERT_EQ(r["breakpoints"].size(), 2u);
+    EXPECT_EQ(r["breakpoints"][1]["addr"], "00020400");
+    EXPECT_EQ(*added, (std::vector<uint32_t>{0x20010, 0x20400}));
+
+    r = handler.Handle("add_breakpoint", json{{"location", "x.c:1"}});
+    EXPECT_NE(r.value("error", std::string()).find("no file matching"), std::string::npos);
+    r = handler.Handle("add_breakpoint", json{{"location", "draw.c:12"}, {"addr", 1}});
+    EXPECT_TRUE(r.contains("error"));
+    r = handler.Handle("add_breakpoint", json::object());
+    EXPECT_NE(r.value("error", std::string()).find("addr required"), std::string::npos) << r.dump();
+}
+
+TEST(McpToolHandlerTest, GetCheckpointsReadsAndResets)
+{
+    McpHost host = MakeHost(nullptr);
+    bool resetAsked = false;
+    host.checkpoints = [&resetAsked](bool reset) {
+        resetAsked = reset;
+        return json{{"loops", 3}};
+    };
+    McpToolHandler handler(std::move(host));
+    json r = handler.Handle("get_checkpoints", json::object());
+    EXPECT_EQ(r["loops"], 3) << r.dump();
+    EXPECT_FALSE(resetAsked);
+    handler.Handle("get_checkpoints", json{{"reset", true}});
+    EXPECT_TRUE(resetAsked);
+
+    McpToolHandler bare(MakeHost(nullptr));
+    EXPECT_TRUE(bare.Handle("get_checkpoints", json::object()).contains("error"));
+}
+
+TEST(McpToolHandlerTest, GetFrameTimingPassesArgumentsAndErrors)
+{
+    McpHost host = MakeHost(nullptr);
+    json seen;
+    host.frameTiming = [&seen](const json& args, std::string& error) -> json {
+        seen = args;
+        if (args.value("mode", "") == "sideways") {
+            error = "mode must be on, start or off";
+            return {};
+        }
+        return json{{"frames", 12}};
+    };
+    McpToolHandler handler(std::move(host));
+    json r = handler.Handle("get_frame_timing", json{{"mode", "on"}, {"recent", 2}});
+    EXPECT_EQ(r["frames"], 12) << r.dump();
+    EXPECT_EQ(seen["recent"], 2);
+    EXPECT_TRUE(handler.Handle("get_frame_timing", json{{"mode", "sideways"}}).contains("error"));
+
+    McpToolHandler bare(MakeHost(nullptr));
+    EXPECT_TRUE(bare.Handle("get_frame_timing", json::object()).contains("error"));
 }

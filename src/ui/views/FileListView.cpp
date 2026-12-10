@@ -17,6 +17,38 @@ void FileListView::SetRoot(const adm::core::FileNode& root)
     ClearSelection();
 }
 
+void FileListView::UpdateNodes(const std::function<void(adm::core::FileNode&)>& visit)
+{
+    std::function<void(adm::core::FileNode&)> walk = [&](adm::core::FileNode& node) {
+        visit(node);
+        for (auto& child : node.children)
+            walk(child);
+    };
+    walk(m_root);
+    m_forceSort = true; // the Packer or DataType column may be the sort key
+}
+
+void FileListView::DrawRipMenuItems(const adm::core::FileNode* node)
+{
+    const bool file = node && !node->isDir;
+    const bool crunched = file && !node->packer.empty();
+    auto fire = [&](RipAction action) {
+        if (m_onRipAction && node)
+            m_onRipAction(action, static_cast<uint32_t>(node->startSector), node->name);
+    };
+    if (ImGui::MenuItem("Decrunch to Host...", nullptr, false, crunched && m_xfdAvailable))
+        fire(RipAction::DecrunchToHost);
+    if (ImGui::MenuItem("Decrunch in Place", nullptr, false,
+                        crunched && m_xfdAvailable && !node->isDeleted &&
+                            m_capabilities.importFiles && m_capabilities.deleteEntries))
+        fire(RipAction::DecrunchInPlace);
+    if (ImGui::MenuItem("Unlink to Host...", nullptr, false,
+                        file && !node->linker.empty() && m_xfdAvailable))
+        fire(RipAction::UnlinkToHost);
+    if (ImGui::MenuItem("Find Music && Packers", nullptr, false, file && m_prowizAvailable))
+        fire(RipAction::ScanFile);
+}
+
 void FileListView::SetOnFileDoubleClicked(std::function<void(uint32_t)> callback)
 {
     m_onFileDoubleClicked = callback;
@@ -954,7 +986,7 @@ void FileListView::Draw(const adm::core::DiskInfo& diskInfo, bool hasUnsavedChan
                     // was added to paper over. One ID instead means one File Browser column
                     // layout, shared by every open document and saved once.
                     if (ImGui::BeginTableEx("FileTree", StableTableId("adm.FileListView.FileTree"),
-                                            6,
+                                            7,
                                             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                                 ImGuiTableFlags_NoBordersInBody |
                                                 ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY |
@@ -980,6 +1012,8 @@ void FileListView::Draw(const adm::core::DiskInfo& diskInfo, bool hasUnsavedChan
                                                 175.0f * dpiScale);
                         ImGui::TableSetupColumn("Comment", ImGuiTableColumnFlags_WidthFixed,
                                                 300.0f * dpiScale);
+                        ImGui::TableSetupColumn("Packer", ImGuiTableColumnFlags_WidthFixed,
+                                                180.0f * dpiScale);
                         ImGui::TableHeadersRow();
 
                         ImGuiTableSortSpecs* sorts_specs = ImGui::TableGetSortSpecs();
@@ -1079,6 +1113,14 @@ void FileListView::Draw(const adm::core::DiskInfo& diskInfo, bool hasUnsavedChan
                             if (ImGui::MenuItem("Export to Folder...", nullptr, false,
                                                 CanExport())) {
                                 TriggerExport();
+                            }
+
+                            ImGui::Separator();
+                            DrawRipMenuItems(selectedNode);
+                            if (ImGui::MenuItem("Find Music && Packers in Image", nullptr, false,
+                                                m_prowizAvailable && m_capabilities.rawBlocks)) {
+                                if (m_onRipAction)
+                                    m_onRipAction(RipAction::ScanImage, 0, std::string());
                             }
 
                             ImGui::Separator();
@@ -1566,6 +1608,11 @@ void FileListView::SortRecursive(std::vector<adm::core::FileNode>& nodes,
                     delta = (a.size - b.size);
                 } else if (sort_spec->ColumnIndex == 2) { // DataType
                     delta = a.dataType.compare(b.dataType);
+                } else if (sort_spec->ColumnIndex == 6) { // Packer
+                    // the linker stands in for the packer of a file that is only linked
+                    const auto& pa = a.packer.empty() ? a.linker : a.packer;
+                    const auto& pb = b.packer.empty() ? b.linker : b.packer;
+                    delta = pa.compare(pb);
                 } else if (sort_spec->ColumnIndex == 4) { // Date
                     if (a.modified.year != b.modified.year)
                         delta = a.modified.year - b.modified.year;
@@ -1843,6 +1890,8 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
             ImGui::Spacing();
             ImGui::TableNextColumn();
             ImGui::Spacing();
+            ImGui::TableNextColumn();
+            ImGui::Spacing();
         } else {
             ImGui::Text("-");
             CheckColumnSelection();
@@ -1863,6 +1912,10 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
 
             ImGui::TableNextColumn();
             ImGui::Text("%s", node.comment.c_str());
+            CheckColumnSelection();
+
+            ImGui::TableNextColumn();
+            ImGui::Spacing(); // Packer (empty for directories)
             CheckColumnSelection();
         }
 
@@ -2005,6 +2058,8 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
                 TriggerExport();
             }
             ImGui::Separator();
+            DrawRipMenuItems(&node);
+            ImGui::Separator();
             // Copy the selection; paste lands in this file's parent directory.
             if (ImGui::MenuItem("Copy", nullptr, false, CanCopy())) {
                 TriggerCopy();
@@ -2075,13 +2130,21 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
         ImGui::Text("%s", FormatFlags(node.access).c_str());
         CheckColumnSelection();
 
+        // Date before Comment, as the headers have them
+        ImGui::TableNextColumn();
+        ImGui::Text("%04d-%02d-%02d %02d:%02d:%02d", node.modified.year, node.modified.month,
+                    node.modified.day, node.modified.hour, node.modified.min, node.modified.sec);
+        CheckColumnSelection();
+
         ImGui::TableNextColumn();
         ImGui::Text("%s", node.comment.c_str());
         CheckColumnSelection();
 
         ImGui::TableNextColumn();
-        ImGui::Text("%04d-%02d-%02d %02d:%02d:%02d", node.modified.year, node.modified.month,
-                    node.modified.day, node.modified.hour, node.modified.min, node.modified.sec);
+        if (!node.packer.empty())
+            ImGui::Text("%s", node.packer.c_str());
+        else if (!node.linker.empty())
+            ImGui::TextDisabled("linked: %s", node.linker.c_str());
         CheckColumnSelection();
     }
 

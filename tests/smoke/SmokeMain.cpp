@@ -22,6 +22,7 @@
 
 #include "core/AmigaEmulator.h"
 #include "core/FrameDigest.h"
+#include "core/GuestDebug.h"
 #include "core/MD5.h"
 #include "core/ScenarioFile.h"
 #include "core/ScenarioRunner.h"
@@ -90,8 +91,67 @@ Options
   --notes <text>         create: manifest note
   --ram-interval <n>     Sample a RAM digest every n frames. 0 = off (default: 0)
   --keyframe-interval <n>  Capture a thumbnail every n frames (default: 50)
+  --ignore-rows START,END[,START,END...]
+                         Leave these pixel rows out of the video digest (zero-based,
+                         inclusive; "none" clears). Kept in the scenario by create and
+                         bless; replay and selfcheck use it for that run only; verify
+                         always uses the scenario's own.
+  --ignore-columns START,END[,START,END...]
+                         The same for pixel columns. (--smoke-ignore-rows and
+                         --smoke-ignore-columns, ENGINE9000's spellings, also work.)
+  --on-present           Compare only the pictures the program marks as complete by
+                         writing to $FC002C, in order - ENGINE9000's cooperative mode, which
+                         passes a change that moves the timing but not the output. Audio
+                         and RAM are not compared. (--smoke-on-present also works.)
+  --start-on-write       With --on-present: count nothing until the program writes nonzero
+                         to $FC0028; a zero write pauses again. (--smoke-start-on-write.)
+  --frame-timing FILE    Time the program's checkpoint phases while it has written nonzero
+                         to $FC0028, and write ENGINE9000's CSV records (colour clocks) to
+                         FILE after the run (replay, bless, verify).
+  --debug-arg VALUE      A value the program reads at $B7E900, the next at $B7E904, up to
+                         ten (decimal, 0x or $ hex).
+                         These three are kept in the scenario by create and bless; replay
+                         and selfcheck use them for that run only; verify always uses the
+                         scenario's own.
   --quiet                Only print the verdict
 )";
+}
+
+// --ignore-rows / --ignore-columns (or ENGINE9000's --smoke-ignore-*). `rowsGiven` and
+// `columnsGiven` say which appeared at all: an axis not passed keeps what the scenario has,
+// and "passed as none" clears it.
+bool ExclusionArguments(int argc, char** argv, adm::core::DigestExclusions& out, bool& rowsGiven,
+                        bool& columnsGiven, std::string& error)
+{
+    rowsGiven = columnsGiven = false;
+    struct Axis
+    {
+        const char* name;
+        const char* alias;
+        std::vector<adm::core::DigestExclusions::Span>* spans;
+        bool* given;
+    };
+    const Axis axes[] = {
+        {"--ignore-rows", "--smoke-ignore-rows", &out.rows, &rowsGiven},
+        {"--ignore-columns", "--smoke-ignore-columns", &out.columns, &columnsGiven}};
+    for (const auto& axis : axes) {
+        for (const char* flag : {axis.name, axis.alias}) {
+            if (!HasFlag(argc, argv, flag))
+                continue;
+            const std::string text = Argument(argc, argv, flag, "\x01");
+            if (text == "\x01") {
+                error = std::string(flag) + " needs START,END";
+                return false;
+            }
+            std::string why;
+            if (!adm::core::DigestExclusions::ParseSpans(text, *axis.spans, why)) {
+                error = std::string(flag) + ": " + why;
+                return false;
+            }
+            *axis.given = true;
+        }
+    }
+    return true;
 }
 
 std::vector<uint8_t> ReadFile(const std::filesystem::path& path)
@@ -256,6 +316,21 @@ void PrintManifest(const ScenarioFile& scn)
                             std::to_string(scn.golden.ram.size()) + " RAM samples, " +
                             std::to_string(scn.golden.keyframes.size()) + " keyframes")
               << "\n";
+    if (!m.exclusions.Empty())
+        std::cout << "  ignoring      " << m.exclusions.Describe() << "\n";
+    if (m.presentMarkers)
+        std::cout << "  compares      the presented pictures (" << scn.golden.presents.size()
+                  << " blessed)" << (m.startOnWrite ? ", from the program's first start write" : "")
+                  << "\n";
+    if (!m.debugArgs.empty()) {
+        std::cout << "  debug args   ";
+        for (uint32_t v : m.debugArgs) {
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), " $%08X", v);
+            std::cout << hex;
+        }
+        std::cout << "\n";
+    }
     if (!m.notes.empty())
         std::cout << "  notes         " << m.notes << "\n";
 }
@@ -319,6 +394,32 @@ int main(int argc, char** argv)
 
     std::string error;
 
+    bool rowsGiven = false;
+    bool columnsGiven = false;
+    adm::core::DigestExclusions exclusions;
+    if (!ExclusionArguments(argc, argv, exclusions, rowsGiven, columnsGiven, error)) {
+        std::cerr << "error: " << error << "\n";
+        return 2;
+    }
+    const bool onPresent =
+        HasFlag(argc, argv, "--on-present") || HasFlag(argc, argv, "--smoke-on-present");
+    const bool startOnWrite =
+        HasFlag(argc, argv, "--start-on-write") || HasFlag(argc, argv, "--smoke-start-on-write");
+    std::vector<uint32_t> debugArgs;
+    bool debugArgsGiven = false;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) != "--debug-arg")
+            continue;
+        const auto value = ParseGuestDebugArg(argv[++i]);
+        if (!value || debugArgs.size() >= static_cast<size_t>(kGuestDebugArgCount)) {
+            std::cerr << "error: --debug-arg takes up to " << kGuestDebugArgCount
+                      << " 32-bit integers\n";
+            return 2;
+        }
+        debugArgs.push_back(*value);
+        debugArgsGiven = true;
+    }
+
     // ---- create: a cold-boot scenario of N frames with no input -------------------
     if (verb == "create") {
         const uint64_t frames = ArgumentU64(argc, argv, "--frames", 300);
@@ -342,6 +443,10 @@ int main(int argc, char** argv)
         scn.manifest.notes = Argument(argc, argv, "--notes", "");
         scn.manifest.media = DescribeMedia(machine.adfPath);
         scn.manifest.userVariables = {{"puae_video_standard", machine.videoStandard}};
+        scn.manifest.exclusions = exclusions;
+        scn.manifest.presentMarkers = onPresent;
+        scn.manifest.startOnWrite = startOnWrite;
+        scn.manifest.debugArgs = debugArgs;
         // A cold-boot scenario with nobody at the keyboard: the frames are what the machine
         // does on its own, which is exactly what a boot regression looks like.
         scn.input.assign(static_cast<size_t>(frames), FrameInput{});
@@ -390,6 +495,45 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    // The goldens were blessed with the scenario's exclusions folded into every digest, so
+    // verify cannot take others; bless stores new ones, replay and selfcheck try them out.
+    {
+        adm::core::DigestExclusions wanted = scn.manifest.exclusions;
+        if (rowsGiven)
+            wanted.rows = exclusions.rows;
+        if (columnsGiven)
+            wanted.columns = exclusions.columns;
+        if (verb == "verify" && !(wanted == scn.manifest.exclusions)) {
+            std::cerr << "error: verify uses the exclusions the goldens were blessed with ("
+                      << scn.manifest.exclusions.Describe() << "); bless again to change them\n";
+            return 2;
+        }
+        scn.manifest.exclusions = wanted;
+    }
+    if (!quiet && !scn.manifest.exclusions.Empty())
+        std::cout << "ignoring " << scn.manifest.exclusions.Describe() << "\n";
+
+    // Present mode, start-on-write and the guest arguments, the same way.
+    {
+        const bool wantPresent = scn.manifest.presentMarkers || onPresent;
+        const bool wantStart = scn.manifest.startOnWrite || startOnWrite;
+        const std::vector<uint32_t> wantArgs = debugArgsGiven ? debugArgs : scn.manifest.debugArgs;
+        if (verb == "verify" &&
+            (wantPresent != scn.manifest.presentMarkers || wantStart != scn.manifest.startOnWrite ||
+             wantArgs != scn.manifest.debugArgs)) {
+            std::cerr << "error: verify runs the scenario the way it was blessed (present mode, "
+                         "start-on-write, debug arguments); bless again to change that\n";
+            return 2;
+        }
+        scn.manifest.presentMarkers = wantPresent;
+        scn.manifest.startOnWrite = wantStart;
+        scn.manifest.debugArgs = wantArgs;
+    }
+    const bool presentMode = scn.manifest.presentMarkers;
+    if (!quiet && presentMode)
+        std::cout << "comparing the pictures the program presents"
+                  << (scn.manifest.startOnWrite ? ", from its first start write" : "") << "\n";
+
     // A cold-boot scenario has to be told what to boot; a seeded one carries its machine.
     if (machine.adfPath.empty() && !scn.manifest.media.empty())
         machine.adfPath = scn.manifest.media.front().name;
@@ -416,6 +560,18 @@ int main(int argc, char** argv)
         actual.videoStandard = machine.videoStandard;
         actual.videoResolution = scn.manifest.videoResolution;
         actual.media = DescribeMedia(machine.adfPath);
+        // Present mode exists to pass a changed program whose pictures did not change, so the
+        // disk it is on is allowed to differ; every other mode pins the media by MD5.
+        if (presentMode)
+            for (auto& item : actual.media)
+                for (const auto& want : scn.manifest.media)
+                    if (want.drive == item.drive && !want.md5.empty() && want.md5 != item.md5) {
+                        if (!quiet)
+                            std::cout << "note: DF" << item.drive << " is not the disk the "
+                                      << "scenario was blessed with (md5 " << item.md5
+                                      << ", blessed " << want.md5 << ")\n";
+                        item.md5.clear();
+                    }
         std::string why;
         if (!scn.MachineMatches(actual, why)) {
             std::cerr << "error: this is not the machine the scenario was recorded on\n  " << why
@@ -468,10 +624,15 @@ int main(int argc, char** argv)
         ScenarioGolden asGolden;
         asGolden.frames = first.frames;
         asGolden.ram = first.ram;
-        const ScenarioComparison cmp = CompareToGolden(asGolden, again);
+        asGolden.presents = first.presents;
+        const ScenarioComparison cmp = CompareToGolden(asGolden, again, presentMode);
         if (cmp.matched) {
-            std::cout << "DETERMINISTIC: two runs agree over " << again.frames.size()
-                      << " frames\n";
+            if (presentMode)
+                std::cout << "DETERMINISTIC: two runs agree over " << again.presents.size()
+                          << " presented pictures\n";
+            else
+                std::cout << "DETERMINISTIC: two runs agree over " << again.frames.size()
+                          << " frames\n";
             return 0;
         }
         std::cout << "NONDETERMINISTIC at frame " << cmp.frame << " (" << cmp.lane << ")\n"
@@ -482,14 +643,41 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    const std::string frameTimingPath = Argument(argc, argv, "--frame-timing", "");
+    if (!frameTimingPath.empty())
+        emu->SetFrameTimingMode(FrameTimingMode::FollowStart);
     const ScenarioPlayer::Result run = ScenarioPlayer::Replay(*emu, scn, playOptions, progress);
     if (!run.ok) {
         std::cerr << "error: " << run.error << "\n";
         return 3;
     }
+    if (!frameTimingPath.empty()) {
+        const std::vector<FrameTimingRecord> records = emu->TakeFrameTiming();
+        std::ofstream csv(frameTimingPath, std::ios::trunc);
+        csv << FrameTimingCsvHeader() << "\n";
+        for (const auto& r : records)
+            csv << FrameTimingCsvLine(r) << "\n";
+        for (const auto& s : emu->FrameTimingSites())
+            csv << FrameTimingSiteCsvLine(s) << "\n";
+        if (emu->FrameTimingSitesFull())
+            csv << "E9K-TIMING,site-table-full\n";
+        if (!csv) {
+            std::cerr << "error: cannot write " << frameTimingPath << "\n";
+            return 3;
+        }
+        if (!quiet)
+            std::cout << "frame timing: " << records.size() << " phase records to "
+                      << frameTimingPath
+                      << (records.empty() ? " (the program never presented while started)" : "")
+                      << "\n";
+    }
 
     if (verb == "replay") {
         std::cout << "replayed " << run.framesRun << " frames\n";
+        if (presentMode || !run.presents.empty())
+            std::cout << "  presented     " << run.presents.size() << " pictures\n";
+        if (run.exitFrame)
+            std::cout << "  exited        frame " << *run.exitFrame << " ($DEAD to $FC0024)\n";
         // The geometry the core actually delivered, and the crop the app would apply to it.
         // A digest is only as meaningful as the buffer it was taken over, so say what that
         // buffer was.
@@ -527,10 +715,18 @@ int main(int argc, char** argv)
             std::cerr << "error: " << again.error << "\n";
             return 3;
         }
+        if (presentMode && run.presents.empty()) {
+            std::cout << "NOT BLESSED: the program presented nothing (no write to $FC002C"
+                      << (scn.manifest.startOnWrite ? " after a start write to $FC0028" : "")
+                      << "), so there is nothing to compare\n";
+            return 1;
+        }
         ScenarioGolden asGolden;
         asGolden.frames = run.frames;
         asGolden.ram = run.ram;
-        if (const ScenarioComparison cmp = CompareToGolden(asGolden, again); !cmp.matched) {
+        asGolden.presents = run.presents;
+        if (const ScenarioComparison cmp = CompareToGolden(asGolden, again, presentMode);
+            !cmp.matched) {
             std::cout << "NOT BLESSED: a second run differs at frame " << cmp.frame << " ("
                       << cmp.lane << ")\n  run 1  " << std::hex << cmp.expected << "\n  run 2  "
                       << cmp.actual << std::dec << "\n";
@@ -541,18 +737,23 @@ int main(int argc, char** argv)
         scn.golden.frames = run.frames;
         scn.golden.ram = run.ram;
         scn.golden.keyframes = run.keyframes;
+        scn.golden.presents = run.presents;
         if (!scn.Save(scenarioPath, error)) {
             std::cerr << "error: " << error << "\n";
             return 3;
         }
         std::cout << "blessed " << scenarioPath.string() << ": " << scn.golden.frames.size()
                   << " frames, " << scn.golden.ram.size() << " RAM samples, "
-                  << scn.golden.keyframes.size() << " keyframes\n";
+                  << scn.golden.keyframes.size() << " keyframes"
+                  << (presentMode ? ", " + std::to_string(scn.golden.presents.size()) +
+                                        " presented pictures"
+                                  : std::string{})
+                  << "\n";
         return 0;
     }
 
     // ---- verify --------------------------------------------------------------------
-    const ScenarioComparison cmp = CompareToGolden(scn.golden, run);
+    const ScenarioComparison cmp = CompareToGolden(scn.golden, run, presentMode);
     if (cmp.matched) {
         std::cout << "OK: " << cmp.summary << "\n";
         return 0;
@@ -578,7 +779,7 @@ int main(int argc, char** argv)
                   << (runningHash == scn.manifest.blessedCoreHash ? "" : " - a different core DLL")
                   << "\n";
     }
-    if (!cmp.summary.empty() && cmp.lane.empty())
+    if (!cmp.summary.empty() && (cmp.lane.empty() || presentMode))
         std::cout << "  " << cmp.summary << "\n";
 
     // Artifacts: what it looks like now, and the nearest blessed picture to compare it

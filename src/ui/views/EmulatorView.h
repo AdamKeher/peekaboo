@@ -22,6 +22,7 @@
 #include "../../core/DiskSearcher.h"
 #include "../../core/GifRecorder.h"
 #include "../../core/HardfileInspector.h"
+#include "../../core/MachineRunControl.h"
 #include "../../core/RasterFrameMap.h"
 #include "../../core/WhdloadLaunch.h"
 #include "../EmulatorFilter.h"
@@ -77,13 +78,16 @@ public:
     bool IsOpen() const { return m_isOpen; }
     bool* GetOpenStatePtr() { return &m_isOpen; }
     bool IsRunning() const;
-    bool IsPaused() const { return m_isPaused; }
+    bool IsPaused() const { return m_run.IsPaused(); }
     // True while the current free-run is a transient step-over (run-to-return), as
     // opposed to a sustained Play/continue. Set only by StepOver and self-cleared the
     // moment execution re-pauses, so it distinguishes the two indistinguishable
-    // m_isPaused==false states for views that treat them differently.
-    bool IsStepOverRun() const { return m_runIsStepOver; }
-    bool IsTurbo() const { return m_isTurbo; }
+    // unpaused states for views that treat them differently.
+    bool IsStepOverRun() const { return m_run.IsStepOverRun(); }
+    bool IsTurbo() const { return m_run.IsTurbo(); }
+    // The machine's run state and every operation on it, shared with peekaboo-headless. The
+    // console's and MCP's execution hooks are wired straight to it (EmulatorHostHooks.h).
+    core::MachineRunControl& GetRunControl() { return m_run; }
     // True while any slot is backed by live FloppyBridge hardware. Turbo is refused
     // in that state: the bridge has to be serviced in real time to stay in step with
     // the platter's actual rotation, so running the CPU 10x desyncs the drive.
@@ -106,11 +110,16 @@ public:
     // frame. A breakpoint hit before the target cancels the pending run.
     bool RunUntilFrame(uint64_t targetFrame, bool turbo);
     // True while a RunUntilFrame target is pending.
-    bool IsRunUntilFramePending() const { return m_runUntilFrame.has_value(); }
+    bool IsRunUntilFramePending() const { return m_run.IsRunUntilFramePending(); }
     // Returns true if execution was resumed asynchronously (a subroutine call is
     // being run to its return address — the caller should report state on the next
     // debug break). Returns false if it completed synchronously as a single step.
     bool StepOver();
+    // A debugger-driven run that ends at a trace the caller has just set (a source step running
+    // over a call or to a return): resumes like Play but counts as a step-over run, and
+    // PauseForStep stops it again without reporting a break. Both no-ops without a machine.
+    bool ResumeForStep();
+    void PauseForStep();
     void Stop();
     void Reset();
     void Eject();
@@ -480,16 +489,7 @@ public:
     }
 
     // Force the paused state to a specific value (used when restoring a session).
-    void SetPausedState(bool paused)
-    {
-        if (m_isPaused == paused)
-            return;
-        if (!paused)
-            NotifyMachineWillRun();
-        m_isPaused = paused;
-        if (m_isPaused)
-            ReleaseMouse();
-    }
+    void SetPausedState(bool paused) { m_run.SetPaused(paused); }
 
     adm::AmigaEmulator* GetEmulator() const { return m_emulator.get(); }
 
@@ -511,24 +511,13 @@ private:
                                   std::string& outError);
 
     std::unique_ptr<adm::AmigaEmulator> m_emulator;
+    // After m_emulator, which it is given.
+    core::MachineRunControl m_run{m_emulator.get()};
     GLFWwindow* m_window = nullptr;
     void DrawEmulatorContent();
     void DrawFullscreenOverlay();
     void DrawFullscreenExitButton();
     void StepEmulator();
-    // Whether the last host frame advanced the machine. A frame that did not (paused, hidden)
-    // restarts the emulator's frame clock, so resuming does not run the gap as catch-up. A main
-    // thread stall draws no frame at all, so its time is still caught up.
-    bool m_advancedLastFrame = false;
-    bool m_advancedThisFrame = false;
-    // After an Update(): pause + notify if a debug break fired or a RunUntilFrame target
-    // was reached, cancelling any pending run-until (and its auto-turbo). Shared by the
-    // docked, fullscreen and run-when-hidden stepping paths.
-    void HandlePostStepStop();
-    // After a manual frame step: record any filtered breaks (log-mode watchpoints, DOS
-    // breakpoints whose predicate did not match) and carry the frame through to its
-    // boundary, so a step advances a whole frame and its watch hits are not dropped.
-    void FinishSteppedFrame();
     void RenderEmulatorImage();
     void DrawToolbar();
     void DrawDriveMenu();
@@ -541,17 +530,10 @@ private:
     bool m_isOpen = false;
     bool m_noFocusOnAppearing = false;
     bool m_suppressNextFocus = false;
-    bool m_isPaused = false;
-    bool m_runIsStepOver = false;
     bool m_isMuted = false;
     // The volume's slider over the mute button, up while the mouse rests on either
     bool m_volumeOpen = false;
     void DrawVolumeSlider(ImVec2 buttonMin, ImVec2 buttonMax);
-    bool m_isTurbo = false;
-    // RunUntilFrame target (auto-pause frame); empty when no run-until is pending.
-    std::optional<uint64_t> m_runUntilFrame;
-    // True when RunUntilFrame enabled turbo itself, so it is restored on completion.
-    bool m_runUntilTurboAuto = false;
     bool m_showPerfOverlay = false;
     bool m_showPerfGraph = false;
     // Pixel magnifier ("loupe") over the emulator display. Toggled from the toolbar magnify
@@ -730,11 +712,6 @@ private:
             m_onBeforeMachineRuns();
     }
 
-    // Fired when a CPU breakpoint fires and the emulator auto-pauses
-    std::function<void()> m_onDebugBreak;
-    bool m_lastStopWasBreak = false;
-    std::function<bool()> m_debugBreakFilter;
-
     // Returns the list of open documents for the drive "Images" submenu
     std::function<std::vector<ui::DiskDocumentInfo>()> m_getDocumentInfos;
     // Called when the user picks a document to mount from the drive menu
@@ -808,15 +785,15 @@ public:
     void SetOnBeforeMachineRuns(std::function<void()> cb) { m_onBeforeMachineRuns = std::move(cb); }
 
     // Called when a CPU breakpoint fires and the emulator auto-pauses.
-    void SetOnDebugBreak(std::function<void()> cb) { m_onDebugBreak = std::move(cb); }
-    // Whether the stop the last m_onDebugBreak reported was a break the core raised (a
+    void SetOnDebugBreak(std::function<void()> cb) { m_run.onDebugBreak = std::move(cb); }
+    // Whether the stop the last debug-break callback reported was a break the core raised (a
     // breakpoint, watchpoint, exception...) rather than a run-until-frame target being reached.
     // A hit is only counted against a breakpoint - and a one-shot only removed - for the former.
-    bool LastStopWasBreak() const { return m_lastStopWasBreak; }
+    bool LastStopWasBreak() const { return m_run.LastStopWasBreak(); }
     // Consulted when a debug break fires, before the emulator pauses. Returning true means
     // the break was handled without stopping (a log-mode watchpoint recorded its hit), so
     // execution continues. Returning false pauses as usual.
-    void SetDebugBreakFilter(std::function<bool()> cb) { m_debugBreakFilter = std::move(cb); }
+    void SetDebugBreakFilter(std::function<bool()> cb) { m_run.debugBreakFilter = std::move(cb); }
 
     void SetGetDocumentInfos(std::function<std::vector<ui::DiskDocumentInfo>()> cb)
     {

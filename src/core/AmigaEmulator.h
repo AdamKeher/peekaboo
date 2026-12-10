@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -31,7 +32,10 @@
 #include "ExocetBlock.h"
 #include "FrameDigest.h"
 #include "FrameInput.h"
+#include "FrameTiming.h"
+#include "GuestDebug.h"
 #include "KprintfBreakpoints.h"
+#include "WatchpointTypes.h"
 
 // Forward declare ImGui/OpenGL types to avoid heavy include dependencies in header
 typedef unsigned int GLuint;
@@ -467,11 +471,12 @@ public:
     //
     // So this returns the state the core took inside its own vpos = 0 reset, which is exactly
     // where a restore lands. Falls back to SaveState() (with one warning) on a core too old to
-    // export the capture, or before the first frame boundary has gone past.
+    // export the capture, or before the first frame boundary has gone past. `fromFrameStart`,
+    // when given, is set to whether the caller got the vpos-0 capture (true) or that fallback.
     // The same, into a buffer the caller keeps, so a once-a-frame caller (the timeline
     // recorder) does not allocate and zero a megabyte every frame.
     bool SaveStateForRestoreInto(std::vector<uint8_t>& out);
-    std::vector<uint8_t> SaveStateForRestore();
+    std::vector<uint8_t> SaveStateForRestore(bool* fromFrameStart = nullptr);
 
     // Turn the core's per-frame vpos-0 capture on or off. No-op on a core that predates it,
     // and a no-op when it is already in the state asked for.
@@ -543,6 +548,12 @@ public:
     };
     void SetFrameDigestEnabled(bool enabled);
     bool IsFrameDigestEnabled() const { return m_frameDigestEnabled; }
+    // Rows and columns the video digest leaves out (a scenario's smoke exclusions).
+    void SetFrameDigestExclusions(const core::DigestExclusions& exclusions)
+    {
+        m_digestExclusions = exclusions;
+    }
+    const core::DigestExclusions& GetFrameDigestExclusions() const { return m_digestExclusions; }
     // The digest of the frame that just completed. Meaningless with the digest off.
     FrameDigest GetLastFrameDigest() const { return m_lastFrameDigest; }
 
@@ -589,6 +600,9 @@ public:
     // Captures the current emulator display texture as an in-memory PNG (RGB). Must be called on
     // the thread that owns the GL context (the main thread). Returns false if there is no frame
     // yet or the encode failed. Used by the MCP server's screenshot tool.
+    //
+    // With no display texture - a build without OpenGL (ADM_NO_GL), or no context made current -
+    // this and CaptureFrameRGBA return the last presented frame from a copy kept in memory.
     bool CaptureScreenshotPNG(std::vector<uint8_t>& out) const;
 
     // Reads the current display texture back as raw top-row-first RGBA8 into `out`, reporting the
@@ -690,6 +704,10 @@ public:
     // channel mask is held at 0 - set now and again after every core load, which resets it.
     void SetForceSilent(bool on);
     bool IsForceSilent() const { return m_forceSilent; }
+    // Off: no host playback device is opened at all, for a process with no use for sound and
+    // perhaps no sound system to ask. Set before the machine starts. The audio digest and the
+    // core-side recording tap sit upstream of the device and still work.
+    void SetAudioDeviceEnabled(bool enabled) { m_audioDeviceEnabled = enabled; }
     // The app's output volume, 0-100 as the slider has it: a gain on what the sound card is fed,
     // the slider's position squared so its travel sounds even. Mute is apart from it.
     void SetVolume(int percent);
@@ -1487,6 +1505,27 @@ public:
     // if it was the recording that armed it. The windows re-arm it every frame they want it.
     void ArmDebugDmaForCapture();
     bool HasDmaDebug() const { return m_adm_get_dma_record != nullptr; }
+    // Whether the DMA record buffers hold what they appear to. PuAE records only while debug_dma
+    // is on and stamps no frame number, so a buffer left over from before recording stopped (a
+    // turbo run, a closed window) reads exactly like a fresh one. These say whether recording
+    // was on for the whole of the frame in question: the one that finished last
+    // (GetDmaRecord), or the current one from its start up to now (GetDmaRecordLive).
+    bool IsDmaRecordWholeFrame() const
+    {
+        return m_dmaRecordWholeFrame != 0 && m_dmaRecordWholeFrame == m_totalFrameCount;
+    }
+    bool IsDmaRecordLiveFromFrameStart() const
+    {
+        return m_dmaFrameArmedFromStart && GetDebugDma() != 0;
+    }
+
+    // The custom-register write shadow as it stood at a frame start (core 1.105.0): every
+    // register's last CPU/copper write, with DMACON/INTENA/INTREQ/ADKCON as the state they
+    // held. `previous` picks the start of the frame before the current one - the frame a
+    // paused-at-a-boundary register log covers. False on an older core, or when that frame
+    // start has not happened since the machine started or a state was restored.
+    bool GetFrameStartCustom(bool previous, uint16_t (&out)[256]) const;
+    bool HasFrameStartCustom() const { return m_adm_get_frame_start_custom != nullptr; }
 
     // Disk write events — populated after retro_run() when write-redirect is disabled.
     // Each event records the drive index and track number (cyl*2+side) that was written.
@@ -1719,6 +1758,10 @@ public:
     // after a step/trace command.
     void ArmDebugTrace() const;
     bool HasArmDebug() const { return m_adm_arm_debug != nullptr; }
+    // Disarm a trace set by a debug command (f <lo> <hi>, fi, z) that is no longer wanted:
+    // only a debugger stop clears one, so an abandoned run would stop at its old target on the
+    // next resume. Breakpoints stay. No-op on a core before 1.109.0.
+    void CancelDebugTrace() const;
 
     enum class OneShotBreakpointStatus : int {
         Unavailable = -1,
@@ -1794,6 +1837,86 @@ public:
     // the core's read-and-clear flag) so multiple consumers — the console break
     // banner and the Breakpoints window hit counter — can read it while paused.
     bool GetLastMemwatchHit(MemwatchHit& out) const;
+
+    // Log-mode watchpoint hits (core 1.106.0). A watchpoint added with UAE's N (nobreak)
+    // flag never stops the machine: the core records each hit, with the beam position, into
+    // a ring that is drained here after every retro_run(). frame is the host frame count the
+    // access happened in (GetTotalFrameCount()).
+    struct MemwatchLogHit
+    {
+        uint32_t pc = 0;
+        uint32_t addr = 0;
+        uint32_t value = 0;
+        uint32_t accessMask = 0;
+        uint64_t frame = 0;
+        int vpos = 0;
+        int hpos = 0;
+        int slot = 0;
+        int rwi = 0;
+        int size = 0;
+    };
+    bool HasMemwatchLog() const { return m_adm_drain_memwatch_log != nullptr; }
+
+    // Per-slot watchpoint conditions judged against the access (core 1.108.0): see
+    // core::MemwatchExt. Set after the "w" command created the slot, which clears them.
+    bool HasMemwatchExt() const { return m_adm_memwatch_set_ext != nullptr; }
+    bool SetMemwatchExt(int slot, const core::MemwatchExt& ext);
+
+    // The index frame (core 1.107.0): every drawn line's raw bitplane bits, captured as the
+    // core draws it, so it always matches the picture. Off until switched on; lines drawn
+    // before that are not there. See core/IndexFrame.h.
+    struct IndexLineHeader
+    {
+        int16_t x0Shres; // DIW x of the first pixel, in 1/4 lores pixels
+        uint16_t count;  // pixels captured; 0 for a border line
+        uint8_t pxShres; // 1/4 lores pixels per pixel
+        uint8_t flags;   // bit0 playfield, bit1 HAM, bit2 dual playfield, bit3 drawn
+        int16_t gfxY;    // framebuffer row, before any crop
+        uint16_t planes;
+        uint16_t bplcon0;
+    };
+    static_assert(sizeof(IndexLineHeader) == 12,
+                  "IndexLineHeader must match adm_idx_line_t in the PuAE core");
+    static constexpr int kIndexMaxLines = 1024;
+    static constexpr int kIndexLineBytes = 2304;
+    bool HasIndexCapture() const { return m_adm_get_index_frame != nullptr; }
+    void SetIndexCapture(bool on) const;
+    bool IsIndexCaptureOn() const;
+    // Copies every line slot: headers[kIndexMaxLines], pixels[kIndexMaxLines * kIndexLineBytes].
+    // lineShift is the doubling shift (row >> lineShift is the scanline). False when absent.
+    bool GetIndexFrame(std::vector<IndexLineHeader>& headers, std::vector<uint8_t>& pixels,
+                       int& lineShift) const;
+    // Everything drained since the last call, oldest first. `dropped` receives how many hits
+    // were lost since then because nobody took them in time.
+    std::vector<MemwatchLogHit> TakeMemwatchLog(uint64_t* dropped = nullptr);
+
+    // ENGINE9000's guest debug registers (core 1.110.0): see core/GuestDebug.h. The core's
+    // event ring is drained after every retro_run(); each event's frame is the host frame
+    // count it was drained in. Everything since the last call, oldest first; `dropped`
+    // receives how many were lost since then because nobody took them in time.
+    bool HasGuestDebug() const { return m_adm_drain_guestdbg_events != nullptr; }
+    std::vector<core::GuestDebugEvent> TakeGuestDebugEvents(uint64_t* dropped = nullptr);
+    // The argument registers ($B7E900 + n*4). Kept, and given to every core loaded after.
+    void SetGuestDebugArgs(const std::array<uint32_t, core::kGuestDebugArgCount>& args);
+    const std::array<uint32_t, core::kGuestDebugArgCount>& GuestDebugArgs() const
+    {
+        return m_guestDebugArgs;
+    }
+    // The name the program gave checkpoint (counter false) or counter `index`, as the core
+    // read it when the name's pointer was written. Empty when none was given.
+    std::string GuestDebugName(bool counter, int index) const;
+
+    // Frame timing with wait accounting (core 1.111.0): see core/FrameTiming.h. The mode is
+    // kept and given to every core loaded after; the records are drained after every
+    // retro_run(), like the guest debug events.
+    bool HasFrameTiming() const { return m_adm_set_frame_timing != nullptr; }
+    void SetFrameTimingMode(core::FrameTimingMode mode);
+    core::FrameTimingMode GetFrameTimingMode() const { return m_frameTimingMode; }
+    bool FrameTimingCapturing() const;
+    // The poll-site table filled up (128 sites) and later sites were not counted.
+    bool FrameTimingSitesFull() const;
+    std::vector<core::FrameTimingRecord> TakeFrameTiming(uint64_t* dropped = nullptr);
+    std::vector<core::FrameTimingSite> FrameTimingSites() const;
 
     bool WriteCustomRegister(uint32_t addr, uint16_t value) const;
 
@@ -2268,6 +2391,7 @@ private:
 
     typedef void (*adm_arm_debug_t)(void);
     adm_arm_debug_t m_adm_arm_debug = nullptr;
+    adm_arm_debug_t m_adm_cancel_trace = nullptr; // void(void), core 1.109.0
 
     typedef int (*adm_arm_oneshot_breakpoint_t)(uint32_t pc, uint32_t instructionBudget);
     adm_arm_oneshot_breakpoint_t m_adm_arm_oneshot_breakpoint = nullptr;
@@ -2523,6 +2647,92 @@ private:
     adm_set_state_capture_t m_adm_set_state_capture = nullptr;
     typedef size_t (*adm_get_frame_start_state_t)(void* dst, size_t max, uint64_t* seq);
     adm_get_frame_start_state_t m_adm_get_frame_start_state = nullptr;
+    typedef int (*adm_get_frame_start_custom_t)(int which, uint16_t* out, int max);
+    // Log-mode watchpoint ring. Wire format - must match adm_memwatch_log_entry_t.
+    struct MemwatchLogWire
+    {
+        uint32_t pc, addr, value, accessMask, frame;
+        uint16_t vpos, hpos;
+        uint8_t slot, rwi, size, pad;
+    };
+    static_assert(sizeof(MemwatchLogWire) == 28,
+                  "MemwatchLogWire must match adm_memwatch_log_entry_t in the PuAE core");
+    typedef int (*adm_drain_memwatch_log_t)(void* out, int max, uint32_t* dropped,
+                                            uint32_t* frameNow);
+    adm_drain_memwatch_log_t m_adm_drain_memwatch_log = nullptr;
+    typedef int (*adm_memwatch_set_ext_t)(int slot, uint32_t flags, uint32_t value,
+                                          uint32_t oldValue, uint32_t valueMask, uint32_t addrMask,
+                                          uint32_t addrCompare, int size);
+    adm_memwatch_set_ext_t m_adm_memwatch_set_ext = nullptr;
+    typedef void (*adm_set_index_capture_t)(int on);
+    typedef int (*adm_get_index_capture_t)(void);
+    typedef int (*adm_get_index_frame_t)(void* headers, int maxLines, uint8_t* pixels,
+                                         int lineBytes, int* lineShift);
+    adm_set_index_capture_t m_adm_set_index_capture = nullptr;
+    adm_get_index_capture_t m_adm_get_index_capture = nullptr;
+    adm_get_index_frame_t m_adm_get_index_frame = nullptr;
+    void DrainMemwatchLog();
+    std::vector<MemwatchLogWire> m_memwatchWire; // drain scratch
+    // Guest debug register events. Wire format - must match adm_guestdbg_event_t.
+    struct GuestDebugWire
+    {
+        uint32_t cycleLo, cycleHi, value, value2, pc, frame;
+        uint16_t vpos, hpos;
+        uint8_t type, index, flags, pad;
+    };
+    static_assert(sizeof(GuestDebugWire) == 32,
+                  "GuestDebugWire must match adm_guestdbg_event_t in the PuAE core");
+    typedef int (*adm_drain_guestdbg_events_t)(void* out, int max, uint32_t* dropped);
+    typedef void (*adm_guestdbg_set_arg_t)(int index, uint32_t value);
+    typedef int (*adm_guestdbg_get_name_t)(int kind, int index, char* out, int cap);
+    adm_drain_guestdbg_events_t m_adm_drain_guestdbg_events = nullptr;
+    adm_guestdbg_set_arg_t m_adm_guestdbg_set_arg = nullptr;
+    adm_guestdbg_get_name_t m_adm_guestdbg_get_name = nullptr;
+    void DrainGuestDebugEvents();
+    std::vector<GuestDebugWire> m_guestDebugWire; // drain scratch
+    std::deque<core::GuestDebugEvent> m_guestDebugEvents;
+    uint64_t m_guestDebugDropped = 0;
+    std::array<uint32_t, core::kGuestDebugArgCount> m_guestDebugArgs{};
+    static constexpr size_t kMaxGuestDebugEvents = 65536;
+    // Frame timing records. Wire formats - must match adm_ft_record_t / adm_ft_site_t.
+    struct FrameTimingWire
+    {
+        uint32_t frame, flags;
+        uint16_t startLine, firstLine, presentLine;
+        uint8_t phase, nextFrame;
+        uint32_t phaseCck, polls, pollCck, blits, blitCck, stallCck, pollStallCck, nastyCck,
+            pollNastyCck, reserved;
+    };
+    static_assert(sizeof(FrameTimingWire) == 56,
+                  "FrameTimingWire must match adm_ft_record_t in the PuAE core");
+    struct FrameTimingSiteWire
+    {
+        uint32_t pc, phase, count, pad;
+        uint64_t cycles, longest;
+    };
+    static_assert(sizeof(FrameTimingSiteWire) == 32,
+                  "FrameTimingSiteWire must match adm_ft_site_t in the PuAE core");
+    typedef void (*adm_set_frame_timing_t)(int mode);
+    typedef int (*adm_get_frame_timing_state_t)(void);
+    typedef int (*adm_drain_frame_timing_t)(void* out, int max, uint32_t* dropped);
+    typedef int (*adm_get_frame_timing_sites_t)(void* out, int max);
+    adm_set_frame_timing_t m_adm_set_frame_timing = nullptr;
+    adm_get_frame_timing_state_t m_adm_get_frame_timing_state = nullptr;
+    adm_drain_frame_timing_t m_adm_drain_frame_timing = nullptr;
+    adm_get_frame_timing_sites_t m_adm_get_frame_timing_sites = nullptr;
+    void DrainFrameTiming();
+    std::vector<FrameTimingWire> m_frameTimingWire; // drain scratch
+    std::deque<core::FrameTimingRecord> m_frameTimingRecords;
+    uint64_t m_frameTimingDropped = 0;
+    core::FrameTimingMode m_frameTimingMode = core::FrameTimingMode::Off;
+    static constexpr size_t kMaxFrameTimingRecords = 262144;
+    std::deque<MemwatchLogHit> m_memwatchLog;
+    uint64_t m_memwatchLogDropped = 0;
+    static constexpr size_t kMaxMemwatchLog = 262144;
+    adm_get_frame_start_custom_t m_adm_get_frame_start_custom = nullptr;
+    // Frame starts since the game loaded or a state was restored; a frame-start shadow from
+    // before either belongs to another timeline. Mutable for LoadState() (const).
+    mutable uint64_t m_frameStartsSinceRestore = 0;
     // Sequence of the capture most recently handed out, so a stale one is never reused.
     uint64_t m_lastFrameStartStateSeq = 0;
     bool m_warnedNoFrameStartCapture = false;
@@ -2719,6 +2929,14 @@ private:
     int m_texAllocH = 0;
     unsigned int m_texAllocFormat = 0; // GLenum
     unsigned int m_texAllocType = 0;   // GLenum
+    // The frame last presented, as the core delivered it (rows packed to the width), kept only
+    // when there is no OpenGL to upload it to. What a capture returns in place of the texture.
+    std::vector<uint8_t> m_presentedFrame;
+    unsigned int m_presentedFrameW = 0;
+    unsigned int m_presentedFrameH = 0;
+    retro_pixel_format m_presentedFrameFormat = RETRO_PIXEL_FORMAT_UNKNOWN;
+    void KeepPresentedFrame(const void* data, unsigned width, unsigned height, size_t pitch);
+    bool CopyPresentedFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) const;
     unsigned int m_maxWidth = 720;
     unsigned int m_maxHeight = 576;
     float m_aspectRatio = 4.0f / 3.0f;
@@ -2786,6 +3004,7 @@ private:
     void* m_audioResampler = nullptr; // ma_resampler*, opaque to avoid header include
     // Read by the miniaudio callback thread, written on the main thread.
     std::atomic<bool> m_audioInitialized{false};
+    bool m_audioDeviceEnabled = true; // SetAudioDeviceEnabled
     bool m_needsResampling = false;
     double m_coreSampleRate = 44100.0;
     uint32_t m_deviceSampleRate = 44100;
@@ -2871,12 +3090,20 @@ private:
     int m_captureSourceHeight = 0;
     uint32_t m_captureFramesRepeated = 0; // dupes written as the last picture again
     bool m_captureArmedDebugDma = false;  // ArmDebugDmaForCapture turned debug_dma on
+    // See IsDmaRecordWholeFrame(). Mutable because LoadState() (const) has to drop them: a
+    // restore starts a frame the record never saw begin.
+    mutable uint64_t m_dmaRecordWholeFrame = 0;    // frame count when a whole frame was recorded
+    mutable bool m_dmaFrameArmedFromStart = false; // recording on since the current frame began
     // The recording's composer (VideoCaptureOptions::compose) and the picture it makes; empty
     // for a film of the frame itself.
     std::function<bool(const VideoCaptureOptions::ComposeSource&, std::vector<uint8_t>&)>
         m_videoCompose;
     std::vector<uint8_t> m_videoComposed;
     void CaptureVideoFrame(const void* data, unsigned width, unsigned height, size_t pitch);
+    // `out` takes width * height * 4 bytes.
+    static void ConvertFramebufferToRGBA(const void* data, unsigned width, unsigned height,
+                                         size_t pitch, retro_pixel_format pixelFormat,
+                                         uint8_t* out);
     // Writes the frame just completed - or the last one again, when the core did not draw it -
     // to the recording, composed when it is a composed film.
     void WriteCapturedFrame();
@@ -3112,6 +3339,7 @@ private:
     bool m_replayFramePending = false;
     core::FrameInput m_lastFrameInput;
     bool m_frameDigestEnabled = false;
+    core::DigestExclusions m_digestExclusions;
     FrameDigest m_lastFrameDigest;
     uint64_t m_videoDigestPending = 0;
     core::AudioDigestAccumulator m_audioDigestPending;

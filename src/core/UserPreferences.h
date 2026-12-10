@@ -484,6 +484,13 @@ public:
         bool videoCapture4K = false;  // enlarged to 3840x2160, for uploading
         std::string videoCapturePath;
         std::string ffmpegPath; // empty: find FFmpeg on PATH
+        // xfd-native and prowiz, the separate programs that name and decrunch crunched files and
+        // rip music (core/RipTools.h). An empty path: the tools folder beside Peekaboo, then
+        // PATH. An empty slaves folder: only the slaves built into xfdnative.
+        std::string xfdnativePath;
+        std::string prowizPath;
+        std::string xfdSlavesDir;
+        bool identifyPackers = true; // name every file's packer when a disk opens
         // The emulator's output volume, 0-100 (the Emulator window's volume popup). Mute is not
         // kept: coming back to silence and forgetting why is the worse surprise.
         int emulatorVolume = 100;
@@ -1058,6 +1065,21 @@ public:
         Save();
     }
 
+    // The rip tools' settings; false when nothing changed.
+    bool SetRipTools(const std::string& xfdnative, const std::string& prowiz,
+                     const std::string& slavesDir, bool identifyPackers)
+    {
+        if (m_prefs.xfdnativePath == xfdnative && m_prefs.prowizPath == prowiz &&
+            m_prefs.xfdSlavesDir == slavesDir && m_prefs.identifyPackers == identifyPackers)
+            return false;
+        m_prefs.xfdnativePath = xfdnative;
+        m_prefs.prowizPath = prowiz;
+        m_prefs.xfdSlavesDir = slavesDir;
+        m_prefs.identifyPackers = identifyPackers;
+        Save();
+        return true;
+    }
+
     void SetFfmpegPath(const std::string& path)
     {
         if (m_prefs.ffmpegPath == path)
@@ -1508,6 +1530,10 @@ private:
                              {"4k", m_prefs.videoCapture4K},
                              {"path", m_prefs.videoCapturePath},
                              {"ffmpegPath", m_prefs.ffmpegPath}};
+        j["ripTools"] = {{"xfdnative", m_prefs.xfdnativePath},
+                         {"prowiz", m_prefs.prowizPath},
+                         {"xfdSlaves", m_prefs.xfdSlavesDir},
+                         {"identifyPackers", m_prefs.identifyPackers}};
         j["whdload"] = {{"buttonWait", m_prefs.whdload.buttonWait},
                         {"noWriteCache", m_prefs.whdload.noWriteCache},
                         {"prefsMode", m_prefs.whdload.prefsMode},
@@ -1902,6 +1928,13 @@ private:
                         jsonread::ReadIf(v, "4k", m_prefs.videoCapture4K);
                         jsonread::ReadIf(v, "path", m_prefs.videoCapturePath);
                         jsonread::ReadIf(v, "ffmpegPath", m_prefs.ffmpegPath);
+                    }
+                    if (j.contains("ripTools") && j["ripTools"].is_object()) {
+                        const auto& r = j["ripTools"];
+                        jsonread::ReadIf(r, "xfdnative", m_prefs.xfdnativePath);
+                        jsonread::ReadIf(r, "prowiz", m_prefs.prowizPath);
+                        jsonread::ReadIf(r, "xfdSlaves", m_prefs.xfdSlavesDir);
+                        jsonread::ReadIf(r, "identifyPackers", m_prefs.identifyPackers);
                     }
                     if (j.contains("whdload") && j["whdload"].is_object()) {
                         const auto& w = j["whdload"];

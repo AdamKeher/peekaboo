@@ -108,6 +108,16 @@ EmulatorView::EmulatorView() : m_emulator(std::make_unique<adm::AmigaEmulator>()
     m_drives[1].enabled = true;
     m_drives[2].enabled = false;
     m_drives[3].enabled = false;
+
+    // What this window adds to the shared run control (core/MachineRunControl.h): the machine
+    // is taken off frame-history playback before it runs, the mouse is let go when it pauses,
+    // turbo is refused while a live drive needs servicing in real time, the user's own mute
+    // outlasts turbo's, and a GIF being recorded takes every frame that ran.
+    m_run.onWillRun = [this]() { NotifyMachineWillRun(); };
+    m_run.onPaused = [this]() { ReleaseMouse(); };
+    m_run.canEnterTurbo = [this]() { return !AnyDriveBridged(); };
+    m_run.isUserMuted = [this]() { return m_isMuted; };
+    m_run.onAdvanced = [this]() { CaptureGifFrameIfRecording(); };
 }
 
 EmulatorView::~EmulatorView()
@@ -174,7 +184,7 @@ bool EmulatorView::RunHostExecutable(const std::string& programPath, std::string
     Open();
     bool ok = m_emulator->RunHostExecutable(programPath, outError);
     if (ok) {
-        m_isPaused = false;
+        m_run.ClearPause();
         if (m_onEmulatorReset)
             m_onEmulatorReset();
     }
@@ -197,7 +207,7 @@ bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std:
         outError = "failed to create or boot the compatibility ADF";
         return false;
     }
-    m_isPaused = false;
+    m_run.ClearPause();
     if (m_onEmulatorReset)
         m_onEmulatorReset();
     return true;
@@ -700,7 +710,7 @@ bool EmulatorView::StartHostMountProfile(const core::EmulatorLaunchProfile& prof
                     [](const auto& mount) { return mount.enabled; }))
         m_hardDriveEditorOpen = true;
     FlushPendingDisks();
-    m_isPaused = false;
+    m_run.ClearPause();
     if (m_onEmulatorReset)
         m_onEmulatorReset();
     return true;
@@ -2165,173 +2175,26 @@ bool EmulatorView::IsRunning() const
     return m_emulator && m_emulator->IsCoreLoaded() && m_emulator->IsGameLoaded();
 }
 
-void EmulatorView::TogglePause()
-{
-    if (m_isPaused)
-        NotifyMachineWillRun(); // about to resume: hand the machine back from the timeline
-    m_isPaused = !m_isPaused;
-    if (m_isPaused) {
-        ReleaseMouse();
-    } else if (IsRunning()) {
-        m_runIsStepOver = false; // a manual Play/continue is a sustained run
-        // Re-arm the breakpoint trace before unpausing. When resuming from a breakpoint
-        // the CPU's PC is still AT the breakpoint address (the debugger stops before the
-        // instruction executes), so without arming the same breakpoint re-fires
-        // immediately — the emulator advances one instruction and breaks again (the
-        // "stutter"). ArmDebugTrace() sets adm_skip_bp_check so that first instruction is
-        // stepped over cleanly. No-op when no breakpoints/trace are active. This covers
-        // every resume path (toolbar button, F5, menu); the console 'g' arms separately.
-        if (m_emulator->HasArmDebug())
-            m_emulator->ArmDebugTrace();
-    }
-}
+void EmulatorView::TogglePause() { m_run.TogglePause(); }
 
-void EmulatorView::ToggleTurbo()
-{
-    // Refuse rather than silently desync a live drive. See AnyDriveBridged().
-    if (!m_isTurbo && AnyDriveBridged())
-        return;
-    if (m_isPaused && IsRunning()) {
-        m_isTurbo = !m_isTurbo;
-        TogglePause();
-    } else {
-        m_isTurbo = !m_isTurbo;
-    }
-    m_emulator->SetSpeedMultiplier(m_isTurbo ? 10.0 : 1.0);
-    m_emulator->SetMuted(m_isTurbo || m_isMuted);
-}
+void EmulatorView::ToggleTurbo() { m_run.ToggleTurbo(); }
 
-void EmulatorView::StepFrame()
-{
-    if (m_isPaused && IsRunning()) {
-        NotifyMachineWillRun();
-        m_emulator->StepOneFrame();
-        FinishSteppedFrame();
-    }
-}
+void EmulatorView::StepFrame() { m_run.StepFrame(); }
 
-// A log-mode watchpoint (or a DOS breakpoint whose name predicate did not match) stops
-// retro_run() part-way through the frame. The running path pumps those through
-// HandlePostStepStop(), which records the hit and lets the machine continue; a manual frame
-// step had no such pump, so the hits were dropped on the floor and the "frame" was really a
-// truncated fragment ending at the first access. Drain the filtered breaks here and carry the
-// frame through to its boundary. A genuine breakpoint still stops the step where it fired.
-void EmulatorView::FinishSteppedFrame()
-{
-    constexpr int kMaxIters = 600; // a PAL frame is ~313 lines; this comfortably clears one
-    for (int i = 0; i < kMaxIters; ++i) {
-        if (!m_emulator->IsDebugBreakPending())
-            return; // the step completed cleanly
-        if (!m_debugBreakFilter || !m_debugBreakFilter()) {
-            // A real stop. Surface it the same way the running path does.
-            m_lastStopWasBreak = true;
-            if (m_onDebugBreak)
-                m_onDebugBreak();
-            return;
-        }
-        // Re-arm the trace exactly as a manual resume does, so the instruction we stopped on
-        // is stepped over rather than re-firing forever.
-        if (m_emulator->HasArmDebug())
-            m_emulator->ArmDebugTrace();
-        if (!m_emulator->IsPartialFrame())
-            return; // the break landed on the frame boundary — the frame is already complete
-        m_emulator->RunForStep(); // finish the interrupted frame
-    }
-}
-
-void EmulatorView::EndFrame()
-{
-    // Complete the current frame to the next boundary (stepping past breakpoints) and stay
-    // paused, so a mid-frame breakpoint stop becomes a viewable whole frame.
-    if (m_isPaused && IsRunning()) {
-        NotifyMachineWillRun();
-        m_emulator->RunToFrameEnd();
-    }
-}
+void EmulatorView::EndFrame() { m_run.EndFrame(); }
 
 bool EmulatorView::RunUntilFrame(uint64_t targetFrame, bool turbo)
 {
-    if (!IsRunning())
-        return false;
-    const uint64_t cur = m_emulator->GetTotalFrameCount();
-    if (targetFrame <= cur)
-        return false;
-
-    NotifyMachineWillRun();
-    m_runUntilFrame = targetFrame;
-    // Keep the emulator's catch-up batch from running past the target — without this a warp-speed
-    // run stops wherever the frame accumulator ran out, tens of frames late.
-    m_emulator->SetFrameStopTarget(targetFrame);
-
-    if (turbo && !m_isTurbo) {
-        m_isTurbo = true;
-        m_runUntilTurboAuto = true;
-        m_emulator->SetSpeedMultiplier(10.0);
-        m_emulator->SetMuted(true);
-    }
-
-    // Resume execution (mirror TogglePause's un-pause path) so StepEmulator advances frames.
-    if (m_isPaused) {
-        m_isPaused = false;
-        m_runIsStepOver = false;
-        if (m_emulator->HasArmDebug())
-            m_emulator->ArmDebugTrace();
-    }
-    return true;
+    return m_run.RunUntilFrame(targetFrame, turbo);
 }
 
-void EmulatorView::StepInstruction()
-{
-    if (m_isPaused && IsRunning()) {
-        NotifyMachineWillRun();
-        std::string output;
-        m_emulator->ExecuteDebugCommand("t", output);
-        m_emulator->ArmDebugTrace();
-        m_emulator->RunForStep();
-    }
-}
+void EmulatorView::StepInstruction() { m_run.StepInstruction(); }
 
-bool EmulatorView::StepOver()
-{
-    if (!(m_isPaused && IsRunning()))
-        return false;
-    NotifyMachineWillRun();
+bool EmulatorView::StepOver() { return m_run.StepOver(); }
 
-    // Step-over only differs from step-into for subroutine calls (BSR/JSR), which
-    // push a return address and come back via RTS. For every other instruction
-    // (including RTS/JMP/taken branches) there is nothing to step "over", and
-    // using 'z' — which runs to the *following* address — would never return.
-    // So only calls get the run-to-return treatment; everything else single-steps.
-    bool isCall = false;
-    adm::AmigaEmulator::CpuState st;
-    char mnemo[128] = {0};
-    char hex[64] = {0};
-    uint32_t nextPc = 0;
-    if (m_emulator->GetCpuState(st) &&
-        m_emulator->Disassemble(st.pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
-        std::string m(mnemo);
-        size_t s = m.find_first_not_of(' ');
-        if (s != std::string::npos)
-            m = m.substr(s);
-        isCall = (m.rfind("BSR", 0) == 0 || m.rfind("JSR", 0) == 0);
-    }
+bool EmulatorView::ResumeForStep() { return m_run.ResumeForStep(); }
 
-    if (!isCall) {
-        StepInstruction();
-        return false;
-    }
-
-    // 'z' arms a one-shot trace (TRACE_MATCH_PC) at the return address. A called
-    // subroutine can span many emulated frames (e.g. a disk read), so we cannot run
-    // a single frame here — resume and let StepEmulator()/Draw() auto-pause when the
-    // trace (or any breakpoint hit inside the callee) fires.
-    std::string output;
-    m_emulator->ExecuteDebugCommand("z", output);
-    m_emulator->ArmDebugTrace();
-    m_runIsStepOver = true; // transient run-to-return, not a sustained Play
-    m_isPaused = false;
-    return true;
-}
+void EmulatorView::PauseForStep() { m_run.PauseForStep(); }
 
 void EmulatorView::Stop()
 {
@@ -2346,7 +2209,7 @@ void EmulatorView::Stop()
     // view's record deliberately stays: the assignment ("DF0 is the XCopy on COM4")
     // is the user's, not the core's, and the next start re-applies it through
     // FlushPendingDisks(). Until then IsBridgePending() is true for those slots.
-    m_isPaused = false;
+    m_run.ClearPause();
     // Forget held keys: keys held across a core reload would otherwise emit a phantom
     // release into the freshly started core.
     m_prevKeys.fill(false);
@@ -2359,7 +2222,7 @@ void EmulatorView::Reset()
     // Warm boot: the machine stays up and every drive keeps its disk, so the disk that was
     // booted before the reset boots again. Frames have to keep running for the injected
     // Ctrl+Amiga+Amiga to be released, hence the unpause before anything else.
-    m_isPaused = false;
+    m_run.ClearPause();
     if (!m_emulator->Reset()) {
         // Cold fallback rebuilt the machine from the config/DF0 image alone — put the media
         // this view tracks back into the other drives.
@@ -2434,7 +2297,7 @@ void EmulatorView::SetMuted(bool mute)
 {
     m_isMuted = mute;
     if (m_emulator) {
-        m_emulator->SetMuted(m_isTurbo || m_isMuted);
+        m_emulator->SetMuted(m_run.IsTurbo() || m_isMuted);
     }
 }
 
@@ -2786,15 +2649,9 @@ bool EmulatorView::IsDocumentLoaded(uint32_t documentId) const
 
 void EmulatorView::Draw()
 {
-    m_advancedLastFrame = m_advancedThisFrame;
-    m_advancedThisFrame = false;
-    if (m_emulator && !m_advancedLastFrame)
-        m_emulator->ResyncFrameClock();
-
-    // Synced every host frame regardless of window visibility, so the core-side harvest tracks
-    // turbo/pause state immediately rather than on whichever call happens to touch the emulator.
-    if (m_emulator)
-        m_emulator->SetDebugHarvestSuppressed(m_isTurbo && IsRunning() && !m_isPaused);
+    // Every host frame regardless of window visibility: the frame clock and the core-side
+    // debug harvest track the pause / turbo state at once.
+    m_run.BeginHostFrame();
 
     // The Display Filters window is independent of the emulator window, so draw it before the
     // early-out below — the user can tweak filters with the emulator window closed.
@@ -2855,7 +2712,7 @@ void EmulatorView::Draw()
         if (IsCoreLoaded()) {
             m_emulator->UnloadCore();
         }
-        m_isPaused = false;
+        m_run.ClearPause();
         ReleaseMouse();
 
         // Ensure we exit fullscreen if the window is closed
@@ -3058,7 +2915,7 @@ void EmulatorView::CaptureGifFrameIfRecording()
         m_gifRecorder.End();
         m_gifStatus = fmt::format("Saved {} frames to {}", m_gifFramesCaptured, m_gifPath);
         // Pause the emulator once the final frame is captured (toolbar "Pause Emulator").
-        if (!m_isPaused)
+        if (!m_run.IsPaused())
             TogglePause();
     }
 }
@@ -3161,7 +3018,7 @@ void EmulatorView::DrawGifCaptureWindow()
                 m_gifStatus = "Could not start the emulator.";
             } else {
                 // Resume the emulator so frames advance (toolbar "Resume Emulator").
-                if (m_isPaused)
+                if (m_run.IsPaused())
                     TogglePause();
 
                 m_gifFramesCaptured = 0;
@@ -3190,7 +3047,7 @@ void EmulatorView::DrawGifCaptureWindow()
             TextDisabledWrapped("Choose an output file first.");
         else if (!IsRunning())
             TextDisabledWrapped("Capture will start the emulator.");
-        else if (m_isPaused)
+        else if (m_run.IsPaused())
             TextDisabledWrapped("Capture will resume the emulator.");
     }
 
@@ -3561,7 +3418,7 @@ void EmulatorView::DrawVideoCaptureSection()
             reason = "Start the emulator first.";
         ImGui::BeginDisabled(!reason.empty());
         if (ImGui::Button(ICON_FA_CIRCLE_DOT "  Record##video", ImVec2(-1.0f, 0.0f))) {
-            if (m_isPaused)
+            if (m_run.IsPaused())
                 TogglePause(); // frames only advance while it is running
             matchExtension();
             AmigaEmulator::VideoCaptureOptions options;
@@ -3803,53 +3660,7 @@ void EmulatorView::DrawEmulatorContent()
 
 // Advance the emulator one frame (no-op when not running or paused). Shared by the docked window
 // content and the fullscreen overlay so the core is stepped exactly once per frame.
-void EmulatorView::StepEmulator()
-{
-    if (!IsRunning() || m_isPaused)
-        return;
-
-    m_emulator->Update();
-    m_advancedThisFrame = true;
-    CaptureGifFrameIfRecording();
-    HandlePostStepStop();
-}
-
-// After an Update(): pause + notify if a debug break fired or a RunUntilFrame target was
-// reached. Any stop cancels a pending run-until-frame and restores turbo if RunUntilFrame
-// enabled it. Shared by StepEmulator and the run-when-hidden stepping paths.
-void EmulatorView::HandlePostStepStop()
-{
-    bool breakPending = m_emulator->IsDebugBreakPending();
-    // A log-mode watchpoint records its hit and keeps running: breaking on every access
-    // would make a wide read watchpoint unusable. Re-arm the trace exactly as a manual
-    // resume does, so the machine continues cleanly instead of stuttering on the break.
-    if (breakPending && m_debugBreakFilter && m_debugBreakFilter()) {
-        breakPending = false;
-        if (m_emulator->HasArmDebug())
-            m_emulator->ArmDebugTrace();
-    }
-    const bool frameTargetHit =
-        m_runUntilFrame && m_emulator->GetTotalFrameCount() >= *m_runUntilFrame;
-    if (!breakPending && !frameTargetHit)
-        return;
-
-    if (m_runUntilFrame) {
-        m_runUntilFrame.reset();
-        m_emulator->SetFrameStopTarget(0);
-        if (m_runUntilTurboAuto) {
-            m_isTurbo = false;
-            m_runUntilTurboAuto = false;
-            m_emulator->SetSpeedMultiplier(1.0);
-            m_emulator->SetMuted(m_isMuted);
-        }
-    }
-    m_isPaused = true;
-    m_runIsStepOver = false; // the transient step-over run (if any) has ended
-    ReleaseMouse();
-    m_lastStopWasBreak = breakPending;
-    if (m_onDebugBreak)
-        m_onDebugBreak();
-}
+void EmulatorView::StepEmulator() { m_run.Step(); }
 
 // Render the emulator framebuffer, aspect-fit and centred within the current window's content
 // region, plus any registered overlays. Assumes the emulator is running.
@@ -4169,12 +3980,9 @@ void EmulatorView::DrawToolbar()
     ImGui::SameLine();
     const bool bridged = AnyDriveBridged();
     ImGui::BeginDisabled(!running || bridged);
-    if (ImGui::Checkbox("Turbo", &m_isTurbo)) {
-        if (running) {
-            m_emulator->SetSpeedMultiplier(m_isTurbo ? 10.0 : 1.0);
-            m_emulator->SetMuted(m_isTurbo || m_isMuted);
-        }
-    }
+    bool turbo = m_run.IsTurbo();
+    if (ImGui::Checkbox("Turbo", &turbo))
+        m_run.SetTurbo(turbo);
     ImGui::EndDisabled();
     if (bridged && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Turbo is unavailable while a drive is backed by real hardware.\n"
@@ -5028,7 +4836,7 @@ void EmulatorView::SetModel(adm::AmigaModel model)
         if (!PowerOn())
             adm::core::Logger::Error("Emulator: failed to restart with the selected default model");
         else
-            m_isPaused = false;
+            m_run.ClearPause();
     }
 }
 
@@ -5089,7 +4897,7 @@ bool EmulatorView::RestartMachine(std::string& outError)
         outError = "the machine did not start again";
         return false;
     }
-    m_isPaused = false;
+    m_run.ClearPause();
     return true;
 }
 

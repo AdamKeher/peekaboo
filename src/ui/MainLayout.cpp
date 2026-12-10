@@ -107,6 +107,8 @@ bool MainLayout::Draw(const DrawContext& ctx)
     const auto& onEjectEmulatorDisk = ctx.onEjectEmulatorDisk;
     const auto& onLaunchWhdload = ctx.onLaunchWhdload;
     const auto& onStepOver = ctx.onStepOver;
+    const auto& onSourceStep = ctx.onSourceStep;
+    const bool canSourceStep = ctx.isEmulatorRunning && ctx.hasSourceLines;
     const auto& onStepFrame = ctx.onStepFrame;
     const auto& onStepFrameBack = ctx.onStepFrameBack;
     const auto& frameHistory = ctx.frameHistory;
@@ -125,6 +127,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
     const auto& onCloseAll = ctx.onCloseAll;
     const auto& onRequestExit = ctx.onRequestExit;
     bool* const showAdvancedFind = ctx.showAdvancedFind;
+    bool* const showMusicAndPackers = ctx.showMusicAndPackers;
     const auto& onUaeConfigSelected = ctx.onUaeConfigSelected;
     const auto& currentUaeConfigName = ctx.currentUaeConfigName;
     const auto& customConfigurations = ctx.customConfigurations;
@@ -205,6 +208,12 @@ bool MainLayout::Draw(const DrawContext& ctx)
         isEmulatorRunning && IsShortcutPressed(ImGuiKey_F6, false, true, false); // Shift+F6
     bool triggerStepInstruction =
         isEmulatorRunning && IsShortcutPressed(ImGuiKey_F7, false, false, false); // F7
+    bool triggerNextLine =
+        canSourceStep && IsShortcutPressed(ImGuiKey_F10, false, false, false); // F10
+    bool triggerStepLine =
+        canSourceStep && IsShortcutPressed(ImGuiKey_F11, false, false, false); // F11
+    bool triggerStepOut =
+        canSourceStep && IsShortcutPressed(ImGuiKey_F11, false, true, false); // Shift+F11
     bool triggerExit =
         IsShortcutPressed(ImGuiKey_F4, false, false, true); // Alt+F4 (keep Alt explicit)
     // Edit-menu shortcuts. F2 is a function key and needs no extra guard, but a bare Delete is a
@@ -504,6 +513,9 @@ bool MainLayout::Draw(const DrawContext& ctx)
                     }
                 }
             }
+            if (showMusicAndPackers && MenuItemIcon(ICON_FA_VOLUME_HIGH, "Music && Packers...",
+                                                    nullptr, *showMusicAndPackers, true))
+                *showMusicAndPackers = !*showMusicAndPackers;
             ImGui::EndMenu();
         }
 
@@ -589,6 +601,25 @@ bool MainLayout::Draw(const DrawContext& ctx)
                              isEmulatorRunning)) {
                 if (onStepOver)
                     onStepOver();
+            }
+            if (MenuItemIcon(ICON_FA_ARROW_TURN_DOWN, "Step Line", "F11", false, canSourceStep) ||
+                triggerStepLine) {
+                if (onSourceStep)
+                    onSourceStep(core::SourceStepKind::Into);
+                triggerStepLine = false;
+            }
+            if (MenuItemIcon(ICON_FA_SHARE, "Next Line", "F10", false, canSourceStep) ||
+                triggerNextLine) {
+                if (onSourceStep)
+                    onSourceStep(core::SourceStepKind::Over);
+                triggerNextLine = false;
+            }
+            if (MenuItemIcon(ICON_FA_ARROW_TURN_UP, "Step Out", "Shift+F11", false,
+                             canSourceStep) ||
+                triggerStepOut) {
+                if (onSourceStep)
+                    onSourceStep(core::SourceStepKind::Out);
+                triggerStepOut = false;
             }
 
             // Sits with the step controls because it is what makes Step Frame Back possible.
@@ -1044,6 +1075,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
             WindowToggle(windows, "CPU");
             WindowToggle(windows, "Disassembly");
             WindowToggle(windows, "Call Stack");
+            WindowToggle(windows, "Symbols");
             WindowToggle(windows, "Breakpoints");
             WindowToggle(windows, "Debugger Console", nullptr, "Shift-F12");
 
@@ -1082,6 +1114,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
 
             WindowToggle(windows, "Frame Scrubber");
             WindowToggle(windows, "Profile");
+            WindowToggle(windows, "Checkpoints");
             WindowToggle(windows, "Trainer");
 
             ImGui::Separator();
@@ -1382,6 +1415,15 @@ bool MainLayout::Draw(const DrawContext& ctx)
 
     if (triggerStepInstruction && onStepInstruction)
         onStepInstruction();
+
+    if (onSourceStep) {
+        if (triggerStepLine)
+            onSourceStep(core::SourceStepKind::Into);
+        else if (triggerNextLine)
+            onSourceStep(core::SourceStepKind::Over);
+        else if (triggerStepOut)
+            onSourceStep(core::SourceStepKind::Out);
+    }
 
     if (s_workspaceSwitcherOpen) {
         ImGuiViewport* viewport = ImGui::GetMainViewport();

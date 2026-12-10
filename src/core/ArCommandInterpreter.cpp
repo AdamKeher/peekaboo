@@ -897,6 +897,15 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "MD")      CmdWatchDelete(args);
     else if (cmd == "MW")      CmdWatchList(args);
     else if (cmd == "MDA")     CmdWatchDeleteAll(args);
+    else if (cmd == "TRAIN")   CmdTrain(args);
+    else if (cmd == "SYM" || cmd == "SYMBOLS") CmdSymbols(args);
+    else if (cmd == "CP")      CmdCheckpoints(args);
+    else if (cmd == "FT")      CmdFrameTiming(args);
+    else if (cmd == "STEP")    CmdSourceStep(args, SourceStepKind::Into);
+    else if (cmd == "NEXT")    CmdSourceStep(args, SourceStepKind::Over);
+    else if (cmd == "FINISH")  CmdSourceStep(args, SourceStepKind::Out);
+    else if (cmd == "PRINT" || cmd.rfind("PRINT/", 0) == 0) CmdPrint(cmd, args);
+    else if (cmd == "LOCALS")  CmdLocals(args);
     else if (cmd == "F")       CmdFind(args, false);
     else if (cmd == "FS")      CmdFind(args, true);
     else if (cmd == "FR")      CmdFindRelative(args);
@@ -930,6 +939,9 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "TDX")     CmdDeepExit(args);
     else if (cmd == "LOAD" || cmd == "L")  CmdLoad(args);
     else if (cmd == "LIST")  CmdList(args);
+    else if (cmd == "DIR")   CmdDir(args);
+    else if (cmd == "XFD")   CmdXfd(args);
+    else if (cmd == "RIP")   CmdRip(args);
     else if (cmd == "RESET") CmdReset(args);
     else if (cmd == "DOCS")  CmdDocs(args);
     else if (cmd == "HD")    CmdHardDrives(args);
@@ -2599,16 +2611,34 @@ void ArCommandInterpreter::CmdTraceUntil(const std::string& args)
 
 void ArCommandInterpreter::CmdBreakSet(const std::string& args)
 {
-    static const char* kUsage =
-        "Usage: BS <addr> [IF <reg> <op> <val> [mask]] [N <count>] [ONESHOT]";
+    static const char* kUsage = "Usage: BS <addr|symbol(+off)|file:line> [IF <reg> <op> <val> "
+                                "[mask]] [N <count>] [ONESHOT]";
     auto tokens = Tokenize(args);
     // "BS CLEAR" is what people reach for; it is BDA.
     if (tokens.size() == 1 && (tokens[0] == "CLEAR" || tokens[0] == "clear")) {
         CmdBreakDeleteAll({});
         return;
     }
-    std::optional<uint32_t> addr = tokens.empty() ? std::nullopt : ParseNumber(tokens[0]);
-    if (!addr) {
+    // A name or a source line first: `add` is a symbol and a hex number both, and the
+    // symbol is the likelier meaning when the program has one.
+    std::vector<uint32_t> addrs;
+    std::string where;
+    if (!tokens.empty() && LooksLikeCodeLocation(tokens[0]) && m_host.source &&
+        m_host.source->resolveLocation) {
+        const CodeLocation loc = m_host.source->resolveLocation(tokens[0]);
+        if (loc.ok) {
+            addrs = loc.addresses;
+            where = loc.description;
+        } else if (!ParseNumber(tokens[0])) {
+            Error("Error: " + loc.error);
+            return;
+        }
+    }
+    if (addrs.empty() && !tokens.empty()) {
+        if (auto a = ParseNumber(tokens[0]))
+            addrs.push_back(*a);
+    }
+    if (addrs.empty()) {
         Error(kUsage);
         return;
     }
@@ -2676,53 +2706,78 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
         Error("Error: conditional breakpoints unavailable");
         return;
     }
-    // A breakpoint already at the address is replaced: the new condition, count and one-shot
-    // are what was asked for, and keeping the old one armed would silently ignore them.
-    const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(*addr);
-    const char* verb = replaced ? "replaced" : "set";
-    if (!smart) {
-        if (!m_host.addBreakpoint(*addr)) {
-            Error(fmt::format("Error: could not set a breakpoint at ${:08X}", *addr));
-            return;
-        }
-        Info(fmt::format("Breakpoint {} at ${:08X}", verb, *addr));
-        StateChanged();
-        return;
-    }
-
-    if (!m_host.addSmartBreakpoint(*addr, condEnabled, reg, oper, value, mask, ignore, oneShot)) {
-        Error(fmt::format("Error: could not set a breakpoint at ${:08X}", *addr));
-        return;
-    }
-    std::string msg = fmt::format("Breakpoint {} at ${:08X}", verb, *addr);
+    std::string terms;
     if (condEnabled) {
         if (mask != 0xFFFFFFFFu)
-            msg += fmt::format(" if ({} & ${:X}) {} ${:X}", reg, mask, oper, value);
+            terms += fmt::format(" if ({} & ${:X}) {} ${:X}", reg, mask, oper, value);
         else
-            msg += fmt::format(" if {} {} ${:X}", reg, oper, value);
+            terms += fmt::format(" if {} {} ${:X}", reg, oper, value);
     }
     if (ignore > 0)
-        msg += fmt::format(", ignore {}", ignore);
+        terms += fmt::format(", ignore {}", ignore);
     if (oneShot)
-        msg += ", one-shot";
-    Info(msg);
-    StateChanged();
+        terms += ", one-shot";
+
+    // A source line can come to several addresses (inlined into several callers); one
+    // breakpoint goes on each.
+    bool anySet = false;
+    for (const uint32_t addr : addrs) {
+        // A breakpoint already at the address is replaced: the new condition, count and
+        // one-shot are what was asked for, and keeping the old one armed would silently
+        // ignore them.
+        const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(addr);
+        const bool ok = smart ? m_host.addSmartBreakpoint(addr, condEnabled, reg, oper, value, mask,
+                                                          ignore, oneShot)
+                              : m_host.addBreakpoint(addr);
+        if (!ok) {
+            Error(fmt::format("Error: could not set a breakpoint at ${:08X}", addr));
+            break;
+        }
+        anySet = true;
+        std::string msg =
+            fmt::format("Breakpoint {} at ${:08X}", replaced ? "replaced" : "set", addr);
+        if (!where.empty())
+            msg += fmt::format(" ({})", where);
+        Info(msg + terms);
+    }
+    if (anySet)
+        StateChanged();
 }
 
 void ArCommandInterpreter::CmdBreakDelete(const std::string& args)
 {
     auto tokens = Tokenize(args);
-    std::optional<uint32_t> addr = tokens.empty() ? std::nullopt : ParseNumber(tokens[0]);
-    if (!addr) {
-        Error("Usage: BD <addr>");
+    // The same names BS takes: a symbol or a source line first, then a number.
+    std::vector<uint32_t> addrs;
+    if (!tokens.empty() && LooksLikeCodeLocation(tokens[0]) && m_host.source &&
+        m_host.source->resolveLocation) {
+        const CodeLocation loc = m_host.source->resolveLocation(tokens[0]);
+        if (loc.ok) {
+            addrs = loc.addresses;
+        } else if (!ParseNumber(tokens[0])) {
+            Error("Error: " + loc.error);
+            return;
+        }
+    }
+    if (addrs.empty() && !tokens.empty()) {
+        if (auto a = ParseNumber(tokens[0]))
+            addrs.push_back(*a);
+    }
+    if (addrs.empty()) {
+        Error("Usage: BD <addr|symbol(+off)|file:line>");
         return;
     }
-    if (!m_host.removeBreakpoint || !m_host.removeBreakpoint(*addr)) {
-        Error(fmt::format("Error: no breakpoint at ${:08X}", *addr));
-        return;
+    bool anyRemoved = false;
+    for (const uint32_t addr : addrs) {
+        if (!m_host.removeBreakpoint || !m_host.removeBreakpoint(addr)) {
+            Error(fmt::format("Error: no breakpoint at ${:08X}", addr));
+            continue;
+        }
+        anyRemoved = true;
+        Info(fmt::format("Breakpoint removed at ${:08X}", addr));
     }
-    Info(fmt::format("Breakpoint removed at ${:08X}", *addr));
-    StateChanged();
+    if (anyRemoved)
+        StateChanged();
 }
 
 void ArCommandInterpreter::CmdBreakList(const std::string&)
@@ -2928,12 +2983,133 @@ void ArCommandInterpreter::CmdKprintfDeleteAll(const std::string&)
     StateChanged();
 }
 
+namespace {
+std::string UpperToken(std::string s)
+{
+    for (auto& c : s)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+// B/W/L or 8/16/32 (or 1/2/4) -> bytes, 0 when it is none of those.
+int ParseAccessWidth(const std::string& token)
+{
+    const std::string t = UpperToken(token);
+    if (t == "B" || t == "8" || t == "1" || t == "BYTE")
+        return 1;
+    if (t == "W" || t == "16" || t == "2" || t == "WORD")
+        return 2;
+    if (t == "L" || t == "32" || t == "4" || t == "LONG")
+        return 4;
+    return 0;
+}
+} // namespace
+
 void ArCommandInterpreter::CmdWatchSet(const std::string& args)
 {
+    static const char* kUsage =
+        "Usage: MS <addr> [LEN <n>] [R|W|RW|X] [SRC <CPU|COP|BLT|DMA|ALL>] [VAL <v>] [OLD <v>] "
+        "[CHANGED] [SIZE <B|W|L>] [VMASK <m>] [AMASK <m>] [LOG]";
     auto tokens = Tokenize(args);
     std::optional<uint32_t> addr = tokens.empty() ? std::nullopt : ParseNumber(tokens[0]);
     if (!addr) {
-        Error("Usage: MS <addr>");
+        Error(kUsage);
+        return;
+    }
+    if (tokens.size() > 1) {
+        // Options: build the full spec (same path as the MCP add_watchpoint tool).
+        WatchpointSpec spec;
+        spec.addr = *addr;
+        spec.len = 1;
+        spec.read = false;
+        spec.write = true;
+        for (size_t i = 1; i < tokens.size(); ++i) {
+            const std::string kw = UpperToken(tokens[i]);
+            auto number = [&](const char* what) -> std::optional<uint32_t> {
+                if (i + 1 >= tokens.size()) {
+                    Error(fmt::format("Error: {} needs a value", what));
+                    return std::nullopt;
+                }
+                auto v = ParseNumber(tokens[++i]);
+                if (!v)
+                    Error(fmt::format("Error: bad {} value '{}'", what, tokens[i]));
+                return v;
+            };
+            if (kw == "R" || kw == "W" || kw == "RW" || kw == "WR" || kw == "X" || kw == "RWX") {
+                spec.read = kw.find('R') != std::string::npos;
+                spec.write = kw.find('W') != std::string::npos;
+                spec.exec = kw.find('X') != std::string::npos;
+            } else if (kw == "LEN") {
+                auto v = number("LEN");
+                if (!v || *v == 0 || *v > 0x1000000) {
+                    if (v)
+                        Error("Error: LEN must be 1..$1000000");
+                    return;
+                }
+                spec.len = *v;
+            } else if (kw == "SRC" || kw == "SOURCE") {
+                if (i + 1 >= tokens.size()) {
+                    Error("Error: SRC needs CPU, COP, BLT, DMA or ALL");
+                    return;
+                }
+                spec.source = UpperToken(tokens[++i]);
+            } else if (kw == "VAL" || kw == "VALUE" || kw == "V") {
+                auto v = number("VAL");
+                if (!v)
+                    return;
+                spec.valueEnabled = true;
+                spec.value = *v;
+            } else if (kw == "OLD") {
+                auto v = number("OLD");
+                if (!v)
+                    return;
+                spec.cond.oldEnabled = true;
+                spec.cond.oldValue = *v;
+            } else if (kw == "CHANGED" || kw == "DIFF") {
+                spec.cond.changedOnly = true;
+            } else if (kw == "SIZE") {
+                const int w = i + 1 < tokens.size() ? ParseAccessWidth(tokens[i + 1]) : 0;
+                if (!w) {
+                    Error("Error: SIZE must be B, W or L");
+                    return;
+                }
+                ++i;
+                spec.cond.accessSize = w;
+            } else if (kw == "VMASK") {
+                auto v = number("VMASK");
+                if (!v)
+                    return;
+                spec.cond.valueMask = *v;
+            } else if (kw == "AMASK" || kw == "MASK") {
+                auto v = number("AMASK");
+                if (!v)
+                    return;
+                spec.cond.addrMaskEnabled = true;
+                spec.cond.addrMask = *v;
+            } else if (kw == "LOG") {
+                spec.logOnly = true;
+            } else {
+                Error(kUsage);
+                return;
+            }
+        }
+        if (!m_host.addWatchpointFull) {
+            Error("Error: watchpoints unavailable");
+            return;
+        }
+        std::string err;
+        const int slot = m_host.addWatchpointFull(spec, err);
+        if (slot < 0) {
+            Error("Error: " + (err.empty() ? std::string("could not add the watchpoint") : err));
+            return;
+        }
+        std::string what = spec.cond.addrMaskEnabled
+                               ? fmt::format("pattern ${:06X} & ${:06X}",
+                                             *addr & spec.cond.addrMask, spec.cond.addrMask)
+                               : fmt::format("${:08X}", *addr);
+        const std::string conds = DescribeWatchCondition(spec.cond, spec.valueEnabled, spec.value);
+        Info(fmt::format("Watchpoint {} set on {} ({}){}{}", slot, what, spec.AccessString(),
+                         conds.empty() ? "" : " if ", conds));
+        StateChanged();
         return;
     }
     if (!m_host.addWatchpoint) {
@@ -2966,6 +3142,26 @@ void ArCommandInterpreter::CmdWatchDelete(const std::string& args)
 
 void ArCommandInterpreter::CmdWatchList(const std::string&)
 {
+    if (m_host.listWatchpointsFull) {
+        const auto list = m_host.listWatchpointsFull();
+        if (list.empty()) {
+            Info("No memory watchpoints set.");
+            return;
+        }
+        EmitTableHead("Slot Address   Len   Acc Src  Hits      Conditions");
+        for (const auto& w : list) {
+            std::string conds = DescribeWatchCondition(w.cond, w.valueEnabled, w.value);
+            if (w.logOnly)
+                conds = conds.empty() ? "log" : conds + " log";
+            if (!w.enabled)
+                conds = conds.empty() ? "(disabled)" : conds + " (disabled)";
+            ArLine line(fmt::format("{:>4} ${:08X} {:>5X} {:<3} {:<4} {:<9} {}", w.slot, w.addr,
+                                    w.len, w.AccessString(), w.source, w.hits, conds));
+            line.Span(5, 9, ArColor::Address);
+            Emit(line);
+        }
+        return;
+    }
     if (!m_host.listWatchpoints) {
         Error("Error: watchpoints unavailable");
         return;
@@ -2987,7 +3183,492 @@ void ArCommandInterpreter::CmdWatchDeleteAll(const std::string&)
 {
     if (m_host.clearAllWatchpoints)
         m_host.clearAllWatchpoints();
+    m_trainSlot = -1;
     Info("All memory watchpoints removed.");
+    StateChanged();
+}
+
+// SYM: the Symbols window's list from the console. ELF symbols of every kind, a loaded
+// HUNK_SYMBOL table, and the user's labels.
+void ArCommandInterpreter::CmdSourceStep(const std::string& args, SourceStepKind kind)
+{
+    if (!RequireRunning())
+        return;
+    if (!Trim(args).empty()) {
+        Error(fmt::format("Usage: {}", ToUpper(SourceStepKindName(kind))));
+        return;
+    }
+    if (!m_host.source || !m_host.source->step) {
+        Error("Error: source stepping unavailable");
+        return;
+    }
+    // Where the step ends is printed when it gets there: a NEXT over a call runs the machine.
+    std::string error;
+    if (!m_host.source->step(kind, error)) {
+        Error("Error: " + error);
+        return;
+    }
+    StateChanged();
+}
+
+void ArCommandInterpreter::CmdPrint(const std::string& cmd, const std::string& args)
+{
+    static const char* kUsage = "Usage: PRINT(/X|/D) <expression>   (x, *p, p->f, s.f, a[3], &v)";
+    ValueFormat format = ValueFormat::Natural;
+    if (cmd == "PRINT/X") {
+        format = ValueFormat::Hex;
+    } else if (cmd == "PRINT/D") {
+        format = ValueFormat::Decimal;
+    } else if (cmd != "PRINT") {
+        Error(kUsage);
+        return;
+    }
+    const std::string expr = Trim(args);
+    if (expr.empty()) {
+        Error(kUsage);
+        return;
+    }
+    if (!RequireRunning())
+        return;
+    if (!m_host.source || !m_host.source->evaluate) {
+        Error("Error: variables unavailable");
+        return;
+    }
+    const VariableValue v = m_host.source->evaluate(expr, format);
+    if (!v.ok) {
+        Error("Error: " + v.error);
+        return;
+    }
+    std::string note = v.type;
+    if (!v.location.empty())
+        note += (note.empty() ? "" : ", ") + v.location;
+    Info(fmt::format("{} = {}", expr, v.value));
+    if (!note.empty())
+        Emit(fmt::format("  ({})", note), ArColor::Default);
+}
+
+void ArCommandInterpreter::CmdLocals(const std::string& args)
+{
+    if (!Trim(args).empty()) {
+        Error("Usage: LOCALS");
+        return;
+    }
+    if (!RequireRunning())
+        return;
+    if (!m_host.source || !m_host.source->locals || !m_host.source->evaluate) {
+        Error("Error: variables unavailable");
+        return;
+    }
+    std::string function, error;
+    std::vector<LocalVariable> locals;
+    if (!m_host.source->locals(function, locals, error)) {
+        Error("Error: " + error);
+        return;
+    }
+    Info(function + "()");
+    if (locals.empty()) {
+        Emit("  no arguments or locals", ArColor::Default);
+        return;
+    }
+    for (const bool parameters : {true, false}) {
+        bool header = false;
+        for (const LocalVariable& l : locals) {
+            if (l.parameter != parameters)
+                continue;
+            if (!header) {
+                Emit(parameters ? "Arguments" : "Locals", ArColor::Default);
+                header = true;
+            }
+            std::string value = "<optimized out>";
+            if (l.available) {
+                const VariableValue v = m_host.source->evaluate(l.name, ValueFormat::Natural);
+                value = v.ok ? v.value : "<" + v.error + ">";
+            }
+            std::string line = fmt::format("  {} = {}", l.name, value);
+            if (!l.scope.empty() && l.scope != function)
+                line += fmt::format("   (in {})", l.scope);
+            Info(line);
+        }
+    }
+}
+
+void ArCommandInterpreter::CmdCheckpoints(const std::string& args)
+{
+    const CheckpointProfile* profile =
+        m_host.checkpointProfile ? m_host.checkpointProfile() : nullptr;
+    if (!profile) {
+        Error("The checkpoint profiler is unavailable.");
+        return;
+    }
+    const std::string arg = ToUpper(Trim(args));
+    if (arg == "RESET") {
+        if (m_host.resetCheckpoints)
+            m_host.resetCheckpoints();
+        Info("Checkpoints cleared.");
+        return;
+    }
+    if (!arg.empty()) {
+        Error("Usage: CP (RESET)");
+        return;
+    }
+    if (profile->Empty()) {
+        Info("No checkpoints. The program writes a checkpoint number (0-63) to $FC0020 at each "
+             "phase of its loop, 0 at the top.");
+        return;
+    }
+
+    const auto& table = profile->Checkpoints();
+    uint64_t loopCycles = 0;
+    for (const auto& e : table)
+        if (e.seen && e.cycles.count)
+            loopCycles += e.cycles.Average();
+    Info(profile->Published()
+             ? fmt::format("{} loops; cycles are colour clocks, from each checkpoint to the "
+                           "next; share is of the timed phases",
+                           profile->Loops())
+             : std::string("Live (no checkpoint 0 yet); cycles are colour clocks, from each "
+                           "checkpoint to the next"));
+    Emit(ArLine(" #  name                  count      last       avg       min       max   "
+                "lines  share  on line"));
+    for (int i = 0; i < CheckpointProfile::kSlots; ++i) {
+        const CheckpointEntry& e = table[static_cast<size_t>(i)];
+        if (!e.seen)
+            continue;
+        std::string timing;
+        if (e.cycles.count) {
+            const double share = loopCycles ? 100.0 * static_cast<double>(e.cycles.Average()) /
+                                                  static_cast<double>(loopCycles)
+                                            : 0.0;
+            timing = fmt::format(
+                "{:>9} {:>9} {:>9} {:>9} {:>7.1f} {:>5.1f}%", e.cycles.last, e.cycles.Average(),
+                e.cycles.min, e.cycles.max,
+                static_cast<double>(e.cycles.Average()) / CheckpointProfile::kCckPerLine, share);
+        } else {
+            timing =
+                fmt::format("{:>9} {:>9} {:>9} {:>9} {:>7} {:>6}", "-", "-", "-", "-", "-", "-");
+        }
+        const std::string label = CheckpointLabel(e, i);
+        Emit(ArLine(fmt::format("{:>2}  {:<20} {:>6} {}  {}-{}", i,
+                                label.size() > 20 ? label.substr(0, 20) : label, e.cycles.count,
+                                timing, e.line.min, e.line.max)));
+    }
+    const auto& counters = profile->Counters();
+    for (int i = 0; i < CheckpointProfile::kSlots; ++i) {
+        const CounterEntry& c = counters[static_cast<size_t>(i)];
+        if (c.seen)
+            Emit(ArLine(fmt::format("counter {:>2}  {} = {} (min {}, max {}, {} writes)", i,
+                                    CounterLabel(c, i), c.value, c.min, c.max, c.writes)));
+    }
+}
+
+void ArCommandInterpreter::CmdFrameTiming(const std::string& args)
+{
+    const FrameTimingHooks* ft = m_host.frameTiming;
+    if (!ft || !ft->log || !ft->setMode) {
+        Error("Frame timing is unavailable.");
+        return;
+    }
+    const std::string arg = ToUpper(Trim(args));
+    if (arg == "RESET") {
+        if (ft->reset)
+            ft->reset();
+        Info("Frame timing cleared.");
+        return;
+    }
+    if (!arg.empty()) {
+        const auto mode = ParseFrameTimingMode(arg);
+        if (!mode) {
+            Error("Usage: FT (ON|START|OFF|RESET)");
+            return;
+        }
+        if (!ft->setMode(*mode)) {
+            Error("This core has no frame timing (it needs 1.111.0).");
+            return;
+        }
+        Info(*mode == FrameTimingMode::On ? "Frame timing on: every presented frame from now."
+             : *mode == FrameTimingMode::FollowStart
+                 ? "Frame timing follows the program's start register ($FC0028)."
+                 : "Frame timing off.");
+        return;
+    }
+
+    const FrameTimingLog* log = ft->log();
+    const FrameTimingMode mode = ft->mode ? ft->mode() : FrameTimingMode::Off;
+    const bool capturing = ft->capturing && ft->capturing();
+    Info(fmt::format("Frame timing {}{}; {} frames, colour clocks per frame",
+                     FrameTimingModeName(mode), capturing ? ", capturing" : "",
+                     log ? log->Frames() : 0));
+    if (!log || log->Empty()) {
+        Info("No frames timed. The program writes checkpoint 0 ($FC0020) at the top of its loop "
+             "and presents ($FC002C) each frame; FT ON or FT START times them.");
+        return;
+    }
+    Emit(ArLine(" #  phase                  time   lines   polling (polls)   blits  blit time"
+                "   stall   nasty"));
+    const auto& phases = log->Phases();
+    for (int i = 0; i < FrameTimingLog::kPhases; ++i) {
+        const FrameTimingPhase& p = phases[static_cast<size_t>(i)];
+        if (!p.seen)
+            continue;
+        std::string name = ft->phaseName ? ft->phaseName(i) : std::to_string(i);
+        if (name.size() > 20)
+            name.resize(20);
+        const double time = p.PerFrame(p.phaseCck);
+        Emit(ArLine(
+            fmt::format("{:>2}  {:<20} {:>7.0f} {:>7.1f} {:>9.0f} ({:>5.1f}) {:>7.1f} {:>10.0f} "
+                        "{:>7.0f} {:>7.0f}",
+                        i, name, time, time / 227.0, p.PerFrame(p.pollCck), p.PerFrame(p.polls),
+                        p.PerFrame(p.blits), p.PerFrame(p.blitCck), p.PerFrame(p.stallCck),
+                        p.PerFrame(p.nastyCck))));
+    }
+    std::vector<FrameTimingSite> sites = ft->sites ? ft->sites() : std::vector<FrameTimingSite>{};
+    std::sort(sites.begin(), sites.end(), [](const FrameTimingSite& a, const FrameTimingSite& b) {
+        return a.cycles > b.cycles;
+    });
+    if (!sites.empty())
+        Info("Blitter polls, by total time:");
+    constexpr size_t kMaxSites = 10;
+    for (size_t i = 0; i < sites.size() && i < kMaxSites; ++i) {
+        const FrameTimingSite& s = sites[i];
+        const std::string where = ft->where ? ft->where(s.pc) : std::string{};
+        ArLine line(
+            fmt::format("${:08X}  {:<24} phase {:<2} {:>6} polls  total {:>9}  longest {:>7}", s.pc,
+                        where, s.phase, s.count, s.cycles, s.longest));
+        line.Span(0, 9, ArColor::Address);
+        Emit(line);
+    }
+    if (sites.size() > kMaxSites)
+        Info(fmt::format("... {} more sites", sites.size() - kMaxSites));
+}
+
+void ArCommandInterpreter::CmdSymbols(const std::string& args)
+{
+    const std::string trimmed = Trim(args);
+    const std::string kw = UpperToken(trimmed.substr(0, trimmed.find(' ')));
+    const std::string rest = trimmed.find(' ') == std::string::npos
+                                 ? std::string{}
+                                 : Trim(trimmed.substr(trimmed.find(' ')));
+
+    if (kw == "LOAD") {
+        if (rest.empty()) {
+            Error("Usage: SYM LOAD <executable>");
+            return;
+        }
+        if (!m_host.loadHunkSymbols) {
+            Error("Error: symbols unavailable");
+            return;
+        }
+        std::string err;
+        if (!m_host.loadHunkSymbols(rest, err)) {
+            Error("Error: " + err);
+            return;
+        }
+        CmdSymbols({});
+        StateChanged();
+        return;
+    }
+    if (kw == "LOCATE") {
+        std::string err;
+        if (!m_host.locateHunkSymbols || !m_host.locateHunkSymbols(err)) {
+            Error("Error: " + (err.empty() ? std::string("symbols unavailable") : err));
+            return;
+        }
+        CmdSymbols({});
+        return;
+    }
+    if (kw == "UNLOAD") {
+        if (m_host.unloadHunkSymbols)
+            m_host.unloadHunkSymbols();
+        Info("Hunk symbol table dropped.");
+        StateChanged();
+        return;
+    }
+    if (!m_host.programSymbols) {
+        Error("Error: symbols unavailable");
+        return;
+    }
+    const std::vector<ProgramSymbol> symbols = m_host.programSymbols();
+
+    if (!trimmed.empty() && trimmed[0] == '@') {
+        const auto addr = ParseNumber(trimmed.substr(1));
+        if (!addr) {
+            Error("Usage: SYM @<addr>");
+            return;
+        }
+        uint32_t offset = 0;
+        const ProgramSymbol* s = FindSymbolForAddress(symbols, *addr, offset);
+        if (!s) {
+            Info(fmt::format("${:08X}: no symbol", *addr));
+            return;
+        }
+        ArLine line(fmt::format("${:08X} = {}{}  ({}{})", *addr, s->name,
+                                offset ? fmt::format("+${:X}", offset) : std::string{},
+                                SymbolKindName(s->kind),
+                                s->section.empty() ? "" : ", " + s->section));
+        line.Span(0, 9, ArColor::Address);
+        Emit(line);
+        return;
+    }
+
+    if (trimmed.empty()) {
+        size_t counts[4] = {};
+        size_t placed = 0;
+        for (const auto& s : symbols) {
+            ++counts[static_cast<size_t>(s.kind)];
+            placed += s.address ? 1 : 0;
+        }
+        if (symbols.empty()) {
+            Info("No symbols. Run a program with a sibling .elf, or SYM LOAD <exe> for a hunk "
+                 "executable's HUNK_SYMBOL table.");
+            return;
+        }
+        Info(fmt::format("{} symbols: {} functions, {} data, {} labels, {} user labels; {} placed",
+                         symbols.size(), counts[0], counts[1], counts[2], counts[3], placed));
+        return;
+    }
+
+    constexpr size_t kMaxRows = 40;
+    SymbolFilter filter;
+    filter.text = trimmed;
+    size_t matched = 0;
+    for (const auto& s : symbols) {
+        if (!filter.Matches(s))
+            continue;
+        if (++matched > kMaxRows)
+            continue;
+        const std::string where =
+            s.address ? fmt::format("${:08X}", *s.address) : fmt::format("+${:<7X}", s.link);
+        std::string tail = s.section;
+        if (s.size)
+            tail += (tail.empty() ? "" : ", ") + fmt::format("{} bytes", s.size);
+        ArLine line(fmt::format("{}  {:<10} {}{}", where, SymbolKindName(s.kind), s.name,
+                                tail.empty() ? "" : "  (" + tail + ")"));
+        if (s.address)
+            line.Span(0, 9, ArColor::Address);
+        Emit(line);
+    }
+    if (matched == 0)
+        Info("No symbol matches \"" + trimmed + "\".");
+    else if (matched > kMaxRows)
+        Info(fmt::format("... {} more; narrow the text", matched - kMaxRows));
+}
+
+// TRAIN: ENGINE9000's trainer search. One CPU write watchpoint over every address, firing only
+// when the value in memory goes from <from> to <to> - lose a life and the game stops on the
+// instruction that wrote the counter. TRAIN IGNORE skips an address that turned out to be
+// something else, TRAIN CLEAR forgets the skips, TRAIN OFF removes the watch.
+void ArCommandInterpreter::CmdTrain(const std::string& args)
+{
+    static const char* kUsage = "Usage: TRAIN <from> <to> [B|W|L] | TRAIN IGNORE | TRAIN CLEAR | "
+                                "TRAIN OFF";
+    auto tokens = Tokenize(args);
+    // The slot may have gone (MDA, the Breakpoints window): only trust it while it is listed.
+    auto trainInfo = [this]() -> std::optional<WatchpointInfo> {
+        if (m_trainSlot < 0 || !m_host.listWatchpointsFull)
+            return std::nullopt;
+        for (const auto& w : m_host.listWatchpointsFull())
+            if (w.slot == m_trainSlot && w.cond.addrMaskEnabled && w.cond.addrMask == 0)
+                return w;
+        return std::nullopt;
+    };
+
+    if (tokens.empty()) {
+        const auto w = trainInfo();
+        if (!w) {
+            Info("No TRAIN watchpoint. TRAIN <from> <to> sets one.");
+            return;
+        }
+        Info(fmt::format("TRAIN in slot {}: ${:X} -> ${:X}{}, {} hit(s), {} address(es) ignored",
+                         w->slot, w->cond.oldValue, w->value,
+                         w->cond.accessSize ? fmt::format(" ({}-byte writes)", w->cond.accessSize)
+                                            : "",
+                         w->hits, w->cond.ignoreAddrs.size()));
+        for (uint32_t a : w->cond.ignoreAddrs)
+            Info(fmt::format("  ignoring ${:06X}", a));
+        return;
+    }
+
+    const std::string kw = UpperToken(tokens[0]);
+    if (kw == "IGNORE") {
+        if (!trainInfo() || !m_host.ignoreLastWatchHit) {
+            Error("Error: no TRAIN watchpoint");
+            return;
+        }
+        const auto addr = m_host.ignoreLastWatchHit(m_trainSlot);
+        if (!addr) {
+            Error("Error: the machine did not stop on a TRAIN hit");
+            return;
+        }
+        Info(fmt::format("Ignoring ${:06X}. G to keep looking.", *addr));
+        StateChanged();
+        return;
+    }
+    if (kw == "CLEAR") {
+        if (!trainInfo() || !m_host.clearWatchIgnores || !m_host.clearWatchIgnores(m_trainSlot)) {
+            Error("Error: no TRAIN watchpoint");
+            return;
+        }
+        Info("TRAIN ignore list cleared.");
+        StateChanged();
+        return;
+    }
+    if (kw == "OFF") {
+        if (!trainInfo() || !m_host.removeWatchpointSlot ||
+            !m_host.removeWatchpointSlot(m_trainSlot)) {
+            m_trainSlot = -1;
+            Error("Error: no TRAIN watchpoint");
+            return;
+        }
+        m_trainSlot = -1;
+        Info("TRAIN watchpoint removed.");
+        StateChanged();
+        return;
+    }
+
+    if (tokens.size() < 2 || tokens.size() > 3) {
+        Error(kUsage);
+        return;
+    }
+    const auto from = ParseNumber(tokens[0]);
+    const auto to = ParseNumber(tokens[1]);
+    const int width = tokens.size() == 3 ? ParseAccessWidth(tokens[2]) : 0;
+    if (!from || !to || (tokens.size() == 3 && !width)) {
+        Error(kUsage);
+        return;
+    }
+    if (!m_host.addWatchpointFull) {
+        Error("Error: watchpoints unavailable");
+        return;
+    }
+    // Replace an earlier search rather than stacking a second every-address watch.
+    if (trainInfo() && m_host.removeWatchpointSlot)
+        m_host.removeWatchpointSlot(m_trainSlot);
+    m_trainSlot = -1;
+
+    WatchpointSpec spec;
+    spec.addr = 0;
+    spec.len = 1;
+    spec.read = false;
+    spec.write = true;
+    spec.source = "CPU";
+    spec.valueEnabled = true;
+    spec.value = *to;
+    spec.cond.oldEnabled = true;
+    spec.cond.oldValue = *from;
+    spec.cond.accessSize = width;
+    spec.cond.addrMaskEnabled = true;
+    spec.cond.addrMask = 0; // every address
+    std::string err;
+    const int slot = m_host.addWatchpointFull(spec, err);
+    if (slot < 0) {
+        Error("Error: " + (err.empty() ? std::string("could not add the watchpoint") : err));
+        return;
+    }
+    m_trainSlot = slot;
+    Info(fmt::format("TRAIN set (slot {}): break on any CPU write turning ${:X} into ${:X}{}.",
+                     slot, *from, *to,
+                     width ? fmt::format(" ({}-byte writes only)", width) : std::string{}));
+    Info("Play until it changes; TRAIN IGNORE + G skips an address that is something else.");
     StateChanged();
 }
 
@@ -5887,7 +6568,26 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
           "Break on disk DMA; track=/cyl=/side=/sector=/addr=$lo-$hi (BDSK OFF to clear)");
     entry("BC <addr>", "Toggle break on Copper instruction at addr");
     entry("MS/MD <addr>", "Set/delete memory write watchpoint");
+    entry("MS <addr> [opts]", "LEN n, R/W/RW/X, SRC CPU|COP|BLT.., VAL v, OLD v, CHANGED,");
+    entry("", "SIZE B|W|L, VMASK m, AMASK m (address pattern), LOG");
     entry("MW / MDA", "List / delete all watchpoints");
+    entry("TRAIN <from> <to> [B|W|L]", "Break on any write turning <from> into <to> (lives!)");
+    entry("TRAIN IGNORE/CLEAR/OFF", "Skip the address just hit / forget skips / remove");
+    section("SOURCE");
+    entry("STEP / NEXT / FINISH", "Step a source line (into calls) / over calls / out");
+    entry("PRINT(/X|/D) <expr>", "A C variable: x, *p, p->f, s.f, a[3], &v");
+    entry("LOCALS", "The current function's arguments and locals");
+    entry("BS / BD <symbol>(+off) / <file>:<line>", "Breakpoint by name or source line");
+    section("SYMBOLS");
+    entry("SYM (<text>)", "Count / list the program's symbols matching <text>");
+    entry("SYM @<addr>", "The symbol an address belongs to (name+offset)");
+    entry("SYM LOAD <exe> / LOCATE / UNLOAD", "Hunk symbol table: load, place, drop");
+    section("CHECKPOINTS");
+    entry("CP", "The program's checkpoint profile ($FC0020) and counters");
+    entry("CP RESET", "Clear the checkpoint numbers");
+    entry("FT", "Frame timing: each phase's time, blitter polls, blits, stalls");
+    entry("FT ON / START / OFF", "Time from now / while the program's start is set / stop");
+    entry("FT RESET", "Clear the frame timing numbers");
     section("SEARCH");
     entry("F/FS (-L) <str|bytes>(,<s> <e>)", "Find (FS = case-insensitive; -L dumps matches)");
     entry("FR <str>(,<s> <e>)", "Relative (offset) string search");
@@ -5904,6 +6604,15 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
           "FORCE/! replaces a modified doc");
     entry("LIST", "List recent files as f1:/f2:... with file: paths");
     entry("DOCS (<dx>)", "List open docs as d1:/d2:... — LOAD dx to boot one");
+    entry("DIR (<path>) (ALL)", "The disk's files with size, type and packer (ALL: subfolders)");
+    entry("XFD (<path>)", "xfd-native: its version, or name a disk file's packer");
+    entry("XFD D <path> (<host file>)", "Decrunch a disk file (and save it on the host)");
+    entry("XFD R <path>", "Decrunch a disk file in place");
+    entry("XFD U <path> <host folder>", "Split a linked executable into its two programs");
+    entry("XFD M <s> <e> (<dest>)", "Decrunch memory (and write the result at dest)");
+    entry("XFD SLAVES (<text>)", "List the packers xfd-native knows");
+    entry("RIP <s> <e> / DISK / FILE <path>", "prowiz: find music modules and crunched data");
+    entry("RIP SAVE <n> <host file> (MOD) / PLAY <n>", "Save or play a find (MOD: the conversion)");
     entry("HD (MOUNT|UNMOUNT|SET|INFO|OPEN|REFRESH|ROM|APPLY)",
           "List or configure DH0:/DH1: - host directories or .hdf/.hdz hardfiles");
     entry("HD MOUNT DH0 <dir|hdf> (RO|RW) (PRI n) (LABEL s)",

@@ -1,0 +1,135 @@
+debug.c + libretro-core.c: log-mode watchpoints record into a ring, never stop
+
+Peekaboo's log-mode watchpoint used to be a breaking memwatch whose stop the host
+recorded and resumed, so a watch on a range written thousands of times a frame stopped
+the machine thousands of times, and a hit carried no beam position. Peekaboo now sets
+UAE's N (nobreak) flag on them, and memwatch_func() hands each nobreak hit to
+adm_memwatch_log_push() - PC, address, value, size, agent, vpos, hpos and a frame count
+kept by adm_record_frame_start(). A nobreak hit is neither latched as the last hit nor
+left in memwatch_triggered: either would make the next, unrelated entry to the debugger
+(stepping past a breakpoint on resume) stop again for it. The host drains the
+65,536-entry ring with adm_drain_memwatch_log(), which reports overwritten entries as
+dropped.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/debug.c
++++ b/sources/src/debug.c
+@@ -3991,16 +3991,30 @@ static int memwatch_func (uaecptr addr, int rwi, int size, uae_u32 *valp, uae_u3
+ 		if (mwhit.rwi & 2)
+ 			mwhit.val = val;
+ 		mwhit.pc = M68K_GETPC;
++#ifdef __LIBRETRO__
++		/* ADM: a nobreak (log-mode) hit must not leave the debugger believing a memwatch
++		   fired: the next time it is entered, for anything at all, it would stop for it. */
++		if (!m->nobreak)
++#endif
+ 		memwatch_triggered = i + 1;
+ #ifdef __LIBRETRO__
+-		adm_memwatch_hit_pc = regs.instruction_pc;
+-		adm_memwatch_hit_addr = mwhit.addr;
+-		adm_memwatch_hit_val = mwhit.val;
+-		adm_memwatch_hit_rwi = mwhit.rwi;
+-		adm_memwatch_hit_size = mwhit.size;
+-		adm_memwatch_hit_access_mask = mwhit.access_mask;
+-		adm_memwatch_hit_reg = mwhit.reg;
+-		adm_memwatch_hit_valid = 1;
++		if (m->nobreak) {
++			/* ADM log-mode watchpoint: record the access with its beam position and carry
++			   on. Never latched as the last hit - nothing stops for it, so a later, unrelated
++			   break must not be read as this access. */
++			extern void adm_memwatch_log_push(int, uae_u32, uae_u32, uae_u32, int, int, uae_u32);
++			adm_memwatch_log_push(i, regs.instruction_pc, mwhit.addr, mwhit.val, mwhit.rwi,
++				mwhit.size, mwhit.access_mask);
++		} else {
++			adm_memwatch_hit_pc = regs.instruction_pc;
++			adm_memwatch_hit_addr = mwhit.addr;
++			adm_memwatch_hit_val = mwhit.val;
++			adm_memwatch_hit_rwi = mwhit.rwi;
++			adm_memwatch_hit_size = mwhit.size;
++			adm_memwatch_hit_access_mask = mwhit.access_mask;
++			adm_memwatch_hit_reg = mwhit.reg;
++			adm_memwatch_hit_valid = 1;
++		}
+ #endif
+ 		if (m->reportonly) {
+ 			memwatch_hit_msg(memwatch_triggered - 1);
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -10461,6 +10461,67 @@ RETRO_API int adm_get_blit_data(uint32_t off, uint32_t count, void* out) {
+         dst[i] = adm_blit_data_arena[(off + i) & (ADM_BLITDATA_SLOTS - 1)];
+     return (int)count;
+ }
++/* --- ADM memwatch log ring (log-mode watchpoints) ------------------------------------
++   A log-mode watchpoint is a UAE memwatch with the N (nobreak) flag. memwatch_func() hands
++   each hit here instead of stopping the machine, stamped with the beam position and the
++   frame, so a watch on a range written thousands of times a frame costs no stops. The host
++   drains the ring; when it falls behind, the oldest entries are overwritten and reported
++   as dropped. */
++typedef struct {
++    uint32_t pc;          /* instruction that made the access */
++    uint32_t addr;
++    uint32_t value;       /* value written; 0 for reads */
++    uint32_t access_mask; /* MW_MASK_* of the agent */
++    uint32_t frame;       /* adm_vsync_count when it happened */
++    uint16_t vpos;
++    uint16_t hpos;
++    uint8_t slot;         /* memwatch node */
++    uint8_t rwi;
++    uint8_t size;
++    uint8_t pad;
++} adm_memwatch_log_entry_t; /* 28 bytes */
++#define ADM_MEMWATCH_LOG_CAP 65536
++static adm_memwatch_log_entry_t adm_memwatch_log[ADM_MEMWATCH_LOG_CAP];
++static uint32_t adm_memwatch_log_write = 0;
++static uint32_t adm_memwatch_log_read = 0;
++static uint32_t adm_vsync_count = 0;
++void adm_memwatch_log_push(int slot, uae_u32 pc, uae_u32 addr, uae_u32 val, int rwi, int size,
++                           uae_u32 mask) {
++    adm_memwatch_log_entry_t *e = &adm_memwatch_log[adm_memwatch_log_write % ADM_MEMWATCH_LOG_CAP];
++    e->pc = pc;
++    e->addr = addr;
++    e->value = val;
++    e->access_mask = mask;
++    e->frame = adm_vsync_count;
++    e->vpos = (uint16_t)vpos;
++    e->hpos = (uint16_t)current_hpos();
++    e->slot = (uint8_t)slot;
++    e->rwi = (uint8_t)rwi;
++    e->size = (uint8_t)size;
++    e->pad = 0;
++    adm_memwatch_log_write++;
++}
++/* Moves up to max entries, oldest first, into out and returns how many. dropped receives
++   the entries lost to overwriting since the last drain, frame_now the current frame count
++   (so an entry's age in frames is frame_now - frame). With out NULL it only counts. */
++RETRO_API int adm_drain_memwatch_log(void *out, int max, uint32_t *dropped, uint32_t *frame_now) {
++    uint32_t avail = adm_memwatch_log_write - adm_memwatch_log_read;
++    uint32_t lost = 0;
++    if (avail > ADM_MEMWATCH_LOG_CAP) {
++        lost = avail - ADM_MEMWATCH_LOG_CAP;
++        adm_memwatch_log_read += lost;
++        avail = ADM_MEMWATCH_LOG_CAP;
++    }
++    if (dropped) *dropped = lost;
++    if (frame_now) *frame_now = adm_vsync_count;
++    if (!out || max <= 0) return (int)avail;
++    uint32_t n = (uint32_t)max < avail ? (uint32_t)max : avail;
++    for (uint32_t i = 0; i < n; i++)
++        ((adm_memwatch_log_entry_t *)out)[i] =
++            adm_memwatch_log[(adm_memwatch_log_read + i) % ADM_MEMWATCH_LOG_CAP];
++    adm_memwatch_log_read += n;
++    return (int)n;
++}
+ static uint32_t adm_frame_start_cycle_val = 0;
+ static uint32_t adm_prev_frame_start_cycle_val = 0;
+ void adm_cpu_trace_frame_boundary(void);
+@@ -10468,6 +10529,7 @@ RETRO_API uint32_t adm_get_frame_start_cycles(void) {
+     return adm_frame_start_cycle_val;
+ }
+ void adm_record_frame_start(void) {
++    adm_vsync_count++;
+     adm_prev_frame_start_cycle_val = adm_frame_start_cycle_val;
+     adm_frame_start_cycle_val = (uint32_t)(get_cycles() / 512);
+     adm_cpu_trace_frame_boundary();
