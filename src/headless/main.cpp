@@ -5,9 +5,9 @@
 // file dialogs, no sound device. It links adm_core alone and builds with ADM_BUILD_GUI off.
 //
 // What the application spreads over Application, EmulatorView and the debugger windows is here
-// a machine (HeadlessMachine), a console (HeadlessConsole) and the loop at the bottom of this
-// file, which is the application's frame without the drawing: drain the tool requests, advance
-// the machine.
+// a machine (core::Machine, and what HeadlessHost adds to it), a console (HeadlessConsole) and
+// the loop at the bottom of this file, which is the application's frame without the drawing:
+// drain the tool requests, advance the machine.
 //
 // The run control and the breakpoints - PC, conditional, watchpoints with their log, exception,
 // beam, disk, Copper, KPrintF and DOS breakpoints - are the application's own code
@@ -30,7 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include "HeadlessConsole.h"
-#include "HeadlessMachine.h"
+#include "HeadlessHost.h"
 #include "core/AddressDescriber.h"
 #include "core/AmigaEmulator.h"
 #include "core/Constants.h"
@@ -54,7 +54,7 @@
 namespace {
 
 using adm::headless::HeadlessConsole;
-using adm::headless::HeadlessMachine;
+using adm::headless::HeadlessHost;
 using nlohmann::json;
 
 // Set by SIGINT / SIGTERM and by the shutdown tool; the main loop ends on it.
@@ -167,9 +167,10 @@ struct Stores
 
 // Application::SetupMcpServer for a machine with no windows: the hooks that reach the emulator,
 // the console and the stores above. The rest stay null.
-adm::core::McpHost MakeMcpHost(HeadlessMachine* machine, HeadlessConsole* console, Stores* stores)
+adm::core::McpHost MakeMcpHost(HeadlessHost* headless, HeadlessConsole* console, Stores* stores)
 {
-    auto emulator = [machine]() -> adm::AmigaEmulator* { return machine->GetEmulator(); };
+    adm::core::Machine* machine = &headless->Machine();
+    auto emulator = [machine]() -> adm::AmigaEmulator* { return &machine->Emulator(); };
 
     adm::core::McpHost host;
     host.appVersion = std::string(adm::core::constants::AppVersion);
@@ -177,7 +178,7 @@ adm::core::McpHost MakeMcpHost(HeadlessMachine* machine, HeadlessConsole* consol
     host.annotations = &stores->annotations;
 
     // Execution control and breakpoints, shared with the console's host.
-    adm::headless::WireMachineHostHooks(host, machine);
+    adm::headless::WireHeadlessHostHooks(host, headless);
     auto* bps = &machine->Breakpoints();
     // The full watchpoint API and its log, as the application wires them.
     adm::core::WireWatchpointHostHooks(host, bps);
@@ -191,7 +192,7 @@ adm::core::McpHost MakeMcpHost(HeadlessMachine* machine, HeadlessConsole* consol
     };
 
     host.states = &stores->states;
-    host.activeDocumentPath = [machine]() { return machine->DocumentPath(); };
+    host.activeDocumentPath = [headless]() { return headless->DocumentPath(); };
 
     host.execConsole = [console](const std::string& cmd) {
         return console->RunCommandCapture(cmd);
@@ -199,21 +200,21 @@ adm::core::McpHost MakeMcpHost(HeadlessMachine* machine, HeadlessConsole* consol
 
     // One document: the disk image that boots. Loading replaces it, so there is never an
     // unsaved one to protect and force means nothing.
-    host.loadDocument = [machine](const std::string& path, bool /*force*/, bool /*reloadIfOpen*/) {
+    host.loadDocument = [headless](const std::string& path, bool /*force*/, bool /*reloadIfOpen*/) {
         std::string error;
-        if (machine->LoadDocument(path, error))
+        if (headless->LoadDocument(path, error))
             return true;
         adm::core::Logger::Error("MCP: load_document: {}", error);
         return false;
     };
-    host.listDocuments = [machine]() -> std::vector<std::string> {
-        if (!machine->HasDocument())
+    host.listDocuments = [headless]() -> std::vector<std::string> {
+        if (!headless->HasDocument())
             return {};
-        return {machine->DocumentPath()};
+        return {headless->DocumentPath()};
     };
-    host.runDocument = [machine](int idx) {
-        if (idx == 0 && machine->HasDocument())
-            machine->Start();
+    host.runDocument = [headless](int idx) {
+        if (idx == 0 && headless->HasDocument())
+            headless->Start();
     };
 
     host.memorySnapshots = &stores->memorySnapshots;
@@ -221,7 +222,7 @@ adm::core::McpHost MakeMcpHost(HeadlessMachine* machine, HeadlessConsole* consol
     // trace_library_calls and the DOS breakpoints (add_dos_breakpoint), on the stores the
     // application keeps for them. The LVO names come from the tables in assets/.
     host.libraryTracer = &stores->libraryTracer;
-    host.dosBreakpoints = &machine->DosBreakpoints();
+    host.dosBreakpoints = &machine->DosBreaks();
     if (!stores->libraryTracer.LoadNameTables())
         adm::core::Logger::Warn("MCP: assets/amiga_lvos.json not loaded - trace_library_calls "
                                 "will only see functions listed in amiga_lvo_args.json");
@@ -348,18 +349,18 @@ int main(int argc, char** argv)
         }
     }
 
-    HeadlessMachine machine;
+    HeadlessHost headless;
+    adm::core::Machine& machine = headless.Machine();
     Stores stores;
-    HeadlessConsole console(&machine, &stores.states, &stores.annotations);
+    HeadlessConsole console(&headless, &stores.states, &stores.annotations);
 
     // What Application does once per redraw after the core has run: the frame's instructions
     // go into the rolling history. No-op unless configure_cpu_trace_history turned it on.
     machine.SetOnMachineRan([&machine, &stores]() {
-        auto* emu = machine.GetEmulator();
-        if (emu->IsCpuTraceEnabled())
-            stores.cpuTraceHistory.AppendFrame(emu->GetCpuTracePtr(), emu->GetCpuTraceCount(),
-                                               emu->GetTotalFrameCount(),
-                                               emu->GetFrameStartCycle());
+        auto& emu = machine.Emulator();
+        if (emu.IsCpuTraceEnabled())
+            stores.cpuTraceHistory.AppendFrame(emu.GetCpuTracePtr(), emu.GetCpuTraceCount(),
+                                               emu.GetTotalFrameCount(), emu.GetFrameStartCycle());
     });
     machine.SetOnDebugBreak([&console]() { console.OnDebugBreak(); });
     // A DOS breakpoint that stopped the machine, and what the call carried. The application's
@@ -367,23 +368,23 @@ int main(int argc, char** argv)
     machine.SetOnDosBreak(
         [](const std::string& line) { adm::core::Logger::Info("Debugger: {}", line); });
     // A reset invalidates everything keyed to the old machine.
-    machine.SetOnEmulatorReset([&stores]() { stores.cpuTraceHistory.Clear(); });
+    machine.SetOnNewMachine([&stores]() { stores.cpuTraceHistory.Clear(); });
 
-    if (!launch.model.empty() && !machine.SelectModel(launch.model)) {
+    if (!launch.model.empty() && !headless.SelectModel(launch.model)) {
         adm::core::Logger::Error("Startup: unknown machine model '{}'", launch.model);
         return 2;
     }
     if (!options.document.empty()) {
         std::string error;
-        if (!machine.LoadDocument(options.document, error)) {
+        if (!headless.LoadDocument(options.document, error)) {
             adm::core::Logger::Error("Startup: {}", error);
             return 1;
         }
     }
     if (options.turbo)
-        machine.ToggleTurbo();
+        machine.Run().ToggleTurbo();
 
-    adm::core::McpToolHandler handler(MakeMcpHost(&machine, &console, &stores));
+    adm::core::McpToolHandler handler(MakeMcpHost(&headless, &console, &stores));
 
     adm::core::McpServer server;
     server.SetManifestProvider([&handler]() {
@@ -409,15 +410,15 @@ int main(int argc, char** argv)
     fmt::print(announce, "peekaboo-headless: MCP listening on 127.0.0.1:{}\n", server.Port());
     std::fflush(announce);
 
-    if (options.run && !machine.Start())
+    if (options.run && !headless.Start())
         adm::core::Logger::Error("Startup: failed to start the emulator");
 
     while (!g_quit) {
         server.DrainPending(dispatch);
-        if (!machine.Step()) {
+        if (!headless.Step()) {
             // Nothing to run: paused, or no machine. Wait for the next request.
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        } else if (!machine.IsTurbo()) {
+        } else if (!machine.Run().IsTurbo()) {
             // The machine paces itself against the wall clock; a frame is due every 20 ms or so.
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }

@@ -24,14 +24,13 @@ class MemoryLocks;
 namespace adm::ui {
 
 class EmulatorView;
-class BreakpointsView;
 
 // Action Replay style debugger/monitor console: a type-over terminal backed by
 // ArCommandInterpreter, wired to the emulator and the Breakpoints window.
 class ARConsoleView
 {
 public:
-    ARConsoleView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+    ARConsoleView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                   core::MemoryAnnotations* annotations, core::MemoryLocks* locks);
 
     void Draw();
@@ -116,7 +115,7 @@ public:
     std::function<std::vector<core::ArHost::StateEntry>()> m_onListStates;
 
     // Called by HISTORY / REWIND / GOTO / LOOP / DIFF. The frame-history timeline lives on
-    // the application, not the emulator, so these cannot go through WireEmulatorHostHooks.
+    // the application, not the emulator, so these cannot go through core::WireMachineHostHooks.
     // All null -> the commands report the timeline as unavailable.
     std::function<core::ArHost::FrameHistoryInfo()> m_onFrameHistoryInfo;
     std::function<std::string(uint64_t frame)> m_onFrameHistorySeek;
@@ -196,7 +195,7 @@ private:
     void ExecuteCommandLine(const std::string& cmd);
 
     EmulatorView* m_emulatorView = nullptr;
-    BreakpointsView* m_breakpointsView = nullptr;
+    core::BreakpointModel* m_breakpoints = nullptr;
     core::MemoryAnnotations* m_annotations = nullptr;
     core::MemoryLocks* m_locks = nullptr;
     const AddressActionContext* m_addrCtx = nullptr;

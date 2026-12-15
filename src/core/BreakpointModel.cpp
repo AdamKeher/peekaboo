@@ -151,6 +151,36 @@ std::string BreakpointModel::NormalizeAddress(const std::string& token) const
     return {};
 }
 
+void BreakpointModel::ClearEntryWatchIgnores(int index)
+{
+    if (index >= 0 && index < static_cast<int>(m_entries.size()))
+        m_entries[static_cast<size_t>(index)].cond.ignoreAddrs.clear();
+}
+
+uint64_t BreakpointModel::GetHitCount(const std::string& address) const
+{
+    const auto it = m_hitCounts.find(address);
+    return it != m_hitCounts.end() ? it->second : 0;
+}
+
+const BreakpointModel::HitInfo* BreakpointModel::GetLastHit(const std::string& address) const
+{
+    const auto it = m_lastHit.find(address);
+    return it != m_lastHit.end() ? &it->second : nullptr;
+}
+
+void BreakpointModel::ResetHits(const std::string& address)
+{
+    m_hitCounts.erase(address);
+    m_lastHit.erase(address);
+}
+
+const std::string* BreakpointModel::FindBreakpointOrigin(const std::string& address) const
+{
+    const auto it = m_origins.find(address);
+    return it != m_origins.end() ? &it->second : nullptr;
+}
+
 bool BreakpointModel::RunCoreCommand(const std::string& uaeCmd)
 {
     if (!IsMachineRunning())
@@ -471,7 +501,7 @@ void BreakpointModel::RefreshFromCore()
     if (reissued && emu->HasArmDebug())
         emu->ArmDebugTrace();
 
-    OnEntriesRefreshed();
+    NotifyEntriesChanged(EntriesChange::Refreshed);
 }
 
 bool BreakpointModel::ExecuteAdd(const std::string& addr, const std::string& type, int size,
@@ -545,7 +575,7 @@ void BreakpointModel::ExecuteRemove(int index)
     if (e.type == "PC")
         m_origins.erase(e.address);
     m_entries.erase(m_entries.begin() + index);
-    OnEntryRemoved();
+    NotifyEntriesChanged(EntriesChange::Removed);
     m_needsRefresh = true; // re-query fl when running to confirm
 }
 
@@ -707,7 +737,7 @@ void BreakpointModel::ImportEntries(const nlohmann::json& j)
     ClearAllByType("");
     m_entries.clear();
     m_disabledEntries.clear();
-    OnEntriesCleared();
+    NotifyEntriesChanged(EntriesChange::Cleared);
 
     // Exception / beam break state (re-armed by ReinjectionToCore below).
     m_exceptionMask = j.value("exceptionMask", 0ull);
@@ -1239,7 +1269,7 @@ void BreakpointModel::ClearAllByType(const std::string& type)
         m_lastHit.erase(it->address);
         it = m_entries.erase(it);
     }
-    OnEntriesCleared();
+    NotifyEntriesChanged(EntriesChange::Cleared);
     // Removing breakpoints clears SPCFLAG_BRK globally; re-arm if any remain enabled.
     if (IsMachineRunning()) {
         bool anyEnabled = std::any_of(m_entries.begin(), m_entries.end(),

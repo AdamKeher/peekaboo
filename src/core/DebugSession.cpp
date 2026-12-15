@@ -6,16 +6,15 @@
 #include <string>
 #include <vector>
 
-#include "../ui/views/BreakpointsView.h"
-#include "../ui/views/DebuggerView.h"
-#include "../ui/views/EmulatorHostHooks.h"
-#include "../ui/views/EmulatorView.h"
 #include "AmigaEmulator.h"
 #include "ArMemoryAccess.h"
+#include "BreakpointModel.h"
 #include "CompiledProgram.h"
 #include "CpuTraceHistory.h"
+#include "EmulatorMemoryAccess.h"
 #include "FrameTimeline.h"
 #include "Logger.h"
+#include "Machine.h"
 
 namespace adm::core {
 
@@ -37,21 +36,26 @@ std::string LowerCopy(std::string text)
 
 } // namespace
 
-void DebugSession::Init(ui::EmulatorView* emulatorView, ui::DebuggerView* debuggerView,
-                        GdbServer* gdbServer, CpuTraceHistory* cpuTraceHistory,
-                        FrameTimeline* timeline, CompiledProgram* compiledProgram)
+void DebugSession::Init(Machine* machine, std::function<void()> reportStop, GdbServer* gdbServer,
+                        CpuTraceHistory* cpuTraceHistory, FrameTimeline* timeline,
+                        CompiledProgram* compiledProgram)
 {
-    m_emulatorView = emulatorView;
-    m_debuggerView = debuggerView;
+    m_machine = machine;
+    m_reportStop = std::move(reportStop);
     m_gdbServer = gdbServer;
     m_cpuTraceHistory = cpuTraceHistory;
     m_timeline = timeline;
     m_compiledProgram = compiledProgram;
 }
 
-ui::BreakpointsView* DebugSession::BreakpointsViewPtr()
+BreakpointModel* DebugSession::Breakpoints()
 {
-    return m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    return m_machine ? &m_machine->Breakpoints() : nullptr;
+}
+
+adm::AmigaEmulator* DebugSession::Emulator()
+{
+    return m_machine ? &m_machine->Emulator() : nullptr;
 }
 
 void DebugSession::ArmStopOnEntry(const std::string& programPath)
@@ -71,10 +75,10 @@ void DebugSession::AbandonStopOnEntry(const std::string& why)
     if (m_stopOnEntryPhase == StopOnEntryPhase::Idle)
         return;
     m_stopOnEntryPhase = StopOnEntryPhase::Idle;
-    if (auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr)
+    if (auto* emu = Emulator())
         emu->CancelOneShotBreakpoint();
     if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = BreakpointsViewPtr())
+        if (auto* bps = Breakpoints())
             bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
         m_stopOnEntryWatchSlot = -1;
     }
@@ -85,7 +89,7 @@ bool DebugSession::ConsumeStopOnEntryWatch()
 {
     if (m_stopOnEntryPhase != StopOnEntryPhase::WaitModuleWrite)
         return false;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (!emu)
         return false;
 
@@ -101,12 +105,12 @@ bool DebugSession::ConsumeStopOnEntryWatch()
     // instruction has completed and memory holds the whole value. hit.val is kept only as a
     // fallback for a core that cannot serve the read.
     core::ArMemoryAccess mem;
-    ui::BuildEmulatorMemoryAccess(mem, emu);
+    BuildEmulatorMemoryAccess(mem, emu);
     bool readOk = false;
     const uint32_t fromMemory = mem.ReadLong(m_stopOnEntryModuleAddr, &readOk);
     const uint32_t bptr = readOk ? fromMemory : hit.val;
     if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = BreakpointsViewPtr())
+        if (auto* bps = Breakpoints())
             bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
         m_stopOnEntryWatchSlot = -1;
     }
@@ -145,7 +149,7 @@ void DebugSession::ServiceStopOnEntry()
 {
     if (m_stopOnEntryPhase == StopOnEntryPhase::Idle)
         return;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (!emu || !emu->HasOneShotBreakpoint()) {
         AbandonStopOnEntry("this core has no one-shot breakpoint support");
         return;
@@ -176,7 +180,7 @@ void DebugSession::ServiceStopOnEntry()
         // Walk to the running CLI. Every offset here is AmigaOS ABI and version-independent;
         // SegListResolver walks the same chain.
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        BuildEmulatorMemoryAccess(mem, emu);
         bool ok = false;
         const uint32_t execBase = mem.ReadLong(4, &ok);
         if (!ok || execBase == 0)
@@ -198,7 +202,7 @@ void DebugSession::ServiceStopOnEntry()
         spec.read = false;
         spec.source = "CPU";
         std::string err;
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         const int slot = bps ? bps->AddWatchpoint(spec, err) : -1;
         if (slot < 0) {
             AbandonStopOnEntry("no free watchpoint slot for the cli_Module trap: " + err);
@@ -226,8 +230,8 @@ void DebugSession::ServiceStopOnEntry()
     // Halted before the program's first instruction executes. Pause for real so it does not run
     // on while a debugger attaches, and relocate now that the seglist exists.
     m_stopOnEntryPhase = StopOnEntryPhase::Idle;
-    if (m_emulatorView && !m_emulatorView->IsPaused())
-        m_emulatorView->TogglePause();
+    if (m_machine && !m_machine->IsPaused())
+        m_machine->Run().TogglePause();
     std::string err;
     if (m_compiledProgram && m_compiledProgram->RelocateHunkMap(err))
         Logger::Info("Debugger: stopped at entry ${:08X}, {} sections relocated", stopPc,
@@ -235,14 +239,17 @@ void DebugSession::ServiceStopOnEntry()
     else
         Logger::Info("Debugger: stopped at entry ${:08X} (relocation unavailable: {})", stopPc,
                      err);
-    if (m_debuggerView)
-        m_debuggerView->NotifyDebugBreak();
+    // As any stop the machine reports: the hit counted first, then the debugger's windows told.
+    if (m_machine)
+        m_machine->Breakpoints().OnDebugBreak();
+    if (m_reportStop)
+        m_reportStop();
     m_gdbServer->NotifyStopped(core::GdbPacketHandler::StopReason::Trap);
 }
 
 bool DebugSession::PrepareTimeTravel(std::string& outError)
 {
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (!emu) {
         outError = "no emulator";
         return false;
@@ -384,7 +391,7 @@ bool DebugSession::ReverseContinue(const std::vector<uint32_t>& addresses, std::
 // EmulatorView::HandlePostStepStop by the time this runs.
 GdbPacketHandler::StopReason DebugSession::ClassifyGdbStop(uint32_t* outAddr)
 {
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (emu) {
         AmigaEmulator::MemwatchHit hit{};
         if (emu->GetLastMemwatchHit(hit)) {

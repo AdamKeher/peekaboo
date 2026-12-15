@@ -113,7 +113,7 @@ struct McpHost
     std::function<uint64_t()> getFrameCount;
     // Run until the emulated frame counter reaches targetFrame, then auto-pause. turbo
     // enables warp mode for the run. Returns false if not running or the target is
-    // at/behind the current frame. null -> unavailable. (Wired by WireEmulatorHostHooks.)
+    // at/behind the current frame. null -> unavailable. (Wired by core::WireMachineHostHooks.)
     std::function<bool(uint64_t targetFrame, bool turbo)> runUntilFrame;
 
     // Emulator session start/stop and end-of-frame (mirror the AR console START/STOP/EF).
@@ -121,7 +121,8 @@ struct McpHost
     std::function<void()> stopEmulator;  // stop the running emulator session. null -> unavailable.
     std::function<void()> endFrame;      // complete the current mid-execution frame (paused only).
 
-    // Breakpoints / watchpoints (wired to BreakpointsView so they stay in sync with the window).
+    // Breakpoints / watchpoints (wired to the machine's BreakpointModel, which the Breakpoints
+    // window draws).
     std::function<bool(uint32_t addr)> addBreakpoint;
     // Conditional / smart PC breakpoint (shared signature with ArHost::addSmartBreakpoint).
     std::function<bool(uint32_t addr, bool condEnabled, const std::string& reg,

@@ -482,6 +482,15 @@ add_library(adm_core STATIC
     src/core/BreakpointModel.h
     src/core/DosBreakpoints.cpp
     src/core/DosBreakpoints.h
+    src/core/Machine.cpp
+    src/core/Machine.h
+    src/core/BlitOpPresets.h
+    src/core/LogSnapshots.cpp
+    src/core/LogSnapshots.h
+    src/core/DebugSession.cpp
+    src/core/DebugSession.h
+    src/core/CompiledProgram.cpp
+    src/core/CompiledProgram.h
     src/core/MachineRunControl.cpp
     src/core/MachineRunControl.h
     src/core/McpReTools.cpp
@@ -542,8 +551,8 @@ endif()
 
 # Layering guard: nothing compiled into adm_core may include the ui layer. This cycle existed
 # (PeekabooHttpServer.h pulled a view header) and was broken deliberately; fail the configure
-# rather than let it grow back. Files that legitimately span both layers (Application, the
-# DebugSession/CompiledProgram/LogSnapshots coordinators) live in adm_app instead.
+# rather than let it grow back. Files that legitimately span both layers (Application) live in
+# adm_app instead.
 get_target_property(_adm_core_sources adm_core SOURCES)
 foreach(_src ${_adm_core_sources})
     if(_src MATCHES "\\.(cpp|h)$" AND EXISTS "${CMAKE_SOURCE_DIR}/${_src}")
@@ -670,12 +679,6 @@ set(APP_SOURCES
     src/ui/views/BitplanesView.cpp
     src/ui/views/MemoryMapView.h
     src/ui/views/MemoryMapView.cpp
-    src/core/LogSnapshots.cpp
-    src/core/LogSnapshots.h
-    src/core/DebugSession.cpp
-    src/core/DebugSession.h
-    src/core/CompiledProgram.cpp
-    src/core/CompiledProgram.h
     src/core/RegLogSnapshot.h
     src/ui/views/RegisterOpsView.h
     src/ui/views/RegisterOpsView.cpp
@@ -947,8 +950,8 @@ add_executable(peekaboo-headless
     src/headless/main.cpp
     src/headless/HeadlessConsole.cpp
     src/headless/HeadlessConsole.h
-    src/headless/HeadlessMachine.cpp
-    src/headless/HeadlessMachine.h
+    src/headless/HeadlessHost.cpp
+    src/headless/HeadlessHost.h
 )
 target_link_libraries(peekaboo-headless PRIVATE adm_core adm_warnings)
 add_dependencies(peekaboo-headless deploy_puae_core)
@@ -1119,6 +1122,8 @@ add_executable(unit_tests
     tests/ExceptionBreakTest.cpp
     tests/BreakpointLifecycleTest.cpp
     tests/MachineRunControlTest.cpp
+    tests/MachineTest.cpp
+    tests/MachineCoordinatorsTest.cpp
     tests/RamDigestDeterminismTest.cpp
     tests/SymbolAttachTest.cpp
     tests/EndFrameTest.cpp

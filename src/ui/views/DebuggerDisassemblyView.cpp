@@ -24,7 +24,6 @@
 #include "../RegionColors.h"
 #include "../TableLayout.h"
 #include "AddressMenuActions.h"
-#include "BreakpointsView.h"
 #include "EmulatorView.h"
 #include "TurboSuppressedPlaceholder.h"
 #include "imgui_md.h"
@@ -136,9 +135,9 @@ struct DisassemblyDocRenderer : public imgui_md
 } // namespace
 
 DebuggerDisassemblyView::DebuggerDisassemblyView(EmulatorView* emulatorView,
-                                                 BreakpointsView* breakpointsView,
+                                                 core::BreakpointModel* breakpoints,
                                                  core::MemoryAnnotations* annotations)
-    : m_emulatorView(emulatorView), m_breakpointsView(breakpointsView), m_annotations(annotations),
+    : m_emulatorView(emulatorView), m_breakpoints(breakpoints), m_annotations(annotations),
       m_disassembler([emulatorView](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
                                     uint32_t& nextPc) {
           auto* emu = emulatorView ? emulatorView->GetEmulator() : nullptr;
@@ -1754,13 +1753,13 @@ void DebuggerDisassemblyView::DrawLiveMode()
                 const ImVec2 col0Pos = ImGui::GetCursorScreenPos();
                 const float col0W = ImGui::GetContentRegionAvail().x;
 
-                auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(inst.address);
+                auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(inst.address);
 
                 if (ImGui::InvisibleButton("##bp_toggle", ImVec2(col0W, rowH))) {
-                    m_breakpointsView->ToggleBreakpointAt(inst.address);
+                    m_breakpoints->ToggleBreakpointAt(inst.address);
                 }
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    m_breakpointsView->RemoveBreakpointAt(inst.address);
+                    m_breakpoints->RemoveBreakpointAt(inst.address);
                 }
                 if (hasBp && ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(bpEnabled ? "Enabled" : "Disabled");
@@ -2849,7 +2848,7 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                 ImGui::TextDisabled("line %u generated no code; nearest is %u", lk.requestedLine,
                                     lk.resolvedLine);
             if (lk.sites.size() == 1) {
-                DrawBreakpointMenuItems(m_breakpointsView, lk.sites.front().lo + base);
+                DrawBreakpointMenuItems(m_breakpoints, lk.sites.front().lo + base);
             } else if (lk.sites.size() > 1) {
                 // Inlining and -flto duplicate a line across several addresses; silently
                 // picking the first would put the breakpoint somewhere the user did not ask.
@@ -2859,18 +2858,18 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                 if (ImGui::BeginMenu(label)) {
                     for (const auto& site : lk.sites) {
                         const uint32_t addr = site.lo + base;
-                        auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(addr);
+                        auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(addr);
                         (void)bpEnabled;
                         char item[48];
                         std::snprintf(item, sizeof(item), "$%08X", addr);
                         if (ImGui::MenuItem(item, nullptr, hasBp))
-                            m_breakpointsView->ToggleBreakpointAt(addr);
+                            m_breakpoints->ToggleBreakpointAt(addr);
                     }
                     ImGui::Separator();
                     if (ImGui::MenuItem("All sites"))
                         for (const auto& site : lk.sites)
-                            if (!m_breakpointsView->GetBreakpointStatus(site.lo + base).first)
-                                m_breakpointsView->ToggleBreakpointAt(site.lo + base);
+                            if (!m_breakpoints->GetBreakpointStatus(site.lo + base).first)
+                                m_breakpoints->ToggleBreakpointAt(site.lo + base);
                     ImGui::EndMenu();
                 }
             }
@@ -2888,7 +2887,7 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                     if (ImGui::MenuItem(item)) {
                         auto alt = m_debugLines->ResolveLineToAddresses(m_srcCtxPath, nl);
                         if (!alt.sites.empty())
-                            m_breakpointsView->ToggleBreakpointAt(alt.sites.front().lo + base);
+                            m_breakpoints->ToggleBreakpointAt(alt.sites.front().lo + base);
                     }
                 }
                 ImGui::EndMenu();
@@ -2950,8 +2949,8 @@ void DebuggerDisassemblyView::DrawDisasmContextMenu()
         ImGui::Separator();
 
         // Breakpoint toggle + watchpoint submenu (shared with the AR console menu).
-        if (m_breakpointsView) {
-            DrawBreakpointMenuItems(m_breakpointsView, m_ctxLineAddr);
+        if (m_breakpoints) {
+            DrawBreakpointMenuItems(m_breakpoints, m_ctxLineAddr);
             ImGui::Separator();
         }
 
@@ -3201,13 +3200,13 @@ void DebuggerDisassemblyView::DrawTraceMode()
                 const ImVec2 col0Pos = ImGui::GetCursorScreenPos();
                 const float col0W = ImGui::GetContentRegionAvail().x;
 
-                auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(addr);
+                auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(addr);
 
                 if (ImGui::InvisibleButton("##bp_toggle", ImVec2(col0W, rowH))) {
-                    m_breakpointsView->ToggleBreakpointAt(addr);
+                    m_breakpoints->ToggleBreakpointAt(addr);
                 }
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    m_breakpointsView->RemoveBreakpointAt(addr);
+                    m_breakpoints->RemoveBreakpointAt(addr);
                 }
                 if (hasBp && ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(bpEnabled ? "Enabled" : "Disabled");

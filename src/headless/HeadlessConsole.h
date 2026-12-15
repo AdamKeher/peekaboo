@@ -17,7 +17,7 @@ class MemoryAnnotations;
 
 namespace adm::headless {
 
-class HeadlessMachine;
+class HeadlessHost;
 
 // The Action Replay style console with no terminal: core::ArCommandInterpreter wired to the
 // machine, as ui::ARConsoleView wires it to the emulator window, with its output captured as
@@ -33,7 +33,7 @@ class HeadlessMachine;
 class HeadlessConsole
 {
 public:
-    HeadlessConsole(HeadlessMachine* machine, core::EmulatorStateStore* states,
+    HeadlessConsole(HeadlessHost* headless, core::EmulatorStateStore* states,
                     core::MemoryAnnotations* annotations);
 
     // Runs one console line and returns what it printed. An interactive mode a command enters
@@ -52,7 +52,7 @@ private:
     void BuildInterpreter();
     void RefreshMemoryRegions();
 
-    HeadlessMachine* m_machine;
+    HeadlessHost* m_headless;
     core::EmulatorStateStore* m_states;
     core::MemoryAnnotations* m_annotations;
 

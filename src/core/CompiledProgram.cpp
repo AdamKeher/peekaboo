@@ -6,8 +6,6 @@
 #include <fstream>
 #include <vector>
 
-#include "../ui/views/EmulatorHostHooks.h"
-#include "../ui/views/EmulatorView.h"
 #include "AmigaEmulator.h"
 #include "ArMemoryAccess.h"
 #include "DebugFrame.h"
@@ -15,7 +13,9 @@
 #include "DebugLines.h"
 #include "DebugSymbols.h"
 #include "DebugVariables.h"
+#include "EmulatorMemoryAccess.h"
 #include "Logger.h"
+#include "Machine.h"
 #include "PeekabooHttpServer.h"
 #include "SegListResolver.h"
 
@@ -30,9 +30,11 @@ namespace {
 CompiledProgram::CompiledProgram() = default;
 CompiledProgram::~CompiledProgram() = default;
 
-void CompiledProgram::Init(ui::EmulatorView* emulatorView, PeekabooHttpServer* httpServer)
+void CompiledProgram::Init(Machine* machine, RunExecutableFn runExecutable,
+                           PeekabooHttpServer* httpServer)
 {
-    m_emulatorView = emulatorView;
+    m_machine = machine;
+    m_runExecutable = std::move(runExecutable);
     m_httpServer = httpServer;
 }
 
@@ -72,8 +74,8 @@ void CompiledProgram::PublishRunState()
     core::PeekabooRunState state;
     state.sectionMap = m_hunkMap.IsLoaded();
     state.droppedBreakpoints = m_droppedBreakpoints;
-    state.paused = m_emulatorView && m_emulatorView->IsPaused();
-    state.running = m_emulatorView && m_emulatorView->IsRunning();
+    state.paused = m_machine && m_machine->IsPaused();
+    state.running = m_machine && m_machine->IsRunning();
 
     // Walking the seglist costs a handful of emulated-memory reads, so only do it while someone
     // is waiting for the answer, and only every few frames. Once found it stays found: the
@@ -106,7 +108,7 @@ bool CompiledProgram::RelocateHunkMap(std::string& outError)
         outError = "no section map has been built";
         return false;
     }
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = m_machine ? &m_machine->Emulator() : nullptr;
     if (!emu) {
         outError = "no emulator";
         return false;
@@ -117,7 +119,7 @@ bool CompiledProgram::RelocateHunkMap(std::string& outError)
     core::ArMemoryAccess mem;
     // Rebuilt per call — cheap, and staying fresh across bank reallocation (reset/model change)
     // is the point. Same pattern as McpToolHandler's RefreshMem.
-    ui::BuildEmulatorMemoryAccess(mem, emu);
+    BuildEmulatorMemoryAccess(mem, emu);
     auto readLong = [&mem](uint32_t addr, bool& ok) { return mem.ReadLong(addr, &ok); };
     auto readByte = [&mem](uint32_t addr, bool& ok) { return mem.ReadByte(addr, &ok); };
 
@@ -341,8 +343,11 @@ bool CompiledProgram::RunViaBootableAdf(const std::string& programPath, std::str
         outError = "compiled executable does not begin with HUNK_HEADER";
         return false;
     }
-    return m_emulatorView->RunExecutable(
-        bytes, std::filesystem::path(programPath).filename().string(), outError);
+    if (!m_runExecutable) {
+        outError = "no emulator to run the compiled executable in";
+        return false;
+    }
+    return m_runExecutable(bytes, std::filesystem::path(programPath).filename().string(), outError);
 }
 
 } // namespace adm::core

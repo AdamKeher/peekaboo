@@ -7,7 +7,7 @@
 
 #include <fmt/format.h>
 
-#include "HeadlessMachine.h"
+#include "HeadlessHost.h"
 #include "core/ArHostWiring.h"
 #include "core/CdMedia.h"
 #include "core/CopperDisassembler.h"
@@ -28,13 +28,13 @@ constexpr int kMaxScrollPages = 64;
 
 } // namespace
 
-HeadlessConsole::HeadlessConsole(HeadlessMachine* machine, core::EmulatorStateStore* states,
+HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::EmulatorStateStore* states,
                                  core::MemoryAnnotations* annotations)
-    : m_machine(machine), m_states(states), m_annotations(annotations),
-      m_disassembler(
-          [machine](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz, uint32_t& nextPc) {
-              return machine->GetEmulator()->Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
-          })
+    : m_headless(headless), m_states(states), m_annotations(annotations),
+      m_disassembler([headless](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
+                                uint32_t& nextPc) {
+          return headless->Machine().Emulator().Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
+      })
 {
     LoadCustomRegisterNames();
     BuildInterpreter();
@@ -95,8 +95,9 @@ void HeadlessConsole::BuildInterpreter()
 {
     core::ArHost host;
     host.annotations = m_annotations;
-    auto* machine = m_machine;
-    auto emulator = [machine]() -> adm::AmigaEmulator* { return machine->GetEmulator(); };
+    auto* headless = m_headless;
+    auto* machine = &headless->Machine();
+    auto emulator = [machine]() -> adm::AmigaEmulator* { return &machine->Emulator(); };
 
     // Seglist anchors need the running process's segment bases. Resolved on demand rather
     // than cached: a program that has not loaded yet has no seglist.
@@ -110,7 +111,7 @@ void HeadlessConsole::BuildInterpreter()
 
     // Execution control and breakpoints, shared with the MCP host; and the hooks that reach
     // nothing but the emulator, shared with the application's console window.
-    WireMachineHostHooks(host, machine);
+    WireHeadlessHostHooks(host, headless);
     core::WireArEmulatorHooks(host, emulator);
     core::WireArBreakpointHooks(host, &machine->Breakpoints(), emulator);
     // A console command can change the core's breakpoints behind the model's back ("f", "w"):
@@ -129,35 +130,35 @@ void HeadlessConsole::BuildInterpreter()
     host.customRegName = [this](uint32_t offset) { return CustomRegisterName(offset); };
     host.customRegDesc = [this](uint32_t offset) { return CustomRegisterDescription(offset); };
 
-    host.loadDocument = [machine](const std::string& path, bool /*force*/) -> bool {
+    host.loadDocument = [headless](const std::string& path, bool /*force*/) -> bool {
         std::string error;
-        if (machine->LoadDocument(path, error))
+        if (headless->LoadDocument(path, error))
             return true;
         core::Logger::Error("Console: {}", error);
         return false;
     };
-    host.getOpenDocuments = [machine]() -> std::vector<std::string> {
-        if (!machine->HasDocument())
+    host.getOpenDocuments = [headless]() -> std::vector<std::string> {
+        if (!headless->HasDocument())
             return {};
-        return {machine->DocumentPath()};
+        return {headless->DocumentPath()};
     };
-    host.runDocumentByIndex = [machine](int idx) {
-        if (idx == 0 && machine->HasDocument())
-            machine->Start();
+    host.runDocumentByIndex = [headless](int idx) {
+        if (idx == 0 && headless->HasDocument())
+            headless->Start();
     };
 
     // Whole-machine snapshots: the store the save_state / load_state MCP tools use, through the
     // same checks (EmulatorStateOps).
-    host.saveState = [this, machine](const std::string& name, bool persist,
-                                     std::string& outWarning) -> std::string {
-        const auto r = core::SaveEmulatorState(*machine->GetEmulator(), *m_states, name,
-                                               machine->DocumentPath(), persist);
+    host.saveState = [this, headless](const std::string& name, bool persist,
+                                      std::string& outWarning) -> std::string {
+        const auto r = core::SaveEmulatorState(headless->Machine().Emulator(), *m_states, name,
+                                               headless->DocumentPath(), persist);
         outWarning = r.warning;
         return r.error;
     };
-    host.loadState = [this, machine](const std::string& name) -> std::string {
-        const auto r = core::LoadEmulatorState(*machine->GetEmulator(), *m_states, name,
-                                               machine->DocumentPath());
+    host.loadState = [this, headless](const std::string& name) -> std::string {
+        const auto r = core::LoadEmulatorState(headless->Machine().Emulator(), *m_states, name,
+                                               headless->DocumentPath());
         return r.ok ? std::string{} : r.error;
     };
     host.deleteState = [this](const std::string& name) { return m_states->Remove(name); };
@@ -172,8 +173,8 @@ void HeadlessConsole::BuildInterpreter()
         if (machine->IsRunning())
             machine->Reset();
     };
-    host.toggleTurbo = [machine]() { machine->ToggleTurbo(); };
-    host.isTurbo = [machine]() { return machine->IsTurbo(); };
+    host.toggleTurbo = [machine]() { machine->Run().ToggleTurbo(); };
+    host.isTurbo = [machine]() { return machine->Run().IsTurbo(); };
 
     host.getModelId = [emulator]() -> std::string {
         return adm::GetAmigaModelInfo(emulator()->GetCurrentModel()).id;
@@ -191,8 +192,8 @@ void HeadlessConsole::BuildInterpreter()
         }
         return models;
     };
-    host.selectModel = [machine](const std::string& id, std::string& error) {
-        if (machine->SelectModel(id))
+    host.selectModel = [headless](const std::string& id, std::string& error) {
+        if (headless->SelectModel(id))
             return true;
         error = "unknown machine";
         return false;
@@ -212,11 +213,11 @@ void HeadlessConsole::BuildInterpreter()
 
 void HeadlessConsole::RefreshMemoryRegions()
 {
-    if (!m_machine->IsRunning()) {
+    if (!m_headless->Machine().IsRunning()) {
         m_mem.SetRegions({});
         return;
     }
-    core::BuildEmulatorMemoryAccess(m_mem, m_machine->GetEmulator());
+    core::BuildEmulatorMemoryAccess(m_mem, &m_headless->Machine().Emulator());
 }
 
 std::string HeadlessConsole::RunCommandCapture(const std::string& cmd)

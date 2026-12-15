@@ -25,10 +25,34 @@ namespace adm::ui {
 using core::FormatAddr8;
 using core::ParseHexAddress;
 
+using core::BreakpointModel;
+using HitInfo = BreakpointModel::HitInfo;
+
 BreakpointsView::BreakpointsView(EmulatorView* emulatorView)
-    : core::BreakpointModel(emulatorView ? &emulatorView->GetRunControl() : nullptr),
-      m_emulatorView(emulatorView)
+    : m_model(emulatorView->GetMachine().Breakpoints()), m_emulatorView(emulatorView)
 {
+    m_model.SetOnEntriesChanged(
+        [this](BreakpointModel::EntriesChange change) { OnEntriesChanged(change); });
+}
+
+BreakpointsView::~BreakpointsView() { m_model.SetOnEntriesChanged(nullptr); }
+
+void BreakpointsView::OnEntriesChanged(BreakpointModel::EntriesChange change)
+{
+    const int count = static_cast<int>(m_model.GetEntries().size());
+    switch (change) {
+        case BreakpointModel::EntriesChange::Cleared:
+            m_selectedRow = -1;
+            break;
+        case BreakpointModel::EntriesChange::Removed:
+            if (m_selectedRow >= count)
+                m_selectedRow = count - 1;
+            break;
+        case BreakpointModel::EntriesChange::Refreshed:
+            if (m_selectedRow >= count)
+                m_selectedRow = -1;
+            break;
+    }
 }
 
 void BreakpointsView::Restore(bool open)
@@ -36,15 +60,14 @@ void BreakpointsView::Restore(bool open)
     m_open = open;
     m_noFocus = open;
     if (open)
-        m_needsRefresh = true;
+        m_model.MarkNeedsRefresh();
 }
 
 void BreakpointsView::Draw()
 {
     // The model's per-frame upkeep - the core's log-mode hits, re-injection into a new
-    // machine, a pending refresh - runs open or not, so other views stay current.
-    Tick();
-
+    // machine, a pending refresh - is the machine's (core::Machine::BeginHostFrame), so it runs
+    // whether or not this window is open.
     if (!m_open)
         return;
 
@@ -68,7 +91,7 @@ void BreakpointsView::Draw()
 
     // Refresh when window first opens
     if (ImGui::IsWindowAppearing())
-        m_needsRefresh = true;
+        m_model.MarkNeedsRefresh();
 
     // ----- Breakpoint list -----
     // Collapsible like the Exceptions / KPrintF sections below, so a long list can be folded
@@ -94,9 +117,10 @@ void BreakpointsView::Draw()
 
 void BreakpointsView::DrawBreakpointList()
 {
+    const auto& entries = m_model.GetEntries();
     const bool emuRunning = m_emulatorView && m_emulatorView->IsRunning();
     const bool hasSelection =
-        m_selectedRow >= 0 && m_selectedRow < static_cast<int>(m_entries.size());
+        m_selectedRow >= 0 && m_selectedRow < static_cast<int>(entries.size());
 
     std::string currentPcStr;
     if (emuRunning && m_emulatorView->IsPaused()) {
@@ -131,13 +155,13 @@ void BreakpointsView::DrawBreakpointList()
     ImGui::SameLine();
     ImGui::BeginDisabled(!hasSelection);
     if (ImGui::Button(ICON_FA_MINUS " Remove"))
-        ExecuteRemove(m_selectedRow);
+        m_model.ExecuteRemove(m_selectedRow);
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(m_entries.empty());
+    ImGui::BeginDisabled(entries.empty());
     if (ImGui::Button(ICON_FA_TRASH " Clear All")) {
-        ClearAllByType("");
+        m_model.ClearAllByType("");
     }
     ImGui::EndDisabled();
 
@@ -160,7 +184,7 @@ void BreakpointsView::DrawBreakpointList()
     const float hdrH = ImGui::GetFrameHeight(); // the table's own header row
     const float minTableH = hdrH + rowH * kMinTableRows;
     const float wantTableH = hdrH +
-                             rowH * std::max(kMinTableRows, static_cast<float>(m_entries.size())) +
+                             rowH * std::max(kMinTableRows, static_cast<float>(entries.size())) +
                              ImGui::GetStyle().CellPadding.y * 2.0f;
     // What has to survive underneath: two collapsed section headers + the status footer
     // (a separator plus one text line).
@@ -193,11 +217,11 @@ void BreakpointsView::DrawBreakpointList()
         ImGui::TableHeader("");
 
         int enabledCount = 0;
-        for (const auto& e : m_entries) {
+        for (const auto& e : entries) {
             if (e.enabled)
                 enabledCount++;
         }
-        int totalCount = static_cast<int>(m_entries.size());
+        int totalCount = static_cast<int>(entries.size());
 
         if (ImGui::IsItemClicked()) {
             bool anyDisabled = (enabledCount < totalCount);
@@ -208,8 +232,8 @@ void BreakpointsView::DrawBreakpointList()
             bool target = anyDisabled;
             if (totalCount > 0) {
                 for (int i = 0; i < totalCount; ++i) {
-                    if (m_entries[i].enabled != target)
-                        ExecuteToggle(i);
+                    if (entries[i].enabled != target)
+                        m_model.ExecuteToggle(i);
                 }
             }
         }
@@ -259,8 +283,8 @@ void BreakpointsView::DrawBreakpointList()
         const ImU32 colEnabled = IM_COL32(210, 50, 50, 255);
         const ImU32 colDisabled = IM_COL32(210, 50, 50, 180);
 
-        for (int i = 0; i < static_cast<int>(m_entries.size()); ++i) {
-            const auto& e = m_entries[static_cast<size_t>(i)];
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            const auto& e = entries[static_cast<size_t>(i)];
             const bool rowSelected = (m_selectedRow == i);
 
             ImGui::TableNextRow();
@@ -290,16 +314,14 @@ void BreakpointsView::DrawBreakpointList()
             if (ImGui::BeginPopupContextItem("##bp_ctx")) {
                 m_selectedRow = i;
                 if (ImGui::MenuItem(e.enabled ? "Disable" : "Enable"))
-                    ExecuteToggle(i);
+                    m_model.ExecuteToggle(i);
                 if (ImGui::MenuItem("Remove"))
-                    ExecuteRemove(i);
-                if (ImGui::MenuItem("Reset Hits")) {
-                    m_hitCounts.erase(e.address);
-                    m_lastHit.erase(e.address);
-                }
+                    m_model.ExecuteRemove(i);
+                if (ImGui::MenuItem("Reset Hits"))
+                    m_model.ResetHits(e.address);
                 if (ImGui::MenuItem("Forget Ignored Addresses", nullptr, false,
                                     !e.cond.ignoreAddrs.empty()))
-                    m_entries[static_cast<size_t>(i)].cond.ignoreAddrs.clear();
+                    m_model.ClearEntryWatchIgnores(i);
                 ImGui::EndPopup();
             }
 
@@ -311,9 +333,9 @@ void BreakpointsView::DrawBreakpointList()
             const ImVec2 center(col0Pos.x + col0W * 0.5f, col0Pos.y + rowH * 0.5f);
 
             if (ImGui::InvisibleButton("##toggle", btnSize))
-                ExecuteToggle(i);
+                m_model.ExecuteToggle(i);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                ExecuteRemove(i);
+                m_model.ExecuteRemove(i);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(e.enabled ? "Enabled" : "Disabled");
 
@@ -427,15 +449,15 @@ void BreakpointsView::DrawBreakpointList()
             // that looking like the breakpoint list corrupting itself.
             ImGui::TableSetColumnIndex(3);
             {
-                const auto originIt = m_origins.find(e.address);
-                const bool fromGdb = originIt != m_origins.end() && originIt->second == kOriginGdb;
+                const std::string* origin = m_model.FindBreakpointOrigin(e.address);
+                const bool fromGdb = origin && *origin == BreakpointModel::kOriginGdb;
                 if (fromGdb) {
                     // Same blue the debugger uses for hyperlinks: this row came from outside.
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.70f, 1.00f, 1.0f));
                     ImGui::TextUnformatted("GDB");
                     ImGui::PopStyleColor();
-                } else if (originIt != m_origins.end()) {
-                    ImGui::TextUnformatted(originIt->second.c_str());
+                } else if (origin) {
+                    ImGui::TextUnformatted(origin->c_str());
                 } else {
                     ImGui::TextDisabled("user");
                 }
@@ -468,25 +490,20 @@ void BreakpointsView::DrawBreakpointList()
 
             // --- Column 4: hits ---
             ImGui::TableSetColumnIndex(4);
-            auto hitsIt = m_hitCounts.find(e.address);
             // A log-mode watchpoint never pauses, so it has no break count — show the
             // number of accesses it has recorded instead.
-            uint64_t hits =
-                e.logOnly ? e.logHits : (hitsIt != m_hitCounts.end() ? hitsIt->second : 0);
+            uint64_t hits = e.logOnly ? e.logHits : m_model.GetHitCount(e.address);
             if (hits > 0)
                 ImGui::Text("%llu%s", (unsigned long long)hits, e.logOnly ? " logged" : "");
             else
                 ImGui::TextDisabled("0");
 
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                m_hitCounts.erase(e.address);
-                m_lastHit.erase(e.address);
-            }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                m_model.ResetHits(e.address);
             if (ImGui::IsItemHovered() && hits > 0) {
                 ImGui::BeginTooltip();
-                auto hi = m_lastHit.find(e.address);
-                if (hi != m_lastHit.end()) {
-                    const HitInfo& h = hi->second;
+                if (const HitInfo* lastHit = m_model.GetLastHit(e.address)) {
+                    const HitInfo& h = *lastHit;
                     if (h.pcBreak) {
                         ImGui::Text("Last hit: stopped at PC $%08X", h.pc);
                     } else {
@@ -767,7 +784,7 @@ void BreakpointsView::DrawAddPopup()
                 sizeBytes = kSizeBytes[m_addSizeIndex];
             }
         }
-        const std::string normAddr = NormalizeAddress(addrStr);
+        const std::string normAddr = m_model.NormalizeAddress(addrStr);
         const bool addrOk = !normAddr.empty();
 
         // Value validity (only gates Add when the condition is enabled).
@@ -855,11 +872,12 @@ void BreakpointsView::DrawAddPopup()
                 const bool smart = m_addCondEnabled || ignoreNum > 0 || m_addOneShot;
                 if (smart) {
                     if (auto a = ParseHexAddress(normAddr))
-                        AddSmartBreakpointAt(*a, m_addCondEnabled, kCondRegs[m_addCondRegIndex],
-                                             kCondOpers[m_addCondOperIndex], condValNum,
-                                             condMaskNum, ignoreNum, m_addOneShot);
+                        m_model.AddSmartBreakpointAt(*a, m_addCondEnabled,
+                                                     kCondRegs[m_addCondRegIndex],
+                                                     kCondOpers[m_addCondOperIndex], condValNum,
+                                                     condMaskNum, ignoreNum, m_addOneShot);
                 } else {
-                    ExecuteAdd(addrStr, "PC");
+                    m_model.ExecuteAdd(addrStr, "PC");
                 }
             } else {
                 static const char* kTypeNames[] = {"PC", "Read", "Write", "R+W", "Exec"};
@@ -871,7 +889,8 @@ void BreakpointsView::DrawAddPopup()
                     if (auto a = ParseHexAddress(normAddr))
                         spec.addr = *a;
                     spec.len = static_cast<uint32_t>(sizeBytes > 0 ? sizeBytes : 2);
-                    TypeToAccess(kTypeNames[m_addTypeIndex], spec.read, spec.write, spec.exec);
+                    BreakpointModel::TypeToAccess(kTypeNames[m_addTypeIndex], spec.read, spec.write,
+                                                  spec.exec);
                     spec.source = kSourceTokens[m_addSourceIndex];
                     spec.valueEnabled = m_addValueEnabled;
                     spec.value = valNum;
@@ -881,10 +900,11 @@ void BreakpointsView::DrawAddPopup()
                                        ? static_cast<uint32_t>(std::atoi(m_addMaxHits))
                                        : 0;
                     std::string err;
-                    AddWatchpoint(spec, err);
+                    m_model.AddWatchpoint(spec, err);
                 } else {
-                    ExecuteAdd(addrStr, kTypeNames[m_addTypeIndex], sizeBytes,
-                               kSourceTokens[m_addSourceIndex], m_addValueEnabled, valNum, regName);
+                    m_model.ExecuteAdd(addrStr, kTypeNames[m_addTypeIndex], sizeBytes,
+                                       kSourceTokens[m_addSourceIndex], m_addValueEnabled, valNum,
+                                       regName);
                 }
             }
             m_showAddPopup = false;
@@ -928,10 +948,10 @@ void BreakpointsView::DrawExceptionAndBeamSection()
         };
         ImGui::BeginDisabled(!excAvail);
         ImGui::TextUnformatted("Break on CPU exception:");
-        uint64_t newMask = m_exceptionMask;
+        uint64_t newMask = m_model.GetExceptionMask();
         int col = 0;
         for (const auto& v : kVecs) {
-            bool on = (m_exceptionMask >> v.vec) & 1u;
+            bool on = (m_model.GetExceptionMask() >> v.vec) & 1u;
             if (ImGui::Checkbox(v.label, &on)) {
                 if (on)
                     newMask |= (1ull << v.vec);
@@ -943,8 +963,8 @@ void BreakpointsView::DrawExceptionAndBeamSection()
         }
         if (col % 4 != 0)
             ImGui::NewLine();
-        if (newMask != m_exceptionMask)
-            SetExceptionMask(newMask);
+        if (newMask != m_model.GetExceptionMask())
+            m_model.SetExceptionMask(newMask);
         ImGui::EndDisabled();
         if (!excAvail)
             ImGui::TextDisabled("(needs a rebuilt core)");
@@ -953,37 +973,38 @@ void BreakpointsView::DrawExceptionAndBeamSection()
 
         // --- Raster (beam) break ---
         ImGui::BeginDisabled(!beamAvail);
-        bool beamOn = m_beamVpos >= 0;
+        bool beamOn = m_model.GetBeamVpos() >= 0;
         if (ImGui::Checkbox("Break at scanline", &beamOn)) {
             if (beamOn)
-                SetBeamBreak(m_beamVpos >= 0 ? m_beamVpos : 0, m_beamHpos);
+                m_model.SetBeamBreak(m_model.GetBeamVpos() >= 0 ? m_model.GetBeamVpos() : 0,
+                                     m_model.GetBeamHpos());
             else
-                SetBeamBreak(-1, -1);
+                m_model.SetBeamBreak(-1, -1);
         }
         if (beamOn) {
             ImGui::SameLine();
-            int vp = m_beamVpos < 0 ? 0 : m_beamVpos;
+            int vp = m_model.GetBeamVpos() < 0 ? 0 : m_model.GetBeamVpos();
             ImGui::SetNextItemWidth(80.0f);
             if (ImGui::InputInt("##beamline", &vp)) {
                 if (vp < 0)
                     vp = 0;
                 if (vp > 624)
                     vp = 624;
-                SetBeamBreak(vp, m_beamHpos);
+                m_model.SetBeamBreak(vp, m_model.GetBeamHpos());
             }
             ImGui::SameLine();
             ImGui::TextUnformatted("clock");
             ImGui::SameLine();
             // -1 means "anywhere on the line". The raster overlay sets an exact colour clock, so
             // it has to be visible and editable here or the armed breakpoint would be misreported.
-            int hp = m_beamHpos;
+            int hp = m_model.GetBeamHpos();
             ImGui::SetNextItemWidth(80.0f);
             if (ImGui::InputInt("##beamclock", &hp)) {
                 if (hp < -1)
                     hp = -1;
                 if (hp > 227)
                     hp = 227;
-                SetBeamBreak(m_beamVpos, hp);
+                m_model.SetBeamBreak(m_model.GetBeamVpos(), hp);
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Colour clock within the scanline (0-227). "
@@ -999,7 +1020,7 @@ void BreakpointsView::DrawExceptionAndBeamSection()
 
 void BreakpointsView::DrawKprintfSection()
 {
-    auto* store = GetKprintfBreakpoints();
+    auto* store = m_model.GetKprintfBreakpoints();
 
     if (!ImGui::CollapsingHeader("KPrintF text"))
         return;
@@ -1140,25 +1161,27 @@ void BreakpointsView::DrawLastHitStatus()
 {
     ImGui::Separator();
 
-    auto it = m_lastHit.find(m_lastHitAddr);
-    if (m_lastHitAddr.empty() || it == m_lastHit.end()) {
+    const auto& entries = m_model.GetEntries();
+    const std::string& lastHitAddr = m_model.GetLastHitAddress();
+    const HitInfo* lastHit = lastHitAddr.empty() ? nullptr : m_model.GetLastHit(lastHitAddr);
+    if (!lastHit) {
         // Say why there is nothing to report rather than a bare "no hit yet", which reads like a
         // fault when the real answer is "nothing is armed" or "it hasn't run into one".
         size_t armed = 0;
-        for (const auto& e : m_entries)
+        for (const auto& e : entries)
             if (e.enabled)
                 ++armed;
-        if (m_entries.empty())
+        if (entries.empty())
             ImGui::TextDisabled("No breakpoints set");
         else if (armed == 0)
-            ImGui::TextDisabled("%zu breakpoint%s, none enabled", m_entries.size(),
-                                m_entries.size() == 1 ? "" : "s");
+            ImGui::TextDisabled("%zu breakpoint%s, none enabled", entries.size(),
+                                entries.size() == 1 ? "" : "s");
         else
             ImGui::TextDisabled("%zu breakpoint%s armed - none hit yet", armed,
                                 armed == 1 ? "" : "s");
         return;
     }
-    const HitInfo& h = it->second;
+    const HitInfo& h = *lastHit;
 
     // A coloured dot keyed to the source makes the agent scannable at a glance.
     const bool cpu = h.source.empty() || h.source.rfind("CPU", 0) == 0;

@@ -22,6 +22,7 @@
 #include "../../core/DiskSearcher.h"
 #include "../../core/GifRecorder.h"
 #include "../../core/HardfileInspector.h"
+#include "../../core/Machine.h"
 #include "../../core/MachineRunControl.h"
 #include "../../core/RasterFrameMap.h"
 #include "../../core/WhdloadLaunch.h"
@@ -43,7 +44,9 @@ class EmulatorFilter;
 class EmulatorView
 {
 public:
-    EmulatorView();
+    // The window onto `machine`, which outlives it. The machine is the application's
+    // (core::Machine): this view draws it, feeds it input and keeps its drive slots.
+    explicit EmulatorView(core::Machine& machine);
     ~EmulatorView();
 
     void Draw();
@@ -86,8 +89,9 @@ public:
     bool IsStepOverRun() const { return m_run.IsStepOverRun(); }
     bool IsTurbo() const { return m_run.IsTurbo(); }
     // The machine's run state and every operation on it, shared with peekaboo-headless. The
-    // console's and MCP's execution hooks are wired straight to it (EmulatorHostHooks.h).
+    // console's and MCP's execution hooks are wired straight to it (core::WireMachineHostHooks).
     core::MachineRunControl& GetRunControl() { return m_run; }
+    core::Machine& GetMachine() { return m_machine; }
     // True while any slot is backed by live FloppyBridge hardware. Turbo is refused
     // in that state: the bridge has to be serviced in real time to stay in step with
     // the platter's actual rotation, so running the CPU 10x desyncs the drive.
@@ -491,7 +495,7 @@ public:
     // Force the paused state to a specific value (used when restoring a session).
     void SetPausedState(bool paused) { m_run.SetPaused(paused); }
 
-    adm::AmigaEmulator* GetEmulator() const { return m_emulator.get(); }
+    adm::AmigaEmulator* GetEmulator() const { return m_emulator; }
 
     void RequestRedraw() const
     {
@@ -510,14 +514,18 @@ private:
     bool WriteCustomConfiguration(const std::string& name, bool allowOverwrite,
                                   std::string& outError);
 
-    std::unique_ptr<adm::AmigaEmulator> m_emulator;
-    // After m_emulator, which it is given.
-    core::MachineRunControl m_run{m_emulator.get()};
+    core::Machine& m_machine;
+    // The machine's emulator and run control, by the names this file has always used. Never
+    // null: the checks against it predate the machine being someone else's.
+    adm::AmigaEmulator* const m_emulator;
+    core::MachineRunControl& m_run;
     GLFWwindow* m_window = nullptr;
     void DrawEmulatorContent();
     void DrawFullscreenOverlay();
     void DrawFullscreenExitButton();
     void StepEmulator();
+    bool PrepareBoot();
+    bool BootMachine(core::BootRequest& request);
     void RenderEmulatorImage();
     void DrawToolbar();
     void DrawDriveMenu();
@@ -697,9 +705,6 @@ private:
     // Invoked after the image with (drawList, rasterMin, rasterMax, imgMin, imgMax). Only fires
     // while raster-frame mode is on and the map is valid.
     std::function<void(ImDrawList*, ImVec2, ImVec2, ImVec2, ImVec2)> m_onDrawRasterOverlay;
-    // Called when the emulator is reset or a new game is loaded
-    std::function<void()> m_onEmulatorReset;
-
     // Called to start the emulator (mount the active document and power on) when GIF capture is
     // requested while nothing is running. Wired by Application to RunAdf().
     std::function<void()> m_onStartEmulator;
@@ -760,8 +765,6 @@ public:
         m_onDrawRasterOverlay = std::move(cb);
     }
 
-    void SetOnEmulatorReset(std::function<void()> cb) { m_onEmulatorReset = std::move(cb); }
-
     void SetOnStartEmulator(std::function<void()> cb) { m_onStartEmulator = std::move(cb); }
 
     // The Exocet video, the capture window's option: why it
@@ -784,16 +787,10 @@ public:
     // rather than a call at each call site.
     void SetOnBeforeMachineRuns(std::function<void()> cb) { m_onBeforeMachineRuns = std::move(cb); }
 
-    // Called when a CPU breakpoint fires and the emulator auto-pauses.
-    void SetOnDebugBreak(std::function<void()> cb) { m_run.onDebugBreak = std::move(cb); }
     // Whether the stop the last debug-break callback reported was a break the core raised (a
     // breakpoint, watchpoint, exception...) rather than a run-until-frame target being reached.
     // A hit is only counted against a breakpoint - and a one-shot only removed - for the former.
     bool LastStopWasBreak() const { return m_run.LastStopWasBreak(); }
-    // Consulted when a debug break fires, before the emulator pauses. Returning true means
-    // the break was handled without stopping (a log-mode watchpoint recorded its hit), so
-    // execution continues. Returning false pauses as usual.
-    void SetDebugBreakFilter(std::function<bool()> cb) { m_run.debugBreakFilter = std::move(cb); }
 
     void SetGetDocumentInfos(std::function<std::vector<ui::DiskDocumentInfo>()> cb)
     {

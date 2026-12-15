@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "../../core/BlitOpPresets.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
-#include "BlitOpPresets.h"
 
 namespace adm::ui {
 
@@ -289,7 +289,7 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
             if (rec.lineMode) {
                 opName = "line";
             } else {
-                for (const auto& c : kBlitOpPresets) {
+                for (const auto& c : core::kBlitOpPresets) {
                     if (raw.bltcon0 == c.bltcon0 && raw.bltcon1 == c.bltcon1) {
                         opName = c.name;
                         break;

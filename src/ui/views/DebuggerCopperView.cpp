@@ -6,13 +6,13 @@
 #include <fstream>
 #include "../../core/AmigaCustom.h"
 #include "../../core/AmigaEmulator.h"
+#include "../../core/BreakpointModel.h"
 #include "../../core/CopperDisassembler.h"
 #include "../AddressLink.h"
 #include "../FontRoles.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
 #include "../TableLayout.h"
-#include "BreakpointsView.h"
 #include "EmulatorView.h"
 #include "RegisterDocRenderer.h"
 #include "TurboSuppressedPlaceholder.h"
@@ -895,10 +895,10 @@ void DebuggerCopperView::DrawCopperBreakpointGutter(uint32_t addr, int rowId)
     ImGui::PopID();
 
     bool has = false;
-    if (m_breakpointsView) {
+    if (m_breakpoints) {
         if (clicked)
-            m_breakpointsView->ToggleCopperBreakpointAt(addr);
-        has = m_breakpointsView->GetCopperBreakpointStatus(addr).first;
+            m_breakpoints->ToggleCopperBreakpointAt(addr);
+        has = m_breakpoints->GetCopperBreakpointStatus(addr).first;
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -906,10 +906,10 @@ void DebuggerCopperView::DrawCopperBreakpointGutter(uint32_t addr, int rowId)
     const float r = h * 0.32f;
     if (has)
         dl->AddCircleFilled(c, r, IM_COL32(230, 70, 70, 255));
-    else if (hovered && m_breakpointsView)
+    else if (hovered && m_breakpoints)
         dl->AddCircle(c, r, IM_COL32(230, 70, 70, 150), 0, 1.5f);
 
-    if (hovered && m_breakpointsView) {
+    if (hovered && m_breakpoints) {
         if (has)
             ImGui::SetTooltip("Copper breakpoint — click to remove");
         else

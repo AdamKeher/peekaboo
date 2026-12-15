@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -10,10 +11,6 @@
 #include <map>
 #include <vector>
 
-namespace adm::ui {
-class EmulatorView;
-} // namespace adm::ui
-
 namespace adm::core {
 
 class DebugFrame;
@@ -21,6 +18,7 @@ class DebugInline;
 class DebugVariables;
 class DebugLines;
 class DebugSymbols;
+class Machine;
 class PeekabooHttpServer;
 struct DiskDocumentDebugInfo;
 
@@ -66,8 +64,12 @@ public:
     CompiledProgram(const CompiledProgram&) = delete;
     CompiledProgram& operator=(const CompiledProgram&) = delete;
 
-    /// Both are owned by Application and outlive this object; the view may be null.
-    void Init(ui::EmulatorView* emulatorView, PeekabooHttpServer* httpServer);
+    /// Boots a built program (its bytes, its file name) the way the host starts anything: in the
+    /// application, through the emulator window. False with the reason if it did not start.
+    using RunExecutableFn = std::function<bool(const std::vector<uint8_t>& bytes,
+                                               const std::string& name, std::string& outError)>;
+    /// The machine and the server are owned by Application and outlive this object.
+    void Init(Machine* machine, RunExecutableFn runExecutable, PeekabooHttpServer* httpServer);
 
     /**
      * @brief Boot a compiled executable by wrapping it in a bootable ADF.
@@ -166,7 +168,8 @@ public:
     }
 
 private:
-    ui::EmulatorView* m_emulatorView = nullptr;
+    Machine* m_machine = nullptr;
+    RunExecutableFn m_runExecutable;
     PeekabooHttpServer* m_httpServer = nullptr;
 
     // Debug metadata for a local compile-and-run target.

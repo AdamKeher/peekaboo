@@ -14,6 +14,7 @@
 #include "../../core/ArHostWiring.h"
 #include "../../core/Constants.h"
 #include "../../core/CopperDisassembler.h"
+#include "../../core/EmulatorMemoryAccess.h"
 #include "../../core/HexUtil.h"
 #include "../../core/Logger.h"
 #include "../../core/MemoryAnnotations.h"
@@ -21,8 +22,6 @@
 #include "../AddressLink.h"
 #include "../IconsFontAwesome6.h"
 #include "AddressMenuActions.h"
-#include "BreakpointsView.h"
-#include "EmulatorHostHooks.h"
 #include "EmulatorView.h"
 
 namespace adm::ui {
@@ -33,9 +32,9 @@ using core::ParseHexAddress;
 
 } // namespace
 
-ARConsoleView::ARConsoleView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+ARConsoleView::ARConsoleView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                              core::MemoryAnnotations* annotations, core::MemoryLocks* locks)
-    : m_emulatorView(emulatorView), m_breakpointsView(breakpointsView), m_annotations(annotations),
+    : m_emulatorView(emulatorView), m_breakpoints(breakpoints), m_annotations(annotations),
       m_locks(locks), m_disassembler([emulatorView](uint32_t pc, char* mnemo, int mnemoSz,
                                                     char* hex, int hexSz, uint32_t& nextPc) {
           auto* emu = emulatorView ? emulatorView->GetEmulator() : nullptr;
@@ -199,7 +198,7 @@ void ARConsoleView::BuildInterpreter()
     core::ArHost host;
     host.annotations = m_annotations;
     auto* view = m_emulatorView;
-    auto* bps = m_breakpointsView;
+    auto* bps = m_breakpoints;
 
     auto emulator = [view]() -> adm::AmigaEmulator* {
         return view ? view->GetEmulator() : nullptr;
@@ -218,9 +217,9 @@ void ARConsoleView::BuildInterpreter()
     };
 
     // Execution control + breakpoint/watchpoint hooks are shared verbatim with the
-    // MCP host (see EmulatorHostHooks.h), and the hooks that reach nothing but the emulator
+    // MCP host (core/Machine.h), and the hooks that reach nothing but the emulator
     // with peekaboo-headless's console (core/ArHostWiring.h); the rest follow.
-    WireEmulatorHostHooks(host, view, bps);
+    core::WireMachineHostHooks(host, view ? &view->GetMachine() : nullptr);
     core::WireArEmulatorHooks(host, emulator);
     core::WireArBreakpointHooks(host, bps, emulator);
 
@@ -805,7 +804,7 @@ void ARConsoleView::RefreshMemoryRegions()
         m_mem.SetRegions({});
         return;
     }
-    BuildEmulatorMemoryAccess(m_mem, emu);
+    core::BuildEmulatorMemoryAccess(m_mem, emu);
 }
 
 void ARConsoleView::PrintBanner()

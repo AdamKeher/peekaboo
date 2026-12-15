@@ -15,7 +15,7 @@ namespace adm::core {
 // steps, run-until-frame, and the once-per-host-frame advance with its stop handling.
 //
 // One implementation for the application's emulator window (ui::EmulatorView) and for
-// peekaboo-headless (headless::HeadlessMachine), which began as a hand-kept copy of the window's.
+// peekaboo-headless, which began with a hand-kept copy of the window's. core::Machine owns it.
 // What the two do differently goes through the hooks: the window releases the mouse when the
 // machine pauses, takes it back off the frame timeline before it runs, refuses turbo while a live
 // drive is attached, records a GIF frame after each advance and lets log-mode watchpoints and

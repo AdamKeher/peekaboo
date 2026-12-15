@@ -94,15 +94,9 @@ bool WriteBinaryFile(const std::filesystem::path& path, const std::vector<uint8_
 
 } // namespace
 
-EmulatorView::EmulatorView() : m_emulator(std::make_unique<adm::AmigaEmulator>())
+EmulatorView::EmulatorView(core::Machine& machine)
+    : m_machine(machine), m_emulator(&machine.Emulator()), m_run(machine.Run())
 {
-    try {
-        std::filesystem::path emuPath = std::filesystem::canonical("./emulation");
-        m_emulator->SetSystemDirectory(emuPath.string());
-    } catch (const std::exception& e) {
-        adm::core::Logger::Error("Emulator: Failed to resolve emulation directory: {}", e.what());
-    }
-
     // DF0 and DF1 enabled by default; DF2 and DF3 disabled
     m_drives[0].enabled = true;
     m_drives[1].enabled = true;
@@ -166,8 +160,7 @@ bool EmulatorView::LoadUaeConfig(const std::string& configPath)
         m_selectedBaseUaeConfig = std::filesystem::path(configPath);
         m_selectedCustomConfigurationName.clear();
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
+        m_machine.NotifyStarted();
     }
     return ok;
 }
@@ -185,8 +178,7 @@ bool EmulatorView::RunHostExecutable(const std::string& programPath, std::string
     bool ok = m_emulator->RunHostExecutable(programPath, outError);
     if (ok) {
         m_run.ClearPause();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
+        m_machine.NotifyStarted();
     }
     return ok;
 }
@@ -208,8 +200,7 @@ bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std:
         return false;
     }
     m_run.ClearPause();
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
+    m_machine.NotifyStarted();
     return true;
 }
 
@@ -711,8 +702,7 @@ bool EmulatorView::StartHostMountProfile(const core::EmulatorLaunchProfile& prof
         m_hardDriveEditorOpen = true;
     FlushPendingDisks();
     m_run.ClearPause();
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
+    m_machine.NotifyStarted();
     return true;
 }
 
@@ -1251,7 +1241,7 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
     adm::core::Logger::Info("CD: extracting '{}' into '{}'", job->archive.string(),
                             job->directory.string());
     auto* raw = job.get();
-    const auto* emulator = m_emulator.get();
+    const auto* emulator = m_emulator;
     job->worker = std::thread([raw, emulator]() {
         // The core's archivers are self-contained; nothing here touches the running machine.
         raw->ok = emulator->ExtractArchive(raw->archive, raw->staging);
@@ -2076,30 +2066,45 @@ void EmulatorView::DrawHardfilePartitionTable(int slot, const core::HostDirector
     }
 }
 
-bool EmulatorView::StartEmpty()
+// What this window does before core::Machine::Boot on its three plain start paths: the core is
+// loaded, the drive slots' enabled state goes to the emulator and the window comes forward.
+// Afterwards each path puts the media its slots hold into the new machine's drives.
+bool EmulatorView::PrepareBoot()
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
+    std::string error;
+    if (!m_machine.EnsureCoreLoaded(error))
+        return false;
     // Sync drive enabled state to emulator before starting
     for (int i = 0; i < 4; i++)
         m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-
     Open();
     SetFocus();
-    const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
+    return true;
+}
+
+bool EmulatorView::BootMachine(core::BootRequest& request)
+{
+    // These paths have never touched the pause, a pending run-until-frame or turbo.
+    request.freshRunState = false;
     std::string error;
-    bool ok = hasHostMount ? m_emulator->StartConfiguredHostMounts(error, m_selectedBaseUaeConfig)
-                           : m_emulator->StartEmpty();
-    if (!ok && !error.empty())
-        adm::core::Logger::Error("Emulator: {}", error);
+    return m_machine.Boot(request, error);
+}
+
+bool EmulatorView::StartEmpty()
+{
+    if (!PrepareBoot())
+        return false;
+    const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
+    core::BootRequest request;
+    if (hasHostMount) {
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = m_selectedBaseUaeConfig;
+    }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2107,17 +2112,10 @@ bool EmulatorView::StartEmpty()
 bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documentId,
                            const std::string& fileExt)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    // Sync drive enabled state to emulator before loading game
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-    Open();
-    SetFocus();
+    if (!PrepareBoot())
+        return false;
     const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
-    bool ok = false;
+    core::BootRequest request;
     if (hasHostMount) {
         // Queue DF0 before loading the generated config. FlushPendingDisks inserts it through the
         // existing multidrive disk-control API before the first emulated frame runs.
@@ -2125,13 +2123,14 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
         m_drives[0].documentId = documentId;
         m_drives[0].pendingData = adfData;
         m_drives[0].fileExt = fileExt;
-        std::string error;
-        ok = m_emulator->StartConfiguredHostMounts(error, m_selectedBaseUaeConfig);
-        if (!ok && !error.empty())
-            adm::core::Logger::Error("Emulator: {}", error);
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = m_selectedBaseUaeConfig;
     } else {
-        ok = m_emulator->LoadADF(adfData, fileExt);
+        request.kind = core::BootRequest::Kind::Disk;
+        request.bytes = adfData;
+        request.ext = fileExt;
     }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
@@ -2142,8 +2141,6 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
         m_drives[0].documentId = documentId;
         m_drives[0].pendingData = adfData;
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2151,21 +2148,16 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
 bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std::string& name,
                                  uint32_t documentId)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    // Sync drive enabled state to emulator before loading game
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-    Open();
-    SetFocus();
-    bool ok = m_emulator->RunExecutable(exeData, name);
+    if (!PrepareBoot())
+        return false;
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::Executable;
+    request.bytes = exeData;
+    request.name = name;
+    const bool ok = BootMachine(request);
     if (ok) {
         m_drives[0].documentId = documentId;
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2204,12 +2196,11 @@ void EmulatorView::Stop()
         m_gifStatus = fmt::format("Saved {} frame(s) — stopped (emulator stopped): {}",
                                   m_gifFramesCaptured, m_gifPath);
     }
-    m_emulator->UnloadCore();
-    // UnloadCore drops the emulator's own record of which slots were bridged. This
+    // Unloading the core drops the emulator's own record of which slots were bridged. This
     // view's record deliberately stays: the assignment ("DF0 is the XCopy on COM4")
     // is the user's, not the core's, and the next start re-applies it through
     // FlushPendingDisks(). Until then IsBridgePending() is true for those slots.
-    m_run.ClearPause();
+    m_machine.Stop();
     // Forget held keys: keys held across a core reload would otherwise emit a phantom
     // release into the freshly started core.
     m_prevKeys.fill(false);
@@ -2222,14 +2213,11 @@ void EmulatorView::Reset()
     // Warm boot: the machine stays up and every drive keeps its disk, so the disk that was
     // booted before the reset boots again. Frames have to keep running for the injected
     // Ctrl+Amiga+Amiga to be released, hence the unpause before anything else.
-    m_run.ClearPause();
-    if (!m_emulator->Reset()) {
+    if (!m_machine.Reset()) {
         // Cold fallback rebuilt the machine from the config/DF0 image alone — put the media
         // this view tracks back into the other drives.
         FlushPendingDisks();
     }
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
 }
 
 void EmulatorView::Eject() { EjectDrive(0); }
@@ -2650,8 +2638,9 @@ bool EmulatorView::IsDocumentLoaded(uint32_t documentId) const
 void EmulatorView::Draw()
 {
     // Every host frame regardless of window visibility: the frame clock and the core-side
-    // debug harvest track the pause / turbo state at once.
-    m_run.BeginHostFrame();
+    // debug harvest track the pause / turbo state at once, and the breakpoints keep in step
+    // with the core whether or not their window is open.
+    m_machine.BeginHostFrame();
 
     // The Display Filters window is independent of the emulator window, so draw it before the
     // early-out below — the user can tweak filters with the emulator window closed.

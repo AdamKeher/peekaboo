@@ -29,12 +29,11 @@ class UserPreferences;
 namespace adm::ui {
 
 class EmulatorView;
-class BreakpointsView;
 
 class DebuggerDisassemblyView
 {
 public:
-    DebuggerDisassemblyView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+    DebuggerDisassemblyView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                             core::MemoryAnnotations* annotations);
 
     void Draw();
@@ -137,7 +136,7 @@ private:
     enum class Mode { Live, Trace };
 
     EmulatorView* m_emulatorView;
-    BreakpointsView* m_breakpointsView;
+    core::BreakpointModel* m_breakpoints;
     const AddressActionContext* m_addrCtx = nullptr;
     adm::core::MemoryAnnotations* m_annotations = nullptr;
     adm::core::Disassembler m_disassembler;

@@ -4,17 +4,17 @@
 
 #include <imgui.h>
 
+#include "../../core/BreakpointModel.h"
 #include "../../core/HexUtil.h"
-#include "BreakpointsView.h"
 
 namespace adm::ui {
 
 // Draws the shared "Set/Clear breakpoint" item and the Read/Write/R+W watchpoint
-// submenu for `addr`, mutating the Breakpoints window so the AR console's address
+// submenu for `addr`, mutating the machine's breakpoints so the AR console's address
 // menu and the disassembly view's right-click menu stay identical. Must be called
 // between ImGui::BeginPopup/EndPopup. `onChanged` (optional) fires after any
 // mutation so dependent views can refresh.
-inline void DrawBreakpointMenuItems(BreakpointsView* bps, uint32_t addr,
+inline void DrawBreakpointMenuItems(core::BreakpointModel* bps, uint32_t addr,
                                     const std::function<void()>& onChanged = {})
 {
     if (!bps)

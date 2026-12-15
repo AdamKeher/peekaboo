@@ -1,23 +1,24 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "GdbServer.h"
 #include "TimeTravel.h"
 
-namespace adm::ui {
-class BreakpointsView;
-class DebuggerView;
-class EmulatorView;
-} // namespace adm::ui
+namespace adm {
+class AmigaEmulator;
+}
 
 namespace adm::core {
 
+class BreakpointModel;
 class CompiledProgram;
 class CpuTraceHistory;
 class FrameTimeline;
+class Machine;
 
 /**
  * @brief State a GDB debug session carries that is not the wire protocol.
@@ -39,11 +40,11 @@ public:
     /**
      * @brief Supply the collaborators the session drives.
      *
-     * All are owned by Application and outlive this object. The two views may be null - the
-     * moved code already tested for that, since Application holds them by unique_ptr and
-     * releases them at shutdown. The other three are always present.
+     * All are owned by Application and outlive this object. `reportStop` is how a stop the
+     * session itself made (the halt at the program's entry) reaches the debugger's windows; it
+     * may be empty.
      */
-    void Init(ui::EmulatorView* emulatorView, ui::DebuggerView* debuggerView, GdbServer* gdbServer,
+    void Init(Machine* machine, std::function<void()> reportStop, GdbServer* gdbServer,
               CpuTraceHistory* cpuTraceHistory, FrameTimeline* timeline,
               CompiledProgram* compiledProgram);
 
@@ -107,10 +108,11 @@ private:
         WaitEntry,       // one-shot armed on the program's first instruction
     };
 
-    ui::BreakpointsView* BreakpointsViewPtr();
+    BreakpointModel* Breakpoints();
+    adm::AmigaEmulator* Emulator();
 
-    ui::EmulatorView* m_emulatorView = nullptr;
-    ui::DebuggerView* m_debuggerView = nullptr;
+    Machine* m_machine = nullptr;
+    std::function<void()> m_reportStop;
     GdbServer* m_gdbServer = nullptr;
     CpuTraceHistory* m_cpuTraceHistory = nullptr;
     FrameTimeline* m_timeline = nullptr;

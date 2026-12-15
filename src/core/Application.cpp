@@ -1,4 +1,5 @@
 #include "Application.h"
+#include "EmulatorMemoryAccess.h"
 
 #include "MD5.h"
 
@@ -54,7 +55,6 @@
 #include "../ui/views/AdvancedFindView.h"
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/BitmapView.h"
-#include "../ui/views/BlitOpPresets.h"
 #include "../ui/views/BlitterMintermView.h"
 #include "../ui/views/BlitterView.h"
 #include "../ui/views/BlockEditorView.h"
@@ -69,7 +69,6 @@
 #include "../ui/views/DiskIoView.h"
 #include "../ui/views/DmaStatsView.h"
 #include "../ui/views/DmsView.h"
-#include "../ui/views/EmulatorHostHooks.h"
 #include "../ui/views/EmulatorView.h"
 #include "../ui/views/ExocetControlView.h"
 #include "../ui/views/ExocetDiskMapView.h"
@@ -138,7 +137,7 @@ Application::Application()
       m_identifyView(std::make_unique<ui::IdentifyView>(&m_textureManager)),
       m_floppyDiskView(std::make_unique<ui::FloppyDiskView>()),
       m_floppyDrivesView(std::make_unique<ui::FloppyDrivesView>()),
-      m_emulatorView(std::make_unique<ui::EmulatorView>()),
+      m_emulatorView(std::make_unique<ui::EmulatorView>(*m_machine)),
       m_debuggerView(std::make_unique<ui::DebuggerView>(m_emulatorView.get())),
       m_memoryMapView(std::make_unique<ui::MemoryMapView>(m_emulatorView.get(), &m_textureManager)),
       m_blitProfiler(std::make_unique<core::BlitProfiler>()),
@@ -165,10 +164,22 @@ Application::Application()
     if (core::PrivateFeatures())
         Logger::Info("Startup: private features (Exocet, crAss engine tools) shown");
 
-    m_logSnapshots.Init(m_emulatorView.get(), m_blitProfiler.get(), m_regWriteProfiler.get(),
-                        m_diskProfiler.get(), m_registerOpsView.get());
+    core::LogSnapshots::RegisterNames registerNames;
+    registerNames.name = [this](uint16_t offset) {
+        return m_registerOpsView ? m_registerOpsView->RegisterName(offset) : std::string();
+    };
+    registerNames.description = [this](uint16_t offset) {
+        return m_registerOpsView ? m_registerOpsView->RegisterDescription(offset) : std::string();
+    };
+    m_logSnapshots.Init(m_machine.get(), m_blitProfiler.get(), m_regWriteProfiler.get(),
+                        m_diskProfiler.get(), std::move(registerNames));
 
-    m_compiledProgram.Init(m_emulatorView.get(), &m_httpServer);
+    m_compiledProgram.Init(
+        m_machine.get(),
+        [this](const std::vector<uint8_t>& bytes, const std::string& name, std::string& error) {
+            return m_emulatorView->RunExecutable(bytes, name, error);
+        },
+        &m_httpServer);
 
     core::DocumentTransferOps transferOps;
     transferOps.findDocument = [this](uint32_t docId) -> DiskDocument* {
@@ -217,8 +228,13 @@ Application::Application()
     m_viewerLauncher.Init(&m_fontManager, &m_textureManager, &m_audioEngine, &m_userPrefs,
                           std::move(viewerOps));
 
-    m_debugSession.Init(m_emulatorView.get(), m_debuggerView.get(), &m_gdbServer,
-                        &m_cpuTraceHistory, &m_timeline, &m_compiledProgram);
+    m_debugSession.Init(
+        m_machine.get(),
+        [this]() {
+            if (m_debuggerView)
+                m_debuggerView->NotifyDebugBreak();
+        },
+        &m_gdbServer, &m_cpuTraceHistory, &m_timeline, &m_compiledProgram);
 
     m_copperRasterCtl.Init(m_emulatorView.get(), m_debuggerView.get());
 
@@ -434,6 +450,10 @@ void Application::Shutdown()
     m_floppyDiskView.reset();
     m_emulatorView.reset();
     m_debuggerView.reset();
+    // The emulator goes here - its core unloaded, its audio device closed - as it did when the
+    // emulator window owned it: after the windows that draw it, before the profilers it feeds
+    // and long before the GL context.
+    m_machine.reset();
     m_memoryMapView.reset();
     m_blitterMintermView.reset();
     m_blitterView.reset();
@@ -549,29 +569,29 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     // attached GDB gets the stop reply it has been waiting for since the last resume. This runs
     // AFTER the break filter below, so log-mode watchpoint hits the UI deliberately swallows do
     // not reach GDB either.
-    m_emulatorView->SetOnDebugBreak([this]() {
+    m_machine->SetOnDebugBreak([this]() {
         m_debuggerView->NotifyDebugBreak();
         uint32_t stopAddr = 0;
         const auto reason = m_debugSession.ClassifyGdbStop(&stopAddr);
         m_gdbServer.NotifyStopped(reason, stopAddr);
     });
-    // Two things can decide a stop was not worth showing: a log-mode watchpoint
-    // (which records and keeps going) and a DOS breakpoint whose name predicate
-    // did not match. Either one saying "keep running" resumes.
-    m_emulatorView->SetDebugBreakFilter([this]() {
-        // The stop-on-entry trap is ours and must not surface as a user-visible break.
-        if (m_debugSession.ConsumeStopOnEntryWatch())
-            return true;
-        auto* bps = m_debuggerView->GetBreakpointsView();
-        // An access to an address the watchpoint was told to ignore (TRAIN IGNORE) is the
-        // second; a DOS breakpoint whose predicate did not match the third.
-        if ((bps && bps->ConsumeLogModeBreak()) || (bps && bps->ConsumeIgnoredWatchBreak()) ||
-            ConsumeDosBreak()) {
-            RearmSourceStep(); // the stop ended a source step's run in the core
-            return true;
-        }
-        // A source step running over a call or to a return: its own stops are swallowed.
-        return FilterSourceStepBreak();
+    // The machine's own filter decides a stop was not worth showing when it was a log-mode
+    // watchpoint (which records and keeps going), an access a watchpoint was told to ignore
+    // (TRAIN IGNORE) or a DOS breakpoint whose name predicate did not match. The application
+    // adds one filter before that and one after.
+    // The stop-on-entry trap is ours and must not surface as a user-visible break.
+    m_machine->SetBreakFilter(core::Machine::BreakStage::BeforeBuiltin,
+                              [this]() { return m_debugSession.ConsumeStopOnEntryWatch(); });
+    // The stop the machine's filter swallowed ended a source step's run in the core.
+    m_machine->SetOnBreakSwallowed([this]() { RearmSourceStep(); });
+    // A source step running over a call or to a return: its own stops are swallowed.
+    m_machine->SetBreakFilter(core::Machine::BreakStage::AfterBuiltin,
+                              [this]() { return FilterSourceStepBreak(); });
+    // A DOS breakpoint that is a real stop: say which rule and what it carried, so the break
+    // banner is not just an address.
+    m_machine->SetOnDosBreak([this](const std::string& banner) {
+        if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr)
+            console->AddOutputLine(banner);
     });
     if (auto* console = m_debuggerView->GetConsoleView())
         console->SetSourceDebugHooks(MakeSourceDebugHooks());
@@ -637,19 +657,13 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
             });
     }
 
-    m_emulatorView->SetOnEmulatorReset([this]() {
-        // A reset invalidates everything keyed to the old machine: the recorded
-        // instruction history, and the DOS breakpoints whose addresses came from
-        // library bases that no longer exist.
+    m_machine->SetOnNewMachine([this]() {
+        // A start or a reset invalidates everything keyed to the old machine. The machine has
+        // re-armed its breakpoints and dropped its DOS breakpoints (core::Machine::NotifyStarted);
+        // the recorded instruction history and the memory map are the application's.
         m_cpuTraceHistory.Clear();
-        m_dosBreakpoints.Clear();
-        if (m_debuggerView) {
+        if (m_debuggerView)
             m_debuggerView->MarkMemoryRegionsDirty();
-            // Reset() reloads the core synchronously, wiping the UAE-side breakpoints. Tell the
-            // breakpoints view so it re-injects them on the next frame (same path as stop→start).
-            if (auto* bpv = m_debuggerView->GetBreakpointsView())
-                bpv->NotifyEmulatorReset();
-        }
     });
 
     m_emulatorView->SetGetDocumentInfos([this]() { return GetDiskDocumentInfos(); });
@@ -3630,7 +3644,7 @@ void Application::WireDebuggerCallbacks()
                     return r.error;
                 // The restore may have replaced the core's breakpoint/watchpoint tables, so
                 // make the Breakpoints window re-read them instead of trusting its cache.
-                if (auto* bps = m_debuggerView->GetBreakpointsView())
+                if (auto* bps = Breakpoints())
                     bps->MarkNeedsRefresh();
                 return {};
             },
@@ -4585,9 +4599,9 @@ core::AudioRecordResult Application::ApplyAudioRecordRequest(const core::AudioRe
 }
 
 bool Application::ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo,
-                               uint32_t addrHi) const
+                               uint32_t addrHi)
 {
-    auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    auto* bps = Breakpoints();
     return bps && bps->ArmDiskBreak(access, cyl, side, sector, addrLo, addrHi);
 }
 
@@ -4678,31 +4692,6 @@ void Application::SyncSourceDebugContext()
     PushSourceDebugContext();
 }
 
-bool Application::ConsumeDosBreak()
-{
-    if (m_dosBreakpoints.Empty())
-        return false;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-    if (!emu)
-        return false;
-    adm::AmigaEmulator::CpuState cpu{};
-    if (!emu->GetCpuState(cpu))
-        return false;
-
-    auto decision = m_dosBreakpoints.OnBreak(
-        cpu.pc, core::DosBreakpoints::CpuRegisterReader(cpu.d, cpu.a), MakeExecReaders());
-    if (!decision.ours)
-        return false;
-    if (decision.resume)
-        return true;
-
-    // A real stop: say which rule and what it carried, so the break banner is
-    // not just an address.
-    if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr)
-        console->AddOutputLine(core::DosBreakpoints::StopBanner(decision));
-    return false;
-}
-
 core::exec::Readers Application::MakeExecReaders()
 {
     return core::MakeEmulatorExecReaders(m_emulatorView ? m_emulatorView->GetEmulator() : nullptr);
@@ -4761,13 +4750,6 @@ static std::string ReadBstr(core::ArMemoryAccess& mem, uint32_t bptr)
         out.push_back(static_cast<char>(c));
     }
     return out;
-}
-
-// The Breakpoints window lives inside DebuggerView; reach it through there so GDB shares the
-// exact same breakpoint list the UI shows.
-ui::BreakpointsView* Application::BreakpointsViewPtr()
-{
-    return m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
 }
 
 void Application::SetupDocumentCallbacks(DiskDocument* doc)
@@ -6516,7 +6498,7 @@ core::PeekSession Application::BuildPeekSession()
     }
 
     // Breakpoints / watchpoints.
-    if (auto* bpv = m_debuggerView->GetBreakpointsView())
+    if (auto* bpv = Breakpoints())
         s.breakpoints = bpv->ExportEntries();
 
     // View / navigation state.
@@ -7075,7 +7057,7 @@ bool Application::RestorePeekSession(core::PeekSession& session)
 
         // 7. Re-inject breakpoints. The core has now executed frames (during warm-up and
         //    inside retro_unserialize), so the debugger accepts "f"/"w" commands.
-        if (auto* bpv = m_debuggerView->GetBreakpointsView())
+        if (auto* bpv = Breakpoints())
             bpv->ImportEntries(session.breakpoints);
     }
 
@@ -7860,7 +7842,7 @@ std::vector<uint32_t> Application::DropBreakpointsFromPreviousBuild(const std::s
     const auto& map = m_compiledProgram.HunkMap();
     if (!map.IsRelocated())
         return dropped;
-    auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    auto* bps = Breakpoints();
     if (!bps)
         return dropped;
     for (const auto& b : bps->ListPcBreakpoints()) {

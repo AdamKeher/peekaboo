@@ -5,36 +5,35 @@
 #include <string>
 #include <vector>
 
-#include "../ui/views/BlitOpPresets.h"
-#include "../ui/views/EmulatorView.h"
-#include "../ui/views/RegisterOpsView.h"
 #include "AmigaEmulator.h"
+#include "BlitOpPresets.h"
 #include "BlitProfiler.h"
 #include "DiskProfiler.h"
+#include "Machine.h"
 #include "RegWriteProfiler.h"
 
 namespace adm::core {
 
-void LogSnapshots::Init(ui::EmulatorView* emulatorView, BlitProfiler* blitProfiler,
+void LogSnapshots::Init(Machine* machine, BlitProfiler* blitProfiler,
                         RegWriteProfiler* regWriteProfiler, DiskProfiler* diskProfiler,
-                        ui::RegisterOpsView* registerOpsView)
+                        RegisterNames registerNames)
 {
-    m_emulatorView = emulatorView;
+    m_machine = machine;
     m_blitProfiler = blitProfiler;
     m_regWriteProfiler = regWriteProfiler;
     m_diskProfiler = diskProfiler;
-    m_registerOpsView = registerOpsView;
+    m_registerNames = std::move(registerNames);
 }
+
+bool LogSnapshots::IsRunning() const { return m_machine && m_machine->IsRunning(); }
 
 core::AudioLogSnapshot LogSnapshots::MakeAudioLogSnapshot() const
 {
     core::AudioLogSnapshot snap;
-    if (!m_emulatorView)
+    if (!m_machine)
         return snap; // available stays false
 
-    auto* emu = m_emulatorView->GetEmulator();
-    if (!emu)
-        return snap;
+    auto* emu = &m_machine->Emulator();
 
     snap.available = true;
     const auto s = emu->GetAudioStats();
@@ -110,7 +109,7 @@ core::AudioRecordResult LogSnapshots::ApplyAudioRecordRequest(const core::AudioR
 {
     core::AudioRecordResult result;
 
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = m_machine ? &m_machine->Emulator() : nullptr;
     if (!emu) {
         result.message = "emulator unavailable";
         return result;
@@ -195,7 +194,7 @@ core::AudioRecordResult LogSnapshots::ApplyAudioRecordRequest(const core::AudioR
 core::BlitLogSnapshot LogSnapshots::MakeBlitLogSnapshot(int limit) const
 {
     core::BlitLogSnapshot snap;
-    if (!m_blitProfiler || !m_emulatorView || !m_emulatorView->IsRunning())
+    if (!m_blitProfiler || !IsRunning())
         return snap; // available stays false
 
     snap.available = true;
@@ -249,7 +248,7 @@ core::BlitLogSnapshot LogSnapshots::MakeBlitLogSnapshot(int limit) const
             e.op = "line";
         } else {
             e.op = "-";
-            for (const auto& c : ui::kBlitOpPresets) {
+            for (const auto& c : kBlitOpPresets) {
                 if (raw.bltcon0 == c.bltcon0 && raw.bltcon1 == c.bltcon1) {
                     e.op = c.name;
                     break;
@@ -264,14 +263,13 @@ core::BlitLogSnapshot LogSnapshots::MakeBlitLogSnapshot(int limit) const
 core::RegLogSnapshot LogSnapshots::MakeRegLogSnapshot(int limit) const
 {
     core::RegLogSnapshot snap;
-    if (!m_regWriteProfiler || !m_emulatorView || !m_emulatorView->IsRunning())
+    if (!m_regWriteProfiler || !IsRunning())
         return snap; // available stays false
 
     snap.available = true;
     // Distinguish "no writes this frame" from "this core cannot report them at all", so a
     // caller seeing an empty log knows which it is.
-    if (auto* emu = m_emulatorView->GetEmulator())
-        snap.coreSupported = emu->HasRegWriteLog();
+    snap.coreSupported = m_machine->Emulator().HasRegWriteLog();
 
     const auto stats = m_regWriteProfiler->ComputeStats();
     snap.totalWrites = stats.totalWrites;
@@ -302,12 +300,12 @@ core::RegLogSnapshot LogSnapshots::MakeRegLogSnapshot(int limit) const
         e.firstWrite = rec.firstWrite;
         e.fromCopper = raw.fromCopper;
         e.pc = raw.pc;
-        // Names/descriptions come from the same JSON the window reads, via the view that
-        // already owns the parsed copy and its per-offset cache.
-        if (m_registerOpsView) {
-            e.name = m_registerOpsView->RegisterName(raw.reg);
-            e.description = m_registerOpsView->RegisterDescription(raw.reg);
-        }
+        // Names/descriptions come from the same JSON the Register Operations window reads,
+        // through the window that already owns the parsed copy and its per-offset cache.
+        if (m_registerNames.name)
+            e.name = m_registerNames.name(raw.reg);
+        if (m_registerNames.description)
+            e.description = m_registerNames.description(raw.reg);
         snap.writes.push_back(std::move(e));
     }
     return snap;
@@ -316,9 +314,9 @@ core::RegLogSnapshot LogSnapshots::MakeRegLogSnapshot(int limit) const
 core::DiskLogSnapshot LogSnapshots::MakeDiskLogSnapshot(const core::DiskLogQuery& q) const
 {
     core::DiskLogSnapshot snap;
-    if (!m_diskProfiler || !m_emulatorView || !m_emulatorView->IsRunning())
+    if (!m_diskProfiler || !IsRunning())
         return snap; // available stays false
-    if (!m_emulatorView->HasDiskDmaLog())
+    if (!m_machine->Emulator().HasDiskDmaLog())
         return snap; // core predates the disk DMA exports
 
     snap.available = true;

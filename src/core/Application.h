@@ -78,6 +78,7 @@
 #include "LibraryCallTracer.h"
 #include "LineCoverage.h"
 #include "LogSnapshots.h"
+#include "Machine.h"
 #include "McpServer.h"
 #include "McpToolHandler.h"
 #include "MemorySearcher.h"
@@ -947,11 +948,10 @@ private:
     void LoadLogoTexture();
     void ProcessDiskWriteEvents();
 
-    // Arms/disarms the disk DMA breakpoint through BreakpointsView, so it shares the
+    // Arms/disarms the disk DMA breakpoint through the machine's breakpoints, so it shares the
     // window, session persistence and re-arm-on-reset with the other special breaks.
     // access < 0 disarms. Returns false when the core does not support it.
-    bool ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo,
-                      uint32_t addrHi) const;
+    bool ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo, uint32_t addrHi);
 
     // Multi-document state
     std::vector<std::unique_ptr<DiskDocument>> m_documents;
@@ -1036,6 +1036,10 @@ private:
     std::unique_ptr<ui::IdentifyView> m_identifyView;
     std::unique_ptr<ui::FloppyDiskView> m_floppyDiskView;
     std::unique_ptr<ui::FloppyDrivesView> m_floppyDrivesView;
+    // The emulated machine: the emulator, its run control, its breakpoints and DOS breakpoints.
+    // Before the windows that draw it, so it outlives them; Shutdown() destroys it right after
+    // them, while the GL context and the window still exist, and it is null from then on.
+    std::unique_ptr<core::Machine> m_machine = std::make_unique<core::Machine>();
     std::unique_ptr<ui::EmulatorView> m_emulatorView;
 
     // Isolated second emulator instance backing the Boot Block Viewer's live-preview tab.
@@ -1211,8 +1215,6 @@ private:
     std::string m_scenarioPath; // where SCEN STOP will write
     // LVO tables + argument metadata for trace_library_calls and add_dos_breakpoint.
     core::LibraryCallTracer m_libraryTracer;
-    // Library-entry breakpoints with a string predicate (add_dos_breakpoint).
-    core::DosBreakpoints m_dosBreakpoints;
     // Accessors onto emulated memory in the shape ExecIntrospect/SegListResolver expect.
     core::exec::Readers MakeExecReaders();
 
@@ -1232,10 +1234,6 @@ private:
     core::ActiveDebugInfo m_pushedDebugInfo;
     uint64_t m_pushedProgramDebugEpoch = 0;
     uint64_t m_sourceDebugEpoch = 0;
-
-    // Called from the debug-break filter. Returns true when the stop belonged to a DOS
-    // breakpoint whose name predicate did not match, so execution should silently resume.
-    bool ConsumeDosBreak();
 
     // The source-level debugger (ApplicationSourceDebug.cpp): step/next/finish, breakpoint
     // locations in source terms, print and locals.
@@ -1298,7 +1296,8 @@ private:
     void SetupMcpServer();
     // Wire GdbTargetOps onto the emulator and start the server if the pref is on.
     // Why the machine stopped, for the GDB stop reply.
-    ui::BreakpointsView* BreakpointsViewPtr();
+    // The machine's breakpoints: the list the Breakpoints window shows, shared with GDB.
+    core::BreakpointModel* Breakpoints() { return m_machine ? &m_machine->Breakpoints() : nullptr; }
     void SetupGdbServer();
     // Watches for the launched program's seglist to appear and halts it at its entry point.
     // Called once per frame; a no-op unless a stop-on-entry launch is in flight.

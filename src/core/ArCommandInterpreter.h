@@ -110,7 +110,7 @@ struct ArHost
     const SourceDebugHooks* source = nullptr;
     // FT: frame timing with wait accounting (DebuggerView's). Null: unavailable.
     const FrameTimingHooks* frameTiming = nullptr;
-    // TRAIN IGNORE / CLEAR: see BreakpointsView::IgnoreLastWatchHit.
+    // TRAIN IGNORE / CLEAR: see BreakpointModel::IgnoreLastWatchHit.
     std::function<std::optional<uint32_t>(int slot)> ignoreLastWatchHit;
     std::function<bool(int slot)> clearWatchIgnores;
 

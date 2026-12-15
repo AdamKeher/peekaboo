@@ -14,12 +14,16 @@ namespace adm::ui {
 class EmulatorView;
 
 // The Breakpoints window: the table, the Add popup, the exception / beam / disk / KPrintF
-// sections and the last-hit row, drawn over core::BreakpointModel, which keeps the breakpoints
-// themselves (and is all that peekaboo-headless has of this window).
-class BreakpointsView : public core::BreakpointModel
+// sections and the last-hit row, drawn over the machine's core::BreakpointModel, which keeps the
+// breakpoints themselves (and is all that peekaboo-headless has of this window).
+class BreakpointsView
 {
 public:
     explicit BreakpointsView(EmulatorView* emulatorView);
+    ~BreakpointsView();
+
+    // The breakpoints this window draws: the machine's.
+    core::BreakpointModel& Model() { return m_model; }
 
     void Draw();
     void Restore(bool open);
@@ -39,21 +43,11 @@ public:
         std::function<bool(uint32_t address, std::string& outFile, uint32_t& outLine)>;
     void SetSourceResolver(SourceResolver resolver) { m_sourceResolver = std::move(resolver); }
 
-protected:
-    // The table's selection follows the entries.
-    void OnEntriesCleared() override { m_selectedRow = -1; }
-    void OnEntryRemoved() override
-    {
-        if (m_selectedRow >= static_cast<int>(m_entries.size()))
-            m_selectedRow = static_cast<int>(m_entries.size()) - 1;
-    }
-    void OnEntriesRefreshed() override
-    {
-        if (m_selectedRow >= static_cast<int>(m_entries.size()))
-            m_selectedRow = -1;
-    }
-
 private:
+    // The table's selection follows the entries.
+    void OnEntriesChanged(core::BreakpointModel::EntriesChange change);
+
+    core::BreakpointModel& m_model;
     const AddressActionContext* m_addrCtx = nullptr;
 
     void DrawBreakpointList();          // toolbar + the breakpoint/watchpoint table

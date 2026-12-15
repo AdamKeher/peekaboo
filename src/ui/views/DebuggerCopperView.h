@@ -14,7 +14,6 @@
 namespace adm::ui {
 
 class EmulatorView;
-class BreakpointsView;
 
 class DebuggerCopperView
 {
@@ -29,7 +28,7 @@ public:
 
     // Wired after construction (the breakpoint store is built later). Enables the gutter that
     // toggles a Copper breakpoint (Read/COP watchpoint) on an instruction's address.
-    void SetBreakpointsView(BreakpointsView* bv) { m_breakpointsView = bv; }
+    void SetBreakpoints(core::BreakpointModel* breakpoints) { m_breakpoints = breakpoints; }
 
     // Set by DebuggerFrameScrubberView — scroll/highlight to instruction at this L-Ref
     void SetScrubberLRef(uint32_t lRef) { m_scrubberLRef = lRef; }
@@ -55,7 +54,7 @@ private:
 
     EmulatorView* m_emulatorView;
     const AddressActionContext* m_addrCtx = nullptr;
-    BreakpointsView* m_breakpointsView = nullptr;
+    core::BreakpointModel* m_breakpoints = nullptr;
 
     // Draw the Copper-breakpoint gutter cell for an instruction at `addr` (red dot + click).
     void DrawCopperBreakpointGutter(uint32_t addr, int rowId);

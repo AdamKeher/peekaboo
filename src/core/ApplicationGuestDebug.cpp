@@ -108,7 +108,7 @@ void Application::HandleGuestDebugEvent(const GuestDebugEvent& e)
         }
         case GuestDebugEventType::Breakpoint: {
             m_guestDebug.breakpoints.push_back(e.value);
-            auto* bps = m_debuggerView->GetBreakpointsView();
+            auto* bps = Breakpoints();
             if (bps && bps->AddBreakpointAt(e.value, "PC"))
                 say(fmt::format("The program set a breakpoint at {}", Hex(e.value)));
             return;

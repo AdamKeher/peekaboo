@@ -211,7 +211,7 @@ void CopperRasterController::DrawContextMenu()
     char label[96];
     snprintf(label, sizeof(label), "Break at line %d, clock %d", line, cc);
     if (ImGui::MenuItem(label)) {
-        // Goes through BreakpointsView::SetBeamBreak — the same call the Breakpoints window's own
+        // Goes through BreakpointModel::SetBeamBreak — the same call the Breakpoints window's own
         // controls use — so the armed breakpoint shows up there rather than being set invisibly.
         m_debuggerView->SetBeamBreakAt(line, cc);
         m_debuggerView->RevealBreakpointsWindow();

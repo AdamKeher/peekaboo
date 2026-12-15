@@ -1,6 +1,7 @@
 #include "DebuggerView.h"
 #include "../../core/DebugFrame.h"
 #include "../../core/DebugSymbols.h"
+#include "../../core/EmulatorMemoryAccess.h"
 #include "../../core/MemoryAnnotations.h"
 #include "../../core/MemoryLocks.h"
 #include "../../core/SegListResolver.h"
@@ -22,7 +23,6 @@
 #include "DebuggerMemoryView.h"
 #include "DebuggerSpritesView.h"
 #include "DebuggerTrainerView.h"
-#include "EmulatorHostHooks.h"
 #include "EmulatorView.h"
 #include "MemoryAnnotationsView.h"
 
@@ -51,15 +51,15 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
       m_annotations(std::make_unique<core::MemoryAnnotations>()),
       m_locks(std::make_unique<core::MemoryLocks>()),
       m_breakpointsView(std::make_unique<BreakpointsView>(emulatorView)),
-      m_consoleView(std::make_unique<ARConsoleView>(emulatorView, m_breakpointsView.get(),
+      m_consoleView(std::make_unique<ARConsoleView>(emulatorView, &m_breakpointsView->Model(),
                                                     m_annotations.get(), m_locks.get())),
-      m_disasmView(std::make_unique<DebuggerDisassemblyView>(emulatorView, m_breakpointsView.get(),
-                                                             m_annotations.get())),
+      m_disasmView(std::make_unique<DebuggerDisassemblyView>(
+          emulatorView, &m_breakpointsView->Model(), m_annotations.get())),
       m_annotationsView(std::make_unique<MemoryAnnotationsView>(m_annotations.get()))
 {
     // The copper view is constructed before the breakpoint store, so wire it up now to enable
     // the Copper-breakpoint gutter.
-    m_copperView->SetBreakpointsView(m_breakpointsView.get());
+    m_copperView->SetBreakpoints(&m_breakpointsView->Model());
 
     // Built here rather than in the initialiser list because it binds a member function: the
     // trainer window resolves anchors through the same MakeLockContext() everything else uses.
@@ -102,7 +102,7 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
     // Scrubber timeline "Break at this line" → arm a raster (beam) breakpoint.
     m_scrubberView->m_onBreakAtLine = [this](int vpos) {
         if (m_breakpointsView)
-            m_breakpointsView->SetBeamBreak(vpos, -1);
+            m_breakpointsView->Model().SetBeamBreak(vpos, -1);
     };
 
     // Scrubber blit hover/pin → forward to Application for the emulator destination overlay
@@ -174,7 +174,9 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
     };
 
     // Any console command could change breakpoint state — tell BreakpointsView to re-query.
-    m_consoleView->m_onAnyCommandExecuted = [this]() { m_breakpointsView->MarkNeedsRefresh(); };
+    m_consoleView->m_onAnyCommandExecuted = [this]() {
+        m_breakpointsView->Model().MarkNeedsRefresh();
+    };
 
     // Console PROFILE / CALLSTACK commands read the live profiler snapshot (assembled from
     // the disassembly Profile view + the frame scrubber's call-stack reconstruction).
@@ -206,7 +208,7 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
 
 void DebuggerView::BuildAddressContext()
 {
-    m_addrCtx.breakpoints = m_breakpointsView.get();
+    m_addrCtx.breakpoints = &m_breakpointsView->Model();
     m_addrCtx.annotations = m_annotations.get();
 
     m_addrCtx.jumpToMemory = [this](uint32_t addr, size_t len) {
@@ -222,7 +224,7 @@ void DebuggerView::BuildAddressContext()
     };
     m_addrCtx.runConsoleCommand = [this](const std::string& cmd) {
         m_consoleView->RunCommandLine(cmd);
-        m_breakpointsView->MarkNeedsRefresh();
+        m_breakpointsView->Model().MarkNeedsRefresh();
     };
     m_addrCtx.readLong = [this](uint32_t addr, uint32_t& out) {
         return m_consoleView->ReadMemoryLong(addr, out);
@@ -804,7 +806,7 @@ core::LockContext DebuggerView::MakeLockContext()
     if (!emu || !m_emulatorView->IsRunning())
         return ctx; // ctx.mem stays null, which every caller treats as "not now"
 
-    BuildEmulatorMemoryAccess(m_lockMem, emu);
+    core::BuildEmulatorMemoryAccess(m_lockMem, emu);
     ctx.mem = &m_lockMem;
     // Resolved fresh every time rather than cached: a program that has not loaded yet has
     // no seglist, and one that just did must not be resolved against the previous
@@ -985,13 +987,13 @@ void DebuggerView::NavigateToDisassembly(uint32_t pc)
 void DebuggerView::SetBeamBreakAt(int vpos, int hpos)
 {
     if (m_breakpointsView)
-        m_breakpointsView->SetBeamBreak(vpos, hpos);
+        m_breakpointsView->Model().SetBeamBreak(vpos, hpos);
 }
 
 void DebuggerView::GetBeamBreak(int& outVpos, int& outHpos) const
 {
-    outVpos = m_breakpointsView ? m_breakpointsView->GetBeamVpos() : -1;
-    outHpos = m_breakpointsView ? m_breakpointsView->GetBeamHpos() : -1;
+    outVpos = m_breakpointsView ? m_breakpointsView->Model().GetBeamVpos() : -1;
+    outHpos = m_breakpointsView ? m_breakpointsView->Model().GetBeamHpos() : -1;
 }
 
 void DebuggerView::RevealBreakpointsWindow()
@@ -1329,9 +1331,7 @@ std::optional<std::string> DebuggerView::SourceLineText(const std::string& dwarf
 
 void DebuggerView::NotifyDebugBreak()
 {
-    // First, so the hit is counted (and a one-shot gone) before anything reports the stop.
-    if (m_breakpointsView)
-        m_breakpointsView->OnDebugBreak();
+    // The machine has counted the hit (and removed a one-shot) before reporting the stop here.
     if (m_consoleView)
         m_consoleView->OnDebugBreak();
     // Snap the disassembly listing to the stopped PC so it shows where execution broke,

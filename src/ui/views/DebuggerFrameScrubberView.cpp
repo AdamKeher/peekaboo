@@ -8,6 +8,7 @@
 #include <fstream>
 #include <utility>
 
+#include "../../core/BlitOpPresets.h"
 #include "../../core/BlitScreenMapper.h"
 #include "../../core/Constants.h"
 #include "../../core/DebugInline.h"
@@ -18,7 +19,6 @@
 #include "../DmaColors.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
-#include "BlitOpPresets.h"
 #include "TurboSuppressedPlaceholder.h"
 
 namespace adm::ui {
@@ -2506,12 +2506,12 @@ void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitReco
     // Common blit presets
     ImGui::Text("Common");
     ImGui::SameLine(kLabelCol);
-    for (int ci = 0; ci < static_cast<int>(std::size(kBlitOpPresets)); ++ci) {
+    for (int ci = 0; ci < static_cast<int>(std::size(core::kBlitOpPresets)); ++ci) {
         if (ci > 0)
             ImGui::SameLine(0, 8);
-        bool match = (raw.bltcon0 == kBlitOpPresets[ci].bltcon0) &&
-                     (raw.bltcon1 == kBlitOpPresets[ci].bltcon1);
-        DrawFlag(kBlitOpPresets[ci].name, match);
+        bool match = (raw.bltcon0 == core::kBlitOpPresets[ci].bltcon0) &&
+                     (raw.bltcon1 == core::kBlitOpPresets[ci].bltcon1);
+        DrawFlag(core::kBlitOpPresets[ci].name, match);
     }
 
     ImGui::Unindent(bandIndent);

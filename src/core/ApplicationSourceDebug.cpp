@@ -3,6 +3,7 @@
 // core/DebugVariables (DWARF variables) and core/CodeLocation; this file connects them to the
 // running machine, the break pipeline, the console and the MCP tools.
 #include "Application.h"
+#include "EmulatorMemoryAccess.h"
 
 #include <fmt/format.h>
 
@@ -14,7 +15,6 @@
 #include "../ui/views/ARConsoleView.h"
 #include "../ui/views/BreakpointsView.h"
 #include "../ui/views/DebuggerView.h"
-#include "../ui/views/EmulatorHostHooks.h"
 #include "../ui/views/EmulatorView.h"
 #include "ArMemoryAccess.h"
 #include "CodeLocation.h"
@@ -67,7 +67,7 @@ SourceStepMachine Application::MakeSourceStepMachine()
     m.supervisor = [cpu]() { return (cpu().sr & 0x2000) != 0; };
     m.readLong = [view](uint32_t addr, uint32_t& out) {
         ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, view ? view->GetEmulator() : nullptr);
+        core::BuildEmulatorMemoryAccess(mem, view ? view->GetEmulator() : nullptr);
         bool ok = false;
         out = mem.ReadLong(addr, &ok);
         return ok;
@@ -76,7 +76,7 @@ SourceStepMachine Application::MakeSourceStepMachine()
     // A breakpoint the user set, at the address a single step lands on: GDB stops there, and
     // the core never would (a step resumes past the breakpoint at the pc it starts from).
     std::vector<uint32_t> userBreaks;
-    if (auto* bps = m_debuggerView->GetBreakpointsView()) {
+    if (auto* bps = Breakpoints()) {
         for (const auto& b : bps->ListPcBreakpoints())
             if (b.enabled && !b.condEnabled)
                 userBreaks.push_back(b.addr);
@@ -99,7 +99,7 @@ SourceStepMachine Application::MakeSourceStepMachine()
         if (emu->GetLastMemwatchHit(hit)) {
             // The same judgement the break filter makes: a watchpoint told to ignore this
             // address, or one that only logs, does not stop anything.
-            auto* bps = m_debuggerView->GetBreakpointsView();
+            auto* bps = Breakpoints();
             if (bps && (bps->ConsumeLogModeBreak() || bps->ConsumeIgnoredWatchBreak()))
                 return false;
             return true;
@@ -386,7 +386,7 @@ std::optional<VariableFrame> Application::MakeVariableFrame(std::string& error)
             f.cfa = f.regs[row.cfaReg] + static_cast<uint32_t>(row.cfaOffset);
     }
     auto mem = std::make_shared<ArMemoryAccess>();
-    ui::BuildEmulatorMemoryAccess(*mem, m_emulatorView->GetEmulator());
+    core::BuildEmulatorMemoryAccess(*mem, m_emulatorView->GetEmulator());
     f.readMemory = [mem](uint32_t addr, uint8_t* out, size_t n) {
         for (size_t i = 0; i < n; ++i) {
             bool ok = false;

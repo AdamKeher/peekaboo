@@ -1,4 +1,5 @@
 #include "Application.h"
+#include "EmulatorMemoryAccess.h"
 
 #include "UaeSavestate.h"
 
@@ -46,7 +47,6 @@
 #include "../ui/views/AdvancedFindView.h"
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/BitmapView.h"
-#include "../ui/views/BlitOpPresets.h"
 #include "../ui/views/BlitterMintermView.h"
 #include "../ui/views/BlitterView.h"
 #include "../ui/views/BlockEditorView.h"
@@ -61,7 +61,6 @@
 #include "../ui/views/DiskIoView.h"
 #include "../ui/views/DmaStatsView.h"
 #include "../ui/views/DmsView.h"
-#include "../ui/views/EmulatorHostHooks.h"
 #include "../ui/views/EmulatorView.h"
 #include "../ui/views/FileListView.h"
 #include "../ui/views/FileViewer.h"
@@ -146,7 +145,7 @@ void Application::SetupGdbServer()
     // Let the Breakpoints window name the source line a PC breakpoint sits on. Resolved on
     // demand rather than stored with the entry: the same program reloaded lands at a different
     // base, and a remembered file:line would then be confidently wrong.
-    if (auto* bps = BreakpointsViewPtr()) {
+    if (auto* bps = m_debuggerView->GetBreakpointsView()) {
         bps->SetSourceResolver([this](uint32_t addr, std::string& outFile, uint32_t& outLine) {
             const core::DebugLines* lines = GetActiveDebugInfo().lines;
             if (!lines || !lines->IsLoaded())
@@ -210,7 +209,7 @@ void Application::SetupGdbServer()
 
     ops.readMem = [emu](uint32_t addr, uint8_t* out, size_t len, std::vector<bool>* valid) {
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        core::BuildEmulatorMemoryAccess(mem, emu);
         // ArMemoryAccess flags unmapped bytes rather than filling them, which is exactly what
         // lets an 'm' packet answer E01 instead of handing GDB invented zeroes.
         return mem.Read(addr, out, len, valid);
@@ -218,7 +217,7 @@ void Application::SetupGdbServer()
 
     ops.writeMem = [emu](uint32_t addr, const uint8_t* data, size_t len, std::string& err) {
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        core::BuildEmulatorMemoryAccess(mem, emu);
         return mem.Write(addr, data, len, err);
     };
 
@@ -250,7 +249,7 @@ void Application::SetupGdbServer()
         if (!m_debugSession.PrepareTimeTravel(outError))
             return false;
         std::vector<uint32_t> addresses;
-        if (auto* bps = BreakpointsViewPtr()) {
+        if (auto* bps = Breakpoints()) {
             for (const auto& entry : bps->GetEntries()) {
                 if (entry.type != "PC" || !entry.enabled)
                     continue;
@@ -262,26 +261,26 @@ void Application::SetupGdbServer()
     };
 
     // --- breakpoints ------------------------------------------------------------------
-    // Routed through BreakpointsView rather than straight to UAE, so a breakpoint GDB sets also
-    // appears in Peekaboo's Breakpoints window and can be removed from either side without the
+    // Routed through the breakpoint model rather than straight to UAE, so a breakpoint GDB sets
+    // also appears in Peekaboo's Breakpoints window and can be removed from either side without the
     // two views disagreeing.
     ops.addBreakpoint = [this](uint32_t addr) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         if (!bps)
             return false;
         const bool added = bps->AddBreakpointAt(addr, "PC");
         // Tag it either way: gdb re-inserts on every resume, and the second insert finds the
         // entry already there. Losing the tag then would make a GDB breakpoint look like one
         // the user set by hand.
-        bps->SetBreakpointOrigin(addr, ui::BreakpointsView::kOriginGdb);
+        bps->SetBreakpointOrigin(addr, core::BreakpointModel::kOriginGdb);
         return added;
     };
     ops.removeBreakpoint = [this](uint32_t addr) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         return bps && bps->RemoveEntryAt(addr, "PC");
     };
     ops.addWatchpoint = [this](const core::WatchpointSpec& spec, std::string& outError) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         if (!bps) {
             outError = "no breakpoints view";
             return -1;
@@ -289,7 +288,7 @@ void Application::SetupGdbServer()
         return bps->AddWatchpoint(spec, outError);
     };
     ops.removeWatchpoint = [this](int slot) {
-        return BreakpointsViewPtr() && BreakpointsViewPtr()->RemoveWatchpointSlot(slot);
+        return Breakpoints() && Breakpoints()->RemoveWatchpointSlot(slot);
     };
 
     // --- execution --------------------------------------------------------------------
@@ -501,8 +500,8 @@ void Application::SetupMcpServer()
     host.annotations = m_debuggerView->GetAnnotations();
 
     // Execution control + breakpoint/watchpoint hooks are shared verbatim with the AR
-    // console host (see EmulatorHostHooks.h); MCP-specific hooks follow.
-    ui::WireEmulatorHostHooks(host, view, m_debuggerView->GetBreakpointsView());
+    // console host and with peekaboo-headless (core/Machine.h); MCP-specific hooks follow.
+    core::WireMachineHostHooks(host, m_machine.get());
 
     host.stepFrame = [view]() {
         if (view)
@@ -515,9 +514,9 @@ void Application::SetupMcpServer()
 
     // Full watchpoint API (range / read / execute / log mode), shared with the console and
     // with peekaboo-headless.
-    core::WireWatchpointHostHooks(host, m_debuggerView->GetBreakpointsView());
+    core::WireWatchpointHostHooks(host, Breakpoints());
     host.getWatchpointLog = [this](int slot, int limit, bool clear) {
-        auto* bps = m_debuggerView->GetBreakpointsView();
+        auto* bps = Breakpoints();
         return bps ? bps->GetWatchpointLog(slot, limit, clear) : std::vector<core::WatchpointHit>{};
     };
     host.programSymbols = [this]() { return m_debuggerView->GetProgramSymbols(true); };
@@ -570,7 +569,7 @@ void Application::SetupMcpServer()
         return doc ? doc->currentFilePath : std::string{};
     };
     host.refreshBreakpoints = [this]() {
-        if (auto* bps = m_debuggerView->GetBreakpointsView())
+        if (auto* bps = Breakpoints())
             bps->MarkNeedsRefresh();
     };
 
@@ -692,7 +691,7 @@ void Application::SetupMcpServer()
     host.memorySnapshots = &m_memorySnapshots;
     host.cpuTraceHistory = &m_cpuTraceHistory;
     host.libraryTracer = &m_libraryTracer;
-    host.dosBreakpoints = &m_dosBreakpoints;
+    host.dosBreakpoints = &m_machine->DosBreaks();
 
     // LVO names come from the generated table the disassembly annotator already
     // uses; the argument metadata is a hand-maintained companion. Both are
