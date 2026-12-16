@@ -12,6 +12,7 @@
 #include "../../core/BitplaneLayout.h"
 #include "../../core/BlitLogSnapshot.h"
 #include "../../core/BlitProfiler.h"
+#include "../../core/MachineListener.h"
 #include "../../core/MemoryLocks.h"
 #include "../../core/MemorySearcher.h"
 #include "../../core/PaulaStateSnapshot.h"
@@ -59,10 +60,17 @@ class ARConsoleView;
 class BreakpointsView;
 class MemoryAnnotationsView;
 
-class DebuggerView
+class DebuggerView : public core::MachineListener
 {
 public:
     explicit DebuggerView(EmulatorView* emulatorView);
+
+    // What the debugger's windows hear from the machine (core::Machine::Listen): a stop gets
+    // its break banner, a DOS breakpoint's stop the line saying which rule and what it carried,
+    // and a new machine a fresh memory map.
+    void OnDebugBreak() override { NotifyDebugBreak(); }
+    void OnDosBreak(const std::string& banner) override { AddConsoleOutputLine(banner); }
+    void OnNewMachine() override { MarkMemoryRegionsDirty(); }
     ~DebuggerView();
 
     void Draw();

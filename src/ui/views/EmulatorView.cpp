@@ -103,15 +103,11 @@ EmulatorView::EmulatorView(core::Machine& machine)
     m_drives[2].enabled = false;
     m_drives[3].enabled = false;
 
-    // What this window adds to the shared run control (core/MachineRunControl.h): the machine
-    // is taken off frame-history playback before it runs, the mouse is let go when it pauses,
-    // turbo is refused while a live drive needs servicing in real time, the user's own mute
-    // outlasts turbo's, and a GIF being recorded takes every frame that ran.
-    m_run.onWillRun = [this]() { NotifyMachineWillRun(); };
-    m_run.onPaused = [this]() { ReleaseMouse(); };
-    m_run.canEnterTurbo = [this]() { return !AnyDriveBridged(); };
+    // What this window adds to the machine: it listens (OnPaused, OnAdvanced), turbo is refused
+    // while a live drive needs servicing in real time, and the user's own mute outlasts turbo's.
+    m_machineListening = m_machine.Listen(*this);
+    m_turboGuard = m_machine.AddTurboGuard([this]() { return !AnyDriveBridged(); });
     m_run.isUserMuted = [this]() { return m_isMuted; };
-    m_run.onAdvanced = [this]() { CaptureGifFrameIfRecording(); };
 }
 
 EmulatorView::~EmulatorView()
@@ -139,69 +135,52 @@ void EmulatorView::UnloadCore() { m_emulator->UnloadCore(); }
 
 bool EmulatorView::LoadUaeConfig(const std::string& configPath)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-
-    Open();
-    SetFocus();
+    if (!PrepareBoot())
+        return false;
     const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
-    std::string error;
-    bool ok = hasHostMount ? m_emulator->StartConfiguredHostMounts(error, configPath)
-                           : m_emulator->LoadUaeConfig(configPath);
-    if (!ok && !error.empty())
-        adm::core::Logger::Error("Emulator: {}", error);
+    core::BootRequest request;
+    if (hasHostMount) {
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = std::filesystem::path(configPath);
+    } else {
+        request.kind = core::BootRequest::Kind::UaeConfig;
+        request.path = configPath;
+    }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
         m_selectedBaseUaeConfig = std::filesystem::path(configPath);
         m_selectedCustomConfigurationName.clear();
         FlushPendingDisks();
-        m_machine.NotifyStarted();
     }
     return ok;
 }
 
+// The start routes below are launches, not a power-on of what the drive slots hold: the window
+// is opened but the slots are left alone, and the new machine starts with a fresh run state.
 bool EmulatorView::RunHostExecutable(const std::string& programPath, std::string& outError)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-            outError = "failed to load the bundled PuAE core";
-            return false;
-        }
-    }
-
+    if (!m_machine.EnsureCoreLoaded(outError))
+        return false;
     Open();
-    bool ok = m_emulator->RunHostExecutable(programPath, outError);
-    if (ok) {
-        m_run.ClearPause();
-        m_machine.NotifyStarted();
-    }
-    return ok;
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::HostExecutable;
+    request.path = programPath;
+    return m_machine.Boot(request, outError);
 }
 
 bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std::string& filename,
                                  std::string& outError)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-            outError = "failed to load the bundled PuAE core";
-            return false;
-        }
-    }
-
-    Open();
-    bool ok = m_emulator->RunExecutable(exeData, filename);
-    if (!ok) {
-        outError = "failed to create or boot the compatibility ADF";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
-    m_run.ClearPause();
-    m_machine.NotifyStarted();
-    return true;
+    Open();
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::Executable;
+    request.bytes = exeData;
+    request.name = filename;
+    return m_machine.Boot(request, outError);
 }
 
 void EmulatorView::ClearUaeConfig()
@@ -690,19 +669,18 @@ bool EmulatorView::ApplyHostMountsAndRestart(std::string& outError)
 bool EmulatorView::StartHostMountProfile(const core::EmulatorLaunchProfile& profile,
                                          std::string& outError)
 {
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     Open();
-    if (!m_emulator->StartHostMountProfile(profile, outError))
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::MountProfile;
+    request.profile = profile;
+    if (!m_machine.Boot(request, outError))
         return false;
     if (std::any_of(profile.mounts.begin(), profile.mounts.end(),
                     [](const auto& mount) { return mount.enabled; }))
         m_hardDriveEditorOpen = true;
     FlushPendingDisks();
-    m_run.ClearPause();
-    m_machine.NotifyStarted();
     return true;
 }
 

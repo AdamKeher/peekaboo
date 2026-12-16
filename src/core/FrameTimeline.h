@@ -8,6 +8,7 @@
 
 #include "FrameHistory.h"
 #include "FrameThumbnails.h"
+#include "MachineListener.h"
 
 namespace adm {
 class AmigaEmulator;
@@ -63,10 +64,23 @@ struct FrameTimelineOps
  * The recorder is armed only while something is looking at it - see UpdateSettings() for why
  * the machine's own state capture is armed on a wider condition than the recording is.
  */
-class FrameTimeline
+class FrameTimeline : public MachineListener
 {
 public:
     FrameTimeline() = default;
+
+    // What the timeline hears from the machine it records (core::Machine::Listen). Every whole
+    // emulated frame is recorded. And anything that runs the machine live takes it back off the
+    // timeline first: without that one choke point the transport carries on replaying into a
+    // machine that is running underneath it, and the picture stops matching the playhead. A
+    // replayed frame runs through the very same step path, and must not release the timeline
+    // it is being driven by.
+    void OnFrameComplete(uint64_t frame) override { RecordFrame(frame); }
+    void OnWillRun() override
+    {
+        if (!IsReplayInProgress())
+            ReleaseMachine();
+    }
 
     FrameTimeline(const FrameTimeline&) = delete;
     FrameTimeline& operator=(const FrameTimeline&) = delete;

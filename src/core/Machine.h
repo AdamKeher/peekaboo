@@ -11,6 +11,7 @@
 #include "AmigaEmulator.h"
 #include "BreakpointModel.h"
 #include "DosBreakpoints.h"
+#include "MachineListener.h"
 #include "MachineRunControl.h"
 
 namespace adm::core {
@@ -19,19 +20,24 @@ namespace adm::core {
 struct BootRequest
 {
     enum class Kind {
-        Empty,      // to the Kickstart screen
-        Disk,       // `bytes` in DF0
-        Executable, // `bytes` as a program, on the boot disk the emulator builds around it
+        Empty,          // to the Kickstart screen
+        Disk,           // `bytes` in DF0
+        Executable,     // `bytes` as a program, on the boot disk the emulator builds around it
+        HostExecutable, // the program file at `path`, from a host directory
+        UaeConfig,      // the UAE configuration file at `path`
         // From the configuration generated for host directories, hardfiles or a CD drive
         // (AmigaEmulator::NeedsGeneratedConfig). The floppies are the caller's to insert after.
         ConfiguredMounts,
+        MountProfile, // from `profile`: a WHDLoad launch, a hardfile document, Apply and Restart
     };
     Kind kind = Kind::Empty;
     std::vector<uint8_t> bytes; // Disk, Executable
     std::string ext = "adf";    // Disk: routes the core's loader (adf, adz, dms, ipf, scp ...)
     std::string name;           // Executable
+    std::string path;           // HostExecutable, UaeConfig (UTF-8)
     // ConfiguredMounts: the user's UAE configuration the generated one is laid over, if any.
     std::optional<std::filesystem::path> baseUaeConfig;
+    std::optional<EmulatorLaunchProfile> profile; // MountProfile
     // The new machine starts unpaused, with no run-until-frame target pending and turbo
     // re-applied. The application's emulator window passes false for its start paths that
     // have always left the run state as it was.
@@ -43,10 +49,11 @@ struct BootRequest
 // sequences, the break filter and the bookkeeping a new machine needs. The application
 // (Application, ui::EmulatorView) and peekaboo-headless each have one.
 //
-// What a host adds goes through the callbacks here and the hooks of Run(): the window releases
-// the mouse on a pause and refuses turbo with a live drive attached, the debugger reports a
-// stop, the frame timeline is released before the machine runs. Main thread only, like the
-// emulator, and one per process (AmigaEmulator has one instance).
+// What a host adds is registered here: listeners for what the machine does (Listen), filters
+// that can swallow a debug break (AddBreakFilter) and guards that can refuse turbo
+// (AddTurboGuard). The window releases the mouse on a pause and refuses turbo with a live drive
+// attached, the debugger reports a stop, the frame timeline is released before the machine
+// runs. Main thread only, like the emulator.
 class Machine
 {
 public:
@@ -58,6 +65,8 @@ public:
     // --- Parts ----------------------------------------------------------------------------
     adm::AmigaEmulator& Emulator() { return *m_emulator; }
     const adm::AmigaEmulator& Emulator() const { return *m_emulator; }
+    // The run state and every operation on it. Its hooks are this machine's to set - a host
+    // registers here instead - but for isUserMuted, the host's own mute, which has one owner.
     MachineRunControl& Run() { return m_run; }
     const MachineRunControl& Run() const { return m_run; }
     // PC breakpoints, watchpoints and the exception / beam / disk / Copper breaks.
@@ -72,20 +81,16 @@ public:
     // Loads the bundled core if none is loaded. A core that is not this build's is refused
     // with the reason rather than loaded to crash on a missing export later.
     bool EnsureCoreLoaded(std::string& outError);
-    // Loads the core if it has to, starts the machine the request describes and does what a
-    // new machine needs (NotifyStarted). False, with the reason when there is one, if it did
-    // not start.
+    // Loads the core if it has to, starts the machine the request describes, then re-arms the
+    // breakpoints, drops the DOS breakpoints (keyed to library bases that are gone) and tells
+    // the listeners there is a new machine. False, with the reason when there is one, if it
+    // did not start.
     bool Boot(const BootRequest& request, std::string& outError);
     // Unloads the core. The breakpoints stay, and are set again in the next machine.
     void Stop();
     // Warm boot. False when the emulator had to fall back to a cold restart, which keeps DF0's
-    // disk alone: the other drives are the caller's to refill. Notifies either way.
+    // disk alone: the other drives are the caller's to refill. A new machine either way.
     bool Reset();
-    // A new machine exists: breakpoints are re-armed, DOS breakpoints (keyed to library bases
-    // that are gone) dropped, and the host told. Boot() and Reset() call it; public for the
-    // start routes that still go to the emulator directly (a UAE configuration, a host
-    // executable, a WHDLoad launch).
-    void NotifyStarted();
 
     // --- The host's frame -----------------------------------------------------------------
     // At the start of every host frame, before Step(), whatever is drawn: the run control's
@@ -96,30 +101,28 @@ public:
     // pauses it if a break fired or a run-until-frame target was reached. True if it ran.
     bool Step() { return m_run.Step(); }
 
-    // --- The break filter -----------------------------------------------------------------
-    // A debug break is offered to the BeforeBuiltin filter, then the built-in one (a log-mode
-    // watchpoint that recorded its hit, an access its watchpoint was told to ignore, a DOS
-    // breakpoint whose predicate did not match), then AfterBuiltin. The first to return true
-    // swallows the stop and the machine runs on. One filter per stage.
-    enum class BreakStage { BeforeBuiltin, AfterBuiltin };
-    void SetBreakFilter(BreakStage stage, std::function<bool()> swallow);
-    // The built-in filter swallowed a stop.
-    void SetOnBreakSwallowed(std::function<void()> cb) { m_onBreakSwallowed = std::move(cb); }
+    // --- What a host registers --------------------------------------------------------------
+    // Each returns a handle that takes the registration off again when it is destroyed. A
+    // listener, filter or guard may be added or removed from inside a callback.
 
-    // --- What the host is told ------------------------------------------------------------
-    // The machine stopped by itself: a breakpoint, or a run-until-frame target. The breakpoint
-    // model has counted the hit (and removed a one-shot) by then.
-    void SetOnDebugBreak(std::function<void()> cb) { m_onDebugBreak = std::move(cb); }
-    // A DOS breakpoint is stopping the machine: the line to report it with. Sent from the
-    // break filter, before the stop itself is reported.
-    void SetOnDosBreak(std::function<void(const std::string&)> cb) { m_onDosBreak = std::move(cb); }
-    // After every run of the core - a Step() that advanced, a frame or instruction step - with
-    // that run's debug data still in the emulator.
-    void SetOnMachineRan(std::function<void()> cb) { m_onMachineRan = std::move(cb); }
-    // A new machine: started, or reset. After the built-in bookkeeping.
-    void SetOnNewMachine(std::function<void()> cb) { m_onNewMachine = std::move(cb); }
+    // Told what the machine does, after any listener registered earlier.
+    [[nodiscard]] Subscription Listen(MachineListener& listener);
+
+    // A debug break is offered to the BeforeBuiltin filters, then the machine's own (a log-mode
+    // watchpoint that recorded its hit, an access its watchpoint was told to ignore, a DOS
+    // breakpoint whose predicate did not match), then the AfterBuiltin ones; within a stage, in
+    // the order they were added. The first to return true swallows the stop, the machine runs
+    // on and nobody else is asked.
+    enum class BreakStage { BeforeBuiltin, AfterBuiltin };
+    [[nodiscard]] Subscription AddBreakFilter(BreakStage stage, std::function<bool()> swallow);
+
+    // Asked before turbo is turned on; any one returning false refuses it.
+    [[nodiscard]] Subscription AddTurboGuard(std::function<bool()> allow);
 
 private:
+    struct Registry;
+
+    void NotifyNewMachine();
     bool FilterDebugBreak();
     bool BuiltinBreakFilter();
 
@@ -128,14 +131,8 @@ private:
     MachineRunControl m_run;
     BreakpointModel m_breakpoints;
     DosBreakpoints m_dosBreakpoints;
-
-    std::function<bool()> m_filterBefore;
-    std::function<bool()> m_filterAfter;
-    std::function<void()> m_onBreakSwallowed;
-    std::function<void()> m_onDebugBreak;
-    std::function<void(const std::string&)> m_onDosBreak;
-    std::function<void()> m_onMachineRan;
-    std::function<void()> m_onNewMachine;
+    // Shared with the Subscriptions handed out, which may outlive this machine.
+    std::shared_ptr<Registry> m_registry;
 };
 
 // Fills the execution-control and breakpoint hooks that the console's ArHost and the MCP

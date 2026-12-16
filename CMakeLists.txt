@@ -484,6 +484,7 @@ add_library(adm_core STATIC
     src/core/DosBreakpoints.h
     src/core/Machine.cpp
     src/core/Machine.h
+    src/core/MachineListener.h
     src/core/BlitOpPresets.h
     src/core/LogSnapshots.cpp
     src/core/LogSnapshots.h

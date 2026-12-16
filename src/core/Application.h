@@ -163,7 +163,7 @@ class DebugSymbols;
  * DiskDocument with its own FileListView. Shared views (hex editor, bitmap, etc.)
  * reflect the currently focused/active document.
  */
-class Application
+class Application : private core::MachineListener
 {
 public:
     Application();
@@ -1040,6 +1040,12 @@ private:
     // Before the windows that draw it, so it outlives them; Shutdown() destroys it right after
     // them, while the GL context and the window still exist, and it is null from then on.
     std::unique_ptr<core::Machine> m_machine = std::make_unique<core::Machine>();
+    // What Initialize() registered on it: the listeners, in the order they are told, and the
+    // application's two break filters.
+    std::vector<core::Subscription> m_machineSubscriptions;
+    void OnNewMachine() override;
+    void OnBreakSwallowed() override;
+    void OnFrameComplete(uint64_t frame) override;
     std::unique_ptr<ui::EmulatorView> m_emulatorView;
 
     // Isolated second emulator instance backing the Boot Block Viewer's live-preview tab.

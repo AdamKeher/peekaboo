@@ -132,8 +132,9 @@ TEST(MachineCoordinators, AnIdleDebugSessionSwallowsNoStops)
     DebugSession session;
     session.Init(machine.get(), nullptr, nullptr, nullptr, nullptr, nullptr);
     // What the application installs as the machine's first break filter.
-    machine->SetBreakFilter(Machine::BreakStage::BeforeBuiltin,
-                            [&session]() { return session.ConsumeStopOnEntryWatch(); });
+    const auto filter = machine->AddBreakFilter(Machine::BreakStage::BeforeBuiltin, [&session]() {
+        return session.ConsumeStopOnEntryWatch();
+    });
     EXPECT_FALSE(machine->Run().debugBreakFilter());
 }
 

@@ -48,6 +48,15 @@ void DebugSession::Init(Machine* machine, std::function<void()> reportStop, GdbS
     m_compiledProgram = compiledProgram;
 }
 
+void DebugSession::OnDebugBreak()
+{
+    if (!m_gdbServer)
+        return;
+    uint32_t stopAddr = 0;
+    const auto reason = ClassifyGdbStop(&stopAddr);
+    m_gdbServer->NotifyStopped(reason, stopAddr);
+}
+
 BreakpointModel* DebugSession::Breakpoints()
 {
     return m_machine ? &m_machine->Breakpoints() : nullptr;

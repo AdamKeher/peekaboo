@@ -410,6 +410,27 @@ Application::Application()
 
 Application::~Application() { Shutdown(); }
 
+// --- core::MachineListener: what is the application's own to do about the machine ---------
+
+void Application::OnNewMachine()
+{
+    // A start or a reset invalidates everything keyed to the old machine. The machine has
+    // re-armed its breakpoints and dropped its DOS breakpoints, and the debugger's windows
+    // hear for themselves; the recorded instruction history is kept here.
+    m_cpuTraceHistory.Clear();
+}
+
+void Application::OnBreakSwallowed()
+{
+    RearmSourceStep(); // the stop the machine's filter swallowed ended a source step's run
+}
+
+void Application::OnFrameComplete(uint64_t frame)
+{
+    if (m_exocet && core::PrivateFeatures())
+        m_exocet->OnFrame(frame); // the Exocet proofing record, every frame
+}
+
 void Application::Shutdown()
 {
     m_httpServer.Stop();
@@ -448,6 +469,8 @@ void Application::Shutdown()
     m_aboutView.reset();
     m_identifyView.reset();
     m_floppyDiskView.reset();
+    // Nothing hears about the machine from here on: the listeners are about to go.
+    m_machineSubscriptions.clear();
     m_emulatorView.reset();
     m_debuggerView.reset();
     // The emulator goes here - its core unloaded, its audio device closed - as it did when the
@@ -565,64 +588,29 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     // Build the emulator display-filter GL resources up front (see EmulatorView::InitGraphics).
     m_emulatorView->InitGraphics();
 
-    // Fans out rather than replacing: the debugger window still gets its break banner, and an
-    // attached GDB gets the stop reply it has been waiting for since the last resume. This runs
-    // AFTER the break filter below, so log-mode watchpoint hits the UI deliberately swallows do
-    // not reach GDB either.
-    m_machine->SetOnDebugBreak([this]() {
-        m_debuggerView->NotifyDebugBreak();
-        uint32_t stopAddr = 0;
-        const auto reason = m_debugSession.ClassifyGdbStop(&stopAddr);
-        m_gdbServer.NotifyStopped(reason, stopAddr);
-    });
+    // Who hears what the machine does, in the order they are told (core::MachineListener). The
+    // emulator window registered itself when it was made, so it is first. A stop reaches the
+    // debugger's windows before an attached GDB gets its stop reply; every whole emulated frame
+    // reaches the frame history, then the scenario recorder, then Exocet's proofing record.
+    m_machineSubscriptions.push_back(m_machine->Listen(*m_debuggerView));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_debugSession));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_timeline));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_scenarioRecorder));
+    m_machineSubscriptions.push_back(m_machine->Listen(*this));
+
     // The machine's own filter decides a stop was not worth showing when it was a log-mode
     // watchpoint (which records and keeps going), an access a watchpoint was told to ignore
     // (TRAIN IGNORE) or a DOS breakpoint whose name predicate did not match. The application
     // adds one filter before that and one after.
     // The stop-on-entry trap is ours and must not surface as a user-visible break.
-    m_machine->SetBreakFilter(core::Machine::BreakStage::BeforeBuiltin,
-                              [this]() { return m_debugSession.ConsumeStopOnEntryWatch(); });
-    // The stop the machine's filter swallowed ended a source step's run in the core.
-    m_machine->SetOnBreakSwallowed([this]() { RearmSourceStep(); });
+    m_machineSubscriptions.push_back(
+        m_machine->AddBreakFilter(core::Machine::BreakStage::BeforeBuiltin,
+                                  [this]() { return m_debugSession.ConsumeStopOnEntryWatch(); }));
     // A source step running over a call or to a return: its own stops are swallowed.
-    m_machine->SetBreakFilter(core::Machine::BreakStage::AfterBuiltin,
-                              [this]() { return FilterSourceStepBreak(); });
-    // A DOS breakpoint that is a real stop: say which rule and what it carried, so the break
-    // banner is not just an address.
-    m_machine->SetOnDosBreak([this](const std::string& banner) {
-        if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr)
-            console->AddOutputLine(banner);
-    });
+    m_machineSubscriptions.push_back(m_machine->AddBreakFilter(
+        core::Machine::BreakStage::AfterBuiltin, [this]() { return FilterSourceStepBreak(); }));
     if (auto* console = m_debuggerView->GetConsoleView())
         console->SetSourceDebugHooks(MakeSourceDebugHooks());
-
-    // Every whole emulated frame, at its boundary. The frame-history recorder hangs off
-    // this rather than sampling once per redraw because Update() runs a catch-up batch of
-    // up to a dozen frames when the host misses a beat, and a sampled recorder saw only the
-    // last of them - every frame it missed was a hole that later stranded a seek or stopped
-    // a playback dead in the middle of a range.
-    // There is one callback slot, and three things need every frame: the timeline recorder,
-    // the scenario recorder and Exocet's proofing record. Fanned out here rather than either of
-    // them owning it.
-    if (auto* emu = m_emulatorView->GetEmulator())
-        emu->SetOnFrameComplete([this](uint64_t frame) {
-            m_timeline.RecordFrame(frame);
-            m_scenarioRecorder.OnFrameComplete(frame);
-            if (m_exocet && core::PrivateFeatures())
-                m_exocet->OnFrame(frame); // the Exocet proofing record, every frame
-        });
-
-    // Anything that runs the machine live takes it back off the timeline first. Without one
-    // choke point the transport carries on replaying into a machine that is running
-    // underneath it, and the picture stops matching the playhead. Routed through the view
-    // so every caller is covered - toolbar, hotkey, console, MCP - rather than only the one
-    // button that remembered to ask.
-    m_emulatorView->SetOnBeforeMachineRuns([this]() {
-        // A replayed frame runs through the very same step path; it must not release the
-        // timeline it is being driven by.
-        if (!m_timeline.IsReplayInProgress())
-            ReleaseTimelineMachine();
-    });
 
     // GIF capture on a stopped emulator boots the active document, same as the Run action.
     m_emulatorView->SetOnStartEmulator([this]() { RunAdf(); });
@@ -656,15 +644,6 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
                 return {};
             });
     }
-
-    m_machine->SetOnNewMachine([this]() {
-        // A start or a reset invalidates everything keyed to the old machine. The machine has
-        // re-armed its breakpoints and dropped its DOS breakpoints (core::Machine::NotifyStarted);
-        // the recorded instruction history and the memory map are the application's.
-        m_cpuTraceHistory.Clear();
-        if (m_debuggerView)
-            m_debuggerView->MarkMemoryRegionsDirty();
-    });
 
     m_emulatorView->SetGetDocumentInfos([this]() { return GetDiskDocumentInfos(); });
     m_emulatorView->SetOnMountDocument(

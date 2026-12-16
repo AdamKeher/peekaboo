@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "GdbServer.h"
+#include "MachineListener.h"
 #include "TimeTravel.h"
 
 namespace adm {
@@ -34,9 +35,14 @@ class Machine;
  *
  * Extracted from Application.
  */
-class DebugSession
+class DebugSession : public MachineListener
 {
 public:
+    // The machine stopped by itself: an attached GDB gets the stop reply it has been waiting
+    // for since the last resume. A stop the break filter swallowed never gets here, so log-mode
+    // watchpoint hits do not reach GDB either.
+    void OnDebugBreak() override;
+
     /**
      * @brief Supply the collaborators the session drives.
      *

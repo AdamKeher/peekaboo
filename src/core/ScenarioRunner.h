@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "GuestDebug.h"
+#include "MachineListener.h"
 #include "ScenarioFile.h"
 
 namespace adm {
@@ -21,13 +22,13 @@ namespace adm::core {
  * Start() takes the seed and arms the machine; OnFrameComplete() appends one frame's input
  * and must be called for EVERY completed frame - Update() runs a catch-up batch of up to a
  * dozen frames per host redraw, and sampling once per redraw would keep only the last of
- * each batch. AmigaEmulator::SetOnFrameComplete is the hook that fires for all of them.
+ * each batch. The machine's OnFrameComplete (core::MachineListener) fires for all of them.
  *
  * Recording is refused outright in the two cases where the result could not be replayed:
  * while any drive is bridged to real hardware (a physical platter cannot be rewound - the
  * same rule FrameTimeline::RecordFrame applies), and when the machine is not running.
  */
-class ScenarioRecorder
+class ScenarioRecorder : public MachineListener
 {
 public:
     struct Options
@@ -48,8 +49,9 @@ public:
     ~ScenarioRecorder();
 
     bool Start(AmigaEmulator& emu, Options options, std::string& error);
-    // One completed frame. Cheap: it copies the input the core already resolved.
-    void OnFrameComplete(uint64_t frame);
+    // One completed frame, from the machine it listens to. Cheap: it copies the input the core
+    // already resolved.
+    void OnFrameComplete(uint64_t frame) override;
     // Writes the file and disarms. Fails (and keeps recording) if nothing was captured.
     bool Stop(const std::filesystem::path& path, std::string& error);
     // Disarms without writing anything.

@@ -41,7 +41,7 @@ namespace adm::ui {
 
 class EmulatorFilter;
 
-class EmulatorView
+class EmulatorView : private core::MachineListener
 {
 public:
     // The window onto `machine`, which outlives it. The machine is the application's
@@ -519,6 +519,14 @@ private:
     // null: the checks against it predate the machine being someone else's.
     adm::AmigaEmulator* const m_emulator;
     core::MachineRunControl& m_run;
+    // What this window does about the machine (core::MachineListener): the mouse is let go when
+    // it pauses, and a GIF being recorded takes every frame that ran. Registered first of all
+    // the machine's listeners, by the constructor; taken off again with the window.
+    void OnPaused() override { ReleaseMouse(); }
+    void OnAdvanced() override { CaptureGifFrameIfRecording(); }
+    core::Subscription m_machineListening;
+    // Turbo is refused while a live drive needs servicing in real time.
+    core::Subscription m_turboGuard;
     GLFWwindow* m_window = nullptr;
     void DrawEmulatorContent();
     void DrawFullscreenOverlay();
@@ -708,14 +716,6 @@ private:
     // Called to start the emulator (mount the active document and power on) when GIF capture is
     // requested while nothing is running. Wired by Application to RunAdf().
     std::function<void()> m_onStartEmulator;
-    // Fired immediately before the machine is about to run under its own steam - resume,
-    // any step, run-until. See SetOnBeforeMachineRuns().
-    std::function<void()> m_onBeforeMachineRuns;
-    void NotifyMachineWillRun()
-    {
-        if (m_onBeforeMachineRuns)
-            m_onBeforeMachineRuns();
-    }
 
     // Returns the list of open documents for the drive "Images" submenu
     std::function<std::vector<ui::DiskDocumentInfo>()> m_getDocumentInfos;
@@ -778,14 +778,6 @@ public:
         m_exocetVideoUnavailable = std::move(unavailable);
         m_setUpExocetVideo = std::move(setUp);
     }
-
-    // Fired just before anything makes the machine run: resume, step frame/instruction/over,
-    // end-frame, run-until, and SetPausedState(false). The frame-history transport uses it
-    // to take the machine off timeline playback, which otherwise carries on replaying
-    // recorded frames into a machine that is running live underneath it. Every route in
-    // (toolbar, hotkey, console, MCP) comes through here, which is the point of having it
-    // rather than a call at each call site.
-    void SetOnBeforeMachineRuns(std::function<void()> cb) { m_onBeforeMachineRuns = std::move(cb); }
 
     // Whether the stop the last debug-break callback reported was a break the core raised (a
     // breakpoint, watchpoint, exception...) rather than a run-until-frame target being reached.

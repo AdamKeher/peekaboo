@@ -1,5 +1,6 @@
 #include "Machine.h"
 
+#include <algorithm>
 #include <exception>
 
 #include "EmulatorMemoryAccess.h"
@@ -7,9 +8,118 @@
 
 namespace adm::core {
 
+// Who is registered. Entries are never moved while a callback is running: one that is taken off
+// during a dispatch is blanked and swept out when the outermost dispatch ends, and one that is
+// added lands at the end, where a dispatch already under way reaches it.
+struct Machine::Registry
+{
+    struct Listener
+    {
+        uint64_t id = 0;
+        MachineListener* listener = nullptr; // null once removed
+    };
+    struct Filter
+    {
+        uint64_t id = 0;
+        BreakStage stage = BreakStage::BeforeBuiltin;
+        std::function<bool()> fn; // empty once removed
+    };
+    struct Guard
+    {
+        uint64_t id = 0;
+        std::function<bool()> fn; // empty once removed
+    };
+
+    std::vector<Listener> listeners;
+    std::vector<Filter> filters;
+    std::vector<Guard> guards;
+    uint64_t nextId = 1;
+    int depth = 0;
+    bool dirty = false;
+
+    struct Scope
+    {
+        explicit Scope(Registry& registry) : r(registry) { ++r.depth; }
+        ~Scope()
+        {
+            if (--r.depth == 0 && r.dirty)
+                r.Sweep();
+        }
+        Registry& r;
+    };
+
+    void Sweep()
+    {
+        std::erase_if(listeners, [](const Listener& e) { return !e.listener; });
+        std::erase_if(filters, [](const Filter& e) { return !e.fn; });
+        std::erase_if(guards, [](const Guard& e) { return !e.fn; });
+        dirty = false;
+    }
+
+    void Remove(uint64_t id)
+    {
+        for (auto& e : listeners)
+            if (e.id == id)
+                e.listener = nullptr;
+        for (auto& e : filters)
+            if (e.id == id)
+                e.fn = nullptr;
+        for (auto& e : guards)
+            if (e.id == id)
+                e.fn = nullptr;
+        if (depth == 0)
+            Sweep();
+        else
+            dirty = true;
+    }
+
+    template <typename Fn> void Notify(Fn&& fn)
+    {
+        Scope scope(*this);
+        for (size_t i = 0; i < listeners.size(); ++i)
+            if (MachineListener* listener = listeners[i].listener)
+                fn(*listener);
+    }
+
+    bool AnyFilterSwallows(BreakStage stage)
+    {
+        Scope scope(*this);
+        for (size_t i = 0; i < filters.size(); ++i) {
+            if (filters[i].stage != stage || !filters[i].fn)
+                continue;
+            // A copy: the filter may take itself off, which blanks the entry it is called from.
+            const auto fn = filters[i].fn;
+            if (fn())
+                return true;
+        }
+        return false;
+    }
+
+    bool EveryGuardAllows()
+    {
+        Scope scope(*this);
+        for (size_t i = 0; i < guards.size(); ++i) {
+            if (!guards[i].fn)
+                continue;
+            const auto fn = guards[i].fn;
+            if (!fn())
+                return false;
+        }
+        return true;
+    }
+
+    static Subscription MakeSubscription(const std::shared_ptr<Registry>& registry, uint64_t id)
+    {
+        return Subscription([weak = std::weak_ptr<Registry>(registry), id]() {
+            if (auto r = weak.lock())
+                r->Remove(id);
+        });
+    }
+};
+
 Machine::Machine()
     : m_emulator(std::make_unique<adm::AmigaEmulator>()), m_run(m_emulator.get()),
-      m_breakpoints(&m_run)
+      m_breakpoints(&m_run), m_registry(std::make_shared<Registry>())
 {
     try {
         std::filesystem::path emuPath = std::filesystem::canonical("./emulation");
@@ -18,20 +128,55 @@ Machine::Machine()
         Logger::Error("Emulator: Failed to resolve emulation directory: {}", e.what());
     }
 
+    // The run control and the emulator each have one slot per event; everything registered
+    // here hangs off them.
+    Registry* registry = m_registry.get();
+    m_run.onWillRun = [registry]() { registry->Notify([](auto& l) { l.OnWillRun(); }); };
+    m_run.onPaused = [registry]() { registry->Notify([](auto& l) { l.OnPaused(); }); };
+    m_run.onAdvanced = [registry]() { registry->Notify([](auto& l) { l.OnAdvanced(); }); };
+    m_run.onMachineRan = [registry]() { registry->Notify([](auto& l) { l.OnMachineRan(); }); };
+    m_run.canEnterTurbo = [registry]() { return registry->EveryGuardAllows(); };
     m_run.debugBreakFilter = [this]() { return FilterDebugBreak(); };
     m_run.onDebugBreak = [this]() {
         // First, so the hit is counted (and a one-shot gone) before anything reports the stop.
         m_breakpoints.OnDebugBreak();
-        if (m_onDebugBreak)
-            m_onDebugBreak();
+        m_registry->Notify([](auto& l) { l.OnDebugBreak(); });
     };
-    m_run.onMachineRan = [this]() {
-        if (m_onMachineRan)
-            m_onMachineRan();
-    };
+    m_emulator->SetOnFrameComplete([registry](uint64_t frame) {
+        registry->Notify([frame](auto& l) { l.OnFrameComplete(frame); });
+    });
 }
 
-Machine::~Machine() = default;
+Machine::~Machine()
+{
+    // The emulator outlives the registry's users by a moment; it must not call back into it.
+    m_emulator->SetOnFrameComplete(nullptr);
+}
+
+Subscription Machine::Listen(MachineListener& listener)
+{
+    const uint64_t id = m_registry->nextId++;
+    m_registry->listeners.push_back({id, &listener});
+    return Registry::MakeSubscription(m_registry, id);
+}
+
+Subscription Machine::AddBreakFilter(BreakStage stage, std::function<bool()> swallow)
+{
+    if (!swallow)
+        return {};
+    const uint64_t id = m_registry->nextId++;
+    m_registry->filters.push_back({id, stage, std::move(swallow)});
+    return Registry::MakeSubscription(m_registry, id);
+}
+
+Subscription Machine::AddTurboGuard(std::function<bool()> allow)
+{
+    if (!allow)
+        return {};
+    const uint64_t id = m_registry->nextId++;
+    m_registry->guards.push_back({id, std::move(allow)});
+    return Registry::MakeSubscription(m_registry, id);
+}
 
 bool Machine::EnsureCoreLoaded(std::string& outError)
 {
@@ -53,6 +198,10 @@ bool Machine::EnsureCoreLoaded(std::string& outError)
 
 bool Machine::Boot(const BootRequest& request, std::string& outError)
 {
+    if (request.kind == BootRequest::Kind::MountProfile && !request.profile) {
+        outError = "no launch profile to start from";
+        return false;
+    }
     if (!EnsureCoreLoaded(outError))
         return false;
 
@@ -66,11 +215,22 @@ bool Machine::Boot(const BootRequest& request, std::string& outError)
             break;
         case BootRequest::Kind::Executable:
             ok = m_emulator->RunExecutable(request.bytes, request.name);
+            if (!ok)
+                outError = "failed to create or boot the compatibility ADF";
+            break;
+        case BootRequest::Kind::HostExecutable:
+            ok = m_emulator->RunHostExecutable(request.path, outError);
+            break;
+        case BootRequest::Kind::UaeConfig:
+            ok = m_emulator->LoadUaeConfig(request.path);
             break;
         case BootRequest::Kind::ConfiguredMounts:
             ok = m_emulator->StartConfiguredHostMounts(outError, request.baseUaeConfig);
             if (!ok && !outError.empty())
                 Logger::Error("Emulator: {}", outError);
+            break;
+        case BootRequest::Kind::MountProfile:
+            ok = m_emulator->StartHostMountProfile(*request.profile, outError);
             break;
     }
     if (!ok)
@@ -82,7 +242,7 @@ bool Machine::Boot(const BootRequest& request, std::string& outError)
         m_emulator->SetFrameStopTarget(0);
         m_run.ApplyTurbo();
     }
-    NotifyStarted();
+    NotifyNewMachine();
     return true;
 }
 
@@ -99,18 +259,17 @@ bool Machine::Reset()
     // hence the unpause before anything else.
     m_run.ClearPause();
     const bool warm = m_emulator->Reset();
-    NotifyStarted();
+    NotifyNewMachine();
     return warm;
 }
 
 // The breakpoint nodes survive a reset but the CPU re-init stops them firing, so they are
 // re-armed; DOS breakpoints are keyed to library bases that no longer exist, so they go.
-void Machine::NotifyStarted()
+void Machine::NotifyNewMachine()
 {
     m_breakpoints.NotifyEmulatorReset();
     m_dosBreakpoints.Clear();
-    if (m_onNewMachine)
-        m_onNewMachine();
+    m_registry->Notify([](auto& l) { l.OnNewMachine(); });
 }
 
 void Machine::BeginHostFrame()
@@ -119,21 +278,15 @@ void Machine::BeginHostFrame()
     m_breakpoints.Tick();
 }
 
-void Machine::SetBreakFilter(BreakStage stage, std::function<bool()> swallow)
-{
-    (stage == BreakStage::BeforeBuiltin ? m_filterBefore : m_filterAfter) = std::move(swallow);
-}
-
 bool Machine::FilterDebugBreak()
 {
-    if (m_filterBefore && m_filterBefore())
+    if (m_registry->AnyFilterSwallows(BreakStage::BeforeBuiltin))
         return true;
     if (BuiltinBreakFilter()) {
-        if (m_onBreakSwallowed)
-            m_onBreakSwallowed();
+        m_registry->Notify([](auto& l) { l.OnBreakSwallowed(); });
         return true;
     }
-    return m_filterAfter && m_filterAfter();
+    return m_registry->AnyFilterSwallows(BreakStage::AfterBuiltin);
 }
 
 bool Machine::BuiltinBreakFilter()
@@ -155,8 +308,8 @@ bool Machine::BuiltinBreakFilter()
         return false;
     if (decision.resume)
         return true;
-    if (m_onDosBreak)
-        m_onDosBreak(DosBreakpoints::StopBanner(decision));
+    const std::string banner = DosBreakpoints::StopBanner(decision);
+    m_registry->Notify([&banner](auto& l) { l.OnDosBreak(banner); });
     return false;
 }
 

@@ -165,6 +165,38 @@ struct Stores
     adm::core::LibraryCallTracer libraryTracer;
 };
 
+// What this process does about the machine, where the application has its windows listen.
+struct MachineEvents : adm::core::MachineListener
+{
+    MachineEvents(adm::core::Machine& m, HeadlessConsole& c, Stores& s)
+        : machine(m), console(c), stores(s)
+    {
+    }
+
+    // What Application does once per redraw after the core has run: the frame's instructions
+    // go into the rolling history. No-op unless configure_cpu_trace_history turned it on.
+    void OnMachineRan() override
+    {
+        auto& emu = machine.Emulator();
+        if (emu.IsCpuTraceEnabled())
+            stores.cpuTraceHistory.AppendFrame(emu.GetCpuTracePtr(), emu.GetCpuTraceCount(),
+                                               emu.GetTotalFrameCount(), emu.GetFrameStartCycle());
+    }
+    void OnDebugBreak() override { console.OnDebugBreak(); }
+    // A DOS breakpoint that stopped the machine, and what the call carried. The application's
+    // console prints it; here the log does.
+    void OnDosBreak(const std::string& banner) override
+    {
+        adm::core::Logger::Info("Debugger: {}", banner);
+    }
+    // A start or a reset invalidates everything keyed to the old machine.
+    void OnNewMachine() override { stores.cpuTraceHistory.Clear(); }
+
+    adm::core::Machine& machine;
+    HeadlessConsole& console;
+    Stores& stores;
+};
+
 // Application::SetupMcpServer for a machine with no windows: the hooks that reach the emulator,
 // the console and the stores above. The rest stay null.
 adm::core::McpHost MakeMcpHost(HeadlessHost* headless, HeadlessConsole* console, Stores* stores)
@@ -354,21 +386,8 @@ int main(int argc, char** argv)
     Stores stores;
     HeadlessConsole console(&headless, &stores.states, &stores.annotations);
 
-    // What Application does once per redraw after the core has run: the frame's instructions
-    // go into the rolling history. No-op unless configure_cpu_trace_history turned it on.
-    machine.SetOnMachineRan([&machine, &stores]() {
-        auto& emu = machine.Emulator();
-        if (emu.IsCpuTraceEnabled())
-            stores.cpuTraceHistory.AppendFrame(emu.GetCpuTracePtr(), emu.GetCpuTraceCount(),
-                                               emu.GetTotalFrameCount(), emu.GetFrameStartCycle());
-    });
-    machine.SetOnDebugBreak([&console]() { console.OnDebugBreak(); });
-    // A DOS breakpoint that stopped the machine, and what the call carried. The application's
-    // console prints it; here the log does.
-    machine.SetOnDosBreak(
-        [](const std::string& line) { adm::core::Logger::Info("Debugger: {}", line); });
-    // A reset invalidates everything keyed to the old machine.
-    machine.SetOnNewMachine([&stores]() { stores.cpuTraceHistory.Clear(); });
+    MachineEvents events(machine, console, stores);
+    const adm::core::Subscription listening = machine.Listen(events);
 
     if (!launch.model.empty() && !headless.SelectModel(launch.model)) {
         adm::core::Logger::Error("Startup: unknown machine model '{}'", launch.model);
