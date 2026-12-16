@@ -9,6 +9,8 @@
 // with the application. Needs the PuAE core next to the executable; boots whatever Kickstart the
 // emulation folder has, or AROS.
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -90,6 +92,78 @@ json RunFor(Client& c, uint64_t frames)
     return c.Tool("run_until_frame", {{"frame", now + frames}, {"wait", true}, {"turbo", true}});
 }
 
+// Saved states through both front ends, which share the machine's store and its restore: one
+// saved by the save_state tool is restored by the console's STATE LOAD, and the other way round.
+void ExerciseSavedStates(Client& c)
+{
+    // Somewhere in chip RAM nothing is using this early in a boot. The machine is paused
+    // throughout but for the frames run below.
+    const char* const addr = "00070000";
+    const auto peek = [&]() {
+        return c.Tool("read_memory", {{"addr", addr}, {"len", 4}}).value("hex", std::string("?"));
+    };
+    const auto poke = [&](const char* hex) {
+        return c.Tool("write_memory", {{"addr", addr}, {"hex", hex}}).value("ok", false);
+    };
+    const auto sameHex = [](std::string a, const char* b) {
+        std::erase(a, ' ');
+        std::transform(a.begin(), a.end(), a.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        return a == b;
+    };
+
+    // A state is the machine at the start of the current frame, so the marker has to be a
+    // frame old before it is in one.
+    Check(poke("C0DEF00D"), "write_memory");
+    const json aged = RunFor(c, 2);
+    Check(aged.value("reached", false), "two frames on", aged.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker survives two frames", peek());
+
+    const json saved = c.Tool("save_state", {{"name", "by-tool"}});
+    Check(saved.value("ok", false), "save_state", saved.dump());
+    const json consoleSave = c.Tool("exec_console", {{"cmd", "STATE SAVE by-console"}});
+    Check(consoleSave.dump().find("Saved snapshot 'by-console'") != std::string::npos, "STATE SAVE",
+          consoleSave.dump());
+
+    const json listed = c.Tool("list_states");
+    int known = 0;
+    for (const auto& s : listed.value("states", json::array())) {
+        const std::string name = s.value("name", "");
+        known += name == "by-tool" || name == "by-console";
+    }
+    Check(known == 2, "list_states has the tool's state and the console's", listed.dump());
+    const json consoleList = c.Tool("exec_console", {{"cmd", "STATE"}});
+    Check(consoleList.dump().find("by-tool") != std::string::npos,
+          "STATE lists the state the tool saved", consoleList.dump());
+
+    Check(poke("11223344"), "overwrite the marker");
+    const json consoleLoad = c.Tool("exec_console", {{"cmd", "STATE LOAD by-tool"}});
+    Check(consoleLoad.dump().find("Restored snapshot 'by-tool'") != std::string::npos,
+          "STATE LOAD restores the state the tool saved", consoleLoad.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker is back after STATE LOAD", peek());
+
+    Check(poke("11223344"), "overwrite the marker again");
+    const json loaded = c.Tool("load_state", {{"name", "by-console"}});
+    Check(loaded.value("ok", false), "load_state restores the state the console saved",
+          loaded.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker is back after load_state", peek());
+
+    const json missing = c.Tool("load_state", {{"name", "never-saved"}});
+    Check(missing.contains("error"), "load_state refuses a state that does not exist",
+          missing.dump());
+
+    // The machine still runs after a restore.
+    const json after = RunFor(c, 5);
+    Check(after.value("reached", false), "the machine runs on from a restored state", after.dump());
+
+    const json removed = c.Tool("delete_state", {{"name", "by-tool"}});
+    Check(removed.value("ok", false), "delete_state", removed.dump());
+    const json consoleDelete = c.Tool("exec_console", {{"cmd", "STATE DELETE by-console"}});
+    Check(consoleDelete.dump().find("Deleted snapshot 'by-console'") != std::string::npos,
+          "STATE DELETE", consoleDelete.dump());
+    Check(c.Tool("list_states").value("states", json::array()).empty(), "no states are left");
+}
+
 void Exercise(Client& c)
 {
     Check(c.Status("/tools", false) == 401, "GET /tools without the token is refused");
@@ -159,6 +233,8 @@ void Exercise(Client& c)
 
     const json console = c.Tool("exec_console", {{"cmd", "r"}});
     Check(console.dump().find("PC") != std::string::npos, "exec_console runs a command");
+
+    ExerciseSavedStates(c);
 }
 
 } // namespace

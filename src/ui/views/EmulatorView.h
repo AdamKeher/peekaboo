@@ -527,6 +527,8 @@ private:
     core::Subscription m_machineListening;
     // Turbo is refused while a live drive needs servicing in real time.
     core::Subscription m_turboGuard;
+    // A state saved with a live drive attached says what it does not capture.
+    core::Subscription m_saveStateCaveat;
     GLFWwindow* m_window = nullptr;
     void DrawEmulatorContent();
     void DrawFullscreenOverlay();

@@ -13,6 +13,7 @@
 #include "AmigaEmulator.h"
 #include "BreakpointModel.h"
 #include "Constants.h"
+#include "EmulatorStateStore.h"
 #include "UaeAssembler.h"
 
 namespace adm::core {
@@ -248,6 +249,19 @@ void WireArBreakpointHooks(ArHost& host, BreakpointModel* bps,
     host.toggleCopperBreakpoint = [bps](uint32_t addr) {
         if (bps)
             bps->ToggleCopperBreakpointAt(addr);
+    };
+}
+
+void WireArStateStoreHooks(ArHost& host, EmulatorStateStore* states)
+{
+    if (!states)
+        return;
+    host.deleteState = [states](const std::string& name) { return states->Remove(name); };
+    host.listStates = [states]() {
+        std::vector<ArHost::StateEntry> out;
+        for (const auto& s : states->List())
+            out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
+        return out;
     };
 }
 

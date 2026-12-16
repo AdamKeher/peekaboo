@@ -81,6 +81,10 @@ public:
         if (!IsReplayInProgress())
             ReleaseMachine();
     }
+    // A named state puts the machine somewhere the timeline knows nothing about, so it cannot
+    // go on replaying onto it. Released before the restore, not after: the release hands the
+    // recorded frame back to the machine, and that must not land on top of the restored state.
+    void OnWillRestoreState() override { ReleaseMachine(); }
 
     FrameTimeline(const FrameTimeline&) = delete;
     FrameTimeline& operator=(const FrameTimeline&) = delete;

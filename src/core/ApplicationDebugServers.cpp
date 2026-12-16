@@ -29,7 +29,6 @@
 #include "CapsImageLoader.h"
 #include "Constants.h"
 #include "DmsConverter.h"
-#include "EmulatorStateOps.h"
 #include "ExtAdfConverter.h"
 #include "HexUtil.h"
 #include "IpfConverter.h"
@@ -563,15 +562,9 @@ void Application::SetupMcpServer()
     };
     host.source = MakeSourceDebugHooks();
 
-    host.states = &m_stateStore;
-    host.activeDocumentPath = [this]() -> std::string {
-        auto* doc = GetActiveDocument();
-        return doc ? doc->currentFilePath : std::string{};
-    };
-    host.refreshBreakpoints = [this]() {
-        if (auto* bps = Breakpoints())
-            bps->MarkNeedsRefresh();
-    };
+    // save_state / load_state came with WireMachineHostHooks; this is the store they fill.
+    host.states = &m_machine->States();
+    host.activeDocumentPath = [this]() { return ActiveDocumentPath(); };
 
     host.execConsole = [this](const std::string& cmd) -> std::string {
         if (auto* console = m_debuggerView->GetConsoleView())

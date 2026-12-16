@@ -18,6 +18,8 @@ HeadlessHost::HeadlessHost()
     m_machine.Emulator().SetAudioDeviceEnabled(false);
     m_machine.Emulator().SetMuted(true);
     m_machine.Run().isUserMuted = []() { return true; }; // turbo ending must not unmute it
+    // A saved state is recorded against the one document, and restored only onto it.
+    m_machine.SetDocumentPathSource([this]() { return m_documentPath; });
 }
 
 bool HeadlessHost::SelectModel(const std::string& id)

@@ -107,6 +107,16 @@ EmulatorView::EmulatorView(core::Machine& machine)
     // while a live drive needs servicing in real time, and the user's own mute outlasts turbo's.
     m_machineListening = m_machine.Listen(*this);
     m_turboGuard = m_machine.AddTurboGuard([this]() { return !AnyDriveBridged(); });
+    // A saved state captures the emulated machine, not the drive. Nothing in it describes
+    // where a physical head is or what disk is in the drive, so a later restore silently puts
+    // the two out of step. Saving is still allowed - the state is fine for everything except
+    // the live slot - but it must not look clean.
+    m_saveStateCaveat = m_machine.AddSaveStateCaveat([this]() -> std::string {
+        if (!AnyDriveBridged())
+            return {};
+        return "A drive is backed by real hardware; this state does not capture the physical "
+               "disk or head position and will not restore it.";
+    });
     m_run.isUserMuted = [this]() { return m_isMuted; };
 }
 

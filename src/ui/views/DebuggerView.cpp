@@ -1072,20 +1072,6 @@ void DebuggerView::SetOnGetRecentFiles(std::function<std::vector<std::string>()>
         m_consoleView->m_onGetRecentFiles = std::move(cb);
 }
 
-void DebuggerView::SetStateSnapshotHooks(
-    std::function<std::string(const std::string&, bool, std::string&)> save,
-    std::function<std::string(const std::string&)> load,
-    std::function<bool(const std::string&)> remove,
-    std::function<std::vector<core::ArHost::StateEntry>()> list)
-{
-    if (!m_consoleView)
-        return;
-    m_consoleView->m_onSaveState = std::move(save);
-    m_consoleView->m_onLoadState = std::move(load);
-    m_consoleView->m_onDeleteState = std::move(remove);
-    m_consoleView->m_onListStates = std::move(list);
-}
-
 void DebuggerView::SetScrubberFrameTimeline(bool enabled, bool recording, uint64_t oldest,
                                             uint64_t newest, uint64_t position)
 {

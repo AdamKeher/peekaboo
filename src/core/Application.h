@@ -64,7 +64,6 @@
 #include "DocumentTransfer.h"
 #include "DosBreakpoints.h"
 #include "ElfHunkMap.h"
-#include "EmulatorStateStore.h"
 #include "ExecIntrospect.h"
 #include "FileOperationService.h"
 #include "FrameHistory.h"
@@ -1204,8 +1203,6 @@ private:
     ImGuiID m_mainDockId = 0;
     // Everything the UI introspection/mutation helpers need about the current window registry.
     ui::UiSources MakeUiSources();
-    // Named machine-state snapshots used by the save_state / load_state MCP tools.
-    core::EmulatorStateStore m_stateStore;
     // Named raw memory snapshots for the snapshot_memory / diff_snapshots tools.
     core::MemorySnapshotStore m_memorySnapshots;
     // Rolling instruction history behind get_cpu_trace / find_in_trace / library-call tracing.
@@ -1304,6 +1301,12 @@ private:
     // Why the machine stopped, for the GDB stop reply.
     // The machine's breakpoints: the list the Breakpoints window shows, shared with GDB.
     core::BreakpointModel* Breakpoints() { return m_machine ? &m_machine->Breakpoints() : nullptr; }
+    // The focused document's file, or empty: what a saved state is recorded against, and what
+    // the tools that take a document default to.
+    std::string ActiveDocumentPath() const
+    {
+        return m_activeDocument ? m_activeDocument->currentFilePath : std::string{};
+    }
     void SetupGdbServer();
     // Watches for the launched program's seglist to appear and halts it at its entry point.
     // Called once per frame; a no-op unless a stop-on-entry launch is in flight.

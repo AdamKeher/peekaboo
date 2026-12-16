@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "EmulatorStateStore.h"
@@ -41,8 +42,11 @@ struct StateOpResult
 StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
                                 const std::string& name, const std::string& document, bool persist);
 
-// Restore the snapshot called `name` onto the running machine.
+// Restore the snapshot called `name` onto the running machine. `beforeApply`, if given, is
+// called once every check has passed, just before the machine is overwritten: a restore that is
+// refused has disturbed nothing.
 StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
-                                const std::string& name, const std::string& document);
+                                const std::string& name, const std::string& document,
+                                const std::function<void()>& beforeApply = {});
 
 } // namespace adm::core

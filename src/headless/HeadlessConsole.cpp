@@ -12,7 +12,6 @@
 #include "core/CdMedia.h"
 #include "core/CopperDisassembler.h"
 #include "core/EmulatorMemoryAccess.h"
-#include "core/EmulatorStateOps.h"
 #include "core/HexUtil.h"
 #include "core/Logger.h"
 #include "core/MemoryAnnotations.h"
@@ -28,9 +27,8 @@ constexpr int kMaxScrollPages = 64;
 
 } // namespace
 
-HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::EmulatorStateStore* states,
-                                 core::MemoryAnnotations* annotations)
-    : m_headless(headless), m_states(states), m_annotations(annotations),
+HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations)
+    : m_headless(headless), m_annotations(annotations),
       m_disassembler([headless](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
                                 uint32_t& nextPc) {
           return headless->Machine().Emulator().Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
@@ -147,27 +145,10 @@ void HeadlessConsole::BuildInterpreter()
             headless->Start();
     };
 
-    // Whole-machine snapshots: the store the save_state / load_state MCP tools use, through the
-    // same checks (EmulatorStateOps).
-    host.saveState = [this, headless](const std::string& name, bool persist,
-                                      std::string& outWarning) -> std::string {
-        const auto r = core::SaveEmulatorState(headless->Machine().Emulator(), *m_states, name,
-                                               headless->DocumentPath(), persist);
-        outWarning = r.warning;
-        return r.error;
-    };
-    host.loadState = [this, headless](const std::string& name) -> std::string {
-        const auto r = core::LoadEmulatorState(headless->Machine().Emulator(), *m_states, name,
-                                               headless->DocumentPath());
-        return r.ok ? std::string{} : r.error;
-    };
-    host.deleteState = [this](const std::string& name) { return m_states->Remove(name); };
-    host.listStates = [this]() {
-        std::vector<core::ArHost::StateEntry> out;
-        for (const auto& s : m_states->List())
-            out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
-        return out;
-    };
+    // Whole-machine snapshots: saving and restoring are the machine's and came with
+    // WireHeadlessHostHooks; listing and deleting are on its store, the one the save_state /
+    // load_state MCP tools use.
+    core::WireArStateStoreHooks(host, &machine->States());
 
     host.resetEmulator = [machine]() {
         if (machine->IsRunning())

@@ -2390,22 +2390,21 @@ void ArCommandInterpreter::CmdState(const std::string& args)
                 return;
             }
         }
-        std::string warning;
-        const std::string error = m_host.saveState(name, persist, warning);
-        if (!error.empty()) {
-            Error("Error: " + error);
+        const StateOpResult saved = m_host.saveState(name, persist);
+        if (!saved.ok) {
+            Error("Error: " + saved.error);
             return;
         }
         Info(fmt::format("Saved snapshot '{}'{}.", name, persist ? " to disk" : ""));
-        if (!warning.empty())
-            Error("Warning: " + warning);
+        if (!saved.warning.empty())
+            Error("Warning: " + saved.warning);
         StateChanged();
         return;
     }
 
-    const std::string error = m_host.loadState(name);
-    if (!error.empty()) {
-        Error("Error: " + error);
+    const StateOpResult restored = m_host.loadState(name);
+    if (!restored.ok) {
+        Error("Error: " + restored.error);
         return;
     }
     Info(fmt::format("Restored snapshot '{}'.", name));

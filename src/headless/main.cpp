@@ -36,7 +36,6 @@
 #include "core/Constants.h"
 #include "core/CpuTraceHistory.h"
 #include "core/EmulatorMemoryAccess.h"
-#include "core/EmulatorStateStore.h"
 #include "core/LaunchOptions.h"
 #include "core/LibraryCallTracer.h"
 #include "core/Logger.h"
@@ -159,7 +158,6 @@ bool ParseOptions(int argc, char** argv, Options& options)
 struct Stores
 {
     adm::core::MemoryAnnotations annotations;
-    adm::core::EmulatorStateStore states;
     adm::core::MemorySnapshotStore memorySnapshots;
     adm::core::CpuTraceHistory cpuTraceHistory;
     adm::core::LibraryCallTracer libraryTracer;
@@ -217,13 +215,13 @@ adm::core::McpHost MakeMcpHost(HeadlessHost* headless, HeadlessConsole* console,
     host.getWatchpointLog = [bps](int slot, int limit, bool clear) {
         return bps->GetWatchpointLog(slot, limit, clear);
     };
-    host.refreshBreakpoints = [bps]() { bps->MarkNeedsRefresh(); };
     host.armDiskBreak = [bps](int access, int cyl, int side, int sector, uint32_t addrLo,
                               uint32_t addrHi) {
         return bps->ArmDiskBreak(access, cyl, side, sector, addrLo, addrHi);
     };
 
-    host.states = &stores->states;
+    // save_state / load_state came with WireHeadlessHostHooks; this is the store they fill.
+    host.states = &machine->States();
     host.activeDocumentPath = [headless]() { return headless->DocumentPath(); };
 
     host.execConsole = [console](const std::string& cmd) {
@@ -384,7 +382,7 @@ int main(int argc, char** argv)
     HeadlessHost headless;
     adm::core::Machine& machine = headless.Machine();
     Stores stores;
-    HeadlessConsole console(&headless, &stores.states, &stores.annotations);
+    HeadlessConsole console(&headless, &stores.annotations);
 
     MachineEvents events(machine, console, stores);
     const adm::core::Subscription listening = machine.Listen(events);

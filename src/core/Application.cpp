@@ -33,7 +33,6 @@
 #include "CapsImageLoader.h"
 #include "Constants.h"
 #include "DmsConverter.h"
-#include "EmulatorStateOps.h"
 #include "ExtAdfConverter.h"
 #include "FrameDigest.h"
 #include "HexUtil.h"
@@ -587,6 +586,9 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
 
     // Build the emulator display-filter GL resources up front (see EmulatorView::InitGraphics).
     m_emulatorView->InitGraphics();
+
+    // A saved state is recorded against the focused document, and restored only onto it.
+    m_machine->SetDocumentPathSource([this]() { return ActiveDocumentPath(); });
 
     // Who hears what the machine does, in the order they are told (core::MachineListener). The
     // emulator window registered itself when it was made, so it is first. A stop reaches the
@@ -3575,66 +3577,7 @@ void Application::WireDebuggerCallbacks()
         [this](const std::string& path, bool force) { return LoadDocumentExternal(path, force); });
     m_debuggerView->SetOnGetRecentFiles([this]() { return GetRecentFiles(); });
 
-    // STATE console command. Deliberately the same store and the same EmulatorStateOps
-    // helpers the save_state/load_state MCP tools use, so a snapshot taken from one front
-    // end is visible to the other and both apply identical compatibility checks.
     {
-        auto emulator = [this]() -> adm::AmigaEmulator* {
-            return m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-        };
-        auto documentPath = [this]() -> std::string {
-            auto* doc = GetActiveDocument();
-            return doc ? doc->currentFilePath : std::string{};
-        };
-        m_debuggerView->SetStateSnapshotHooks(
-            [this, emulator, documentPath](const std::string& name, bool persist,
-                                           std::string& outWarning) -> std::string {
-                auto* emu = emulator();
-                if (!emu)
-                    return "emulator not available";
-                const auto r =
-                    core::SaveEmulatorState(*emu, m_stateStore, name, documentPath(), persist);
-                // A save state captures the emulated machine, not the drive. Nothing in
-                // the blob describes where a physical head is or what disk is in the
-                // drive, so a later restore silently puts the two out of step. Saving is
-                // still allowed - the state is fine for everything except the live slot -
-                // but it must not look clean.
-                if (m_emulatorView && m_emulatorView->AnyDriveBridged() && r.error.empty()) {
-                    const std::string note =
-                        "A drive is backed by real hardware; this state does not capture the "
-                        "physical disk or head position and will not restore it.";
-                    outWarning = outWarning.empty() ? note : outWarning + " " + note;
-                    return r.error;
-                }
-                outWarning = r.warning;
-                return r.error;
-            },
-            [this, emulator, documentPath](const std::string& name) -> std::string {
-                auto* emu = emulator();
-                if (!emu)
-                    return "emulator not available";
-                // Restoring a named state puts the machine somewhere the timeline knows
-                // nothing about, so it cannot go on replaying onto it: playback walks
-                // forward by re-running the next frame on top of the last, and that is only
-                // sound while the machine is where the playhead says it is.
-                ReleaseTimelineMachine();
-                const auto r = core::LoadEmulatorState(*emu, m_stateStore, name, documentPath());
-                if (!r.ok)
-                    return r.error;
-                // The restore may have replaced the core's breakpoint/watchpoint tables, so
-                // make the Breakpoints window re-read them instead of trusting its cache.
-                if (auto* bps = Breakpoints())
-                    bps->MarkNeedsRefresh();
-                return {};
-            },
-            [this](const std::string& name) { return m_stateStore.Remove(name); },
-            [this]() {
-                std::vector<core::ArHost::StateEntry> out;
-                for (const auto& s : m_stateStore.List())
-                    out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
-                return out;
-            });
-
         m_debuggerView->SetOnScrubberSeekFrame([this](uint64_t frame) {
             const std::string err = SeekToRecordedFrame(frame);
             if (!err.empty())

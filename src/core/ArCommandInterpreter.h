@@ -20,6 +20,7 @@
 #include "Disassembler.h"
 #include "DiskLogSnapshot.h"
 #include "DisplayMasks.h"
+#include "EmulatorStateOps.h"
 #include "ExecIntrospect.h"
 #include "FrameHistory.h"
 #include "FrameTiming.h"
@@ -339,8 +340,9 @@ struct ArHost
     std::function<uint64_t()> getFrameCount;
 
     // STATE command — whole-machine snapshots, the same store the save_state/load_state MCP
-    // tools use. Save/load go through EmulatorStateOps so both front ends apply identical
-    // core-build and mounted-document checks. All null -> the command reports unavailable.
+    // tools use. Save/load are the machine's (core::WireMachineHostHooks fills them, as it does
+    // McpHost's), so both front ends apply identical core-build and mounted-document checks and
+    // run the same restore sequence. All null -> the command reports unavailable.
     struct StateEntry
     {
         std::string name;
@@ -349,11 +351,10 @@ struct ArHost
         bool persisted = false;
         std::string created;
     };
-    // Returns an error string (empty on success); `outWarning` reports a partial success,
-    // such as a persisted snapshot that could only be kept in memory.
-    std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-        saveState;
-    std::function<std::string(const std::string& name)> loadState;
+    // The result's `warning` reports a partial success, such as a persisted snapshot that
+    // could only be kept in memory.
+    std::function<StateOpResult(const std::string& name, bool persist)> saveState;
+    std::function<StateOpResult(const std::string& name)> loadState;
     std::function<bool(const std::string& name)> deleteState; // false if there was no such one
     std::function<std::vector<StateEntry>()> listStates;
 

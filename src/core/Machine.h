@@ -11,6 +11,7 @@
 #include "AmigaEmulator.h"
 #include "BreakpointModel.h"
 #include "DosBreakpoints.h"
+#include "EmulatorStateOps.h"
 #include "MachineListener.h"
 #include "MachineRunControl.h"
 
@@ -45,19 +46,20 @@ struct BootRequest
 };
 
 // One emulated machine and everything that has to be true of it whatever is drawn around it:
-// the emulator, its run control, its breakpoints and DOS breakpoints, the start / stop / reset
-// sequences, the break filter and the bookkeeping a new machine needs. The application
-// (Application, ui::EmulatorView) and peekaboo-headless each have one.
+// the emulator, its run control, its breakpoints and DOS breakpoints, its named saved states, the
+// start / stop / reset sequences, the break filter and the bookkeeping a new machine needs. The
+// application (Application, ui::EmulatorView) and peekaboo-headless each have one.
 //
 // What a host adds is registered here: listeners for what the machine does (Listen), filters
-// that can swallow a debug break (AddBreakFilter) and guards that can refuse turbo
-// (AddTurboGuard). The window releases the mouse on a pause and refuses turbo with a live drive
-// attached, the debugger reports a stop, the frame timeline is released before the machine
-// runs. Main thread only, like the emulator.
+// that can swallow a debug break (AddBreakFilter), guards that can refuse turbo (AddTurboGuard)
+// and caveats on a saved state (AddSaveStateCaveat). The window releases the mouse on a pause
+// and refuses turbo with a live drive attached, the debugger reports a stop, the frame timeline
+// is released before the machine runs or is restored. Main thread only, like the emulator.
 class Machine
 {
 public:
-    Machine();
+    // `stateDirectory` is where a saved state is written when it is saved to disk.
+    explicit Machine(std::filesystem::path stateDirectory = ProfilePath("states"));
     ~Machine();
     Machine(const Machine&) = delete;
     Machine& operator=(const Machine&) = delete;
@@ -73,6 +75,8 @@ public:
     BreakpointModel& Breakpoints() { return m_breakpoints; }
     // Break when a DOS / exec function is called with a matching argument (DOSBREAK).
     DosBreakpoints& DosBreaks() { return m_dosBreakpoints; }
+    // The named saved states, to list and delete. Saving and restoring are SaveState / LoadState.
+    EmulatorStateStore& States() { return m_states; }
 
     bool IsRunning() const { return m_run.IsRunning(); }
     bool IsPaused() const { return m_run.IsPaused(); }
@@ -101,9 +105,28 @@ public:
     // pauses it if a break fired or a run-until-frame target was reached. True if it ran.
     bool Step() { return m_run.Step(); }
 
+    // --- Saved states -----------------------------------------------------------------------
+    // Whole-machine snapshots by name, for the console's STATE and the save_state / load_state
+    // tools alike: one store, one set of checks (EmulatorStateOps), one sequence.
+
+    // Saves the running machine as it stood at the start of the current frame. What was saved
+    // is in the result, with any caveat - the store's own and those registered with
+    // AddSaveStateCaveat - in its warning.
+    StateOpResult SaveState(const std::string& name, bool persist);
+    // Puts the state called `name` back under the running machine. A state from another core
+    // build or another document is refused, and a refusal disturbs nothing. Otherwise the
+    // listeners hear OnWillRestoreState, the machine is overwritten, the breakpoints are marked
+    // to be re-read from the core (the restore may have replaced its tables) and the listeners
+    // hear OnStateRestored. The run state is left alone: a paused machine stays paused.
+    StateOpResult LoadState(const std::string& name);
+    // What is mounted, as the host knows it: recorded with a saved state, and a restore onto
+    // anything else is refused. Like Run().isUserMuted it has one owner, the host. Unset, or
+    // answering empty, nothing is recorded and nothing is refused on that account.
+    void SetDocumentPathSource(std::function<std::string()> source);
+
     // --- What a host registers --------------------------------------------------------------
     // Each returns a handle that takes the registration off again when it is destroyed. A
-    // listener, filter or guard may be added or removed from inside a callback.
+    // listener, filter, guard or caveat may be added or removed from inside a callback.
 
     // Told what the machine does, after any listener registered earlier.
     [[nodiscard]] Subscription Listen(MachineListener& listener);
@@ -119,6 +142,10 @@ public:
     // Asked before turbo is turned on; any one returning false refuses it.
     [[nodiscard]] Subscription AddTurboGuard(std::function<bool()> allow);
 
+    // Asked whenever a state has been saved: what it does not capture, as a sentence, or empty.
+    // Every answer is added to the result's warning.
+    [[nodiscard]] Subscription AddSaveStateCaveat(std::function<std::string()> caveat);
+
 private:
     struct Registry;
 
@@ -131,17 +158,26 @@ private:
     MachineRunControl m_run;
     BreakpointModel m_breakpoints;
     DosBreakpoints m_dosBreakpoints;
+    EmulatorStateStore m_states;
+    std::function<std::string()> m_documentPath;
     // Shared with the Subscriptions handed out, which may outlive this machine.
     std::shared_ptr<Registry> m_registry;
 };
 
-// Fills the execution-control and breakpoint hooks that the console's ArHost and the MCP
-// server's McpHost share (templated, like the two it calls: the hosts are unrelated structs
+// Fills the execution-control, breakpoint and saved-state hooks that the console's ArHost and
+// the MCP server's McpHost share (templated, like the two it calls: the hosts are unrelated structs
 // with the same field names). Null `machine` leaves every hook answering "nothing".
 template <typename Host> void WireMachineHostHooks(Host& host, Machine* machine)
 {
     WireRunControlHostHooks(host, machine ? &machine->Run() : nullptr);
     WireBreakpointHostHooks(host, machine ? &machine->Breakpoints() : nullptr);
+    // Saved states are left unset with no machine: both hosts read that as "unavailable".
+    if (machine) {
+        host.saveState = [machine](const std::string& name, bool persist) {
+            return machine->SaveState(name, persist);
+        };
+        host.loadState = [machine](const std::string& name) { return machine->LoadState(name); };
+    }
 }
 
 } // namespace adm::core

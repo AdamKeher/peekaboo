@@ -2326,12 +2326,12 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
 
         if (!requireEmu())
             return Err("emulator not available");
-        const std::string document =
-            m_host.activeDocumentPath ? m_host.activeDocumentPath() : std::string{};
+        if (!m_host.saveState || !m_host.loadState)
+            return Err("state snapshots unavailable");
 
         if (name == "save_state") {
             const bool persist = args.value("persist", false);
-            const auto r = SaveEmulatorState(*emu, *m_host.states, stateName, document, persist);
+            const auto r = m_host.saveState(stateName, persist);
             if (!r.ok)
                 return Err(r.error);
             json j{{"ok", true},
@@ -2345,17 +2345,11 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return j;
         }
 
-        // load_state
-        const auto r = LoadEmulatorState(*emu, *m_host.states, stateName, document);
+        // load_state. What a restore has to be followed by - the breakpoints re-read, the views
+        // told - is the machine's to do, as it is for the console's STATE LOAD.
+        const auto r = m_host.loadState(stateName);
         if (!r.ok)
             return Err(r.error);
-
-        // The restore may have replaced the core's breakpoint/watchpoint tables, so make
-        // the host re-read them rather than trusting its cached view.
-        if (m_host.refreshBreakpoints)
-            m_host.refreshBreakpoints();
-        if (m_host.onStateChanged)
-            m_host.onStateChanged();
         return json{{"ok", true},
                     {"name", stateName},
                     {"bytes", r.info.bytes},
@@ -2411,7 +2405,7 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             if (!args["state"].is_string())
                 return Err("state must be a snapshot name");
             stateName = args["state"].get<std::string>();
-            if (!m_host.states)
+            if (!m_host.states || !m_host.loadState)
                 return Err("state snapshots unavailable");
             if (!EmulatorStateStore::IsValidName(stateName))
                 return Err("state must be 1-64 characters of letters, digits, '-', '_' or '.'");
@@ -2442,16 +2436,12 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
 
         json reply{{"ok", true}};
         if (!stateName.empty()) {
-            const std::string document =
-                m_host.activeDocumentPath ? m_host.activeDocumentPath() : std::string{};
-            const auto r = LoadEmulatorState(*emu, *m_host.states, stateName, document);
+            const auto r = m_host.loadState(stateName);
             if (!r.ok) {
                 if (wasRunning && m_host.resume)
                     m_host.resume();
                 return Err("load_state " + stateName + ": " + r.error);
             }
-            if (m_host.refreshBreakpoints)
-                m_host.refreshBreakpoints();
             reply["state"] = {{"name", stateName}, {"frame", r.info.frame}};
         }
 

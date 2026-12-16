@@ -278,22 +278,9 @@ void ARConsoleView::BuildInterpreter()
         return ok;
     };
 
-    // BuildInterpreter() runs from the constructor, before the application wires m_onSaveState
-    // and friends, so these consult the members at call time rather than capturing them.
-    host.saveState = [this](const std::string& name, bool persist,
-                            std::string& outWarning) -> std::string {
-        return m_onSaveState ? m_onSaveState(name, persist, outWarning)
-                             : std::string("state snapshots unavailable");
-    };
-    host.loadState = [this](const std::string& name) -> std::string {
-        return m_onLoadState ? m_onLoadState(name) : std::string("state snapshots unavailable");
-    };
-    host.deleteState = [this](const std::string& name) {
-        return m_onDeleteState && m_onDeleteState(name);
-    };
-    host.listStates = [this]() -> std::vector<core::ArHost::StateEntry> {
-        return m_onListStates ? m_onListStates() : std::vector<core::ArHost::StateEntry>{};
-    };
+    // STATE: saving and restoring came with WireMachineHostHooks above; listing and deleting are
+    // on the machine's store, the one the save_state / load_state MCP tools use.
+    core::WireArStateStoreHooks(host, view ? &view->GetMachine().States() : nullptr);
 
     host.programSymbols = [this]() {
         return m_symbolHooks.list ? m_symbolHooks.list() : std::vector<core::ProgramSymbol>{};

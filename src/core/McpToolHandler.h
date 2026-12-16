@@ -23,6 +23,7 @@
 #include "CrassProfile.h"
 #include "DiskLogSnapshot.h"
 #include "DosBreakpoints.h"
+#include "EmulatorStateOps.h"
 #include "ExecIntrospect.h"
 #include "ExocetBlock.h"
 #include "ExocetQuery.h"
@@ -90,15 +91,16 @@ struct McpHost
 {
     std::function<adm::AmigaEmulator*()> emulator;
     MemoryAnnotations* annotations = nullptr;
-    // Named machine-state snapshots (save_state / load_state / list_states).
-    // null -> those tools report unavailable.
+    // Named machine-state snapshots: the machine's store (core::Machine::States), for
+    // list_states / delete_state. null -> the state tools report unavailable.
     EmulatorStateStore* states = nullptr;
-    // Path of the document currently mounted, recorded with a snapshot so a restore onto a
-    // different disk can be refused instead of silently producing a broken machine.
+    // save_state / load_state, and load_program's `state`: the machine's own SaveState /
+    // LoadState, which do the checks and everything a restore has to be followed by.
+    // (Wired by core::WireMachineHostHooks.) null -> those report unavailable.
+    std::function<StateOpResult(const std::string& name, bool persist)> saveState;
+    std::function<StateOpResult(const std::string& name)> loadState;
+    // Path of the document currently mounted, for the tools that default to it.
     std::function<std::string()> activeDocumentPath;
-    // Re-read breakpoint/watchpoint state from the core after something (a state restore)
-    // may have changed it underneath the host. null -> skipped.
-    std::function<void()> refreshBreakpoints;
 
     // Execution state / control (wired to EmulatorView).
     std::function<bool()> isRunning;

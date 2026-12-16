@@ -11,7 +11,6 @@
 #include "core/Disassembler.h"
 
 namespace adm::core {
-class EmulatorStateStore;
 class MemoryAnnotations;
 } // namespace adm::core
 
@@ -33,8 +32,7 @@ class HeadlessHost;
 class HeadlessConsole
 {
 public:
-    HeadlessConsole(HeadlessHost* headless, core::EmulatorStateStore* states,
-                    core::MemoryAnnotations* annotations);
+    HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations);
 
     // Runs one console line and returns what it printed. An interactive mode a command enters
     // (M's hex editor, A's assembler) stays entered for the next line, as in the window.
@@ -53,7 +51,6 @@ private:
     void RefreshMemoryRegions();
 
     HeadlessHost* m_headless;
-    core::EmulatorStateStore* m_states;
     core::MemoryAnnotations* m_annotations;
 
     core::ArMemoryAccess m_mem;

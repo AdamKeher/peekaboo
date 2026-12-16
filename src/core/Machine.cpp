@@ -29,10 +29,16 @@ struct Machine::Registry
         uint64_t id = 0;
         std::function<bool()> fn; // empty once removed
     };
+    struct Caveat
+    {
+        uint64_t id = 0;
+        std::function<std::string()> fn; // empty once removed
+    };
 
     std::vector<Listener> listeners;
     std::vector<Filter> filters;
     std::vector<Guard> guards;
+    std::vector<Caveat> caveats;
     uint64_t nextId = 1;
     int depth = 0;
     bool dirty = false;
@@ -53,6 +59,7 @@ struct Machine::Registry
         std::erase_if(listeners, [](const Listener& e) { return !e.listener; });
         std::erase_if(filters, [](const Filter& e) { return !e.fn; });
         std::erase_if(guards, [](const Guard& e) { return !e.fn; });
+        std::erase_if(caveats, [](const Caveat& e) { return !e.fn; });
         dirty = false;
     }
 
@@ -65,6 +72,9 @@ struct Machine::Registry
             if (e.id == id)
                 e.fn = nullptr;
         for (auto& e : guards)
+            if (e.id == id)
+                e.fn = nullptr;
+        for (auto& e : caveats)
             if (e.id == id)
                 e.fn = nullptr;
         if (depth == 0)
@@ -108,6 +118,23 @@ struct Machine::Registry
         return true;
     }
 
+    // Adds every caveat's sentence to `warning`, after whatever is there.
+    void AppendSaveStateCaveats(std::string& warning)
+    {
+        Scope scope(*this);
+        for (size_t i = 0; i < caveats.size(); ++i) {
+            if (!caveats[i].fn)
+                continue;
+            const auto fn = caveats[i].fn;
+            const std::string note = fn();
+            if (note.empty())
+                continue;
+            if (!warning.empty())
+                warning += warning.back() == '.' ? " " : "; ";
+            warning += note;
+        }
+    }
+
     static Subscription MakeSubscription(const std::shared_ptr<Registry>& registry, uint64_t id)
     {
         return Subscription([weak = std::weak_ptr<Registry>(registry), id]() {
@@ -117,9 +144,10 @@ struct Machine::Registry
     }
 };
 
-Machine::Machine()
+Machine::Machine(std::filesystem::path stateDirectory)
     : m_emulator(std::make_unique<adm::AmigaEmulator>()), m_run(m_emulator.get()),
-      m_breakpoints(&m_run), m_registry(std::make_shared<Registry>())
+      m_breakpoints(&m_run), m_states(std::move(stateDirectory)),
+      m_registry(std::make_shared<Registry>())
 {
     try {
         std::filesystem::path emuPath = std::filesystem::canonical("./emulation");
@@ -175,6 +203,15 @@ Subscription Machine::AddTurboGuard(std::function<bool()> allow)
         return {};
     const uint64_t id = m_registry->nextId++;
     m_registry->guards.push_back({id, std::move(allow)});
+    return Registry::MakeSubscription(m_registry, id);
+}
+
+Subscription Machine::AddSaveStateCaveat(std::function<std::string()> caveat)
+{
+    if (!caveat)
+        return {};
+    const uint64_t id = m_registry->nextId++;
+    m_registry->caveats.push_back({id, std::move(caveat)});
     return Registry::MakeSubscription(m_registry, id);
 }
 
@@ -276,6 +313,34 @@ void Machine::BeginHostFrame()
 {
     m_run.BeginHostFrame();
     m_breakpoints.Tick();
+}
+
+void Machine::SetDocumentPathSource(std::function<std::string()> source)
+{
+    m_documentPath = std::move(source);
+}
+
+StateOpResult Machine::SaveState(const std::string& name, bool persist)
+{
+    const std::string document = m_documentPath ? m_documentPath() : std::string{};
+    StateOpResult r = SaveEmulatorState(*m_emulator, m_states, name, document, persist);
+    if (r.ok)
+        m_registry->AppendSaveStateCaveats(r.warning);
+    return r;
+}
+
+StateOpResult Machine::LoadState(const std::string& name)
+{
+    const std::string document = m_documentPath ? m_documentPath() : std::string{};
+    StateOpResult r = LoadEmulatorState(*m_emulator, m_states, name, document, [this]() {
+        m_registry->Notify([](auto& l) { l.OnWillRestoreState(); });
+    });
+    if (!r.ok)
+        return r;
+    // The restore may have replaced the core's breakpoint and watchpoint tables.
+    m_breakpoints.MarkNeedsRefresh();
+    m_registry->Notify([](auto& l) { l.OnStateRestored(); });
+    return r;
 }
 
 bool Machine::FilterDebugBreak()

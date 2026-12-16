@@ -42,10 +42,18 @@ public:
     // The machine's own break filter swallowed a stop (a log-mode watchpoint, an ignored
     // access, a DOS breakpoint whose predicate did not match) and the machine runs on.
     virtual void OnBreakSwallowed() {}
+    // A saved state has passed its checks and is about to be put under the machine
+    // (Machine::LoadState). Whatever is driving the machine from a record of its own - the
+    // frame timeline replaying - lets go here, before the restore: its hand-back would otherwise
+    // land on top of the restored state the next time the machine ran.
+    virtual void OnWillRestoreState() {}
+    // The machine is now the saved one: memory, CPU and chipset are all different, with no
+    // frames having run in between. The machine has asked its breakpoints to be re-read by then.
+    virtual void OnStateRestored() {}
 };
 
-// What Machine::Listen, AddBreakFilter and AddTurboGuard return: destroying it (or Reset())
-// takes the listener, filter or guard off the machine again. Move-only. It may outlive the
+// What Machine::Listen and its Add... registrations return: destroying it (or Reset()) takes
+// the listener, filter, guard or caveat off the machine again. Move-only. It may outlive the
 // machine, and then does nothing.
 class Subscription
 {

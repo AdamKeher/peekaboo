@@ -71,6 +71,8 @@ public:
     void OnDebugBreak() override { NotifyDebugBreak(); }
     void OnDosBreak(const std::string& banner) override { AddConsoleOutputLine(banner); }
     void OnNewMachine() override { MarkMemoryRegionsDirty(); }
+    // A restored state can map memory differently from the machine it replaced.
+    void OnStateRestored() override { MarkMemoryRegionsDirty(); }
     ~DebuggerView();
 
     void Draw();
@@ -360,15 +362,6 @@ public:
     void SetOnLoadDocument(std::function<bool(const std::string&, bool)> cb);
     // Wire the LIST command to retrieve recent files
     void SetOnGetRecentFiles(std::function<std::vector<std::string>()> cb);
-    // Wire the STATE command to the application's machine-snapshot store (the same one the
-    // save_state/load_state MCP tools use). Save and load return an error string, empty on
-    // success; save also reports a warning when it could only be kept in memory.
-    void SetStateSnapshotHooks(
-        std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-            save,
-        std::function<std::string(const std::string& name)> load,
-        std::function<bool(const std::string& name)> remove,
-        std::function<std::vector<core::ArHost::StateEntry>()> list);
     // Wire HISTORY / REWIND / GOTO / LOOP / DIFF to the application's frame-history
     // timeline. Seek, rewind, loop and diff each return an error string, empty on success.
     void SetOnFrameHistoryClear(std::function<void()> cb);

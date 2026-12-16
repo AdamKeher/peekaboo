@@ -105,15 +105,6 @@ public:
     // Called by LIST to retrieve the recent-files list.
     std::function<std::vector<std::string>()> m_onGetRecentFiles;
 
-    // Called by STATE. Backed by the same snapshot store as the save_state/load_state MCP
-    // tools, so a snapshot taken from either front end is visible to the other. Save and
-    // load return an error string, empty on success. All null -> STATE reports unavailable.
-    std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-        m_onSaveState;
-    std::function<std::string(const std::string& name)> m_onLoadState;
-    std::function<bool(const std::string& name)> m_onDeleteState;
-    std::function<std::vector<core::ArHost::StateEntry>()> m_onListStates;
-
     // Called by HISTORY / REWIND / GOTO / LOOP / DIFF. The frame-history timeline lives on
     // the application, not the emulator, so these cannot go through core::WireMachineHostHooks.
     // All null -> the commands report the timeline as unavailable.

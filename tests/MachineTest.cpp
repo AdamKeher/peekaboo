@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +34,8 @@ struct Recorder : MachineListener
     }
     void OnDebugBreak() override { events.push_back(name + ":break"); }
     void OnBreakSwallowed() override { events.push_back(name + ":swallowed"); }
+    void OnWillRestoreState() override { events.push_back(name + ":willRestore"); }
+    void OnStateRestored() override { events.push_back(name + ":restored"); }
 
     std::string name;
     std::vector<std::string>& events;
@@ -42,8 +45,10 @@ struct MachineFixture : ::testing::Test
 {
     using Events = std::vector<std::string>;
 
-    // The emulator inside is several MB; never on the stack.
-    std::unique_ptr<Machine> machine = std::make_unique<Machine>();
+    // The emulator inside is several MB; never on the stack. Its saved states go nowhere near
+    // the profile.
+    std::unique_ptr<Machine> machine = std::make_unique<Machine>(
+        std::filesystem::temp_directory_path() / "peekaboo_test_machine_states");
     Events events;
 
     // What the run control does when a break fires: asks the machine's filter.
@@ -244,6 +249,53 @@ TEST_F(MachineFixture, AnyGuardCanRefuseTurbo)
     EXPECT_TRUE(machine->Run().IsTurbo());
 }
 
+// --- saved states --------------------------------------------------------------------------
+// A save and a restore that go through are covered against the real core by
+// headless_mcp_roundtrip, from both front ends.
+
+TEST_F(MachineFixture, WithNothingRunningAStateIsNeitherSavedNorRestored)
+{
+    Recorder timeline("timeline", events);
+    const Subscription listening = machine->Listen(timeline);
+    bool asked = false;
+    const Subscription caveat = machine->AddSaveStateCaveat([&asked]() {
+        asked = true;
+        return std::string("not the drive");
+    });
+
+    const auto saved = machine->SaveState("menu", false);
+    EXPECT_FALSE(saved.ok);
+    EXPECT_FALSE(saved.error.empty());
+    EXPECT_TRUE(saved.warning.empty());
+    EXPECT_FALSE(asked); // a caveat is about a state that was saved
+
+    const auto restored = machine->LoadState("menu");
+    EXPECT_FALSE(restored.ok);
+    EXPECT_FALSE(restored.error.empty());
+    // A restore that is refused disturbs nothing: nobody lets go of the machine for it.
+    EXPECT_TRUE(events.empty());
+    EXPECT_TRUE(machine->States().List().empty());
+}
+
+TEST_F(MachineFixture, AStateNameThatIsNotAFileNameIsRefused)
+{
+    EXPECT_FALSE(machine->SaveState("../evil", true).ok);
+    EXPECT_FALSE(machine->LoadState("").ok);
+}
+
+TEST_F(MachineFixture, TheDocumentIsAskedForOnlyWhenAStateIsSavedOrRestored)
+{
+    int asked = 0;
+    machine->SetDocumentPathSource([&asked]() {
+        ++asked;
+        return std::string("/disks/game.adf");
+    });
+    EXPECT_EQ(asked, 0);
+    (void)machine->SaveState("menu", false);
+    (void)machine->LoadState("menu");
+    EXPECT_EQ(asked, 2);
+}
+
 // --- lifecycle -----------------------------------------------------------------------------
 
 TEST_F(MachineFixture, StopWithNothingRunningClearsTheRunState)
@@ -279,6 +331,11 @@ TEST_F(MachineFixture, HostHooksDriveTheMachine)
     ASSERT_EQ(machine->Breakpoints().GetEntries().size(), 1u);
     EXPECT_TRUE(host.removeBreakpoint(0x00004000));
     EXPECT_TRUE(machine->Breakpoints().GetEntries().empty());
+
+    // save_state and load_state are the machine's own.
+    ASSERT_TRUE(host.saveState && host.loadState);
+    EXPECT_FALSE(host.saveState("menu", false).ok);
+    EXPECT_FALSE(host.loadState("menu").ok);
 }
 
 TEST(MachineHostHooks, WiredToNothingEveryHookIsSafe)
@@ -291,6 +348,9 @@ TEST(MachineHostHooks, WiredToNothingEveryHookIsSafe)
     host.resume();
     EXPECT_FALSE(host.addBreakpoint(0x1000));
     EXPECT_TRUE(host.listBreakpoints().empty());
+    // Unset, which the state tools report as "unavailable".
+    EXPECT_FALSE(host.saveState);
+    EXPECT_FALSE(host.loadState);
 }
 
 } // namespace

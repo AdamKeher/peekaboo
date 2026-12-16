@@ -2635,16 +2635,21 @@ protected:
     void ConfigureHost(ArHost& host) override
     {
         host.getFrameCount = [this]() { return m_frame; };
-        host.saveState = [this](const std::string& name, bool persist,
-                                std::string& outWarning) -> std::string {
+        host.saveState = [this](const std::string& name, bool persist) {
             m_savedName = name;
             m_savedPersist = persist;
-            outWarning = m_saveWarning;
-            return m_saveError;
+            adm::core::StateOpResult r;
+            r.ok = m_saveError.empty();
+            r.error = m_saveError;
+            r.warning = m_saveWarning;
+            return r;
         };
-        host.loadState = [this](const std::string& name) -> std::string {
+        host.loadState = [this](const std::string& name) {
             m_loadedName = name;
-            return m_loadError;
+            adm::core::StateOpResult r;
+            r.ok = m_loadError.empty();
+            r.error = m_loadError;
+            return r;
         };
         host.deleteState = [this](const std::string& name) {
             m_deletedName = name;
