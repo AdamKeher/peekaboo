@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include <imgui.h>
 
@@ -40,6 +43,12 @@ private:
     bool m_noFocusOnAppearing = false;
     uint32_t m_selected = 0; // the allocation picked in the table or a bar (its address)
     uint32_t m_hovered = 0;  // ... and the one under the mouse last frame, outlined in the bar
+    // The table's rows in the order shown, and each entry's label. Rebuilt when the entries or
+    // the sort change, not every frame: up to 4096 rows, and the Name sort formats two labels
+    // a comparison (EXO-13).
+    std::vector<size_t> m_order;
+    std::vector<std::string> m_labels;
+    uint64_t m_orderKey = 0;
 };
 
 } // namespace adm::ui

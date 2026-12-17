@@ -52,10 +52,20 @@ if(NOT ADM_BUILD_GUI)
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 endif()
 
-project(peekaboo VERSION 0.9.4 LANGUAGES CXX C)
+project(peekaboo VERSION 0.9.5 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The libFuzzer build of the file-reader fuzz targets (Linux + clang; see fuzz/README.md). It
+# builds only the readers and their fetched C libraries, with ASan + UBSan, and none of the app,
+# so its preset (`fuzz`) uses no vcpkg toolchain. Every other build replays the same targets
+# over their corpora as ctests (fuzz_replay, below).
+option(PEEKABOO_FUZZ "Build the libFuzzer fuzz targets instead of Peekaboo (clang only)" OFF)
+if(PEEKABOO_FUZZ)
+    add_subdirectory(fuzz)
+    return()
+endif()
 
 # --- Dependencies (via vcpkg) ---
 if(ADM_BUILD_GUI)
@@ -84,24 +94,8 @@ include(${CMAKE_SOURCE_DIR}/cmake/ExocetBundle.cmake)
 # xfd-native and prowiz in tools/: packers, decrunching and music rips (release presets)
 include(${CMAKE_SOURCE_DIR}/cmake/RipToolsBundle.cmake)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
-FetchContent_Declare(
-  adflib
-  GIT_REPOSITORY https://github.com/adflib/ADFlib.git
-  GIT_TAG        master
-)
-
-set(ADFLIB_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
-set(ADFLIB_ENABLE_ADDRESS_SANITIZER OFF CACHE BOOL "" FORCE)
-
-FetchContent_MakeAvailable(adflib)
-
-# xdms (for .dms support)
-FetchContent_Declare(
-  xdms
-  GIT_REPOSITORY https://gitlab.com/heikkiorsila/xdms.git
-  GIT_TAG        master
-)
-FetchContent_MakeAvailable(xdms)
+# adflib and xdms (xdms_lib), shared with the fuzz build
+include(${CMAKE_SOURCE_DIR}/cmake/AdfDeps.cmake)
 
 # cpp-httplib (header-only HTTP server for local Peekaboo API)
 FetchContent_Declare(
@@ -150,20 +144,18 @@ if(ADM_ENABLE_LIBDISK)
         -D_GNU_SOURCE -D_CRT_SECURE_NO_WARNINGS -Dcrc32=adm_ld_crc32)
 endif()
 
-# xdms doesn't have a CMakeLists.txt so we define the target here manually
-# We exclude xdms.c because it contains main()
-file(GLOB XDMS_SOURCES "${xdms_SOURCE_DIR}/src/*.c")
-list(FILTER XDMS_SOURCES EXCLUDE REGEX "xdms\\.c$")
-
-add_library(xdms_lib STATIC ${XDMS_SOURCES})
-target_include_directories(xdms_lib PUBLIC "${xdms_SOURCE_DIR}/src")
-# xdms seems to need NO special flags, but let's be safe
-target_compile_definitions(xdms_lib PRIVATE -D_CRT_SECURE_NO_WARNINGS)
-
 # RECOIL - Retro Computer Image Library (single-file C library for Amiga image formats)
 add_library(recoil STATIC external/recoil/recoil.c)
 target_include_directories(recoil PUBLIC external/recoil)
 target_compile_definitions(recoil PRIVATE -D_CRT_SECURE_NO_WARNINGS)
+
+# fdi2raw - the core's FDI track decoder, vendored so the browser reads flux and
+# "sectors described" tracks the way the emulated drive does (external/fdi2raw/README.md)
+add_library(fdi2raw STATIC external/fdi2raw/fdi2raw.c external/fdi2raw/fdi2raw_mem.c)
+target_include_directories(fdi2raw PUBLIC external/fdi2raw PRIVATE external/fdi2raw/compat)
+target_compile_definitions(fdi2raw PRIVATE -D_CRT_SECURE_NO_WARNINGS)
+# Third-party code, kept as upstream wrote it
+target_compile_options(fdi2raw PRIVATE $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-w>)
 
 # stb_image - single header image decoder (PNG/JPG) + writer (PNG)
 add_library(stb_image STATIC external/stb/stb_image_impl.cpp external/stb/stb_image_write_impl.cpp)
@@ -225,6 +217,8 @@ add_library(adm_core STATIC
     src/core/WhdloadLaunch.cpp
     src/core/CdMedia.cpp
     src/core/CdMedia.h
+    src/core/Cd32Fmv.cpp
+    src/core/Cd32Fmv.h
     src/core/MachineConfig.cpp
     src/core/MachineConfig.h
     src/core/CpuExtState.cpp
@@ -279,7 +273,13 @@ add_library(adm_core STATIC
     src/core/GuestDebug.cpp
     src/core/CheckpointProfile.cpp
     src/core/CheckpointProfile.h
+    src/core/DiskSwapper.cpp
+    src/core/DiskSwapper.h
     src/core/FrameTiming.cpp
+    src/core/MemoryHeatmap.cpp
+    src/core/ChipChecks.cpp
+    src/core/SmcReport.cpp
+    src/core/CpuWaits.cpp
     src/core/FrameTiming.h
     src/core/GuestDebug.h
     src/core/SourceDebugHooks.h
@@ -293,11 +293,17 @@ add_library(adm_core STATIC
     src/core/SymbolAttach.cpp
     src/core/LineCoverage.cpp
     src/core/TimeTravel.cpp
+    src/core/McpAgentTools.cpp
     src/core/GdbPacketHandler.cpp
+    src/core/DapRequestHandler.cpp
+    src/core/DapRequestHandler.h
+    src/core/DapTargetOps.h
     src/core/SegListResolver.cpp
     src/core/SegListResolver.h
     src/core/ProgramSymbols.cpp
     src/core/ProgramSymbols.h
+    src/core/CpuProfiler.cpp
+    src/core/CpuProfiler.h
     src/core/FunctionProfiler.cpp
     src/core/FunctionProfiler.h
     src/core/CallStackProfiler.cpp
@@ -341,6 +347,29 @@ add_library(adm_core STATIC
     src/core/DiskProfiler.cpp
     src/core/RegWriteProfiler.cpp
     src/core/RegWriteProfiler.h
+    src/core/LogSnapshots.cpp
+    src/core/LogSnapshots.h
+    src/core/MachineLogs.cpp
+    src/core/MachineLogs.h
+    src/core/ReverseSession.cpp
+    src/core/ReverseSession.h
+    src/core/GuestDebugService.cpp
+    src/core/GuestDebugService.h
+    src/core/PaulaState.cpp
+    src/core/PaulaState.h
+    src/core/SourceDebugEngine.cpp
+    src/core/SourceDebugEngine.h
+    src/core/CompiledProgram.cpp
+    src/core/CompiledProgram.h
+    src/core/ProgramDebugHooks.cpp
+    src/core/ProgramDebugHooks.h
+    src/core/TraceProfile.cpp
+    src/core/TraceProfile.h
+    src/core/MountedDisk.cpp
+    src/core/MountedDisk.h
+    src/core/RegisterNameTable.cpp
+    src/core/RegisterNameTable.h
+    src/core/BlitOpPresets.h
     src/core/LinePalette.cpp
     src/core/LinePalette.h
     src/core/DiskProfiler.h
@@ -349,6 +378,14 @@ add_library(adm_core STATIC
     src/core/IpfConverter.h
     src/core/ExtAdfConverter.cpp
     src/core/ExtAdfConverter.h
+    src/core/FdiConverter.cpp
+    src/core/FdiConverter.h
+    src/core/BlankDisk.cpp
+    src/core/BlankDisk.h
+    src/core/GzipUtils.cpp
+    src/core/GzipUtils.h
+    src/core/FloppyArchive.cpp
+    src/core/FloppyArchive.h
     src/core/ScpConverter.cpp
     src/core/ScpConverter.h
     src/core/IpfTypes.h
@@ -384,6 +421,26 @@ add_library(adm_core STATIC
     src/core/ProgramImage.h
     src/core/DmaSlotCount.cpp
     src/core/DmaSlotCount.h
+    src/core/VcdWriter.cpp
+    src/core/VcdWriter.h
+    src/core/WaveformCapture.cpp
+    src/core/WaveformCapture.h
+    src/core/PcmciaTypes.h
+    src/core/WaveformTypes.h
+    src/core/McpWaveformTools.cpp
+    src/core/McpWaveformTools.h
+    src/core/CdTrace.cpp
+    src/core/CdTrace.h
+    src/core/CpuConformance.cpp
+    src/core/CpuConformance.h
+    src/core/IlbmCodec.cpp
+    src/core/IlbmCodec.h
+    src/core/FaultInjection.cpp
+    src/core/FaultInjection.h
+    src/core/McpFaultTools.cpp
+    src/core/McpFaultTools.h
+    src/core/McpCdTraceTools.cpp
+    src/core/McpCdTraceTools.h
     src/core/RegisterReplay.h
     src/core/IndexFrame.cpp
     src/core/IndexFrame.h
@@ -418,6 +475,8 @@ add_library(adm_core STATIC
     src/core/SecureRandom.h
     src/core/PeekabooEvents.h
     src/core/BlitProfiler.cpp
+    src/core/BartmanDraw.cpp
+    src/core/BlitSources.cpp
     src/core/BlitProfiler.h
     src/core/DocumentTransfer.cpp
     src/core/DocumentTransfer.h
@@ -425,6 +484,8 @@ add_library(adm_core STATIC
     src/core/PeekabooHttpServer.h
     src/core/GdbServer.cpp
     src/core/GdbServer.h
+    src/core/DapServer.cpp
+    src/core/DapServer.h
     src/core/McpServer.cpp
     src/core/McpServer.h
     src/core/MD5.cpp
@@ -482,6 +543,23 @@ add_library(adm_core STATIC
     src/core/BreakpointModel.h
     src/core/DosBreakpoints.cpp
     src/core/DosBreakpoints.h
+    src/core/Catches.cpp
+    src/core/Catches.h
+    src/core/GuruDecode.cpp
+    src/core/GuruDecode.h
+    src/core/PictureCompare.cpp
+    src/core/PictureCompare.h
+    src/core/PerfGate.cpp
+    src/core/PerfGate.h
+    src/core/ProfileExport.cpp
+    src/core/ProfileExport.h
+    src/core/HunkDebugInfo.cpp
+    src/core/HunkDebugInfo.h
+    src/core/Machine.cpp
+    src/core/Machine.h
+    src/core/MachineListener.h
+    src/core/DebugSession.cpp
+    src/core/DebugSession.h
     src/core/MachineRunControl.cpp
     src/core/MachineRunControl.h
     src/core/McpReTools.cpp
@@ -490,13 +568,35 @@ add_library(adm_core STATIC
     src/core/McpRipTools.h
     src/core/McpUiTools.cpp
     src/core/McpUiTools.h
+    src/core/McpPortDeviceTools.cpp
+    src/core/McpPortDeviceTools.h
     src/core/UiLayoutSnapshot.h
     src/core/McpToolHandler.cpp
     src/core/McpToolHandler.h
     src/core/RetroKeyNames.cpp
     src/core/RetroKeyNames.h
+    src/core/InputConfig.cpp
+    src/core/InputConfig.h
+    src/core/PortDeviceInput.cpp
+    src/core/PortDeviceInput.h
+    src/core/AmigaKeyboardLayout.cpp
+    src/core/AmigaKeyboardLayout.h
+    src/core/Latin1Text.cpp
+    src/core/Latin1Text.h
     src/core/EmulatorStateStore.cpp
     src/core/EmulatorStateStore.h
+    src/core/UssState.cpp
+    src/core/UssState.h
+    src/core/FrameProfile.cpp
+    src/core/FrameProfile.h
+    src/core/SizeProfile.cpp
+    src/core/SizeProfile.h
+    src/core/McpProfileTools.cpp
+    src/core/McpProfileTools.h
+    src/core/PaulaStems.cpp
+    src/core/PaulaStems.h
+    src/core/ApngWriter.cpp
+    src/core/ApngWriter.h
     src/core/WatchpointTypes.h
     src/core/McpConsoleTools.cpp
     src/core/McpConsoleTools.h
@@ -534,7 +634,7 @@ endif()
 # Note: adflib target is defined in external/adflib/CMakeLists.txt (likely 'adflib' or 'ADFlib')
 # We verified external/adflib/CMakeLists.txt defines project(adflib).
 # Usually verification of source cmake is required, but standard is 'adflib'.
-target_link_libraries(adm_core PUBLIC ZLIB::ZLIB adf fmt::fmt nlohmann_json::nlohmann_json xdms_lib recoil stb_image miniaudio PkgConfig::OPENMPT Crc32c::crc32c cpr::cpr tinyxml2::tinyxml2 ${ADM_CORE_GUI_LIBS} httplib::httplib ${CMAKE_DL_LIBS})
+target_link_libraries(adm_core PUBLIC ZLIB::ZLIB adf fmt::fmt nlohmann_json::nlohmann_json xdms_lib recoil fdi2raw stb_image miniaudio PkgConfig::OPENMPT Crc32c::crc32c cpr::cpr tinyxml2::tinyxml2 ${ADM_CORE_GUI_LIBS} httplib::httplib ${CMAKE_DL_LIBS})
 if(WIN32)
     # SecureRandom.cpp uses BCryptGenRandom for the OS CSPRNG.
     target_link_libraries(adm_core PUBLIC bcrypt winmm ole32)
@@ -542,8 +642,8 @@ endif()
 
 # Layering guard: nothing compiled into adm_core may include the ui layer. This cycle existed
 # (PeekabooHttpServer.h pulled a view header) and was broken deliberately; fail the configure
-# rather than let it grow back. Files that legitimately span both layers (Application, the
-# DebugSession/CompiledProgram/LogSnapshots coordinators) live in adm_app instead.
+# rather than let it grow back. Files that legitimately span both layers (Application) live in
+# adm_app instead.
 get_target_property(_adm_core_sources adm_core SOURCES)
 foreach(_src ${_adm_core_sources})
     if(_src MATCHES "\\.(cpp|h)$" AND EXISTS "${CMAKE_SOURCE_DIR}/${_src}")
@@ -593,6 +693,7 @@ set(APP_SOURCES
     src/core/ApplicationRipTools.cpp
     src/core/ApplicationSourceDebug.cpp
     src/core/ApplicationGuestDebug.cpp
+    src/core/ApplicationDiskSwapper.cpp
     src/core/Application.h
     src/ui/MainLayout.h
     src/ui/MainLayout.cpp
@@ -600,6 +701,12 @@ set(APP_SOURCES
     src/ui/MenuIcons.cpp
     src/ui/DriveChips.h
     src/ui/DriveChips.cpp
+    src/ui/FileDrop.h
+    src/ui/FileDrop.cpp
+    src/ui/HostKeyNames.h
+    src/ui/HostKeyNames.cpp
+    src/ui/HostClipboard.h
+    src/ui/HostClipboard.cpp
     src/ui/RemoteSession.h
     src/ui/RemoteSession.cpp
     src/ui/PanelManager.h
@@ -670,21 +777,16 @@ set(APP_SOURCES
     src/ui/views/BitplanesView.cpp
     src/ui/views/MemoryMapView.h
     src/ui/views/MemoryMapView.cpp
-    src/core/LogSnapshots.cpp
-    src/core/LogSnapshots.h
-    src/core/DebugSession.cpp
-    src/core/DebugSession.h
-    src/core/CompiledProgram.cpp
-    src/core/CompiledProgram.h
     src/core/RegLogSnapshot.h
     src/ui/views/RegisterOpsView.h
     src/ui/views/RegisterOpsView.cpp
+    src/ui/views/SaveStatesView.cpp
+    src/ui/views/AmigaKeyboardView.cpp
+    src/ui/views/PreferencesInputTab.cpp
     src/core/BitplaneLayout.h
     src/core/AmigaScreenMap.h
     src/core/BlitScreenMapper.h
     src/core/BlitMemoryMapper.h
-    src/core/CpuProfiler.h
-    src/core/CpuProfiler.cpp
     src/ui/views/BlitterView.h
     src/ui/views/BlitterView.cpp
     src/ui/views/DiskIoView.h
@@ -710,6 +812,10 @@ set(APP_SOURCES
     src/ui/views/ExocetView.cpp
     src/ui/views/BlitterMintermView.h
     src/ui/views/BlitterMintermView.cpp
+    src/ui/views/ChipChecksView.cpp
+    src/ui/views/WaveformView.cpp
+    src/ui/views/FaultInjectionView.cpp
+    src/ui/views/CdTraceView.cpp
     src/ui/views/DmaStatsView.cpp
     src/ui/views/RipScanView.cpp
     src/ui/views/RipScanView.h
@@ -947,8 +1053,8 @@ add_executable(peekaboo-headless
     src/headless/main.cpp
     src/headless/HeadlessConsole.cpp
     src/headless/HeadlessConsole.h
-    src/headless/HeadlessMachine.cpp
-    src/headless/HeadlessMachine.h
+    src/headless/HeadlessHost.cpp
+    src/headless/HeadlessHost.h
 )
 target_link_libraries(peekaboo-headless PRIVATE adm_core adm_warnings)
 add_dependencies(peekaboo-headless deploy_puae_core)
@@ -1051,6 +1157,7 @@ add_executable(unit_tests
     tests/LinePaletteTest.cpp
     tests/ArMemoryAccessTest.cpp
     tests/ExtAdfConverterTest.cpp
+    tests/FloppyFormatsTest.cpp
     tests/ScpConverterTest.cpp
     tests/LibdiskClassifierTest.cpp
     tests/SafeReaderTest.cpp
@@ -1066,6 +1173,8 @@ add_executable(unit_tests
     tests/LibraryCallAnnotatorTest.cpp
     tests/BlitScreenMapperTest.cpp
     tests/BlitDestImageTest.cpp
+    tests/BartmanDrawTest.cpp
+    tests/BlitSourcesTest.cpp
     tests/BlitterVisOverlayTest.cpp
     tests/AdmBlitVisTest.cpp
     tests/AdmProtectTest.cpp
@@ -1086,8 +1195,11 @@ add_executable(unit_tests
     tests/ElfHunkMapTest.cpp
     tests/LineCoverageTest.cpp
     tests/TimeTravelTest.cpp
+    tests/McpAgentToolsTest.cpp
     tests/GdbPacketHandlerTest.cpp
     tests/GdbServerTest.cpp
+    tests/DapRequestHandlerTest.cpp
+    tests/DapServerTest.cpp
     tests/SegListResolverTest.cpp
     tests/FunctionProfilerTest.cpp
     tests/DebugLinesTest.cpp
@@ -1099,6 +1211,10 @@ add_executable(unit_tests
     tests/GuestDebugTest.cpp
     tests/CheckpointProfileTest.cpp
     tests/FrameTimingTest.cpp
+    tests/MemoryHeatmapTest.cpp
+    tests/ChipChecksTest.cpp
+    tests/SmcReportTest.cpp
+    tests/CpuWaitsTest.cpp
     tests/DebugFrameTest.cpp
     tests/StackUnwinderTest.cpp
     tests/LoggerTest.cpp
@@ -1107,25 +1223,47 @@ add_executable(unit_tests
     tests/HostExecutableLauncherTest.cpp
     tests/ProgramImageTest.cpp
     tests/DmaSlotCountTest.cpp
+    tests/WaveformCaptureTest.cpp
     tests/RegisterReplayTest.cpp
     tests/IndexFrameTest.cpp
     tests/HardfileInspectorTest.cpp
+    tests/FileDialogsTest.cpp
     tests/WhdloadLaunchTest.cpp
     tests/CdMediaTest.cpp
+    tests/Cd32FmvTest.cpp
     tests/MachineConfigTest.cpp
     tests/CpuExtStateTest.cpp
     tests/HostPortsTest.cpp
     tests/AmigaModelConfigurationTest.cpp
     tests/ExceptionBreakTest.cpp
+    tests/ReverseExecution020Test.cpp
+    tests/FaultInjectionTest.cpp
+    tests/CdTraceTest.cpp
+    tests/CpuConformanceTest.cpp
+    tests/IlbmCodecTest.cpp
+    tests/CeBlitterPollTest.cpp
+    tests/FdiBootTest.cpp
     tests/BreakpointLifecycleTest.cpp
     tests/MachineRunControlTest.cpp
+    tests/MachineTest.cpp
+    tests/MachineCoordinatorsTest.cpp
     tests/RamDigestDeterminismTest.cpp
     tests/SymbolAttachTest.cpp
     tests/EndFrameTest.cpp
+    tests/InputConfigTest.cpp
+    tests/InputRoutingTest.cpp
+    tests/PortDeviceInputTest.cpp
+    tests/PortDeviceRegistersTest.cpp
+    tests/ClipboardSharingTest.cpp
+    tests/PcmciaHotInsertTest.cpp
+    tests/RtgHardwareBoardTest.cpp
+    tests/FreezerCartridgeTest.cpp
+    tests/KeyInjectionTest.cpp
     tests/KickstartRomsTest.cpp
     tests/SystemFilesTest.cpp
     tests/KickstartExtRomTest.cpp
     tests/RtgBoardTest.cpp
+    tests/DisplayGeometryTest.cpp
     tests/AviRecorderTest.cpp
     tests/ZmbvEncoderTest.cpp
     tests/FfmpegRecorderTest.cpp
@@ -1136,6 +1274,12 @@ add_executable(unit_tests
     tests/ValidationFrameworkTest.cpp
     tests/ExecIntrospectTest.cpp
     tests/DosBreakpointsTest.cpp
+    tests/GuruDecodeTest.cpp
+    tests/PictureCompareTest.cpp
+    tests/PerfGateTest.cpp
+    tests/ProfileExportTest.cpp
+    tests/HunkDebugInfoTest.cpp
+    tests/DiskSwapperTest.cpp
     tests/McpReToolsTest.cpp
     tests/McpUiToolsTest.cpp
     tests/MemorySnapshotStoreTest.cpp
@@ -1152,6 +1296,10 @@ add_executable(unit_tests
     tests/DiskFileIndexTest.cpp
     tests/DiskSearcherTest.cpp
     tests/EmulatorStateStoreTest.cpp
+    tests/UssStateTest.cpp
+    tests/FrameProfileTest.cpp
+    tests/SizeProfileTest.cpp
+    tests/BatchMediaTest.cpp
     tests/RetroKeyNamesTest.cpp
     tests/EmulatorWarmResetTest.cpp
     tests/CopperRasterTest.cpp
@@ -1185,6 +1333,7 @@ target_link_libraries(unit_tests PRIVATE
     libzip::zip
     httplib::httplib
     imgui::imgui
+    nfd::nfd # FileDialogsTest: core/FileDialogs.h calls NFD inline
 )
 
 include(GoogleTest)
@@ -1332,6 +1481,48 @@ if(EXISTS "${PUAE_CORE_SOURCE}")
     endif()
 endif()
 
+# The debugger target: tests/debugger_target/ boots a bare-metal program whose every cycle is
+# known from its source (dbgtarget.adf, built by build.py with vasm/vlink and checked in), in a
+# hidden peekaboo started with its own profile and ports, then checks what the debugger says
+# about it over MCP - beam time, DMA slots, breakpoints, watchpoints, the Copper and blitter
+# logs, the profiler, frame history, save states - against that source. ~15 s. It drives the
+# full app (headless lacks most of those tools), so it needs a desktop session and Python 3.
+# Known findings fail as XFAIL without failing the test (KNOWN in run_checks.py).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(TARGET peekaboo AND EXISTS "${PUAE_CORE_SOURCE}" AND Python3_Interpreter_FOUND
+   AND EXISTS "${CMAKE_SOURCE_DIR}/tests/debugger_target/fixtures/dbgtarget.adf")
+    add_test(NAME debugger_target
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/debugger_target/run_checks.py
+            --exe $<TARGET_FILE:peekaboo>
+            --json ${CMAKE_BINARY_DIR}/debugger-target-report.json
+    )
+    set_tests_properties(debugger_target PROPERTIES
+        LABELS "emulator-real;debugger"
+        SKIP_RETURN_CODE 3
+        TIMEOUT 300
+    )
+endif()
+
+# The fuzz targets (fuzz/), replayed: every target over its checked-in seeds and the inputs
+# fuzzing found, so a fixed crash stays fixed on every platform. libFuzzer itself runs only in
+# the `fuzz` preset (PEEKABOO_FUZZ, above); this driver needs no fuzzing engine.
+include(${CMAKE_SOURCE_DIR}/fuzz/targets.cmake)
+add_executable(fuzz_replay fuzz/replay_main.cpp ${PEEKABOO_FUZZ_TARGET_SOURCES})
+target_link_libraries(fuzz_replay PRIVATE adm_core adm_warnings libzip::zip)
+foreach(_fuzz_target IN LISTS PEEKABOO_FUZZ_TARGETS)
+    set(_fuzz_inputs "${CMAKE_SOURCE_DIR}/fuzz/corpus/${_fuzz_target}")
+    foreach(_extra IN LISTS PEEKABOO_FUZZ_EXTRA_${_fuzz_target})
+        if(EXISTS "${CMAKE_SOURCE_DIR}/${_extra}")
+            list(APPEND _fuzz_inputs "${CMAKE_SOURCE_DIR}/${_extra}")
+        endif()
+    endforeach()
+    add_test(NAME fuzz_replay_${_fuzz_target} COMMAND fuzz_replay ${_fuzz_target} ${_fuzz_inputs})
+    set_tests_properties(fuzz_replay_${_fuzz_target} PROPERTIES LABELS "fuzz" TIMEOUT 120)
+endforeach()
+# Writes the seeds only Peekaboo's own writers can make (fuzz/README.md); built when asked for.
+add_executable(fuzz_make_seeds EXCLUDE_FROM_ALL fuzz/tools/fuzz_make_seeds.cpp)
+target_link_libraries(fuzz_make_seeds PRIVATE adm_core adm_warnings libzip::zip)
+
 # peekaboo-headless end to end: launched as an agent launches it, then driven over MCP - the
 # stdout contract, the token, a real machine stopping on a breakpoint and logging a watchpoint,
 # the shutdown tool and exit status 0. Built in every preset, the headless one included; run
@@ -1348,5 +1539,57 @@ if(EXISTS "${PUAE_CORE_SOURCE}")
     set_tests_properties(headless_mcp_roundtrip PROPERTIES
         LABELS "emulator-real;headless"
         TIMEOUT 180
+    )
+endif()
+
+# The CPU conformance corpus: SingleStepTests' 68000 tests (scripts/fetch_cpu_corpus.ps1 / .sh
+# clone them, pinned, into external/680x0) through the core's CPU test mode, each file's passes
+# against tests/cpu/baseline.json; a file passing fewer fails it. Without the corpus it exits 3,
+# which ctest reports as skipped. Record the baseline again after a deliberate change with
+#   build/default/peekaboo_cpu_conformance --root . --record
+add_executable(peekaboo_cpu_conformance
+    tests/cpu/CpuConformanceMain.cpp
+)
+target_link_libraries(peekaboo_cpu_conformance PRIVATE adm_core adm_warnings)
+if(EXISTS "${PUAE_CORE_SOURCE}")
+    add_test(NAME cpu_conformance
+        COMMAND peekaboo_cpu_conformance
+            --root ${CMAKE_SOURCE_DIR}
+            --report ${CMAKE_BINARY_DIR}/cpu-conformance-report.json
+    )
+    set_tests_properties(cpu_conformance PROPERTIES
+        LABELS "conformance;emulator-real"
+        SKIP_RETURN_CODE 3
+        TIMEOUT 1800
+    )
+endif()
+
+# The performance gate: the suite in tests/perf/suite.json through peekaboo-headless --benchmark,
+# five runs each, the fastest against tests/perf/baseline.json; a benchmark more than the
+# baseline's threshold slower fails it. Timing belongs to the computer that recorded the
+# baseline, and anything else running on it slows a run down, so the gate is not in the default
+# run (CONFIGURATIONS perf) and never runs beside another test (RUN_SERIAL):
+#   ctest --test-dir build/default -C perf -L perf --output-on-failure
+# Slower while other programs kept the computer busy is inconclusive (exit 3): ctest reports it
+# as skipped, not failed.
+# Record the baseline again (after a deliberate change, or on another computer) with
+#   build/default/peekaboo_perf_gate --root . --record
+add_executable(peekaboo_perf_gate
+    tests/perf/PerfGateMain.cpp
+)
+target_link_libraries(peekaboo_perf_gate PRIVATE adm_core adm_warnings)
+add_dependencies(peekaboo_perf_gate peekaboo-headless)
+if(EXISTS "${PUAE_CORE_SOURCE}")
+    add_test(NAME perf_gate CONFIGURATIONS perf
+        COMMAND peekaboo_perf_gate
+            --headless $<TARGET_FILE:peekaboo-headless>
+            --root ${CMAKE_SOURCE_DIR}
+            --report ${CMAKE_BINARY_DIR}/perf-gate-report.json
+    )
+    set_tests_properties(perf_gate PROPERTIES
+        LABELS "perf;emulator-real"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 3
+        TIMEOUT 1200
     )
 endif()

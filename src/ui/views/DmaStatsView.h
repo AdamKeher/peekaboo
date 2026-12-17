@@ -3,6 +3,9 @@
 #include <imgui.h>
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "../../core/AmigaEmulator.h"
 
@@ -62,6 +65,12 @@ private:
     std::array<float, kChannelCount> m_peaks{};
 
     void UpdateStats();
+    void DrawCpuWaits(float contentWidth);
+
+    // CPU wait attribution (core 1.113.0): refreshed once per emulated run, like the stats.
+    std::optional<adm::core::CpuWaitReport> m_cpuWaits;
+    std::vector<std::string> m_cpuWaitText; // disassembly per m_cpuWaits->topPcs entry
+    uint64_t m_lastCpuWaitRun = UINT64_MAX;
     void PushHistory();
     void DrawChannelBar(ImDrawList* dl, const char* label, uint32_t slots, uint32_t maxSlots,
                         ImU32 color, float peakSlots, ImVec2 pos, float barWidth, float barHeight);

@@ -205,3 +205,59 @@ TEST_F(EmulatorStateStoreTest, DirectoryIsReported)
     auto store = MakeStore();
     EXPECT_EQ(store.Directory(), m_dir);
 }
+
+TEST_F(EmulatorStateStoreTest, APicturePersistsBesideItsStateAndGoesWithIt)
+{
+    const std::vector<uint8_t> png{0x89, 'P', 'N', 'G', 1, 2, 3};
+    {
+        auto store = MakeStore();
+        std::string err;
+        ASSERT_TRUE(store.Save("slot2", Payload(64), 7, "1.123.0", "", true, err, png)) << err;
+        EXPECT_TRUE(store.Info("slot2")->hasThumbnail);
+        EXPECT_EQ(store.Thumbnail("slot2"), png);
+        EXPECT_TRUE(std::filesystem::exists(m_dir / "slot2.png"));
+    }
+    auto reopened = MakeStore();
+    auto info = reopened.Info("slot2");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->hasThumbnail);
+    EXPECT_EQ(info->bytes, 64u); // from the header scan, without reading the payload
+    EXPECT_EQ(reopened.Thumbnail("slot2"), png);
+
+    // A save without a picture must not leave the old one behind.
+    std::string err;
+    ASSERT_TRUE(reopened.Save("slot2", Payload(64), 8, "1.123.0", "", true, err)) << err;
+    EXPECT_FALSE(reopened.Info("slot2")->hasThumbnail);
+    EXPECT_FALSE(reopened.Thumbnail("slot2").has_value());
+    EXPECT_FALSE(std::filesystem::exists(m_dir / "slot2.png"));
+
+    ASSERT_TRUE(reopened.Save("slot2", Payload(64), 9, "1.123.0", "", true, err, png)) << err;
+    const uint64_t gen = reopened.Generation();
+    EXPECT_TRUE(reopened.Remove("slot2"));
+    EXPECT_NE(reopened.Generation(), gen);
+    EXPECT_FALSE(std::filesystem::exists(m_dir / "slot2.png"));
+    EXPECT_FALSE(std::filesystem::exists(m_dir / "slot2.pkst"));
+}
+
+// A state without a picture (an older one, or one whose picture failed to write) must not stop
+// the directory scan: the picture check's error used to end the walk at the first such file.
+TEST_F(EmulatorStateStoreTest, StatesWithoutPicturesAreAllFound)
+{
+    {
+        auto store = MakeStore();
+        std::string err;
+        for (const char* name : {"one", "two", "three"})
+            ASSERT_TRUE(store.Save(name, Payload(32), 1, "1.0.0", "", true, err)) << err;
+    }
+    auto reopened = MakeStore();
+    EXPECT_EQ(reopened.List().size(), 3u);
+}
+
+TEST_F(EmulatorStateStoreTest, SlotNamesAreReservedNames)
+{
+    EXPECT_EQ(EmulatorStateStore::SlotName(1), "slot1");
+    EXPECT_EQ(EmulatorStateStore::SlotOf("slot9"), 9);
+    EXPECT_EQ(EmulatorStateStore::SlotOf("slot10"), 0);
+    EXPECT_EQ(EmulatorStateStore::SlotOf("boot"), 0);
+    EXPECT_TRUE(EmulatorStateStore::IsValidName(EmulatorStateStore::SlotName(5)));
+}

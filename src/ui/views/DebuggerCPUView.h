@@ -6,6 +6,7 @@
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/CpuExtState.h"
+#include "../../core/TimeTravel.h"
 #include "AddressActions.h"
 
 namespace adm::ui {
@@ -30,6 +31,8 @@ public:
 
     void SetAddressContext(const AddressActionContext* ctx) { m_addrCtx = ctx; }
     std::function<void()> m_onStepFrame;
+    // < Step / < Run: reverse execution (Application's hooks).
+    void SetReverseHooks(adm::core::ReverseHooks hooks) { m_reverse = std::move(hooks); }
 
 private:
     EmulatorView* m_emulatorView;
@@ -40,6 +43,8 @@ private:
 
     // Trace mode state
     bool m_traceMode = false;
+    adm::core::ReverseHooks m_reverse;
+    std::string m_stepError; // the last reverse move's or step out's failure, until the next
     adm::AmigaEmulator::CpuTraceEntry m_traceEntry{};
 
     // Last register snapshot captured while paused. Held (greyed) while the CPU is

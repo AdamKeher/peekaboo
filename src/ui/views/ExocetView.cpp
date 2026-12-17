@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2151,11 +2153,16 @@ void ExocetView::PasteRange(const std::string& text)
             lines.push_back(std::move(w));
         at = nl + 1;
     }
+    // an int, or nothing: long is 64 bits on Linux and macOS, where a cast would wrap
+    // 4294967297 to a row count of 1
     auto whole = [](const std::string& s, int* out) {
         char* end = nullptr;
+        errno = 0;
         const long v = std::strtol(s.c_str(), &end, 10);
+        if (end == s.c_str() || *end || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+            return false;
         *out = static_cast<int>(v);
-        return end != s.c_str() && !*end;
+        return true;
     };
     // the header: one track's ("exocet <type> ...") or a block of several ("exocet block <n> ...")
     int rows = 0, fromTick = 0, toTick = 0, ntracks = 1;

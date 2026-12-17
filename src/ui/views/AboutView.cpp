@@ -24,6 +24,7 @@ AboutView::AboutView(TextureManager* textureMgr) : m_textureMgr(textureMgr)
         {"AROS Kickstart replacement (APL)", "https://aros.sourceforge.io"},
         {"WHDLoad", "https://www.whdload.de"},
         {"HRTmon", "https://github.com/tonioni/WinUAE"},
+        {"Action Replay 5 by REbEL/Quartex", "https://github.com/dmcoles/ActionReplay5"},
         {"FloppyBridge", "https://github.com/RobSmithDev/FloppyDriveBridge"},
         {"Boot block library: AmigaBootBlockReader (used with permission)",
          "https://github.com/jasonthesmith79/AmigaBootBlockReader"},

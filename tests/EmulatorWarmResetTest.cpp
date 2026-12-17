@@ -123,3 +123,50 @@ TEST(EmulatorWarmReset, KeepsDiskInDriveAndRebootsMachine)
     EXPECT_TRUE(emulator.IsGameLoaded());
     EXPECT_TRUE(emulator.IsDiskInserted(0)) << "the disk must still be in DF0 after a reset";
 }
+
+// EMU-05: an A1200 has no CD drive of its own; started with a disc, the generated launch
+// config gives it one. Hard Reset reloads that config, but set the drive flag from the model
+// alone, so the next disc swap reported "this machine started without a CD drive".
+TEST(EmulatorHardReset, KeepsTheCdDriveAGeneratedConfigGave)
+{
+    const auto systemDirectory = std::filesystem::absolute("emulation");
+    const auto corePath = systemDirectory / kCoreName;
+    if (!std::filesystem::is_regular_file(corePath))
+        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+
+    // A data disc of nothing: sixteen empty sectors, then an ISO 9660 descriptor set
+    std::error_code ec;
+    const auto folder = std::filesystem::temp_directory_path() / "adm-hard-reset-cd";
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+    const auto iso = folder / "blank.iso";
+    {
+        std::vector<char> image(2048 * 20, 0);
+        const char pvd[7] = {'\x01', 'C', 'D', '0', '0', '1', '\x01'}; // primary descriptor
+        std::copy(pvd, pvd + 7, image.begin() + 2048 * 16);
+        const char end[7] = {'\xFF', 'C', 'D', '0', '0', '1', '\x01'}; // set terminator
+        std::copy(end, end + 7, image.begin() + 2048 * 17);
+        std::ofstream(iso, std::ios::binary).write(image.data(), image.size());
+    }
+
+    auto emulatorPtr = std::make_unique<adm::AmigaEmulator>(); // ~5 MB: not on the stack
+    auto& emulator = *emulatorPtr;
+    emulator.SetMuted(true);
+    emulator.SetSystemDirectory(systemDirectory.string());
+    ASSERT_TRUE(emulator.SelectModelPreset(adm::AmigaModel::A1200));
+    ASSERT_TRUE(emulator.LoadCore(corePath.string()));
+    adm::core::EmulatorLaunchProfile profile = emulator.CreateLaunchProfile();
+    profile.modelId = "A1200";
+    profile.cdImage = iso;
+    std::string error;
+    ASSERT_TRUE(emulator.StartHostMountProfile(profile, error)) << error;
+    ASSERT_TRUE(emulator.HasCdDrive()) << "the generated config gave the A1200 no CD drive";
+    RunFrames(emulator, 5);
+
+    emulator.HardReset();
+    RunFrames(emulator, 5);
+    EXPECT_TRUE(emulator.HasCdDrive()) << "Hard Reset dropped the CD drive";
+
+    emulator.UnloadCore();
+    std::filesystem::remove_all(folder, ec);
+}

@@ -6,9 +6,11 @@ cmake_install.cmake
 Makefile
 *.ninja
 *.cmake
-# ... but not the project's own modules, or the vcpkg overlay ports' portfiles
+# ... but not the project's own modules, the fuzz target list, or the vcpkg overlay ports'
+# portfiles
 !cmake/*.cmake
 !vcpkg-overlay-ports/**/*.cmake
+!fuzz/targets.cmake
 
 # Vcpkg
 vcpkg_installed/
@@ -57,6 +59,8 @@ external/FloppyDriveBridge/
 external/FloppyDriveBridge-*/
 # And for WinUAE's Picasso96 module, fetched by @vendor-picasso96.
 external/winuae-picasso96/
+# the 68000 conformance corpus (scripts/fetch_cpu_corpus): no licence, never committed
+external/680x0/
 .firecrawl/
 imgui.ini
 
@@ -76,6 +80,9 @@ Secrets.h
 # Amiga system files are copyrighted and never belong in the repo:
 # Amiga Forever / TOSEC ROM names, rom.key, hardfiles
 *.rom
+# ...except the one ROM Peekaboo ships on purpose: the built-in Action Replay 5 freezer cartridge
+# (assets/cartridges/README.md). scripts/PeekabooSystemFiles.ps1 lets it through by its SHA-1.
+!/assets/cartridges/action-replay-5.rom
 *.key
 *.hdf
 *.hdz

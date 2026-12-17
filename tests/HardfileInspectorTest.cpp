@@ -169,6 +169,47 @@ TEST(HardfileInspectorTest, ReportsBadChecksumsAndOversizedPartitions)
     EXPECT_TRUE(sawOversize);
 }
 
+// de_SizeBlock is in longwords: 256 is a 1 KB filesystem block (SFS, PFS), so the same
+// cylinders hold twice the bytes, and the past-the-end check must see that.
+TEST(HardfileInspectorTest, AOneKilobyteBlockSizeDoublesThePartition)
+{
+    auto image = BuildRdbImage();
+    const auto before = HardfileInspector::InspectBytes(image, image.size());
+    ASSERT_EQ(before.partitions.size(), 2u);
+    for (const auto& warning : before.warnings)
+        EXPECT_EQ(warning.find("DH1 extends past the end"), std::string::npos) << warning;
+
+    PutBe32(image, 2 * 512 + 0x80 + 1 * 4, 256);
+    SealBlock(image, 2, 64);
+    const auto info = HardfileInspector::InspectBytes(image, image.size());
+    ASSERT_EQ(info.partitions.size(), 2u);
+    EXPECT_EQ(info.partitions[1].sizeBlock, 256u);
+    EXPECT_EQ(info.partitions[1].firstBlock, before.partitions[1].firstBlock * 2);
+    EXPECT_EQ(info.partitions[1].blockCount, before.partitions[1].blockCount * 2);
+    bool sawOversize = false;
+    for (const auto& warning : info.warnings)
+        sawOversize |= warning.find("DH1 extends past the end") != std::string::npos;
+    EXPECT_TRUE(sawOversize);
+}
+
+// Cylinders near 2^32 times a large cylinder overflow 64 bits. The product must not wrap
+// to something that fits the image and hide the problem.
+TEST(HardfileInspectorTest, AGeometryThatOverflowsIsReportedNotWrapped)
+{
+    auto image = BuildRdbImage();
+    PutBe32(image, 2 * 512 + 0x80 + 3 * 4, 0xFFFFFFFF);  // surfaces
+    PutBe32(image, 2 * 512 + 0x80 + 5 * 4, 0xFFFFFFFF);  // blocks per track
+    PutBe32(image, 2 * 512 + 0x80 + 10 * 4, 0xFFFFFFFF); // high cylinder
+    SealBlock(image, 2, 64);
+    const auto info = HardfileInspector::InspectBytes(image, image.size());
+    ASSERT_EQ(info.partitions.size(), 2u);
+    EXPECT_EQ(info.partitions[1].blockCount, 0u);
+    bool sawOverflow = false;
+    for (const auto& warning : info.warnings)
+        sawOverflow |= warning.find("DH1's geometry is larger") != std::string::npos;
+    EXPECT_TRUE(sawOverflow);
+}
+
 TEST(HardfileInspectorTest, AHugeChecksumSizeFieldIsRejectedNotSummed)
 {
     // A corrupt SummedLongs of 2^30 + 1: multiplied by four it wraps to 4, which read as "fits

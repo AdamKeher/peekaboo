@@ -71,6 +71,13 @@ void DebuggerCheckpointsView::Draw(const CheckpointProfile& profile,
                           "(a 68000 at 7 MHz runs two CPU cycles a colour clock).\n"
                           "Lines: the same time in scanlines (227 colour clocks each).\n"
                           "Scanline: the line the beam was on when the checkpoint was written.");
+    ImGui::SameLine();
+    bool onPicture = isOnPicture && isOnPicture();
+    if (ImGui::Checkbox("On picture", &onPicture) && setOnPicture)
+        setOnPicture(onPicture);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Draw each checkpoint on the picture at the scanline it was written "
+                          "on (the raster overlay's Checkpoints layer).");
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (!any)

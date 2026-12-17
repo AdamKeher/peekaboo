@@ -10,14 +10,20 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "Cd32Fmv.h"
+#include "CdTrace.h"
+#include "CpuConformance.h"
 #include "CpuExtState.h"
 #include "HostMountService.h"
 #include "HostPorts.h"
+#include "IlbmCodec.h"
 #include "MachineConfig.h"
 #include "VideoCaptureSink.h"
 #include "WasapiPushOutput.h"
@@ -25,17 +31,27 @@
 #include "AmigaCustom.h"
 #include "AudioCushion.h"
 #include "AudioRecorder.h"
+#include "BartmanDraw.h"
+#include "ChipChecks.h"
+#include "CpuWaits.h"
 #include "CrassMemMap.h"
 #include "CrassProfile.h"
 #include "DisplayBlocks.h"
 #include "DisplayMasks.h"
 #include "ExocetBlock.h"
+#include "FaultInjection.h"
 #include "FrameDigest.h"
 #include "FrameInput.h"
 #include "FrameTiming.h"
 #include "GuestDebug.h"
+#include "InputConfig.h"
 #include "KprintfBreakpoints.h"
+#include "PcmciaTypes.h"
+#include "PortDeviceInput.h"
+#include "SmcReport.h"
+#include "TimeTravel.h"
 #include "WatchpointTypes.h"
+#include "WaveformTypes.h"
 
 // Forward declare ImGui/OpenGL types to avoid heavy include dependencies in header
 typedef unsigned int GLuint;
@@ -45,6 +61,8 @@ namespace adm::core {
 // KickstartRoms.h, forward-declared: it names AmigaEmulator, so including it here would be a
 // cycle. IdentifyRom only takes it by reference.
 struct RomIdentity;
+// WaveformCapture.h names AmigaEmulator's record types: the same cycle.
+class WaveformCapture;
 } // namespace adm::core
 
 namespace adm {
@@ -105,6 +123,24 @@ enum retro_pixel_format {
 
 // Device subclass macro (matches libretro.h)
 #define RETRO_DEVICE_SUBCLASS(base, id) (((id + 1) << 8) | base)
+#define RETRO_DEVICE_MASK               0xff
+
+// Input device IDs - Analog
+#define RETRO_DEVICE_INDEX_ANALOG_LEFT  0
+#define RETRO_DEVICE_INDEX_ANALOG_RIGHT 1
+#define RETRO_DEVICE_ID_ANALOG_X        0
+#define RETRO_DEVICE_ID_ANALOG_Y        1
+
+// Input device IDs - Lightgun (the absolute-position ones PuAE asks for)
+#define RETRO_DEVICE_ID_LIGHTGUN_TRIGGER      2
+#define RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X     13
+#define RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y     14
+#define RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN 15
+
+// PuAE's own controller types (libretro-mapper.h)
+#define RETRO_DEVICE_PUAE_ANALOG   RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 2)
+#define RETRO_DEVICE_PUAE_LIGHTGUN RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 0)
+#define RETRO_DEVICE_PUAE_LIGHTPEN RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1)
 
 // Input device IDs - Mouse
 #define RETRO_DEVICE_ID_MOUSE_X               0
@@ -303,6 +339,10 @@ public:
     /// from EmulatorOptions.h, then the core's own declared default. Empty when nothing supplies
     /// it - which is exactly when RETRO_ENVIRONMENT_GET_VARIABLE answers false.
     std::string ResolveCoreVariable(const std::string& key) const;
+    /// What RETRO_ENVIRONMENT_GET_VARIABLE actually hands the core: ResolveCoreVariable(), with
+    /// Peekaboo's own values put in the core's words. The one so far is the freezer cartridge
+    /// "ar5", which the core is told is "file", with the ROM in assets/cartridges as the image.
+    std::string AnswerCoreVariable(const std::string& key) const;
 
     /// What the loaded core declared for `key` in SET_VARIABLES: its own default and the full set
     /// of values it will parse. Empty until a core has been loaded.
@@ -441,6 +481,23 @@ public:
     {
         m_onFrameComplete = std::move(cb);
     }
+    // A second slot with the same timing, for a tool that watches frames for a while (the MCP
+    // per-frame profile stream) without displacing the host's own consumer.
+    void SetFrameObserver(std::function<void(uint64_t frame)> cb)
+    {
+        m_frameObserver = std::move(cb);
+    }
+    [[nodiscard]] bool HasFrameObserver() const { return static_cast<bool>(m_frameObserver); }
+
+    // Every frame's debug harvest (CPU trace and the rest) taken, even the catch-up frames of a
+    // batch and frames run in turbo, which otherwise skip it. For a profile that must see every
+    // frame; it costs the harvest on each of them.
+    void SetHarvestEveryFrame(bool on) { m_harvestEveryFrame = on; }
+    [[nodiscard]] bool IsHarvestEveryFrame() const { return m_harvestEveryFrame; }
+
+    // Neither frame callback fires: for frames run on a machine that is put back afterwards
+    // (profile_state), which the frame history and the scenario recorder must not see.
+    void SetFrameCallbacksMuted(bool muted) { m_frameCallbacksMuted = muted; }
 
     // Skips the per-frame debug-event harvest (bplpt/sprpt/blit/copper/reg-write/CPU-trace) in
     // RunOneRetroFrame - pure UI-feed data for the debugger windows, with no other consumer.
@@ -557,6 +614,20 @@ public:
     // The digest of the frame that just completed. Meaningless with the digest off.
     FrameDigest GetLastFrameDigest() const { return m_lastFrameDigest; }
 
+    // Stop once `frames` pictures in a row are identical (MCP run_until stableFrames): the
+    // frame that completes the run raises a host break. Turns the video digest on for as long
+    // as it is armed and puts it back after. 0 disarms.
+    void SetStableFrameStop(int frames);
+    // Read-and-clear: did the stable-picture stop fire?
+    bool ConsumeStableFrameHit()
+    {
+        const bool hit = m_stableStopHit;
+        m_stableStopHit = false;
+        return hit;
+    }
+    // Frames in a row the picture has been unchanged while the stop is armed.
+    int StableFrameRun() const { return m_stableRun; }
+
     // Digest of every writable RAM bank, in address order. Expensive - it walks all of chip,
     // slow and fast RAM - so a scenario samples it every Nth frame rather than every frame.
     // Reads the banks directly; nothing here comes from custom_storage, which is a write
@@ -579,6 +650,26 @@ public:
 
     // Drive enable/disable (affects PuAE floppy type at boot)
     void SetDriveEnabled(int drive, bool enabled);
+    // A floppy drive's type. Automatic: HD while an HD image is in it, DD otherwise (a real HD
+    // drive reads DD disks). Given to every machine started from now on; in a running machine
+    // the drive takes it with the next disk that goes in (core 1.126.0 - every drive is DD on
+    // an older core). Named Floppy... because windows.h makes GetDriveType a macro.
+    static constexpr int kFloppyTypeAuto = -1;
+    static constexpr int kFloppyTypeDD = 0;
+    static constexpr int kFloppyTypeHD = 1;
+    static constexpr int kFloppyType525 = 2; // 5.25" SD
+    void SetFloppyDriveType(int drive, int type);
+    [[nodiscard]] int GetFloppyDriveType(int drive) const;
+    // DD, HD or 5.25": the setting, or for Automatic what the disk in the drive needs.
+    [[nodiscard]] int GetEffectiveFloppyDriveType(int drive) const;
+    // What the running machine's drive is: -1 off, 0-2 as above. -1 without a machine.
+    [[nodiscard]] int GetMachineFloppyDriveType(int drive) const;
+    [[nodiscard]] bool HasFloppyDriveTypes() const
+    {
+        return !m_coreLoaded || m_adm_set_drive_type != nullptr;
+    }
+    // An HD ADF (80 x 2 x 22 sectors). ADZ reaches the emulator unpacked, as "adf".
+    static bool IsHdFloppyImage(const std::vector<uint8_t>& data, const std::string& fileExt);
 
     // Rendering
     GLuint GetTextureID() const { return m_textureID; }
@@ -1050,6 +1141,126 @@ public:
     {
         return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_sound_board") != 0;
     }
+    // Freezer cartridges (core 1.124.0); the same test for the option, the exports for the
+    // button.
+    bool HasCartridgeOption() const
+    {
+        return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_cartridge") != 0;
+    }
+    bool HasCartridgeButton() const { return m_adm_freeze_cartridge != nullptr; }
+
+    // The battery-backed clock fixed at `seconds` since 1970 (the Amiga's wall time, as UTC),
+    // moving on with emulated time from each machine start; 0 gives it the host's clock. Kept
+    // here and given to every machine started from now on (core 1.125.0). False when the core
+    // cannot (older); the setting is kept anyway.
+    bool SetFixedRtc(int64_t seconds);
+    [[nodiscard]] int64_t GetFixedRtc() const { return m_fixedRtc; }
+    [[nodiscard]] bool HasFixedRtc() const { return m_adm_set_rtc_fixed != nullptr; }
+
+    // Clipboard sharing (core 1.126.0): text the Amiga puts on clipboard.device unit 0 comes
+    // out here, and text put in here lands there; pictures too (core 1.134.9), as IFF ILBM on
+    // the Amiga's side. The Amiga half runs from the UAE boot ROM once DOS is up - on Kickstart
+    // 2.0 or later, and from core 1.134.9 on 1.x too, where it needs DEVS:clipboard.device and
+    // a UAE filesystem (a folder or a hardfile: its handler starts the Amiga half there, and
+    // its heartbeat drives it) - and asks whether sharing is on as it starts, so a change
+    // applies from the next machine start. While on, the boot ROM is mapped even on a machine
+    // that would otherwise have none. Off by default; kept here across core loads.
+    void SetClipboardSharing(bool on);
+    [[nodiscard]] bool GetClipboardSharing() const { return m_clipboardSharing; }
+    [[nodiscard]] bool HasClipboardSharing() const
+    {
+        return !m_coreLoaded || m_adm_clipboard_set_sharing != nullptr;
+    }
+    struct ClipboardStatus
+    {
+        bool sharing = false;         // the setting, as the core holds it
+        bool amigaReady = false;      // the Amiga's clipboard process has started
+        bool hostTextWaiting = false; // a clip put in here not yet taken by the Amiga
+        uint32_t amigaWrites = 0;     // clips the Amiga has put on its clipboard
+        uint32_t delivered = 0;       // clips the Amiga has taken from here
+        bool amigaPicture = false;    // the Amiga's last clip is a picture (1.134.9)
+    };
+    // Pictures as well as text (core 1.134.9).
+    [[nodiscard]] bool HasClipboardPictures() const
+    {
+        return m_adm_clipboard_set_host_iff != nullptr;
+    }
+    [[nodiscard]] ClipboardStatus GetClipboardStatus() const;
+    // Puts UTF-8 text on the Amiga's clipboard, as ISO-8859-1 (anything it lacks becomes '?').
+    // Before the Amiga side is up it is kept and delivered when it is. False while an earlier
+    // text is still on its way (try again later) or when the core cannot.
+    bool PutAmigaClipboardText(const std::string& utf8);
+    // The last text the Amiga put on its clipboard, as UTF-8 with LF line ends; false when
+    // there has been none. `writes` counts the Amiga's clips, so a poller sees each new one.
+    bool GetAmigaClipboardText(std::string& utf8, uint32_t* writes = nullptr) const;
+    // Puts a picture (RGB, top row first) on the Amiga's clipboard as an IFF ILBM: up to 256
+    // colours in as few planes as hold them, more as 24 planes. Parked like text until the
+    // Amiga side is up. 1 accepted, 0 while an earlier clip is on its way (try again later),
+    // -1 when the encoded picture is over 10 MB or the core cannot.
+    int PutAmigaClipboardPicture(const uint8_t* rgb, int width, int height);
+    // Puts a whole IFF FORM there as it is (1 accepted, 0 busy, -1 not a FORM / too big / no
+    // core).
+    int PutAmigaClipboardIff(const std::vector<uint8_t>& form);
+    // The Amiga's last clip when it is a picture: its FORM ILBM as the Amiga wrote it, and
+    // decoded. False when the last clip is text or there has been none, or (decoded) when it
+    // does not decode - `error` says why.
+    bool GetAmigaClipboardIff(std::vector<uint8_t>& form, uint32_t* writes = nullptr) const;
+    bool GetAmigaClipboardPicture(core::IlbmImage& picture, std::string& error,
+                                  uint32_t* writes = nullptr) const;
+    // The PCMCIA slot of an A600 or A1200 (core 1.135.0): a card goes in and comes out while
+    // the machine runs, as on the real one. An SRAM card's image is its memory (up to 4 MB,
+    // written back as the card comes out); a CompactFlash card's is its whole disk, which the
+    // Amiga reads through a driver such as compactflash.device. The core makes the change at
+    // the next scanline, and putting a card in over another takes the old one out a second
+    // before. Like a real card it stays in the slot - across resets and cold boots alike -
+    // until it is ejected or the core is unloaded; a machine without a slot keeps it waiting
+    // for the next one with a slot.
+    using PcmciaCardKind = core::PcmciaCardKind;
+    using PcmciaStatus = core::PcmciaStatus;
+    [[nodiscard]] bool HasPcmciaControl() const { return m_adm_pcmcia_insert != nullptr; }
+    [[nodiscard]] PcmciaStatus GetPcmciaStatus() const;
+    // False with `error` when there is no machine, no slot, no such core, or the image is not
+    // a card's: missing, empty, or (SRAM) over 4 MB and 256 KB of attribute memory.
+    bool InsertPcmciaCard(PcmciaCardKind kind, const std::filesystem::path& image, bool readOnly,
+                          std::string& error);
+    bool EjectPcmciaCard(std::string& error);
+    // A new SRAM card: `bytes` of zeros (the Amiga formats it), at most 4 MB.
+    static bool CreateBlankSramCard(const std::filesystem::path& image, size_t bytes,
+                                    std::string& error);
+    static const char* PcmciaCardKindName(PcmciaCardKind kind)
+    {
+        return core::PcmciaCardKindName(kind);
+    }
+    // The cartridge mapped in the running machine: 0 none, 1-3 Action Replay 1-3, 4 HRTMon,
+    // 5 Action Replay 1200, 6 Super IV. 0 without a machine or on an older core.
+    int GetCartridgeKind() const;
+    // "none", "Action Replay 2", "HRTMon", ...
+    static const char* CartridgeName(int kind);
+    // The running machine's cartridge by name: CartridgeName(GetCartridgeKind()), except that
+    // the built-in Action Replay 5, which the core maps as an Action Replay 3 board, is called
+    // that when the machine was started with it.
+    std::string GetCartridgeName() const;
+    // The Action Replay 5 ROM Peekaboo ships (assets/cartridges/action-replay-5.rom), as an
+    // absolute path; empty when it is not there. Found next to the program, or in the source
+    // tree from a build folder.
+    static std::string BuiltinCartridgeRomPath();
+    // Presses the cartridge's freeze button: it takes the machine over at the next instruction
+    // the CPU runs, so a paused machine has to be resumed to see it. False, with the reason in
+    // `why`, when there is no machine, no cartridge, or it is already active.
+    bool FreezeCartridge(std::string* why = nullptr);
+
+    // The CD32 FMV module (core/Cd32Fmv.h). Kept here across core loads and plugged into a CD32
+    // at its next power-on: StartHostMountProfile, which every CD32 boots through, finds the ROM
+    // and writes the module into the generated config. Without a ROM the CD32 starts without it
+    // and the log says why.
+    void SetCd32Fmv(const core::Cd32FmvSettings& settings) { m_cd32Fmv = settings; }
+    [[nodiscard]] const core::Cd32FmvSettings& GetCd32Fmv() const { return m_cd32Fmv; }
+    // The ROM the module would load now: the configured file, or the first one in the system
+    // directory that is one. Identified through the core, so it needs one loaded.
+    [[nodiscard]] core::Cd32FmvRomLookup FindCd32FmvRom() const;
+    // Where the running machine has the module's ROM, from UAE's memory map; nullopt when the
+    // module is not in it, or the Kickstart has not configured the board yet.
+    [[nodiscard]] std::optional<uint32_t> GetCd32FmvRomAddress() const;
     void SetMidiDevices(int outDevice, int inDevice);
     int GetMidiOutDevice() const { return m_midiOutDevice; }
     int GetMidiInDevice() const { return m_midiInDevice; }
@@ -1068,6 +1279,13 @@ public:
     // Input
     enum class MouseButton { Left, Right };
     void SetMouseState(int16_t deltaX, int16_t deltaY, bool leftBtn, bool rightBtn, bool middleBtn);
+    // Mouse counts from an agent (MCP move_mouse_to), added to whatever the host mouse sends;
+    // the buttons are left alone.
+    void AddMouseDelta(int16_t deltaX, int16_t deltaY)
+    {
+        m_mouseDeltaX = static_cast<int16_t>(m_mouseDeltaX + deltaX);
+        m_mouseDeltaY = static_cast<int16_t>(m_mouseDeltaY + deltaY);
+    }
     // Hold an injected mouse button independently of physical mouse capture, then release it
     // automatically after durationFrames complete emulated frames. Returns the release frame.
     uint64_t ClickMouseButton(MouseButton button, uint32_t durationFrames);
@@ -1108,6 +1326,40 @@ public:
     uint64_t GetSessionId() const { return m_sessionId; }
     // Number of key presses still queued for a future frame.
     size_t GetPendingKeyCount() const { return m_pendingKeys.size(); }
+    // The key presses still queued: RetroKey code, the frame it goes down, how long it holds.
+    struct PendingKeyInfo
+    {
+        int code = 0;
+        uint64_t pressFrame = 0;
+        uint32_t durationFrames = 0;
+    };
+    std::vector<PendingKeyInfo> GetPendingKeys() const;
+    // Drops every queued (not yet pressed) key press. Live holds are left to expire.
+    void ClearPendingKeys() { m_pendingKeys.clear(); }
+
+    // Input scheduled for an absolute emulated frame (MCP atFrame / atSeconds): a mouse click
+    // or a joystick change. Applied by the per-frame housekeeping once
+    // the frame counter reaches `frame` - the same point a queued key press goes down - so it
+    // is in the input the core polls during that frame. A frame already reached applies now.
+    struct ScheduledInput
+    {
+        enum class Kind { MouseClick, Joypad, LightPen, Analog };
+        Kind kind = Kind::MouseClick;
+        uint64_t frame = 0;
+        MouseButton button = MouseButton::Left; // MouseClick
+        uint32_t durationFrames = 1;            // MouseClick
+        int port = 0;                           // Joypad: a LIBRETRO port (see below);
+                                                // Analog: an AMIGA port
+        uint32_t changeMask = 0;                // Joypad: the buttons this sets...
+        uint32_t downMask = 0;                  // ...and which of those go down
+        bool releaseAll = false;                // Joypad, LightPen, Analog: release first
+        std::optional<core::PenPoint> penPoint; // LightPen
+        std::optional<bool> penTrigger;         // LightPen
+        std::optional<int16_t> analog[4];       // Analog: per axis, as SetInjectedAnalogAxis
+    };
+    void ScheduleInput(const ScheduledInput& in);
+    const std::vector<ScheduledInput>& GetScheduledInput() const { return m_scheduledInput; }
+    void ClearScheduledInput() { m_scheduledInput.clear(); }
     // True while the given RetroKey code is being held by an injection.
     bool IsInjectedKeyHeld(int retroKeyCode) const;
     // Release every injected key immediately (used when a session stops).
@@ -1153,12 +1405,65 @@ public:
     ControllerType GetControllerType() const { return m_controllerType; }
     void PollGamepad();
 
-    // Keyboard joystick: maps cursor keys to directions and A/S to fire
-    // buttons, emulating a Standard Joystick on port 1.
+    // Keyboard joystick: host keys standing in for a stick (the arrows and A/S unless the
+    // input configuration says otherwise), in the Amiga port its routing names.
     void SetKeyboardJoystickEnabled(bool enabled);
     bool IsKeyboardJoystickEnabled() const { return m_keyboardJoystickEnabled; }
     // Set the state of a single keyboard-joystick button (RETRO_DEVICE_ID_JOYPAD_*).
     void SetKeyboardJoyButton(int retroId, bool down);
+
+    // Input configuration (core/InputConfig.h): which Amiga port the keyboard joystick and
+    // each controller drive, their autofire, each controller input's binding, and host key
+    // remaps (the last are applied by the view that reads the host keyboard). Takes effect at
+    // the next input poll. A source moved off the mouse port gives the port back to the mouse.
+    void SetInputConfig(const core::InputConfig& cfg);
+    const core::InputConfig& GetInputConfig() const { return m_inputConfig; }
+    // Bumped by every SetInputConfig, so a view can rebuild what it derives from the config.
+    uint64_t GetInputConfigGeneration() const { return m_inputConfigGeneration; }
+    // Host joystick state last polled for an Amiga port (0 or 1), as a joypad-id bitmask:
+    // the keyboard joystick and controllers routed there, after autofire. Excludes injected
+    // (MCP) input.
+    uint32_t GetHostJoypadMask(int amigaPort) const;
+
+    // ---- Analog joystick, light pen, lightgun (InputConfig::portDevices) ----
+    // The device the input configuration puts in an Amiga port (0 or 1). Registered with the
+    // core by SetInputConfig and again after every core or game load.
+    core::PortDevice GetPortDevice(int amigaPort) const;
+    bool HasLightPen() const { return core::IsLightDevice(m_inputConfig.portDevices[1]); }
+    // The light pen / lightgun (port 1 only - see core::PortDeviceAllowed), as a point on the
+    // picture (core/PortDeviceInput.h). The host's is the mouse over the emulator view, set
+    // by EmulatorView every frame; an injected one (MCP set_lightpen) wins, position and
+    // trigger separately, until released. What the core sees, the two merged, is recorded in
+    // each frame's input (core::FrameInput::pen) and replayed as the host's.
+    struct LightPenState
+    {
+        core::PenPoint point;
+        bool trigger = false;
+    };
+    void SetHostLightPen(const core::PenPoint& point, bool trigger);
+    void SetInjectedLightPen(const std::optional<core::PenPoint>& point,
+                             std::optional<bool> trigger);
+    void ReleaseInjectedLightPen();
+    LightPenState GetLightPen() const;
+    bool IsLightPenPositionInjected() const { return m_injectedPenPoint.has_value(); }
+    bool IsLightPenTriggerInjected() const { return m_injectedPenTrigger.has_value(); }
+    // Analog sticks, per Amiga port: [0] left x, [1] left y, [2] right x, [3] right y, in
+    // libretro's -32767..32767. The host's come from the controllers routed to the port; an
+    // injected axis (MCP set_analog) wins until released. They feed the analog joystick
+    // device and the analog stick mouse (InputConfig::analogMouse). Recorded, merged, in each
+    // frame's input (core::FrameInput::analog) and replayed as the host's.
+    static constexpr int kAnalogAxes = 4;
+    void SetInjectedAnalogAxis(int amigaPort, int axis, int16_t value);
+    void ClearInjectedAnalog(int amigaPort);
+    int16_t GetAnalogAxis(int amigaPort, int axis) const;
+    bool IsAnalogAxisInjected(int amigaPort, int axis) const;
+
+    // Whether an Amiga key (a RetroKey code) is held now, by the host keyboard, a controller
+    // binding, the virtual keyboard or an injected press.
+    bool IsKeyHeld(int code) const
+    {
+        return m_pressedKeys.count(code) > 0 || m_injectedKeys.count(code) > 0;
+    }
 
     // Per-frame bitplane pointer events (captured during retro_run())
     struct BplptEvent
@@ -1379,6 +1684,86 @@ public:
     // a DLL predating the patch still loads and the window reports it instead of crashing.
     bool HasRegWriteLog() const { return m_adm_get_reg_write_events != nullptr; }
 
+    // MCP event taps (subscribe_events' interrupt and register kinds, core 1.123.0). While a
+    // tap is on, every frame run - catch-up frames and a frame cut short by a breakpoint
+    // included - adds the interrupts the CPU took / the register writes to a buffer the MCP
+    // pump drains. Each entry is taken once: the core's rings are read from where the tap
+    // stopped. Turning a tap on starts it at the present, not at the ring's history.
+    struct IrqEvent // wire format of adm_irq_event_t
+    {
+        uint8_t level;
+        uint8_t pad;
+        uint16_t vpos, hpos;
+        uint16_t intreq, intena; // as the interrupt was taken
+        uint16_t sr;             // before the exception
+        uint32_t pc;             // the interrupted PC
+        uint32_t handler;        // the handler's first instruction
+        uint32_t absolute_cycle;
+    };
+    static_assert(sizeof(IrqEvent) == 24, "IrqEvent must match adm_irq_event_t in the core");
+    struct TappedIrq
+    {
+        uint64_t frame;
+        IrqEvent ev;
+    };
+    struct TappedRegWrite
+    {
+        uint64_t frame;
+        RegWriteEvent ev;
+    };
+    static constexpr size_t kMaxTapped = 65536; // per tap, between drains
+    bool HasEventTaps() const
+    {
+        return m_adm_get_irq_events_since != nullptr && m_adm_get_reg_writes_since != nullptr;
+    }
+    void SetEventTaps(bool interrupts, bool registers);
+    bool IsIrqTapOn() const { return m_tapIrq; }
+    bool IsRegTapOn() const { return m_tapRegs; }
+    // Moves what the taps hold into the vectors (appended) and adds the entries lost since the
+    // last drain - fallen out of the core's ring, or past kMaxTapped - to the counters.
+    void DrainEventTaps(std::vector<TappedIrq>& irqs, std::vector<TappedRegWrite>& writes,
+                        uint64_t& lostIrqs, uint64_t& lostWrites);
+
+    // The CPU test mode (core 1.133.0, patch 1700; core/CpuConformance.h): single 68000
+    // instructions against a flat 16 MB test memory, for the conformance corpus. Begin: 1 the
+    // mode is on; 0 this CPU cannot be tested (only a 68000 "compatible", not cycle-exact); -1 no
+    // core or no memory. While it is on the machine must not run: StepOneFrame does nothing.
+    // End puts the machine's memory map and registers back.
+    bool HasCpuTestMode() const { return m_adm_cputest_run != nullptr; }
+    int BeginCpuTest();
+    // ramIn: (address, byte) pairs to store first; the bytes at readAddrs come back in readOut.
+    bool RunCpuTest(core::CpuTestState& state,
+                    const std::vector<std::pair<uint32_t, uint8_t>>& ramIn,
+                    const std::vector<uint32_t>& readAddrs, std::vector<uint8_t>& readOut);
+    void EndCpuTest();
+    bool IsCpuTestOn() const { return m_cpuTestOn; }
+
+    // The CD command trace and the bus error ring (core 1.132.0, patch 1690; core/CdTrace.h).
+    bool HasCdTrace() const { return m_adm_cdtrace_get != nullptr; }
+    // The newest records the core holds (up to 64), oldest first. Empty with no core.
+    std::vector<core::CdTraceRecord> GetCdTrace() const;
+    void ClearCdTrace();
+    // The machine's colour clock, Hz: PAL or NTSC by the target frame rate.
+    double ColourClockHz() const;
+    // MCP's cd and bus event taps, pumped every frame run like the interrupt tap. A CD record is
+    // tapped once its reply is in the guest's ring - a data read once its first sector is in
+    // too, or a later command came - or as it is about to fall out of the core's ring.
+    bool HasBusEvents() const { return m_adm_get_bus_events_since != nullptr; }
+    void SetCdBusTaps(bool cd, bool bus);
+    bool IsCdTapOn() const { return m_tapCd; }
+    bool IsBusTapOn() const { return m_tapBus; }
+    struct TappedCd
+    {
+        uint64_t frame;
+        core::CdTraceRecord rec;
+    };
+    struct TappedBus
+    {
+        uint64_t frame;
+        core::BusEventRecord ev;
+    };
+    void DrainCdBusTaps(std::vector<TappedCd>& cd, std::vector<TappedBus>& bus, uint64_t& lostBus);
+
     // Per-frame CPU instruction trace (captured during retro_run() when tracing is enabled)
     struct CpuTraceEntry
     {
@@ -1518,6 +1903,18 @@ public:
     {
         return m_dmaFrameArmedFromStart && GetDebugDma() != 0;
     }
+
+    // VCD waveform export (WAVE, record_waveform, the Waveform window, peekaboo-headless
+    // --waveform; core/WaveformCapture.h). Start arms a capture: the DMA record and the CPU
+    // trace go on (and back off when it ends, if it turned them on), every frame is harvested
+    // while it runs, and each finished frame from the trigger on is written to the .vcd. It ends
+    // by itself at its bound, or with StopWaveform; a core unload ends it too. One at a time.
+    // Start fills in the machine's side of the options (NTSC, cycle-exact, producer).
+    bool StartWaveform(const core::WaveformOptions& options, std::string& error);
+    core::WaveformStatus StopWaveform();
+    // The running capture's, or the last one's; state Idle when there has been none.
+    core::WaveformStatus GetWaveformStatus() const;
+    bool IsWaveformActive() const;
 
     // The custom-register write shadow as it stood at a frame start (core 1.105.0): every
     // register's last CPU/copper write, with DMACON/INTENA/INTREQ/ADKCON as the state they
@@ -1810,11 +2207,58 @@ public:
     // a core unload), for the Breakpoints window's status line.
     bool GetLastKprintfHit(core::KprintfHit& out) const;
 
-    // Break-on-beam-position (BL): break when the beam reaches scanline `vpos` (line granularity;
-    // hpos is best-effort). vpos < 0 disarms. One-shot (auto-disarms when it fires).
+    // Break-on-beam-position (BL): break when the beam reaches scanline `vpos`, or with an hpos
+    // that many colour clocks into it (core 1.122.0; an older core stops at the line start).
+    // vpos < 0 disarms. One-shot (auto-disarms when it fires).
     void ArmBeamBreak(int vpos, int hpos = -1) const;
     bool ConsumeBeamHit() const; // read-and-clear: did a beam break fire?
     bool HasBeamBreak() const { return m_adm_arm_beam_break != nullptr; }
+
+    // Copper single-step (core 1.112.0). Arm, then let the machine run: the core stops when
+    // the Copper completes its next instruction (a MOVE executed, a WAIT/SKIP fetched) and holds
+    // the Copper there, so the CPU finishing its instruction cannot carry it further. Every run
+    // of the machine releases the hold (RunOneRetroFrame does it before retro_run). The cost: each
+    // step also delays the Copper by what was left of the CPU's instruction, so a MOVE stepped
+    // mid-line lands a few colour clocks later than it would free-running; a WAIT re-aligns it.
+    struct CopperStepHit
+    {
+        uint32_t ip = 0; // the stepped instruction's address
+        uint16_t ir0 = 0, ir1 = 0;
+        uint16_t vpos = 0, hpos = 0;
+    };
+    bool HasCopperStep() const { return m_adm_copper_step_arm != nullptr; }
+    void ArmCopperStep(bool on) const;
+    bool IsCopperHeld() const;
+    bool ConsumeCopperStepHit(CopperStepHit& out) const; // read-and-clear
+
+    // CPU wait attribution (core 1.113.0): per frame, which DMA made the CPU wait, where on the
+    // beam, for which kind of access and at which instructions. Cycle-exact CPU only. The
+    // setting survives a core reload. GetCpuWaits: the last whole frame, or with `live` the frame
+    // so far; nullopt when collection is off, nothing is recorded yet, or the core has no
+    // support. `maxPcs` caps the stalled-instruction list.
+    bool HasCpuWaits() const { return m_adm_get_cpu_wait_frame != nullptr; }
+    void SetCpuWaitCapture(bool on);
+    bool IsCpuWaitCapture() const { return m_cpuWaitCapture; }
+    bool IsCpuWaitCycleExact() const; // false: the CPU never asks the arbiter, nothing is charged
+    std::optional<core::CpuWaitReport> GetCpuWaits(bool live, size_t maxPcs = 64) const;
+
+    // Chipset checks (core 1.114.0): UAE's register-access validator, reporting into a table of
+    // counted findings (core/ChipChecks.h) instead of its log. The setting survives a core
+    // reload; the findings do not. GetChipChecks false when the core has no support.
+    bool HasChipChecks() const { return m_adm_get_chipcheck != nullptr; }
+    void SetChipChecks(bool on);
+    bool IsChipChecks() const { return m_chipChecks; }
+    bool GetChipChecks(core::chipcheck::Report& out) const;
+    void ClearChipChecks();
+
+    // Self-modifying code detector (core 1.115.0): writes - CPU, blitter, disk DMA - that land
+    // on code the CPU has run (core/SmcReport.h). The setting survives a core reload; the
+    // findings and the record of what ran do not. GetSmc false when the core has no support.
+    bool HasSmc() const { return m_adm_get_smc != nullptr; }
+    void SetSmc(bool on);
+    bool IsSmc() const { return m_smc; }
+    bool GetSmc(core::smc::Report& out) const;
+    void ClearSmc();
 
     // Memory watchpoint hit details (read-and-clear). Returns true if a memwatch
     // fired since the last call, filling pc (the instruction that performed the
@@ -1954,6 +2398,18 @@ public:
     // True when the loaded core exports the protection hooks at all.
     bool SupportsProtections() const { return m_adm_protect_set != nullptr; }
 
+    // --- Fault injection (core 1.131.2, patch 1680; core/FaultInjection.h) -----------------
+    // Bus errors on CPU accesses to address ranges, and seeded floppy faults on the disk DMA
+    // paths. The rules are kept here and armed into the core again whenever a core loads; the
+    // hit counts are the core's and restart when that kind's rules are set. Setting returns
+    // false with `error` filled when the core has no fault injection or a rule is malformed.
+    bool HasFaultInjection() const { return m_adm_fault_bus_set != nullptr; }
+    bool SetBusFaults(const std::vector<core::BusFaultRule>& rules, std::string& error);
+    bool SetDiskFaults(const std::vector<core::DiskFaultRule>& rules, uint64_t seed,
+                       std::string& error);
+    // The rules with the core's live hit counts, the seed, and the last bus error raised.
+    core::FaultStatus GetFaultStatus() const;
+
     // Custom Registers State
     bool GetCustomRegisters(core::Custom& outCustom) const;
 
@@ -2012,6 +2468,42 @@ public:
     // Clears the registry (called on program load; also callable by the UI).
     void ClearDebugResources() const;
     bool HasBartmanDebug() const { return m_adm_get_debug_resources != nullptr; }
+
+    // Bartman debug drawing (core 1.116.0): what the program drew with debug_rect(),
+    // debug_filled_rect() and debug_text() since its last debug_clear() (core/BartmanDraw.h).
+    // RefreshDebugDraw copies the list into `s` only when it changed since `s` was filled:
+    // -1 no core support, 0 unchanged, 1 refreshed. Cleared on program load with the resources.
+    bool HasDebugDraw() const { return m_adm_get_debug_draw != nullptr; }
+    int RefreshDebugDraw(core::bartdraw::Snapshot& s) const;
+    void ClearDebugDraw() const;
+
+    // Instruction-level reverse execution (core 1.117.0, patch 1530). A position is how many
+    // instructions the CPU has executed; core/TimeTravel builds step-back, reverse-continue and
+    // last-writer on these. Before core 1.129.0 (patch 1660) only the two 68000 loops counted
+    // and stopped, so IsReverseSupported() was false on a 68020+ machine; now every CPU loop but
+    // the JIT does. The PC ring (2M positions, 16 MB) is armed with the frame-start capture, which
+    // is what makes a position restorable in the first place.
+    bool HasReverse() const { return m_adm_rev_get_icount != nullptr && m_adm_rev_get_wlog; }
+    bool IsReverseSupported() const;
+    uint64_t GetReversePosition() const;
+    // Put the count back after LoadState(): a save state does not carry it.
+    void SetReversePosition(uint64_t pos) const;
+    // The position the frame-start state SaveStateForRestoreInto() last returned was taken at.
+    // False when that call fell back to an ordinary, mid-frame save state.
+    bool GetFrameStartPosition(uint64_t& pos) const;
+    // Stop before the instruction at `pos` on the next run.
+    void ArmReverseStop(uint64_t pos) const;
+    // Whether the last run stopped at the armed position. Disarms either way.
+    bool TakeReverseStopHit() const;
+    bool GetRecordedPc(uint64_t pos, uint32_t& pc) const;
+    bool FindRecordedPc(uint64_t from, uint64_t lo, const std::vector<uint32_t>& pcs,
+                        uint64_t& found, uint64_t& covered) const;
+    // Breakpoints, watchpoints, the CPU trace and the detectors stay silent while history
+    // replays.
+    void SetReverseQuiet(bool quiet) const;
+    // Log writes overlapping [lo, hi), emptying the log; hi <= lo turns it off.
+    void SetWriteWatch(uint32_t lo, uint32_t hi) const;
+    std::vector<core::WriteRecord> TakeWrites() const;
 
     // Opt-in: force the UAE boot rom on so the Bartman uaelib gate is installed. Applied to the
     // core immediately and re-asserted on every core/game load; a reset is needed for a runtime
@@ -2483,7 +2975,30 @@ private:
     bool m_serialLastWasCr = false;
     void DrainSerialOutput();
     void FlushSerialLogLine();
+    // The last completed serial lines, numbered (MCP serial events).
+    std::deque<std::pair<uint64_t, std::string>> m_serialLines;
+    uint64_t m_serialLineSeq = 0;
+    // The stable-picture stop (SetStableFrameStop).
+    int m_stableStopFrames = 0;
+    int m_stableRun = 0;
+    uint64_t m_stablePrev = 0;
+    bool m_stableHavePrev = false;
+    bool m_stableStopHit = false;
+    bool m_stableDigestWasOn = false;
 
+public:
+    // Completed serial / KPrintF lines numbered above `afterSeq` (up to the last 256), oldest
+    // first. Returns the newest number.
+    uint64_t GetSerialLinesAfter(uint64_t afterSeq,
+                                 std::vector<std::pair<uint64_t, std::string>>& out) const
+    {
+        for (const auto& line : m_serialLines)
+            if (line.first > afterSeq)
+                out.push_back(line);
+        return m_serialLineSeq;
+    }
+
+private:
     // Break-on-KPrintF-text state. FlushSerialLogLine() offers each completed line to the rules;
     // a match arms m_kprintfBreakPending, which IsDebugBreakPending() reports (and clears) so
     // EmulatorView pauses on the frame that produced the text. mutable: both are drained from
@@ -2563,6 +3078,83 @@ private:
 
     typedef void (*adm_clear_reg_write_events_t)(void);
     adm_clear_reg_write_events_t m_adm_clear_reg_write_events = nullptr;
+
+    // The MCP event taps' readers (core 1.123.0, optional): entries past an absolute position.
+    typedef int (*adm_get_since_t)(uint32_t since, void* buf, int maxCount, uint32_t* pos,
+                                   uint32_t* lost);
+    adm_get_since_t m_adm_get_reg_writes_since = nullptr;
+    adm_get_since_t m_adm_get_irq_events_since = nullptr;
+
+    // The freezer cartridge (core 1.124.0, optional).
+    typedef int (*adm_int_void_t)(void);
+    adm_int_void_t m_adm_freeze_cartridge = nullptr;
+    adm_int_void_t m_adm_get_cartridge = nullptr;
+    // The fixed RTC (core 1.125.0, optional).
+    typedef void (*adm_set_rtc_fixed_t)(long long seconds);
+    adm_set_rtc_fixed_t m_adm_set_rtc_fixed = nullptr;
+    int64_t m_fixedRtc = 0;
+    // Clipboard sharing (core 1.126.0, optional).
+    typedef void (*adm_clipboard_set_sharing_t)(int on);
+    typedef int (*adm_clipboard_set_host_text_t)(const char* text);
+    typedef int (*adm_clipboard_get_guest_text_t)(char* out, int outLen, unsigned int* seq);
+    typedef unsigned int (*adm_clipboard_get_delivered_t)(void);
+    typedef int (*adm_clipboard_set_host_iff_t)(const unsigned char* data, int len);
+    typedef int (*adm_clipboard_get_guest_kind_t)(unsigned int* seq);
+    typedef int (*adm_clipboard_get_guest_iff_t)(unsigned char* out, int outLen);
+    adm_clipboard_set_sharing_t m_adm_clipboard_set_sharing = nullptr;
+    adm_int_void_t m_adm_clipboard_get_status = nullptr;
+    adm_clipboard_set_host_text_t m_adm_clipboard_set_host_text = nullptr;
+    adm_clipboard_get_guest_text_t m_adm_clipboard_get_guest_text = nullptr;
+    adm_clipboard_get_delivered_t m_adm_clipboard_get_delivered = nullptr;
+    adm_clipboard_set_host_iff_t m_adm_clipboard_set_host_iff = nullptr;     // 1.134
+    adm_clipboard_get_guest_kind_t m_adm_clipboard_get_guest_kind = nullptr; // 1.134
+    adm_clipboard_get_guest_iff_t m_adm_clipboard_get_guest_iff = nullptr;   // 1.134
+    bool m_clipboardSharing = false;
+    // PCMCIA hot insert (core 1.135.0, optional).
+    typedef int (*adm_pcmcia_insert_t)(int kind, const char* path, int readonly);
+    typedef int (*adm_pcmcia_get_state_t)(int* kind, int* readonly, int* pending, int* flags,
+                                          char* path, int pathSize);
+    adm_pcmcia_insert_t m_adm_pcmcia_insert = nullptr;
+    adm_int_void_t m_adm_pcmcia_eject = nullptr;
+    adm_pcmcia_get_state_t m_adm_pcmcia_get_state = nullptr;
+    // A side-effect-free read of the registers only hardware writes (core 1.139.0, optional).
+    typedef int (*adm_peek_custom_word_t)(uint32_t offset, uint16_t* out);
+    adm_peek_custom_word_t m_adm_peek_custom_word = nullptr;
+    bool m_tapIrq = false;
+    bool m_tapRegs = false;
+    uint32_t m_tapIrqPos = 0;
+    mutable uint32_t m_tapRegPos = 0; // reset with the ring by a restore (LoadState)
+    uint64_t m_tapIrqLost = 0;
+    uint64_t m_tapRegLost = 0;
+    std::vector<TappedIrq> m_tappedIrq;
+    std::vector<TappedRegWrite> m_tappedRegs;
+    std::vector<uint8_t> m_tapScratch;
+    void PumpEventTaps(uint64_t frame);
+    // The CPU test mode (core 1.133.0, optional).
+    typedef int (*adm_cputest_begin_t)(void);
+    typedef int (*adm_cputest_run_t)(void* state, const uint32_t* ram, int ramCount,
+                                     const uint32_t* readAddrs, uint8_t* readOut, int readCount);
+    typedef void (*adm_cputest_end_t)(void);
+    adm_cputest_begin_t m_adm_cputest_begin = nullptr;
+    adm_cputest_run_t m_adm_cputest_run = nullptr;
+    adm_cputest_end_t m_adm_cputest_end = nullptr;
+    bool m_cpuTestOn = false;
+    std::vector<uint32_t> m_cpuTestRam;
+    // The CD trace and bus events (core 1.132.0, optional).
+    typedef int (*adm_cdtrace_get_t)(void* out, int max);
+    typedef void (*adm_cdtrace_clear_t)(void);
+    adm_cdtrace_get_t m_adm_cdtrace_get = nullptr;
+    adm_cdtrace_clear_t m_adm_cdtrace_clear = nullptr;
+    adm_get_since_t m_adm_get_bus_events_since = nullptr;
+    bool m_tapCd = false;
+    bool m_tapBus = false;
+    uint32_t m_tapBusPos = 0;
+    uint64_t m_tapBusLost = 0;
+    uint32_t m_tapCdFloor = 0;       // records at or below: from before the tap
+    std::set<uint32_t> m_tapCdTaken; // records above the floor already tapped
+    std::vector<TappedCd> m_tappedCd;
+    std::vector<TappedBus> m_tappedBus;
+    void PumpCdBusTaps(uint64_t frame);
 
     typedef void (*adm_set_cpu_trace_enabled_t)(int);
     adm_set_cpu_trace_enabled_t m_adm_set_cpu_trace_enabled = nullptr;
@@ -2720,6 +3312,43 @@ private:
     adm_get_frame_timing_state_t m_adm_get_frame_timing_state = nullptr;
     adm_drain_frame_timing_t m_adm_drain_frame_timing = nullptr;
     adm_get_frame_timing_sites_t m_adm_get_frame_timing_sites = nullptr;
+    // Copper single-step (core 1.112.0)
+    typedef void (*adm_copper_step_arm_t)(int on);
+    typedef void (*adm_copper_release_t)(void);
+    typedef int (*adm_get_copper_hold_t)(void);
+    typedef int (*adm_get_copper_step_hit_t)(uint32_t* ip, uint16_t* ir0, uint16_t* ir1,
+                                             uint16_t* vpos, uint16_t* hpos);
+    adm_copper_step_arm_t m_adm_copper_step_arm = nullptr;
+    adm_copper_release_t m_adm_copper_release = nullptr;
+    adm_get_copper_hold_t m_adm_get_copper_hold = nullptr;
+    adm_get_copper_step_hit_t m_adm_get_copper_step_hit = nullptr;
+    // CPU wait attribution (core 1.113.0)
+    typedef void (*adm_set_cpu_wait_t)(int on);
+    typedef int (*adm_get_cpu_wait_state_t)(void);
+    typedef int (*adm_get_cpu_wait_frame_t)(int live, void* out, int size);
+    adm_set_cpu_wait_t m_adm_set_cpu_wait = nullptr;
+    adm_get_cpu_wait_state_t m_adm_get_cpu_wait_state = nullptr;
+    adm_get_cpu_wait_frame_t m_adm_get_cpu_wait_frame = nullptr;
+    bool m_cpuWaitCapture = false;
+    typedef void (*adm_set_chipcheck_t)(int on);
+    typedef int (*adm_get_chipcheck_state_t)(void);
+    typedef int (*adm_get_chipcheck_t)(void* out, int max, int entrySize, uint32_t* dropped);
+    typedef void (*adm_clear_chipcheck_t)(void);
+    adm_set_chipcheck_t m_adm_set_chipcheck = nullptr;
+    adm_get_chipcheck_state_t m_adm_get_chipcheck_state = nullptr;
+    adm_get_chipcheck_t m_adm_get_chipcheck = nullptr;
+    adm_clear_chipcheck_t m_adm_clear_chipcheck = nullptr;
+    bool m_chipChecks = false;
+    typedef void (*adm_set_smc_t)(int on);
+    typedef int (*adm_get_smc_state_t)(void);
+    typedef int (*adm_get_smc_t)(void* out, int max, int entrySize, uint32_t* dropped,
+                                 uint32_t* codeWords);
+    typedef void (*adm_clear_smc_t)(void);
+    adm_set_smc_t m_adm_set_smc = nullptr;
+    adm_get_smc_state_t m_adm_get_smc_state = nullptr;
+    adm_get_smc_t m_adm_get_smc = nullptr;
+    adm_clear_smc_t m_adm_clear_smc = nullptr;
+    bool m_smc = false;
     void DrainFrameTiming();
     std::vector<FrameTimingWire> m_frameTimingWire; // drain scratch
     std::deque<core::FrameTimingRecord> m_frameTimingRecords;
@@ -2733,6 +3362,13 @@ private:
     // Frame starts since the game loaded or a state was restored; a frame-start shadow from
     // before either belongs to another timeline. Mutable for LoadState() (const).
     mutable uint64_t m_frameStartsSinceRestore = 0;
+    // Where a restored machine's frame began (the beam's cycle at the restore), held until it
+    // crosses a frame start of its own: the core's vsync anchor is not in a save state, and
+    // until then it still names the timeline that was left.
+    mutable bool m_restoreAnchorPending = false;
+    mutable uint32_t m_restoreAnchor = 0;
+    // Empties the core's cycle-filtered event rings (LoadState).
+    void ClearCoreEventRings() const;
     // Sequence of the capture most recently handed out, so a stale one is never reused.
     uint64_t m_lastFrameStartStateSeq = 0;
     bool m_warnedNoFrameStartCapture = false;
@@ -2876,6 +3512,41 @@ private:
     adm_get_debug_resource_generation_t m_adm_get_debug_resource_generation = nullptr;
     typedef void (*adm_clear_debug_resources_t)(void);
     adm_clear_debug_resources_t m_adm_clear_debug_resources = nullptr;
+    typedef int (*adm_get_debug_draw_t)(void* out, int max, int entrySize, uint32_t* generation,
+                                        uint32_t* dropped, uint32_t* calls);
+    adm_get_debug_draw_t m_adm_get_debug_draw = nullptr;
+    typedef void (*adm_clear_debug_draw_t)(void);
+    adm_clear_debug_draw_t m_adm_clear_debug_draw = nullptr;
+    // Reverse execution (patch 1530).
+    typedef int (*adm_rev_supported_t)(void);
+    typedef int (*adm_rev_set_ring_t)(int on);
+    typedef uint64_t (*adm_rev_get_icount_t)(void);
+    typedef void (*adm_rev_set_icount_t)(uint64_t n);
+    typedef int (*adm_rev_ring_pc_t)(uint64_t pos, uint32_t* pc);
+    typedef int (*adm_rev_ring_find_t)(uint64_t from, uint64_t lo, const uint32_t* pcs, int n,
+                                       uint64_t* found);
+    typedef void (*adm_rev_arm_stop_t)(uint64_t pos);
+    typedef void (*adm_rev_cancel_stop_t)(void);
+    typedef int (*adm_rev_get_status_t)(void);
+    typedef void (*adm_rev_set_quiet_t)(int on);
+    typedef uint64_t (*adm_rev_frame_start_icount_t)(uint64_t* seq);
+    typedef void (*adm_rev_set_wlog_t)(uint32_t lo, uint32_t hi);
+    typedef int (*adm_rev_get_wlog_t)(void* out, int max, int entrySize, uint32_t* total);
+    adm_rev_supported_t m_adm_rev_supported = nullptr;
+    adm_rev_set_ring_t m_adm_rev_set_ring = nullptr;
+    adm_rev_get_icount_t m_adm_rev_get_icount = nullptr;
+    adm_rev_set_icount_t m_adm_rev_set_icount = nullptr;
+    adm_rev_ring_pc_t m_adm_rev_ring_pc = nullptr;
+    adm_rev_ring_find_t m_adm_rev_ring_find = nullptr;
+    adm_rev_arm_stop_t m_adm_rev_arm_stop = nullptr;
+    adm_rev_cancel_stop_t m_adm_rev_cancel_stop = nullptr;
+    adm_rev_get_status_t m_adm_rev_get_status = nullptr;
+    adm_rev_set_quiet_t m_adm_rev_set_quiet = nullptr;
+    adm_rev_frame_start_icount_t m_adm_rev_frame_start_icount = nullptr;
+    adm_rev_set_wlog_t m_adm_rev_set_wlog = nullptr;
+    adm_rev_get_wlog_t m_adm_rev_get_wlog = nullptr;
+    // Whether the state SaveStateForRestoreInto() last returned was the frame-start capture.
+    bool m_lastRestoreStateFromCapture = false;
     typedef void (*adm_set_force_boot_rom_t)(int on);
     adm_set_force_boot_rom_t m_adm_set_force_boot_rom = nullptr;
     typedef void (*adm_get_debug_gate_info_t)(uint32_t*, uint32_t*, int*, int*);
@@ -2890,6 +3561,17 @@ private:
     bool m_gameLoaded = false;
     std::string m_coreVersionString;
     bool m_driveEnabled[4] = {true, true, false, false};
+    int m_floppyType[4] = {kFloppyTypeAuto, kFloppyTypeAuto, kFloppyTypeAuto, kFloppyTypeAuto};
+    bool m_floppyHdDisk[4] = {}; // the image in the drive is HD (for kFloppyTypeAuto)
+    // Floppy drive types (core 1.126.0, optional).
+    typedef int (*adm_set_drive_type_t)(int drive, int type);
+    typedef int (*adm_get_drive_type_t)(int drive);
+    adm_set_drive_type_t m_adm_set_drive_type = nullptr;
+    adm_get_drive_type_t m_adm_get_drive_type = nullptr;
+    // ADM_DRIVEn_ENABLED / ADM_DRIVEn_TYPE for the core's next config.
+    void PutDriveEnv() const;
+    // Gives a running machine's drive its effective type.
+    void ApplyFloppyDriveType(int drive) const;
     std::string m_systemDir;
     std::string m_saveDir;
     bool m_ownsSaveDir = false;
@@ -2899,6 +3581,10 @@ private:
     core::HostMountService m_hostMountService;
     std::filesystem::path m_configuredCdImage;
     bool m_cdDriveInMachine = false;
+    // The loaded .uae came from StartHostMountProfile with a CD drive in it, which a non-CD
+    // model (an A1200 with a disc) gets only from the generated config. HardReset reloads that
+    // config, so it must not fall back to IsCdMachine() alone (EMU-05).
+    bool m_uaeConfigHasCdDrive = false;
     AmigaModel m_currentModel = AmigaModel::A500;
     std::unordered_map<std::string, std::string> m_coreVariables; // key -> default value
     // Everything the core declared, overridden keys included, so the option schema can be
@@ -2911,6 +3597,12 @@ private:
     // Backing store for the string handed back through RETRO_ENVIRONMENT_GET_VARIABLE; the core
     // only reads it before the next call.
     std::string m_variableScratch;
+    // puae_cartridge as the core read it while starting the running machine, Peekaboo's own
+    // "ar5" included: the cartridge is mapped at power-on, so a later change in Preferences
+    // does not describe the board that is in it (GetCartridgeName).
+    std::string m_cartridgeAtStart;
+    // The CD32 FMV module setting (SetCd32Fmv).
+    core::Cd32FmvSettings m_cd32Fmv;
     bool m_variablesUpdated = false;
 
     // Path of the currently loaded UAE config file (empty when using default model settings)
@@ -2940,6 +3632,10 @@ private:
     unsigned int m_maxWidth = 720;
     unsigned int m_maxHeight = 576;
     float m_aspectRatio = 4.0f / 3.0f;
+    // The aspect the core gave for the whole frame when the machine started: what the window
+    // draws an uncropped picture at. A crop (SET_GEOMETRY) scales it by the picture's shape
+    // against the frame's, so a pixel keeps the shape it had. 0 until a machine starts.
+    float m_fullFrameAspect = 0.0f;
     std::vector<uint8_t> m_videoBuffer;
     retro_pixel_format m_pixelFormat = RETRO_PIXEL_FORMAT_UNKNOWN;
 
@@ -2968,6 +3664,9 @@ private:
     int m_perfHistoryCount = 0; // valid samples (0..kPerfHistorySize)
     int m_fpsFrameCount = 0;
     uint64_t m_totalFrameCount = 0;
+    // The frame the machine is in was counted when a breakpoint stopped it partway; the
+    // boundary that ends it does not count it again (RunOneRetroFrame).
+    mutable bool m_frameCountedEarly = false; // the const LoadState clears it
     uint64_t m_totalRunCount = 0;
     std::chrono::steady_clock::time_point m_fpsTimer;
     float m_rollingFps = 0.0f;
@@ -3094,6 +3793,14 @@ private:
     // restore starts a frame the record never saw begin.
     mutable uint64_t m_dmaRecordWholeFrame = 0;    // frame count when a whole frame was recorded
     mutable bool m_dmaFrameArmedFromStart = false; // recording on since the current frame began
+    // The VCD waveform capture (StartWaveform) and what it turned on, to turn off again.
+    std::unique_ptr<core::WaveformCapture> m_waveform;
+    bool m_waveArmedDebugDma = false;
+    bool m_waveArmedCpuTrace = false;
+    // Hands each finished frame to the capture, from the frame hook.
+    void PumpWaveform();
+    // Puts back what StartWaveform turned on.
+    void ReleaseWaveformTaps();
     // The recording's composer (VideoCaptureOptions::compose) and the picture it makes; empty
     // for a film of the frame itself.
     std::function<bool(const VideoCaptureOptions::ComposeSource&, std::vector<uint8_t>&)>
@@ -3292,6 +3999,23 @@ private:
     adm_protect_clear_t m_adm_protect_clear = nullptr;
     int* m_adm_protect_count = nullptr;
 
+    // Fault injection exports (patches/adm_fault.inc). The tables are passed as the core's own
+    // structs (AdmBusFault / AdmDiskFault in AmigaEmulator.cpp pin their layouts).
+    typedef void (*adm_fault_bus_set_t)(const void*, int);
+    typedef int (*adm_fault_bus_get_t)(void*, int);
+    typedef void (*adm_fault_bus_last_t)(uint32_t*);
+    typedef void (*adm_fault_disk_set_t)(const void*, int, uint64_t);
+    typedef int (*adm_fault_disk_get_t)(void*, int);
+    adm_fault_bus_set_t m_adm_fault_bus_set = nullptr;
+    adm_fault_bus_get_t m_adm_fault_bus_get = nullptr;
+    adm_fault_bus_last_t m_adm_fault_bus_last = nullptr;
+    adm_fault_disk_set_t m_adm_fault_disk_set = nullptr;
+    adm_fault_disk_get_t m_adm_fault_disk_get = nullptr;
+    std::vector<core::BusFaultRule> m_busFaults;
+    std::vector<core::DiskFaultRule> m_diskFaults;
+    uint64_t m_faultSeed = 1;
+    void ArmFaults(); // m_busFaults / m_diskFaults into a newly loaded core
+
     // Rebuild PUAE's custom_storage[] write shadow from a savestate blob. The shadow is not
     // part of the savestate and restore_custom() never writes back into it, so without this
     // every write-only register reads stale (or zero) after a restore — see UaeSavestate.h.
@@ -3334,6 +4058,9 @@ private:
     void ApplyInputState(const core::FrameInput& in);
 
     std::function<void(uint64_t)> m_onFrameComplete;
+    std::function<void(uint64_t)> m_frameObserver;
+    bool m_harvestEveryFrame = false;
+    bool m_frameCallbacksMuted = false;
     bool m_inputCaptureEnabled = false;
     bool m_replayActive = false;
     bool m_replayFramePending = false;
@@ -3345,6 +4072,12 @@ private:
     core::AudioDigestAccumulator m_audioDigestPending;
     core::FrameInput m_replayInput;
     core::FrameInput m_savedLiveInput; // live state parked for the duration of a replay
+    // The injected sticks and pen, and the host pen, parked for the duration of a replay: a
+    // replayed frame's input replaces them, and m_savedLiveInput holds them only merged.
+    std::optional<int16_t> m_savedInjectedAnalog[2][core::FrameInput::kAnalogAxes];
+    std::optional<core::PenPoint> m_savedInjectedPenPoint;
+    std::optional<bool> m_savedInjectedPenTrigger;
+    LightPenState m_savedHostPen;
     // Key edges delivered since the last poll. PuAE builds its keyboard queue from the
     // callback, not from the state query, so the edges have to be replayed, not just the
     // held-key set.
@@ -3357,6 +4090,10 @@ private:
         uint32_t durationFrames = 1;
     };
     std::vector<PendingKey> m_pendingKeys;
+    // Scheduled mouse / joystick input, in frame order (see ScheduleInput).
+    std::vector<ScheduledInput> m_scheduledInput;
+    void ApplyScheduledInput(const ScheduledInput& in);
+    void ApplyDueScheduledInput();
     retro_keyboard_event_t m_keyboardCallback = nullptr;
 
     // Joypad state for the physical/host controller (libretro port 0 only).
@@ -3373,9 +4110,37 @@ private:
     std::vector<int> m_connectedJoystickIds;
     ControllerType m_controllerType = ControllerType::StandardJoystick;
 
-    // Keyboard joystick state (OR'd into m_joypadButtons during PollGamepad)
+    // Keyboard joystick state (routed into a port's host buttons during PollGamepad)
     bool m_keyboardJoystickEnabled = false;
     bool m_kbJoyButtons[16] = {};
+    core::InputConfig m_inputConfig = core::InputConfig::Defaults();
+    uint64_t m_inputConfigGeneration = 0;
+    // Host joystick buttons for libretro port 1 (the Amiga's port 0, the mouse port), from the
+    // sources the input configuration routes there. m_joypadButtons is libretro port 0's.
+    bool m_hostPort1Buttons[16] = {};
+    // Whether PollGamepad registered libretro port 1 for a source routed to the mouse port, so
+    // a configuration that routes nothing there any more can hand the port back.
+    bool m_hostClaimedPort1 = false;
+    // Amiga keys currently held down by controller bindings, so each is released once.
+    std::unordered_set<int> m_padHeldKeys;
+
+    // Analog sticks and the light pen (see GetAnalogAxis / GetLightPen). Host analog axes are
+    // rebuilt by PollGamepad; the host pen by EmulatorView.
+    int16_t m_hostAnalog[2][kAnalogAxes] = {};
+    std::optional<int16_t> m_injectedAnalog[2][kAnalogAxes];
+    LightPenState m_hostPen;
+    std::optional<core::PenPoint> m_injectedPenPoint;
+    std::optional<bool> m_injectedPenTrigger;
+    // The devices registered on each libretro port by ApplyPortDevices, so a change re-registers
+    // only what moved.
+    unsigned m_registeredPortDevice[2] = {};
+    // The libretro device a port gets for its Amiga port's device (InputConfig::portDevices);
+    // 0 for a Default port, which keeps the joystick handling's own choice.
+    unsigned PortDeviceRegistration(int libretroPort) const;
+    // Registers the configured device on each port whose device is not Default, and gives a
+    // port that was one back to the joystick handling. Forced after a core or game load, when
+    // the core has forgotten them.
+    void ApplyPortDevices(bool force);
 
     // Bplpt event cache (populated during Update() → retro_run())
     BplptEvent m_bplptEvents[kMaxBplptEvents];
@@ -3447,9 +4212,10 @@ private:
     int m_regWriteEventCount = 0;
     bool m_regWriteOverflow = false;
 
-    // Frame start cycle (absolute CCK from adm_get_frame_start_cycles(), updated each frame)
-    uint32_t m_frameStartCycle = 0;
-    uint32_t m_prevFrameStartCycle = 0;
+    // Frame start cycle (absolute CCK from adm_get_frame_start_cycles(), updated each frame).
+    // Mutable: a restore (LoadState, const) starts the next window where it put the machine.
+    mutable uint32_t m_frameStartCycle = 0;
+    mutable uint32_t m_prevFrameStartCycle = 0;
 
     // Frame count Update()'s catch-up batch stops at (0 = no limit). See SetFrameStopTarget.
     uint64_t m_frameStopTarget = 0;

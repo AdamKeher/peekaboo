@@ -12,6 +12,7 @@
 #include "FloppyBridgeLimits.h"
 #include "HostMountJson.h"
 #include "HostMountService.h"
+#include "InputConfig.h"
 #include "JsonRead.h"
 #include "LaunchOptions.h"
 #include "WhdloadLaunch.h"
@@ -265,6 +266,8 @@ public:
         std::map<std::string, std::string> controllerTypes;
         std::string defaultControllerType = "Standard Joystick";
         bool keyboardJoystick = false;
+        // Ports, autofire, controller bindings and key remaps (core/InputConfig.h).
+        InputConfig inputConfig = InputConfig::Defaults();
         bool showBlock = true;
         bool showBlockDetails = true;
         bool showDiskBitmap = true;
@@ -358,6 +361,8 @@ public:
             bool showCopperWanted = true;
             bool showBlanking = true;
             bool showGeometryEvents = true;
+            bool showCpuWaits = false;
+            bool showCheckpoints = false;
             int channelMask = 0;
             float opacity = 0.6f;
         };
@@ -388,6 +393,9 @@ public:
         AudioPrefs audio;
         bool showBartmanBitmaps = false;
         bool bartmanDebugEnabled = false; // opt-in force-boot-rom for the Bartman uaelib gate
+        bool clipboardSharing = false;    // host <-> Amiga clipboard (maps the boot ROM)
+        // DF0-DF3: -1 automatic (HD for an HD image), 0 3.5" DD, 1 3.5" HD, 2 5.25" SD.
+        std::array<int, 4> floppyDriveTypes = {-1, -1, -1, -1};
         bool showDebugCia = false;
         bool showDebugConsole = false;
         bool showBreakpoints = false;
@@ -462,14 +470,8 @@ public:
         FontPrefs fonts;
         // Compile-and-run backend: automatic, host_directory, or bootable_adf.
         std::string peekabooLaunchMode = "automatic";
-        std::array<HostDirectoryMount, 2> hostDirectoryMounts = [] {
-            std::array<HostDirectoryMount, 2> mounts;
-            mounts[0].device = HostMountDevice::DH0;
-            mounts[0].volumeLabel = "DH0";
-            mounts[1].device = HostMountDevice::DH1;
-            mounts[1].volumeLabel = "DH1";
-            return mounts;
-        }();
+        // The hard drives in Hard Drives, in device order. A new install has DH0, switched off.
+        HostMountList hostDirectoryMounts = {DefaultHostMount(HostMountDevice::DH0)};
         std::array<bool, 2> hardDriveGroupsOpen{true, true};
         // Boot ROMs for the A590/A2091 and A4091 SCSI cards a hardfile can be attached to.
         HardDriveControllerRoms hardDriveControllerRoms;
@@ -477,6 +479,10 @@ public:
         WhdloadSettings whdload;
         // The disc (image or archive of one) CD0 gets at power-on.
         std::string cdImagePath;
+        // The CD32 FMV module (core/Cd32Fmv.h), plugged into a CD32 at power-on. An empty ROM
+        // path: the first FMV ROM in the Kickstart ROM folder.
+        bool cd32FmvEnabled = false;
+        std::string cd32FmvRom;
         // GIF & Video Capture. The codec by VideoCaptureCodecInfo::id; empty until the user has
         // chosen one, and the window then picks H.264 when FFmpeg can do it, ZMBV otherwise.
         std::string videoCaptureCodec;
@@ -512,6 +518,11 @@ public:
         // extension hardcodes that port in two places.
         bool gdbEnabled = false;
         int gdbPort = 2346;
+        // Debug Adapter Protocol server: VS Code (any extension, through launch.json's
+        // debugServer) debugs the running program without a gdb in between. Off by default for
+        // the same reason as GDB's. 2347 sits next to GDB's port and clashes with nothing.
+        bool dapEnabled = false;
+        int dapPort = 2347;
         bool showMcpActivity = false;
         // ImGui name of the window that was focused at exit, restored on next launch so the
         // last-used panel comes back to the front instead of an arbitrary window stealing focus.
@@ -767,6 +778,18 @@ public:
         m_prefs.bartmanDebugEnabled = enabled;
         Save();
     }
+    void SetClipboardSharing(bool enabled)
+    {
+        m_prefs.clipboardSharing = enabled;
+        Save();
+    }
+    void SetFloppyDriveType(int drive, int type)
+    {
+        if (drive < 0 || drive > 3 || type < -1 || type > 2)
+            return;
+        m_prefs.floppyDriveTypes[static_cast<size_t>(drive)] = type;
+        Save();
+    }
 
     void SetPeekabooLaunchMode(const std::string& mode)
     {
@@ -776,7 +799,7 @@ public:
         Save();
     }
 
-    void SetHostDirectoryMounts(const std::array<HostDirectoryMount, 2>& mounts)
+    void SetHostDirectoryMounts(const HostMountList& mounts)
     {
         m_prefs.hostDirectoryMounts = mounts;
         Save();
@@ -1012,6 +1035,13 @@ public:
         Save();
     }
 
+    void SetDapSettings(bool enabled, int port)
+    {
+        m_prefs.dapEnabled = enabled;
+        m_prefs.dapPort = port;
+        Save();
+    }
+
     void SetShowMcpActivity(bool show)
     {
         m_prefs.showMcpActivity = show;
@@ -1093,6 +1123,15 @@ public:
         if (m_prefs.cdImagePath == path)
             return;
         m_prefs.cdImagePath = path;
+        Save();
+    }
+
+    void SetCd32Fmv(bool enabled, const std::string& rom)
+    {
+        if (m_prefs.cd32FmvEnabled == enabled && m_prefs.cd32FmvRom == rom)
+            return;
+        m_prefs.cd32FmvEnabled = enabled;
+        m_prefs.cd32FmvRom = rom;
         Save();
     }
 
@@ -1263,6 +1302,15 @@ public:
 
     bool GetKeyboardJoystick() const { return m_prefs.keyboardJoystick; }
 
+    void SetInputConfig(const InputConfig& cfg)
+    {
+        if (m_prefs.inputConfig == cfg)
+            return;
+        m_prefs.inputConfig = cfg;
+        Save();
+    }
+    const InputConfig& GetInputConfig() const { return m_prefs.inputConfig; }
+
     std::string GetControllerType(const std::string& controllerName) const
     {
         auto it = m_prefs.controllerTypes.find(controllerName);
@@ -1341,6 +1389,7 @@ private:
         j["controllerTypes"] = m_prefs.controllerTypes;
         j["controllerType"] = m_prefs.defaultControllerType; // Save for backward compatibility
         j["keyboardJoystick"] = m_prefs.keyboardJoystick;
+        j["inputConfig"] = InputConfigToJson(m_prefs.inputConfig);
         j["showBlock"] = m_prefs.showBlock;
         j["showBlockDetails"] = m_prefs.showBlockDetails;
         j["showDiskBitmap"] = m_prefs.showDiskBitmap;
@@ -1391,6 +1440,8 @@ private:
             {"showCopperWanted", rp.showCopperWanted},
             {"showBlanking", rp.showBlanking},
             {"showGeometryEvents", rp.showGeometryEvents},
+            {"showCpuWaits", rp.showCpuWaits},
+            {"showCheckpoints", rp.showCheckpoints},
             {"channelMask", rp.channelMask},
             {"opacity", rp.opacity},
         };
@@ -1443,6 +1494,8 @@ private:
         };
         j["showBartmanBitmaps"] = m_prefs.showBartmanBitmaps;
         j["bartmanDebugEnabled"] = m_prefs.bartmanDebugEnabled;
+        j["clipboardSharing"] = m_prefs.clipboardSharing;
+        j["floppyDriveTypes"] = m_prefs.floppyDriveTypes;
         j["showDebugCia"] = m_prefs.showDebugCia;
         j["showDebugCallStack"] = m_prefs.showDebugCallStack;
         j["showDebugTrainer"] = m_prefs.showDebugTrainer;
@@ -1520,6 +1573,7 @@ private:
         j["hostDirectoryMounts"] = std::move(mounts);
         j["hardDriveControllerRoms"] = ControllerRomsJson(m_prefs.hardDriveControllerRoms);
         j["cdImagePath"] = m_prefs.cdImagePath;
+        j["cd32Fmv"] = {{"enabled", m_prefs.cd32FmvEnabled}, {"rom", m_prefs.cd32FmvRom}};
         j["serialPort"] = m_prefs.serialPort;
         j["parallelOutputPath"] = m_prefs.parallelOutputPath;
         j["midiOutDevice"] = m_prefs.midiOutDevice;
@@ -1544,6 +1598,8 @@ private:
         j["mcpToken"] = m_prefs.mcpToken;
         j["gdbEnabled"] = m_prefs.gdbEnabled;
         j["gdbPort"] = m_prefs.gdbPort;
+        j["dapEnabled"] = m_prefs.dapEnabled;
+        j["dapPort"] = m_prefs.dapPort;
         j["showMcpActivity"] = m_prefs.showMcpActivity;
         j["focusedWindow"] = m_prefs.focusedWindow;
         j["activeWorkspace"] = m_prefs.activeWorkspace;
@@ -1673,6 +1729,8 @@ private:
                         jsonread::ReadIf(j, "controllerType", m_prefs.defaultControllerType);
                     }
                     jsonread::ReadIf(j, "keyboardJoystick", m_prefs.keyboardJoystick);
+                    if (auto it = j.find("inputConfig"); it != j.end())
+                        m_prefs.inputConfig = InputConfigFromJson(*it);
                     jsonread::ReadIf(j, "showBlock", m_prefs.showBlock);
                     jsonread::ReadIf(j, "showBlockDetails", m_prefs.showBlockDetails);
                     jsonread::ReadIf(j, "showDiskBitmap", m_prefs.showDiskBitmap);
@@ -1768,6 +1826,8 @@ private:
                         jsonread::ReadIf(r, "showCopperWanted", rp.showCopperWanted);
                         jsonread::ReadIf(r, "showBlanking", rp.showBlanking);
                         jsonread::ReadIf(r, "showGeometryEvents", rp.showGeometryEvents);
+                        jsonread::ReadIf(r, "showCpuWaits", rp.showCpuWaits);
+                        jsonread::ReadIf(r, "showCheckpoints", rp.showCheckpoints);
                         jsonread::ReadIf(r, "channelMask", rp.channelMask);
                         jsonread::ReadIf(r, "opacity", rp.opacity);
                     }
@@ -1820,6 +1880,14 @@ private:
                     }
                     jsonread::ReadIf(j, "showBartmanBitmaps", m_prefs.showBartmanBitmaps);
                     jsonread::ReadIf(j, "bartmanDebugEnabled", m_prefs.bartmanDebugEnabled);
+                    jsonread::ReadIf(j, "clipboardSharing", m_prefs.clipboardSharing);
+                    if (auto it = j.find("floppyDriveTypes"); it != j.end() && it->is_array()) {
+                        for (size_t d = 0; d < 4 && d < it->size(); ++d) {
+                            const auto& v = (*it)[d];
+                            if (v.is_number_integer() && v.get<int>() >= -1 && v.get<int>() <= 2)
+                                m_prefs.floppyDriveTypes[d] = v.get<int>();
+                        }
+                    }
                     jsonread::ReadIf(j, "showDebugCia", m_prefs.showDebugCia);
                     jsonread::ReadIf(j, "showDebugCallStack", m_prefs.showDebugCallStack);
                     jsonread::ReadIf(j, "showDebugTrainer", m_prefs.showDebugTrainer);
@@ -1910,6 +1978,13 @@ private:
                             ControllerRomsFromJson(j["hardDriveControllerRoms"]);
                     if (j.contains("cdImagePath") && j["cdImagePath"].is_string())
                         m_prefs.cdImagePath = j["cdImagePath"].get<std::string>();
+                    if (j.contains("cd32Fmv") && j["cd32Fmv"].is_object()) {
+                        const auto& fmv = j["cd32Fmv"];
+                        if (fmv.contains("enabled") && fmv["enabled"].is_boolean())
+                            m_prefs.cd32FmvEnabled = fmv["enabled"].get<bool>();
+                        if (fmv.contains("rom") && fmv["rom"].is_string())
+                            m_prefs.cd32FmvRom = fmv["rom"].get<std::string>();
+                    }
                     if (j.contains("serialPort") && j["serialPort"].is_string())
                         m_prefs.serialPort = j["serialPort"].get<std::string>();
                     if (j.contains("parallelOutputPath") && j["parallelOutputPath"].is_string())
@@ -1947,14 +2022,21 @@ private:
                     }
                     if (j.contains("hostDirectoryMounts") && j["hostDirectoryMounts"].is_array()) {
                         const auto& savedMounts = j["hostDirectoryMounts"];
-                        for (size_t index = 0; index < m_prefs.hostDirectoryMounts.size() &&
-                                               index < savedMounts.size();
-                             ++index) {
+                        HostMountList loaded;
+                        for (size_t index = 0; index < savedMounts.size(); ++index) {
                             const auto& saved = savedMounts[index];
                             if (!saved.is_object())
                                 continue;
-                            auto mount = m_prefs.hostDirectoryMounts[index];
-                            mount.device = static_cast<HostMountDevice>(index);
+                            // Files from before DH2 existed have no "device" field to trust
+                            // over the position; theirs are DH0 then DH1.
+                            std::optional<HostMountDevice> device;
+                            if (saved.contains("device") && saved["device"].is_string())
+                                device = ParseHostMountDevice(saved["device"].get<std::string>());
+                            else if (index < kMaxHostMounts)
+                                device = static_cast<HostMountDevice>(index);
+                            if (!device || FindHostMount(loaded, *device))
+                                continue;
+                            auto mount = DefaultHostMount(*device);
                             if (saved.contains("enabled") && saved["enabled"].is_boolean())
                                 mount.enabled = saved["enabled"].get<bool>();
                             if (saved.contains("directory") && saved["directory"].is_string()) {
@@ -1973,33 +2055,29 @@ private:
                             ReadHardfileFields(saved, mount);
 
                             if (mount.enabled) {
-                                std::array<HostDirectoryMount, 2> single{};
-                                single[index] = mount;
-                                single[index].device = static_cast<HostMountDevice>(index);
-                                single[1 - index].device = static_cast<HostMountDevice>(1 - index);
+                                HostMountList single{mount};
                                 std::string ignored;
                                 if (!UaeConfigBuilder::ValidateMounts(single, ignored, false))
                                     mount.enabled = false;
                                 else
-                                    mount = single[index];
+                                    mount = single.front();
                             }
-                            m_prefs.hostDirectoryMounts[index] = std::move(mount);
+                            loaded.push_back(std::move(mount));
                         }
+                        NormalizeHostMounts(loaded);
 
-                        auto validated = m_prefs.hostDirectoryMounts;
-                        std::string ignored;
-                        if (UaeConfigBuilder::ValidateMounts(validated, ignored, false)) {
-                            m_prefs.hostDirectoryMounts = std::move(validated);
-                        } else {
-                            // Individually valid entries can still conflict by canonical path or
-                            // volume label. Preserve DH0 and disable the later conflicting slot.
-                            m_prefs.hostDirectoryMounts[1].enabled = false;
-                            validated = m_prefs.hostDirectoryMounts;
-                            if (UaeConfigBuilder::ValidateMounts(validated, ignored, false))
-                                m_prefs.hostDirectoryMounts = std::move(validated);
-                            else
-                                m_prefs.hostDirectoryMounts[0].enabled = false;
+                        // Individually valid drives can still conflict by canonical path,
+                        // controller unit or volume label. Keep the lower device and switch off
+                        // each later one that clashes with what is kept.
+                        HostMountList kept;
+                        for (auto mount : loaded) {
+                            kept.push_back(mount);
+                            auto validated = kept;
+                            std::string ignored;
+                            if (!UaeConfigBuilder::ValidateMounts(validated, ignored, false))
+                                kept.back().enabled = false;
                         }
+                        m_prefs.hostDirectoryMounts = std::move(kept);
                     }
                     if (j.contains("hardDriveGroupsOpen") && j["hardDriveGroupsOpen"].is_array()) {
                         const auto& groups = j["hardDriveGroupsOpen"];
@@ -2012,6 +2090,8 @@ private:
                     }
                     jsonread::ReadIf(j, "gdbEnabled", m_prefs.gdbEnabled);
                     jsonread::ReadIf(j, "gdbPort", m_prefs.gdbPort);
+                    jsonread::ReadIf(j, "dapEnabled", m_prefs.dapEnabled);
+                    jsonread::ReadIf(j, "dapPort", m_prefs.dapPort);
                     jsonread::ReadIf(j, "mcpEnabled", m_prefs.mcpEnabled);
                     jsonread::ReadIf(j, "mcpPort", m_prefs.mcpPort);
                     if (j.contains("mcpToken") && j["mcpToken"].is_string())

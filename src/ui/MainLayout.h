@@ -140,6 +140,9 @@ public:
         // File menu
         OpenFileCallback onOpenFile;
         std::function<void(int, const std::string&)> onMountHostDirectory;
+        // The DH numbers the machine has, in order, and the one Add would give (-1 at the limit).
+        std::vector<int> hardDriveDevices;
+        int nextHardDriveDevice = -1;
         std::vector<std::string> recentFiles;
         std::vector<std::string> recentDirectories;
         std::vector<std::string> availableFonts;
@@ -170,9 +173,11 @@ public:
 
         // New disk
         std::vector<std::string> diskTemplates;
-        std::function<void(const std::string&)> onNewDisk;
+        std::vector<bool> diskTemplatesHd; // per template: an HD disk can be made like it
+        std::function<void(const std::string&, bool hd)> onNewDisk;
         std::vector<std::string> bootBlockNames;
-        std::function<void(const std::string&, const std::string&, bool, const std::string&, bool)>
+        std::function<void(const std::string&, const std::string&, bool, const std::string&, bool,
+                           bool hd)>
             onNewDiskAdvanced;
 
         // Disk menu
@@ -229,6 +234,14 @@ public:
         // Step *backwards* one frame through the recorded frame history, re-running the
         // frame so its debugger telemetry is regenerated. Null when nothing is recorded.
         std::function<void()> onStepFrameBack;
+        // Quick save-state slots 1-9: Ctrl+Shift+N saves, Ctrl+N loads. Bit n of
+        // usedStateSlots is set when slot n holds a snapshot.
+        std::function<void(int)> onSaveStateSlot;
+        std::function<void(int)> onLoadStateSlot;
+        uint32_t usedStateSlots = 0;
+        // The freezer cartridge's button; enabled while the running machine has one.
+        std::function<void()> onFreezeCartridge;
+        bool cartridgePlugged = false;
 
         // Frame-history (rewind) settings shown under the Emulator menu, plus the live
         // state so the menu can say how far back the timeline currently reaches.
@@ -286,6 +299,8 @@ public:
         // Interface text size: +1 larger, -1 smaller, 0 back to 100%.
         std::function<void(int)> onTextSize;
         std::function<void()> onShowAppearance;
+        // Preferences on its Input tab (Emulator > Controller > Input Settings...).
+        std::function<void()> onShowInputPreferences;
         // Help > Setup Wizard: finding the user's own ROMs and Workbench
         std::function<void()> onShowSetupWizard;
 
@@ -306,6 +321,7 @@ private:
     // Static state for the New Disk dialog
     static bool s_showNewDiskDialog;
     static int s_newDiskTemplateIdx;
+    static bool s_newDiskHd;
     static char s_newDiskLabel[64];
     static bool s_newDiskBootable;
     static int s_newDiskBootBlockIdx;

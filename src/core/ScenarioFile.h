@@ -8,6 +8,7 @@
 
 #include "FrameDigest.h"
 #include "FrameInput.h"
+#include "InputConfig.h"
 
 namespace adm::core {
 
@@ -55,6 +56,12 @@ struct ScenarioManifest
     bool startOnWrite = false;
     // What the program reads at $B7E900 + n*4 (its guest debug arguments) during the replay.
     std::vector<uint32_t> debugArgs;
+    // What was plugged into each Amiga port, and the analog stick mouse, while it was recorded:
+    // the frames' analog and light pen input mean nothing to a machine set up otherwise. In
+    // configure_input's spelling; left out of the JSON while all default, and default in a file
+    // written before they were recorded.
+    PortDevice portDevices[2] = {PortDevice::Default, PortDevice::Default};
+    AnalogMouseConfig analogMouse;
 };
 
 // What one frame is expected to look like. `audioSamples` is kept out of the audio hash on
@@ -117,8 +124,10 @@ struct ScenarioGolden
  *   'P' 'K' 'S' 'C' | uint32 version | { char tag[4], uint64 length, bytes } ...
  *
  * MANI (JSON manifest, required), SEED (save state, absent = cold boot), INPT (frameCount x
- * FrameInput in FrameInputCodec's layout), GOLD (the digest table), PRES (present mode's
- * pictures). Unknown chunks are skipped, so a newer writer's file still loads.
+ * FrameInput in FrameInputCodec's layout of the file's version), GOLD (the digest table), PRES
+ * (present mode's pictures). Unknown chunks are skipped, so a newer writer's chunk does not stop
+ * a file loading. The version is the INPT records' (1: no analog sticks or light pen, 2: with
+ * them), and every version from kOldestVersion up is read.
  *
  * Input is indexed BY POSITION, not by frame number. Frame numbers are not dense - a frame
  * the machine never completed leaves a hole, a mid-frame breakpoint stop being the usual
@@ -127,7 +136,8 @@ struct ScenarioGolden
 class ScenarioFile
 {
 public:
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 2;
+    static constexpr uint32_t kOldestVersion = 1;
     // Keyframe PNGs and RAM digests are sampled this often unless told otherwise.
     static constexpr uint64_t kDefaultKeyframeInterval = 50;
 
@@ -147,9 +157,10 @@ public:
     void Clear();
 
     // Whether `other`'s machine could produce this scenario's frames at all: same model,
-    // video standard and resolution, and the same media in the same drives. The core
-    // version is deliberately NOT part of this - a digest mismatch after a core rebuild is
-    // the finding, not an error.
+    // video standard and resolution, the same media in the same drives, and the same device in
+    // each port. The core version is deliberately NOT part of this - a digest mismatch after a
+    // core rebuild is the finding, not an error. Nor is the analog stick mouse: a scenario
+    // whose sticks never moved replays the same under any setting of it.
     bool MachineMatches(const ScenarioManifest& other, std::string& why) const;
 };
 

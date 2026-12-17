@@ -1,10 +1,16 @@
 #include "CopperRasterController.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <string>
+
+#include <fmt/format.h>
 
 #include <imgui.h>
 
 #include "../core/AmigaScreenMap.h"
+#include "../core/CheckpointProfile.h"
 #include "../core/Constants.h"
 #include "../core/CopperRaster.h"
 #include "../core/Logger.h"
@@ -48,6 +54,19 @@ void CopperRasterController::Update(AmigaEmulator* emu, const AmigaEmulator::Dma
         return;
 
     const auto& settings = m_debuggerView->GetRasterSettings();
+    // CPU wait capture follows the layer, unless something else (CPUWAIT, MCP) turned it on.
+    const bool wantCpuWaits = settings.enabled && settings.showCpuWaits && emu->HasCpuWaits();
+    if (wantCpuWaits && !emu->IsCpuWaitCapture()) {
+        emu->SetCpuWaitCapture(true);
+        m_cpuWaitsArmedHere = true;
+    } else if (!wantCpuWaits && m_cpuWaitsArmedHere) {
+        emu->SetCpuWaitCapture(false);
+        m_cpuWaitsArmedHere = false;
+    }
+    m_cpuWaits.reset();
+    if (wantCpuWaits)
+        m_cpuWaits = emu->GetCpuWaits(emu->IsPartialFrame(), 0);
+
     if (!settings.enabled) {
         m_emulatorView->SetRasterFrameMode(false);
         return;
@@ -91,6 +110,7 @@ void CopperRasterController::Update(AmigaEmulator* emu, const AmigaEmulator::Dma
     opt.showBlanking = settings.showBlanking;
     opt.showGeometryEvents = settings.showGeometryEvents;
     opt.channelMask = settings.channelMask;
+    opt.showCpuWaits = settings.showCpuWaits;
     // Dim the region the beam had not reached when stopped mid-frame, matching the scrubber.
     opt.breakLRef =
         emu->IsPartialFrame()
@@ -108,6 +128,11 @@ void CopperRasterController::Update(AmigaEmulator* emu, const AmigaEmulator::Dma
     // With no DMA record the copper layer still needs to know how tall the frame is.
     if (in.vposCount == 0)
         in.vposCount = extentV;
+    if (m_cpuWaits && !m_cpuWaits->map.empty()) {
+        in.cpuWaitMap = m_cpuWaits->map.data();
+        in.cpuWaitLines = static_cast<int>(m_cpuWaits->lines);
+        in.cpuWaitStride = core::cpuwait::kHpos;
+    }
 
     m_copperRaster.Update(map, in);
     m_debuggerView->SetRasterStats(m_copperRaster.GetCopperCellCount(),
@@ -153,6 +178,7 @@ void CopperRasterController::DrawOverlay(ImDrawList* dl, ImVec2 rasterMin, ImVec
     // physical, which is the whole reason to lay the frame out two-dimensionally.
     m_copperRaster.SetPlayheadLRef(m_debuggerView->GetScrubberLRef());
     m_copperRaster.DrawMarkers(dl, rasterMin, rasterMax);
+    DrawCheckpoints(dl, rasterMin, rasterMax);
 
     // Submitted unconditionally: an ImGui popup must be begun every frame from the window that
     // opened it, and the hover gate below returns early as soon as the mouse leaves the raster.
@@ -194,6 +220,130 @@ void CopperRasterController::DrawOverlay(ImDrawList* dl, ImVec2 rasterMin, ImVec
     }
 }
 
+namespace {
+
+ImU32 CheckpointColor(int index)
+{
+    // Neighbouring checkpoints get well-separated hues.
+    const float hue = std::fmod(static_cast<float>(index) * 0.618034f, 1.0f);
+    return ImColor::HSV(hue, 0.55f, 1.0f);
+}
+
+} // namespace
+
+void CopperRasterController::DrawCheckpoints(ImDrawList* dl, ImVec2 rasterMin, ImVec2 rasterMax)
+{
+    if (!dl || !m_debuggerView->GetRasterSettings().showCheckpoints)
+        return;
+    const int lines = m_copperRaster.Lines();
+    if (lines <= 0)
+        return;
+    m_pxPerLine = std::max((rasterMax.y - rasterMin.y) / static_cast<float>(lines), 0.01f);
+    const auto& table = m_debuggerView->GetCheckpointProfile().Checkpoints();
+
+    struct Mark
+    {
+        int index;
+        int line;
+    };
+    std::vector<Mark> marks;
+    for (int i = 0; i < core::CheckpointProfile::kSlots; ++i)
+        if (table[i].seen && table[i].line.count > 0)
+            marks.push_back({i, static_cast<int>(table[i].line.last)});
+    std::sort(marks.begin(), marks.end(),
+              [](const Mark& a, const Mark& b) { return a.line < b.line; });
+
+    constexpr float kBarW = 4.0f;
+    float labelBottom = rasterMin.y; // labels stack downwards when lines crowd
+    for (const Mark& m : marks) {
+        const core::CheckpointEntry& e = table[m.index];
+        const ImU32 col = CheckpointColor(m.index);
+        float top = 0, bottom = 0;
+        if (m.line >= lines || !m_copperRaster.LineSpan(m.line, rasterMin, rasterMax, top, bottom))
+            continue;
+
+        // Where it is written moves from loop to loop: shade the range it has been written on.
+        if (e.line.max > e.line.min) {
+            float t0 = 0, b0 = 0, t1 = 0, b1 = 0;
+            const int hi = std::min(static_cast<int>(e.line.max), lines - 1);
+            if (m_copperRaster.LineSpan(static_cast<int>(e.line.min), rasterMin, rasterMax, t0,
+                                        b0) &&
+                m_copperRaster.LineSpan(hi, rasterMin, rasterMax, t1, b1))
+                dl->AddRectFilled({rasterMin.x, t0}, {rasterMax.x, b1},
+                                  (col & 0x00FFFFFFu) | (28u << IM_COL32_A_SHIFT));
+        }
+
+        // The phase it starts: a bar down the left edge for as many lines as it lasted, carried
+        // over to the top when it runs past the end of the frame.
+        if (e.cycles.count > 0) {
+            const int span = static_cast<int>(std::lround(static_cast<double>(e.cycles.last) /
+                                                          core::CheckpointProfile::kCckPerLine));
+            int from = m.line;
+            int left = std::max(span, 1);
+            for (int pass = 0; pass < 2 && left > 0; ++pass) {
+                const int to = std::min(from + left, lines);
+                float t0 = 0, b0 = 0, t1 = 0, b1 = 0;
+                if (to > from && m_copperRaster.LineSpan(from, rasterMin, rasterMax, t0, b0) &&
+                    m_copperRaster.LineSpan(to - 1, rasterMin, rasterMax, t1, b1))
+                    dl->AddRectFilled({rasterMin.x, t0}, {rasterMin.x + kBarW, b1},
+                                      (col & 0x00FFFFFFu) | (150u << IM_COL32_A_SHIFT));
+                left -= to - from;
+                from = 0;
+            }
+        }
+
+        dl->AddLine({rasterMin.x, top}, {rasterMax.x, top}, col, 1.5f);
+
+        std::string label = core::CheckpointLabel(e, m.index);
+        if (e.cycles.count > 0)
+            label += fmt::format("  {:.1f} lines", static_cast<double>(e.cycles.Average()) /
+                                                       core::CheckpointProfile::kCckPerLine);
+        const ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+        ImVec2 p{rasterMin.x + kBarW + 4.0f, std::max(top - ts.y - 2.0f, labelBottom)};
+        dl->AddRectFilled({p.x - 2.0f, p.y}, {p.x + ts.x + 2.0f, p.y + ts.y},
+                          IM_COL32(0, 0, 0, 170));
+        dl->AddText(p, col, label.c_str());
+        labelBottom = p.y + ts.y;
+    }
+}
+
+void CopperRasterController::CheckpointTooltipLines(int line)
+{
+    if (!m_debuggerView->GetRasterSettings().showCheckpoints)
+        return;
+    const auto& table = m_debuggerView->GetCheckpointProfile().Checkpoints();
+    const int64_t slack = static_cast<int64_t>(std::ceil(4.0f / m_pxPerLine));
+    bool first = true;
+    for (int i = 0; i < core::CheckpointProfile::kSlots; ++i) {
+        const core::CheckpointEntry& e = table[i];
+        if (!e.seen || e.line.count == 0 || static_cast<int64_t>(e.line.min) - slack > line ||
+            static_cast<int64_t>(e.line.max) + slack < line)
+            continue;
+        if (first) {
+            ImGui::Separator();
+            first = false;
+        }
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(CheckpointColor(i)), "%s",
+                           core::CheckpointLabel(e, i).c_str());
+        ImGui::SameLine();
+        if (e.line.min == e.line.max)
+            ImGui::TextDisabled("written on line %llu",
+                                static_cast<unsigned long long>(e.line.last));
+        else
+            ImGui::TextDisabled("written on lines %llu-%llu (last %llu)",
+                                static_cast<unsigned long long>(e.line.min),
+                                static_cast<unsigned long long>(e.line.max),
+                                static_cast<unsigned long long>(e.line.last));
+        if (e.cycles.count > 0)
+            ImGui::TextDisabled(
+                "  phase %.1f lines avg (%.1f-%.1f), %llu CCK last",
+                static_cast<double>(e.cycles.Average()) / core::CheckpointProfile::kCckPerLine,
+                static_cast<double>(e.cycles.min) / core::CheckpointProfile::kCckPerLine,
+                static_cast<double>(e.cycles.max) / core::CheckpointProfile::kCckPerLine,
+                static_cast<unsigned long long>(e.cycles.last));
+    }
+}
+
 void CopperRasterController::DrawContextMenu()
 {
     if (!ImGui::BeginPopup(kRasterContextPopup))
@@ -211,7 +361,7 @@ void CopperRasterController::DrawContextMenu()
     char label[96];
     snprintf(label, sizeof(label), "Break at line %d, clock %d", line, cc);
     if (ImGui::MenuItem(label)) {
-        // Goes through BreakpointsView::SetBeamBreak — the same call the Breakpoints window's own
+        // Goes through BreakpointModel::SetBeamBreak — the same call the Breakpoints window's own
         // controls use — so the armed breakpoint shows up there rather than being set invisibly.
         m_debuggerView->SetBeamBreakAt(line, cc);
         m_debuggerView->RevealBreakpointsWindow();
@@ -260,6 +410,7 @@ void CopperRasterController::DrawTooltip(int cc, int line)
 
     ImGui::BeginTooltip();
     ImGui::Text("Line %d, Clock %d  \xc2\xb7  L%07X", line, cc, lRef);
+    CheckpointTooltipLines(line);
 
     if (cell && cell->dmaType != 0) {
         ImGui::Separator();
@@ -297,6 +448,9 @@ void CopperRasterController::DrawTooltip(int cc, int line)
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "Copper stalled on a WAIT");
     if (cell && cell->copperWanted)
         ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.0f, 1.0f), "Copper wanted the bus, denied");
+    if (cell && cell->cpuWaitOwner != 0)
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "CPU waited for the bus: %s",
+                           core::cpuwait::OwnerName(cell->cpuWaitOwner));
 
     ImGui::Separator();
     ImGui::TextDisabled("Click to sync all windows here \xc2\xb7 right-click to break");

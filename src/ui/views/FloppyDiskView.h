@@ -172,10 +172,12 @@ private:
 
     // Write source. m_writeDocId is what the image selector holds: 0 follows the active
     // document, anything else pins one open image so the write survives clicking around the
-    // app. m_writeSource is re-resolved every frame the Write tab is drawn, because a pinned
-    // document can be closed, saved under a new name or edited behind this window's back.
+    // app. m_writeSource is re-resolved while the Write or Compare tab is drawn, because a
+    // pinned document can be closed, saved under a new name or edited behind this window's
+    // back - four times a second, not every frame: each resolve stats the image's file.
     uint32_t m_writeDocId = 0;
     WriteSourceInfo m_writeSource;
+    double m_writeSourceTime = -1.0; // ImGui time of the last timed resolve; < 0: due now
     std::vector<bool> m_cachedZeroFilledBlocks;
     bool m_autoScroll = true;
 
@@ -199,8 +201,11 @@ private:
 
     void SaveSettings();
     // Re-reads m_writeSource for the current selection, falling back to the active document if
-    // the pinned one has gone away. Cheap: safe to call every frame.
+    // the pinned one has gone away. A filesystem stat: not every frame.
     void RefreshWriteSource();
+    // RefreshWriteSource when a quarter of a second has passed since the last one: what the
+    // tabs call per frame (APP-13).
+    void RefreshWriteSourceIfDue();
     // RefreshWriteSource plus the NDOS block scan behind "Fast write", which is not cheap -
     // call it when the selection changes, not per frame.
     void RefreshWriteSelection();

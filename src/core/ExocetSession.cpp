@@ -549,6 +549,7 @@ void ExocetSession::Update()
         job->kind = Job::Check;
         job->kit = m_kit;
         job->tools = m_tools;
+        job->scratch = m_scratch; // beside the pack, as every other job's (EXO-11)
         job->modules = m_pack->ModulePaths();
         job->params = m_kit.paramsPath;
         job->revision = m_pack->Revision();
@@ -1529,6 +1530,10 @@ int ExocetSession::KeyEveryHit(const std::string& track, int sample, int templat
     }
     if (pattern.empty() || pattern.front().offset != 0)
         return refuse("There is no key on the selected hit to copy.");
+    // One undo step for the lot (EXO-12): one per key, 120 hits of 3 keys took 357 of the
+    // history's 500 steps, and a document copy each.
+    const std::string merge = "everyhit " + std::to_string(++m_everyHitEdits);
+    m_pack->BreakMerge();
     int set = 0;
     for (size_t h = 0; h < hits.size(); ++h) {
         if (hits[h] == templateRow)
@@ -1539,10 +1544,12 @@ int ExocetSession::KeyEveryHit(const std::string& track, int sample, int templat
             if (row >= stop)
                 break;
             std::string e;
-            if (SetKey(track, row, k.value, k.interp, &e, {}, std::min(k.tick, RowTicks(row) - 1)))
+            if (SetKey(track, row, k.value, k.interp, &e, merge,
+                       std::min(k.tick, RowTicks(row) - 1)))
                 ++set;
         }
     }
+    m_pack->BreakMerge();
     Logger::Info("Exocet: {} keys on {}, on every hit of sample {}", set, track, sample);
     return set;
 }

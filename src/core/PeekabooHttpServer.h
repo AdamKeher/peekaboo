@@ -68,6 +68,9 @@ public:
 
     std::optional<PeekabooLoadEvent> PopPendingLoad();
     std::optional<PeekabooRunRequest> PopPendingRun();
+    // A new run generation for a launch that did not come through /api/run (the DAP server's),
+    // so /api/status reports that run's readiness rather than an older one's.
+    uint64_t NextRunGeneration();
 
     // Called from the main thread once per frame; read by the server thread in /api/status.
     void PublishRunState(const PeekabooRunState& state);

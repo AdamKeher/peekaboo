@@ -1,14 +1,16 @@
 #pragma once
 
+#include <functional>
+
 #include "AudioLogSnapshot.h"
 #include "BlitLogSnapshot.h"
 #include "DiskLogSnapshot.h"
 #include "RegLogSnapshot.h"
+#include "RegisterNameTable.h"
 
-namespace adm::ui {
-class EmulatorView;
-class RegisterOpsView;
-} // namespace adm::ui
+namespace adm {
+class AmigaEmulator;
+}
 
 namespace adm::core {
 
@@ -28,7 +30,8 @@ class RegWriteProfiler;
  * the audio-tap surface MakeAudioLogSnapshot reports on - splitting them would put one feature
  * in two files.
  *
- * Extracted from Application.
+ * Extracted from Application. Owned by
+ * core::MachineLogs, in the application and in peekaboo-headless alike.
  */
 class LogSnapshots
 {
@@ -36,14 +39,12 @@ public:
     /**
      * @brief Supply the sources every snapshot reads from.
      *
-     * All five are owned by Application and outlive this object; they are constructed together
-     * in its initialiser list, so this is called from its constructor body. Any of them may be
-     * null at call time, and each method degrades to an unavailable snapshot rather than
-     * faulting.
+     * `emulator` answers the machine's emulator or null; the profilers are owned by
+     * core::MachineLogs and outlive this object. Any of them may be null at call time, and each
+     * method degrades to an unavailable snapshot rather than faulting.
      */
-    void Init(ui::EmulatorView* emulatorView, BlitProfiler* blitProfiler,
-              RegWriteProfiler* regWriteProfiler, DiskProfiler* diskProfiler,
-              ui::RegisterOpsView* registerOpsView);
+    void Init(std::function<AmigaEmulator*()> emulator, BlitProfiler* blitProfiler,
+              RegWriteProfiler* regWriteProfiler, DiskProfiler* diskProfiler);
 
     // Health of the emulator's audio path, for the AR console AUDIO command, the MCP
     // get_audio_stats tool and the --record-audio startup flag. Session-scoped, not per frame.
@@ -69,11 +70,14 @@ public:
     core::DiskLogSnapshot MakeDiskLogSnapshot(const core::DiskLogQuery& q) const;
 
 private:
-    ui::EmulatorView* m_emulatorView = nullptr;
+    // The emulator while a machine is loaded and running a program, else null.
+    AmigaEmulator* RunningEmulator() const;
+
+    std::function<AmigaEmulator*()> m_emulator;
     BlitProfiler* m_blitProfiler = nullptr;
     RegWriteProfiler* m_regWriteProfiler = nullptr;
     DiskProfiler* m_diskProfiler = nullptr;
-    ui::RegisterOpsView* m_registerOpsView = nullptr;
+    RegisterNameTable m_registerNames;
 };
 
 } // namespace adm::core

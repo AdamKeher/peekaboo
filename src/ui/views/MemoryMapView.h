@@ -13,6 +13,7 @@
 #include <imgui.h>
 
 #include "../../core/AmigaEmulator.h"
+#include "../../core/MemoryHeatmap.h"
 #include "../TextureManager.h"
 #include "AddressActions.h"
 #include "EmulatorView.h"
@@ -68,6 +69,11 @@ public:
     void SetActiveBlit(const core::BlitRecord* rec) { m_activeBlit = rec; }
 
     void Draw();
+
+    // The access heatmap over the main view: who last touched each chip word, fading over
+    // m_heatFade frames. Session-only.
+    bool IsHeatmapOn() const { return m_showHeat; }
+    void SetHeatmapOn(bool on) { m_showHeat = on; }
 
     // Persisted layout (saved/restored via UserPreferences). 0 from prefs => keep default.
     float GetLeftColumnWidth() const { return m_leftColumnW; }
@@ -222,6 +228,31 @@ private:
     int m_lastMainKickTexW = 0;
     int m_lastMainKickTexH = 0;
     int m_lastMainKickScale = 0;
+
+    // Access heatmap (see IsHeatmapOn). The DMA record is armed while it is on and the window
+    // open, and dropped on the falling edge; each whole frame the record covered is folded in.
+    bool m_showHeat = false;
+    bool m_heatWritesOnly = false;
+    int m_heatFade = 32;         // frames a touch takes to fade out
+    bool m_heatArmedDma = false; // this view has the DMA record on
+    core::heat::MemoryHeat m_heat;
+    uint64_t m_heatFoldedFrame = UINT64_MAX; // last emulator frame folded into m_heat
+    bool m_heatDirty = true;                 // the overlay texture needs rebuilding
+    GLuint m_heatTexId = 0;
+    int m_heatTexW = 0;
+    int m_heatTexH = 0;
+    std::vector<uint8_t> m_heatPixels; // RGBA, m_heatTexW*m_heatTexH*4
+    // Inputs of the last overlay build, so it is only rebuilt when one changes.
+    uint32_t m_heatBuiltAddr = 0;
+    int m_heatBuiltWidth = 0;
+    int m_heatBuiltScale = 0;
+    int m_heatBuiltFade = 0;
+    // Arms/drops the DMA record and folds a newly finished frame into m_heat.
+    void UpdateHeat(uint64_t emuFrame);
+    // Paints m_heat into the overlay texture for the current view geometry.
+    void BuildHeatTexture(int texW, int texH, int down);
+    // The heatmap's tooltip line for a chip address.
+    void HeatTooltipLine(uint32_t addr) const;
 
     uint32_t GetTotalSpan() const;
     // Pixel renderer — runs on the worker thread; no ImGui or GL calls. Renders grid rows

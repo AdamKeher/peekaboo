@@ -1,0 +1,141 @@
+uaelib.c, libretro-core.c: Bartman debug drawing
+
+vscode-amiga-debug's debug_clear(), debug_rect(), debug_filled_rect() and debug_text() reach
+uaelib fn 88 as barto_cmd 0-3, which the gate (0370) and uaelib_demux_common's case 88 (0360)
+ignored. Both now hand them to adm_debug_draw(): a list of what the program has drawn since its
+last debug_clear(), 1024 entries then a dropped count, with text copied at call time (it may sit
+on the Amiga stack). The host paints the list over the emulator picture. Coordinates are kept as
+the program gave them: Bartman's convention is hires pixels by interlaced lines (lores * 2).
+
+Exports (patches/link.T): adm_get_debug_draw, adm_clear_debug_draw.
+
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -10312,6 +10312,81 @@ RETRO_API void adm_clear_debug_resources(void) {
+     adm_debug_resource_generation++;
+ }
+ 
++/* ADM Bartman debug drawing (1520). vscode-amiga-debug's debug_clear(), debug_rect(),
++   debug_filled_rect() and debug_text() reach uaelib fn 88 as barto_cmd 0-3; uaelib.c hands them
++   here. The list is what the program has drawn since its last debug_clear(): the host paints it
++   over the emulator picture each frame. Coordinates are the program's, unscaled (Bartman's
++   convention is hires pixels and interlaced lines: lores * 2). Text is copied at call time - the
++   string may be on the Amiga stack - up to 63 characters. 1024 entries, then a dropped count;
++   `generation` moves on every change so the host copies only when something did. */
++#define ADM_DD_MAX 1024
++typedef struct {
++    int16_t x0, y0, x1, y1; /* text: x1/y1 = x0/y0 */
++    uint32_t rgb;           /* 0x00RRGGBB */
++    uint8_t cmd;            /* 1 rect, 2 filled rect, 3 text */
++    uint8_t pad[3];
++    char text[64];
++} adm_dd_entry_t;
++static adm_dd_entry_t adm_dd[ADM_DD_MAX];
++static int adm_dd_used;
++static uint32_t adm_dd_generation;
++static uint32_t adm_dd_dropped;
++static uint32_t adm_dd_calls;
++
++void adm_debug_draw(int cmd, uint32_t a, uint32_t b, uint32_t rgb, const char* text) {
++    adm_dd_calls++;
++    adm_dd_generation++;
++    if (cmd == 0) {
++        adm_dd_used = 0;
++        adm_dd_dropped = 0;
++        return;
++    }
++    if (adm_dd_used >= ADM_DD_MAX) {
++        adm_dd_dropped++;
++        return;
++    }
++    adm_dd_entry_t *e = &adm_dd[adm_dd_used++];
++    memset(e, 0, sizeof *e);
++    e->x0 = (int16_t)(a >> 16);
++    e->y0 = (int16_t)(a & 0xffff);
++    if (cmd == 3) {
++        e->x1 = e->x0;
++        e->y1 = e->y0;
++        if (text)
++            strncpy(e->text, text, sizeof e->text - 1);
++    } else {
++        e->x1 = (int16_t)(b >> 16);
++        e->y1 = (int16_t)(b & 0xffff);
++    }
++    e->rgb = rgb & 0xffffff;
++    e->cmd = (uint8_t)cmd;
++}
++
++/* Copies up to max entries in drawing order. Returns the count, or -sizeof(entry) when the
++   host's idea of an entry differs from ours. `calls` counts every draw call ever made. */
++RETRO_API int adm_get_debug_draw(void* out, int max, int entry_size, uint32_t* generation,
++                                 uint32_t* dropped, uint32_t* calls) {
++    if (entry_size != (int)sizeof(adm_dd_entry_t))
++        return -(int)sizeof(adm_dd_entry_t);
++    const int n = adm_dd_used < max ? adm_dd_used : max;
++    if (out && n > 0)
++        memcpy(out, adm_dd, (size_t)n * sizeof(adm_dd_entry_t));
++    if (generation)
++        *generation = adm_dd_generation;
++    if (dropped)
++        *dropped = adm_dd_dropped;
++    if (calls)
++        *calls = adm_dd_calls;
++    return n;
++}
++
++/* Forgets the drawing - call on machine reset / new program load, like the resources. */
++RETRO_API void adm_clear_debug_draw(void) {
++    adm_dd_used = 0;
++    adm_dd_dropped = 0;
++    adm_dd_generation++;
++}
++
+ /* Host toggle for the opt-in boot rom (see expansion.c check_boot_rom patch). Takes
+    effect at the next machine reset / game load, when rtarea is (re)installed. */
+ extern int adm_force_boot_rom;
+--- a/sources/src/uaelib.c
++++ b/sources/src/uaelib.c
+@@ -445,6 +445,20 @@ static uae_u32 uaelib_demux_common(TrapContext *ctx, uae_u32 ARG0, uae_u32 ARG1,
+ 					adm_record_idle((int)arg);
+ 				} else if (barto_cmd == 6 /* barto_cmd_unregister_resource */) {
+ 					adm_debug_unregister_resource(arg);
++				} else if (barto_cmd <= 3 /* clear, rect, filled rect, text */) {
++					extern void adm_debug_draw(int, uint32_t, uint32_t, uint32_t, const char*);
++					char tx[64];
++					int ti;
++					tx[0] = 0;
++					if (barto_cmd == 3 && ARG3) {
++						for (ti = 0; ti < 63; ti++) {
++							tx[ti] = (char)trap_get_byte(ctx, ARG3 + ti);
++							if (!tx[ti])
++								break;
++						}
++						tx[63] = 0;
++					}
++					adm_debug_draw((int)barto_cmd, arg, ARG3, ARG4, tx);
+ 				}
+ 			}
+ 			return 0;
+@@ -546,6 +560,22 @@ static uae_u32 REGPARAM2 adm_uaelib_gate (TrapContext *ctx)
+ 			adm_record_idle ((int)a2);
+ 		} else if (a1 == 6 /* barto_cmd_unregister_resource */) {
+ 			adm_debug_unregister_resource (a2);
++		} else if (a1 <= 3 /* clear, rect, filled rect, text */) {
++			/* ADM 1520: debug drawing. a2 = left<<16|top, a3 = right<<16|bottom (text: the
++			   string's address), a4 = 0x00RRGGBB. */
++			extern void adm_debug_draw(int, uint32_t, uint32_t, uint32_t, const char*);
++			char tx[64];
++			int ti;
++			tx[0] = 0;
++			if (a1 == 3 && a3) {
++				for (ti = 0; ti < 63; ti++) {
++					tx[ti] = (char)trap_get_byte (ctx, a3 + ti);
++					if (!tx[ti])
++						break;
++				}
++				tx[63] = 0;
++			}
++			adm_debug_draw ((int)a1, a2, a3, a4, tx);
+ 		}
+ 		return 0;
+ 	}

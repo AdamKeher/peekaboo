@@ -35,6 +35,10 @@ public:
     void Open() { m_open = true; }
 
     std::function<void()> onReset;
+    // The raster overlay's checkpoints layer: whether it shows, and turning it (and the
+    // overlay) on or off.
+    std::function<bool()> isOnPicture;
+    std::function<void(bool)> setOnPicture;
 
 private:
     enum class Unit { Cycles, Lines, Scanline };

@@ -14,7 +14,9 @@
 #include "../../core/AmigaCustom.h"
 #include "../../core/BitplaneLayout.h"
 #include "../../core/BlitMemoryMapper.h"
+#include "../../core/MemoryHeatmap.h"
 #include "../AddressLink.h"
+#include "../DmaColors.h"
 #include "../IconsFontAwesome6.h"
 #include "../Magnifier.h"
 #include "../RegionColors.h"
@@ -44,6 +46,138 @@ MemoryMapView::~MemoryMapView()
         m_textureManager->ReleaseTexture(m_mainTexId);
     if (m_loupeTexId != 0)
         m_textureManager->ReleaseTexture(m_loupeTexId);
+    if (m_heatTexId != 0)
+        m_textureManager->ReleaseTexture(m_heatTexId);
+}
+
+void MemoryMapView::UpdateHeat(uint64_t emuFrame)
+{
+    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    const bool want = m_showHeat && m_isOpen && emu && m_emulatorView->IsRunning() &&
+                      emu->HasDmaDebug() && !emu->IsDebugHarvestSuppressed();
+    // The same discipline as the other DMA record consumers: re-arm every frame (a restart
+    // resets it), drop it on the falling edge - the others re-arm it if they still want it.
+    if (want && emu->GetDebugDma() == 0)
+        emu->SetDebugDma(1);
+    else if (!want && m_heatArmedDma && emu && emu->HasDmaDebug())
+        emu->SetDebugDma(0);
+    m_heatArmedDma = want;
+    if (!want)
+        return;
+
+    // Chip RAM is the bank at address 0; the record holds chip-bus accesses only.
+    uint32_t chip = 0;
+    for (const auto& r : m_regions)
+        if (r.amigaAddr == 0)
+            chip = r.size;
+    if (chip == 0)
+        return;
+    if (m_heat.ChipBytes() != chip) {
+        m_heat.Reset(chip);
+        m_heatFoldedFrame = UINT64_MAX;
+        m_heatDirty = true;
+    }
+
+    if (emuFrame == m_heatFoldedFrame || !emu->IsDmaRecordWholeFrame())
+        return;
+    adm::AmigaEmulator::DmaSlotRecord* recs = nullptr;
+    int hc = 0, vc = 0;
+    if (!emu->GetDmaRecord(&recs, hc, vc) || !recs)
+        return;
+    m_heat.AddFrame(recs, hc, vc, emuFrame, m_heatWritesOnly);
+    m_heatFoldedFrame = emuFrame;
+    m_heatDirty = true;
+}
+
+void MemoryMapView::BuildHeatTexture(int texW, int texH, int down)
+{
+    if (m_heatTexId == 0 || texW != m_heatTexW || texH != m_heatTexH) {
+        if (m_heatTexId != 0)
+            m_textureManager->ReleaseTexture(m_heatTexId);
+        m_heatTexW = texW;
+        m_heatTexH = texH;
+        m_heatPixels.assign(static_cast<size_t>(texW) * static_cast<size_t>(texH) * 4, 0);
+        m_heatTexId = m_textureManager->CreateTexture(m_heatPixels.data(), texW, texH);
+    } else {
+        std::fill(m_heatPixels.begin(), m_heatPixels.end(), 0);
+    }
+    m_heatBuiltAddr = m_startAddress;
+    m_heatBuiltWidth = m_width;
+    m_heatBuiltScale = m_scaleStep;
+    m_heatBuiltFade = m_heatFade;
+    m_heatDirty = false;
+
+    core::MemoryGridLayout g;
+    g.startAddress = m_startAddress;
+    g.colW = m_width;
+    g.texW = m_gridW;
+    g.texH = m_gridH;
+    if (!g.valid() || m_heat.ChipBytes() == 0) {
+        UploadTexture(m_heatTexId, m_heatPixels.data(), texW, texH);
+        return;
+    }
+
+    // Walk the words on show rather than the texels: at most all of chip RAM, however far the
+    // view is zoomed out, and each word lands on a known run of texels. Where several words
+    // share a texel (zoomed out) the most recent touch wins.
+    const int bytesPerRow = g.bytesPerRow();
+    const int bytesPerCol = g.bytesPerCol();
+    const int colStride = g.colStride();
+    const uint32_t first = m_startAddress;
+    const uint32_t last = static_cast<uint32_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(first) + g.span(), m_heat.ChipBytes()));
+    const uint64_t now = m_heat.LastFrame();
+    const uint32_t fade = static_cast<uint32_t>(std::max(1, m_heatFade));
+    for (uint32_t addr = first & ~1u; addr < last; addr += 2) {
+        const auto* c = m_heat.At(addr);
+        if (!c)
+            break;
+        const uint32_t age = core::heat::MemoryHeat::Age(*c, now);
+        if (age >= fade || addr < first)
+            continue;
+        // Newest touches nearly opaque, fading to faint as they age.
+        const float t = 1.0f - static_cast<float>(age) / static_cast<float>(fade);
+        const uint8_t alpha = static_cast<uint8_t>(50.0f + 180.0f * t);
+        const ImU32 col = DmaTypeColor(c->agent);
+
+        const uint32_t off = addr - first;
+        const int colIdx = static_cast<int>(off / static_cast<uint32_t>(bytesPerCol));
+        const int within = static_cast<int>(off % static_cast<uint32_t>(bytesPerCol));
+        const int row = within / bytesPerRow;
+        const int byteInRow = within % bytesPerRow;
+        const int gx0 = colIdx * colStride + byteInRow * 8;
+        const int gx1 = std::min(gx0 + 16, colIdx * colStride + m_width);
+        const int ty = row / down;
+        if (ty >= texH)
+            continue;
+        for (int tx = gx0 / down; tx <= (gx1 - 1) / down && tx < texW; ++tx) {
+            uint8_t* px = &m_heatPixels[(static_cast<size_t>(ty) * texW + tx) * 4];
+            if (alpha <= px[3])
+                continue;
+            px[0] = static_cast<uint8_t>((col >> IM_COL32_R_SHIFT) & 0xFF);
+            px[1] = static_cast<uint8_t>((col >> IM_COL32_G_SHIFT) & 0xFF);
+            px[2] = static_cast<uint8_t>((col >> IM_COL32_B_SHIFT) & 0xFF);
+            px[3] = alpha;
+        }
+    }
+    UploadTexture(m_heatTexId, m_heatPixels.data(), texW, texH);
+}
+
+void MemoryMapView::HeatTooltipLine(uint32_t addr) const
+{
+    const auto* c = m_heat.At(addr);
+    if (!c || c->frame == 0) {
+        ImGui::TextDisabled(c ? "Not touched since the heatmap started" : "Outside chip RAM");
+        return;
+    }
+    const uint32_t age = core::heat::MemoryHeat::Age(*c, m_heat.LastFrame());
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(DmaTypeColor(c->agent)), "%s %s",
+                       DmaTypeLabel(c->agent), c->write ? "write" : "read");
+    ImGui::SameLine();
+    if (age == 0)
+        ImGui::TextUnformatted("this frame");
+    else
+        ImGui::Text("%u frame%s ago", age, age == 1 ? "" : "s");
 }
 
 // ── Memory helpers ────────────────────────────────────────────────────────────
@@ -688,8 +822,11 @@ void MemoryMapView::FocusContainingPanels() { ui::FocusContainingPanels("Memory 
 
 void MemoryMapView::Draw()
 {
-    if (!m_isOpen)
+    if (!m_isOpen) {
+        if (m_heatArmedDma)
+            UpdateHeat(0); // drops the DMA record the heatmap had on
         return;
+    }
 
     if (m_focusFramesLeft > 0) {
         ImGui::SetNextWindowFocus();
@@ -987,6 +1124,32 @@ void MemoryMapView::Draw()
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Scale up (Ctrl+Wheel)");
 
+    // Access heatmap: colour each chip word by the agent that last touched it, fading out.
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
+    if (ImGui::Checkbox("Heatmap", &m_showHeat))
+        m_heatDirty = true;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Colour each chip RAM word by what last touched it - CPU, Copper,\n"
+                          "blitter, bitplanes, sprites, disk or audio - fading out over the\n"
+                          "frames set beside it. Read from the DMA record, which this keeps\n"
+                          "on while the window is open; the CPU's accesses are in it only\n"
+                          "when the CPU is cycle-exact. Hover a word for its last access.");
+    ImGui::BeginDisabled(!m_showHeat);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90.0f);
+    ImGui::SliderInt("##mmHeatFade", &m_heatFade, 1, 250, "%d frames");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("How many frames a touch takes to fade out");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Writes##mmHeatWrites", &m_heatWritesOnly)) {
+        m_heat.Reset(m_heat.ChipBytes()); // the map held reads too; start again
+        m_heatFoldedFrame = UINT64_MAX;
+        m_heatDirty = true;
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Show writes only: the CPU's, the blitter's D channel and disk DMA");
+    ImGui::EndDisabled();
+
     // Row 2: jump buttons (dynamic from regions)
     auto DrawRegionButton = [](const char* label, int regionIdx) -> bool {
         ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -1102,6 +1265,20 @@ void MemoryMapView::Draw()
 
         ImGui::GetWindowDrawList()->AddImage(TextureManager::ToImTextureID(m_mainTexId), imgPos,
                                              ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y));
+
+        UpdateHeat(emuFrame);
+        if (m_showHeat) {
+            if (m_heatDirty || texW != m_heatTexW || texH != m_heatTexH ||
+                m_startAddress != m_heatBuiltAddr || m_width != m_heatBuiltWidth ||
+                m_scaleStep != m_heatBuiltScale || m_heatFade != m_heatBuiltFade)
+                BuildHeatTexture(texW, texH, down);
+            // Nearest sampling, or a zoomed-in word smears into its neighbours.
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerNearest, nullptr);
+            dl->AddImage(TextureManager::ToImTextureID(m_heatTexId), imgPos,
+                         ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y));
+            dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear, nullptr);
+        }
 
         // Blit highlight: tint the destination (green) and any active source channels
         // (A=cyan, B=magenta, C=orange) wherever they fall within the currently-shown memory.
@@ -1226,7 +1403,32 @@ void MemoryMapView::Draw()
                 ImGui::TextUnformatted("(column separator)");
             else
                 ImGui::Text("Addr: %06X", hoverAddr & 0xFFFFFF);
+            if (m_showHeat && xInCol < m_width)
+                HeatTooltipLine(hoverAddr & 0xFFFFFF);
             ImGui::EndTooltip();
+        } else if (m_showHeat && !isActive && ImGui::IsItemHovered()) {
+            const ImVec2 mouse = ImGui::GetMousePos();
+            const int gx =
+                std::clamp(static_cast<int>((mouse.x - imgPos.x) / screenPerGrid), 0, m_gridW - 1);
+            const int gy =
+                std::clamp(static_cast<int>((mouse.y - imgPos.y) / screenPerGrid), 0, m_gridH - 1);
+            const int bytesPerRow = std::max(1, m_width / 8);
+            const int colStride = m_width + 1;
+            const int col = gx / colStride;
+            const int xInCol = gx % colStride;
+            if (xInCol < m_width) {
+                const uint32_t addr =
+                    (m_startAddress +
+                     static_cast<uint32_t>(col) * static_cast<uint32_t>(bytesPerRow) *
+                         static_cast<uint32_t>(m_gridH) +
+                     static_cast<uint32_t>(gy) * static_cast<uint32_t>(bytesPerRow) +
+                     static_cast<uint32_t>(xInCol / 8)) &
+                    0xFFFFFF;
+                ImGui::BeginTooltip();
+                ImGui::Text("$%06X", addr);
+                HeatTooltipLine(addr);
+                ImGui::EndTooltip();
+            }
         }
     }
 

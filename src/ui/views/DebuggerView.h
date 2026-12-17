@@ -12,6 +12,7 @@
 #include "../../core/BitplaneLayout.h"
 #include "../../core/BlitLogSnapshot.h"
 #include "../../core/BlitProfiler.h"
+#include "../../core/MachineListener.h"
 #include "../../core/MemoryLocks.h"
 #include "../../core/MemorySearcher.h"
 #include "../../core/PaulaStateSnapshot.h"
@@ -59,10 +60,19 @@ class ARConsoleView;
 class BreakpointsView;
 class MemoryAnnotationsView;
 
-class DebuggerView
+class DebuggerView : public core::MachineListener
 {
 public:
     explicit DebuggerView(EmulatorView* emulatorView);
+
+    // What the debugger's windows hear from the machine (core::Machine::Listen): a stop gets
+    // its break banner, a DOS breakpoint's stop the line saying which rule and what it carried,
+    // and a new machine a fresh memory map.
+    void OnDebugBreak() override { NotifyDebugBreak(); }
+    void OnDosBreak(const std::string& banner) override { AddConsoleOutputLine(banner); }
+    void OnNewMachine() override { MarkMemoryRegionsDirty(); }
+    // A restored state can map memory differently from the machine it replaced.
+    void OnStateRestored() override { MarkMemoryRegionsDirty(); }
     ~DebuggerView();
 
     void Draw();
@@ -142,12 +152,17 @@ public:
     /// Everything that adds, enables or rescans a lock goes through this.
     core::LockContext MakeLockContext();
     ARConsoleView* GetConsoleView() { return m_consoleView.get(); }
+    // The CPU window's < Step / < Run.
+    void SetReverseHooks(core::ReverseHooks hooks);
 
     // Assemble a profiling snapshot for the MCP get_profile tool + the AR console PROFILE /
     // CALLSTACK commands. Pulls per-instruction / per-function data from the disassembly
     // Profile view and the flat/flame/call-stack reconstruction from the frame scrubber.
     // Safe to call with those windows closed. Requires CPU trace to be enabled to have data.
     core::ProfileSnapshot GetProfileSnapshot(const core::ProfileQuery& query);
+    // Unwind the halted CPU's stack. False when the machine is not stopped, in which case
+    // nothing can be read. Shared by the Call Stack window, the profile snapshot and DAP.
+    bool ComputeLiveCallStack(adm::core::UnwindResult& outResult, std::string& outRegion);
 
     // The shared address-link context, so Application-owned views (e.g. the Memory Map) can give
     // their address columns the same hyperlink + right-click menu.
@@ -252,6 +267,9 @@ public:
 
     // Draw the DIW/DDF geometry and frame counter overlays onto the emulator screen
     void DrawOverlays(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax);
+
+    // Draw what the program drew with Bartman's debug_rect()/debug_text() onto the screen
+    void DrawBartmanOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax);
     bool IsGeometryOverlayVisible() const;
 
     // --- Blit overlay -----------------------------------------------------------------------
@@ -352,15 +370,6 @@ public:
     void SetOnLoadDocument(std::function<bool(const std::string&, bool)> cb);
     // Wire the LIST command to retrieve recent files
     void SetOnGetRecentFiles(std::function<std::vector<std::string>()> cb);
-    // Wire the STATE command to the application's machine-snapshot store (the same one the
-    // save_state/load_state MCP tools use). Save and load return an error string, empty on
-    // success; save also reports a warning when it could only be kept in memory.
-    void SetStateSnapshotHooks(
-        std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-            save,
-        std::function<std::string(const std::string& name)> load,
-        std::function<bool(const std::string& name)> remove,
-        std::function<std::vector<core::ArHost::StateEntry>()> list);
     // Wire HISTORY / REWIND / GOTO / LOOP / DIFF to the application's frame-history
     // timeline. Seek, rewind, loop and diff each return an error string, empty on success.
     void SetOnFrameHistoryClear(std::function<void()> cb);
@@ -381,9 +390,10 @@ public:
     void SetOnGetOpenDocuments(std::function<std::vector<std::string>()> cb);
     void SetOnGetOpenDocumentInfo(std::function<std::vector<core::ArHost::DocumentInfo>()> cb);
     void
-    SetHostMountCallbacks(std::function<std::array<core::HostDirectoryMount, 2>()> configured,
-                          std::function<std::array<core::HostDirectoryMount, 2>()> effective,
+    SetHostMountCallbacks(std::function<core::HostMountList()> configured,
+                          std::function<core::HostMountList()> effective,
                           std::function<bool(const core::HostDirectoryMount&, std::string&)> set,
+                          std::function<bool(core::HostMountDevice, std::string&)> remove,
                           std::function<bool(std::string&)> apply,
                           std::function<bool(core::HostMountDevice)> open,
                           std::function<bool(core::HostMountDevice)> refresh);
@@ -403,6 +413,10 @@ public:
     void
     SetOnLineCoverage(std::function<nlohmann::json(const std::string&, uint32_t, uint64_t)> cb);
     void SetOnTraceHistory(std::function<bool()> isOn, std::function<void(bool)> setOn);
+    // COV LCOV / PROFILE EXPORT / TRACE SAVE
+    void SetOnExportProfile(
+        std::function<nlohmann::json(const std::string&, const std::string&, uint64_t)> cb);
+    void SetFloppyHooks(core::ArHost::FloppyHooks hooks);
     void SetOnGetRegLog(std::function<core::RegLogSnapshot(int limit)> cb);
     void SetOnGetDiskLog(std::function<core::DiskLogSnapshot(const core::DiskLogQuery&)> cb);
 
@@ -474,9 +488,6 @@ private:
     uint32_t m_liveStackPc = 0;
     bool m_liveStackValid = false;
 
-    // Unwind the halted CPU's stack. False when the machine is not stopped, in which case
-    // nothing can be read. Shared by the Call Stack window and the profile snapshot.
-    bool ComputeLiveCallStack(adm::core::UnwindResult& outResult, std::string& outRegion);
     // Unwind (cached) and push the result to the Call Stack window.
     void UpdateLiveCallStack();
     // Classify why the trace-derived call stack is empty, for a hint that names the cause.

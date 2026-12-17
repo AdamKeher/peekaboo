@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "../../core/BlitOpPresets.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
-#include "BlitOpPresets.h"
 
 namespace adm::ui {
 
@@ -120,6 +120,29 @@ void BlitterView::DrawStatsBar(const adm::core::BlitProfiler::FrameStats& stats)
                                   "Debugger -> Display -> Blitter.");
         }
     }
+
+    ImGui::SameLine();
+    ImGui::TextUnformatted("|");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Sources", &m_captureSources) && m_captureSources)
+        m_revealDataColumn = true; // a hidden Data column would leave nothing to hover
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Read what each blit's A, B and C channels fetched out of the DMA\n"
+                          "record, and show them under the destination when you hover a\n"
+                          "Data cell. Keeps the core's DMA record on while this window is\n"
+                          "open, which costs about what DMA Stats does. Needs a\n"
+                          "cycle-exact blitter: the record holds no blitter slots otherwise.");
+    if (m_captureSources && m_profiler) {
+        using SourceState = adm::core::BlitProfiler::SourceState;
+        const SourceState st = m_profiler->GetSourceState();
+        if (st == SourceState::NoBlitter && stats.totalBlits > 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(no blitter slots - blitter not cycle-exact)");
+        } else if (st == SourceState::Off) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(from the next whole frame)");
+        }
+    }
 }
 
 void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
@@ -144,10 +167,10 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
     ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 75.0f);
     // What the blit actually wrote. Hidden by default until capture is armed, since the
     // column is empty (and the rows are needlessly tall) without it.
-    ImGui::TableSetupColumn("Data",
-                            ImGuiTableColumnFlags_WidthFixed |
-                                (m_captureDestData ? 0 : ImGuiTableColumnFlags_DefaultHide),
-                            150.0f);
+    const bool dataOn = m_captureDestData || m_captureSources;
+    ImGui::TableSetupColumn(
+        "Data", ImGuiTableColumnFlags_WidthFixed | (dataOn ? 0 : ImGuiTableColumnFlags_DefaultHide),
+        150.0f);
     ImGui::TableSetupColumn("A", ImGuiTableColumnFlags_WidthFixed, 60.0f);
     ImGui::TableSetupColumn("Amod", ImGuiTableColumnFlags_WidthFixed, 45.0f);
     ImGui::TableSetupColumn("B", ImGuiTableColumnFlags_WidthFixed, 60.0f);
@@ -162,6 +185,10 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
     ImGui::TableSetupColumn("Rows", ImGuiTableColumnFlags_WidthFixed, 45.0f);
     ImGui::TableSetupColumn("Words", ImGuiTableColumnFlags_WidthFixed, 45.0f);
     ImGui::TableSetupColumn("Cycles", ImGuiTableColumnFlags_WidthFixed, 55.0f);
+    if (m_revealDataColumn) {
+        ImGui::TableSetColumnEnabled(7, true);
+        m_revealDataColumn = false;
+    }
     ImGui::TableHeadersRow();
 
     static constexpr ImVec4 kCopperTint = {1.0f, 0.55f, 0.1f, 0.12f};
@@ -224,7 +251,8 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
 
             // ImGuiListClipper needs every row the same height, so the thumbnails get a fixed
             // row height for the whole table rather than each row sizing to its own image.
-            ImGui::TableNextRow(ImGuiTableRowFlags_None, m_captureDestData ? kDataRowHeight : 0.0f);
+            ImGui::TableNextRow(ImGuiTableRowFlags_None,
+                                (m_captureDestData || m_captureSources) ? kDataRowHeight : 0.0f);
 
             // Row tint by mode (green = line, blue = standard), copper-triggered standard
             // blits keep the orange copper tint. Mirrors the Frame Scrubber's blit colors.
@@ -289,7 +317,7 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
             if (rec.lineMode) {
                 opName = "line";
             } else {
-                for (const auto& c : kBlitOpPresets) {
+                for (const auto& c : core::kBlitOpPresets) {
                     if (raw.bltcon0 == c.bltcon0 && raw.bltcon1 == c.bltcon1) {
                         opName = c.name;
                         break;
@@ -311,7 +339,7 @@ void BlitterView::DrawTable(const std::vector<adm::core::BlitRecord>& records)
                     ImGui::IsItemHovered()) {
                     hoveredLRef = rec.lRef;
                     ImGui::BeginTooltip();
-                    m_destPreview.Detail(rec, 640.0f, 640.0f);
+                    m_destPreview.Detail(rec, 640.0f, rec.HasChannelWords() ? 400.0f : 640.0f);
                     ImGui::EndTooltip();
                 }
             } else if (m_captureDestData) {

@@ -11,13 +11,12 @@
 #include "core/Disassembler.h"
 
 namespace adm::core {
-class EmulatorStateStore;
 class MemoryAnnotations;
 } // namespace adm::core
 
 namespace adm::headless {
 
-class HeadlessMachine;
+class HeadlessHost;
 
 // The Action Replay style console with no terminal: core::ArCommandInterpreter wired to the
 // machine, as ui::ARConsoleView wires it to the emulator window, with its output captured as
@@ -33,8 +32,7 @@ class HeadlessMachine;
 class HeadlessConsole
 {
 public:
-    HeadlessConsole(HeadlessMachine* machine, core::EmulatorStateStore* states,
-                    core::MemoryAnnotations* annotations);
+    HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations);
 
     // Runs one console line and returns what it printed. An interactive mode a command enters
     // (M's hex editor, A's assembler) stays entered for the next line, as in the window.
@@ -42,6 +40,13 @@ public:
 
     // The machine stopped by itself: lets the interpreter consume what stopped it.
     void OnDebugBreak();
+
+    // DIR, XFD and RIP's disk and tools (the loaded disk's, core/MountedDisk).
+    void SetRipHost(core::ArRipHost rip) { m_ripHost = std::move(rip); }
+    // A command that started a tool job (XFD, RIP) prints again when the job ends: while
+    // ToolJobsPending(), those lines collect for TakeLateOutput(), as in the console window.
+    bool ToolJobsPending() const { return m_interp && m_interp->PendingToolJobs() > 0; }
+    std::string TakeLateOutput();
 
     // Names and descriptions for a $DFF000 byte offset, from assets/custom_registers.json.
     std::string CustomRegisterName(uint32_t offset) const;
@@ -52,8 +57,7 @@ private:
     void BuildInterpreter();
     void RefreshMemoryRegions();
 
-    HeadlessMachine* m_machine;
-    core::EmulatorStateStore* m_states;
+    HeadlessHost* m_headless;
     core::MemoryAnnotations* m_annotations;
 
     core::ArMemoryAccess m_mem;
@@ -66,6 +70,10 @@ private:
 
     // While a command runs, every line the interpreter emits is appended here.
     std::string* m_captureSink = nullptr;
+    core::ArRipHost m_ripHost;
+    // Lines a captured command printed after it returned (see TakeLateOutput)
+    std::string m_lateOutput;
+    bool m_collectLate = false;
 };
 
 } // namespace adm::headless

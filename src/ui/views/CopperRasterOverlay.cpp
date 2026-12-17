@@ -126,6 +126,17 @@ void CopperRasterOverlay::CellRect(int cc, int line, ImVec2 rasterMin, ImVec2 ra
     outMax = {outMin.x + std::max(cw, 2.0f), outMin.y + std::max(ch, 2.0f)};
 }
 
+bool CopperRasterOverlay::LineSpan(int line, ImVec2 rasterMin, ImVec2 rasterMax, float& outTop,
+                                   float& outBottom) const
+{
+    if (m_result.height <= 0)
+        return false;
+    const float ch = (rasterMax.y - rasterMin.y) / static_cast<float>(m_result.height);
+    outTop = rasterMin.y + static_cast<float>(line) * ch;
+    outBottom = outTop + ch;
+    return true;
+}
+
 void CopperRasterOverlay::DrawMarkers(ImDrawList* dl, ImVec2 rasterMin, ImVec2 rasterMax) const
 {
     if (!dl || m_result.width <= 0 || m_result.height <= 0)

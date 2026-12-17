@@ -99,6 +99,44 @@ void DebuggerCPUView::Draw()
             }
             ImGui::EndDisabled();
 
+            // Reverse execution, left of the forward steps: back to the newest earlier hit of an
+            // enabled PC breakpoint, or back one instruction.
+            std::string reverseWhy;
+            const bool reverseReady =
+                m_reverse.available && m_reverse.step && m_reverse.available(reverseWhy);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!reverseReady || !paused || !running);
+            if (ImGui::Button(ICON_FA_BACKWARD " Run##Back")) {
+                m_stepError = m_reverse.continueBack ? m_reverse.continueBack() : std::string();
+                if (m_onStepFrame)
+                    m_onStepFrame();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (!paused || !running)
+                    ImGui::SetTooltip("Emulator must be paused to run back");
+                else if (!reverseReady)
+                    ImGui::SetTooltip("%s", reverseWhy.empty() ? "Reverse execution unavailable"
+                                                               : reverseWhy.c_str());
+                else
+                    ImGui::SetTooltip("Run back to the previous breakpoint hit");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(ICON_FA_ANGLE_LEFT " Step##Back")) {
+                m_stepError = m_reverse.step(1);
+                if (m_onStepFrame)
+                    m_onStepFrame();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (!paused || !running)
+                    ImGui::SetTooltip("Emulator must be paused to step back");
+                else if (!reverseReady)
+                    ImGui::SetTooltip("%s", reverseWhy.empty() ? "Reverse execution unavailable"
+                                                               : reverseWhy.c_str());
+                else
+                    ImGui::SetTooltip("Step back one instruction");
+            }
+            ImGui::EndDisabled();
+
             ImGui::SameLine();
             ImGui::BeginDisabled(!paused || !running);
             if (ImGui::Button(ICON_FA_FORWARD_STEP " Step Frame")) {
@@ -160,6 +198,21 @@ void DebuggerCPUView::Draw()
                 else
                     ImGui::SetTooltip("Step Over Subroutine");
             }
+
+            ImGui::SameLine();
+            if (ImGui::Button(ICON_FA_ARROW_TURN_UP " Step Out")) {
+                m_stepError = m_emulatorView->StepOut();
+                if (m_onStepFrame)
+                    m_onStepFrame();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (!running)
+                    ImGui::SetTooltip("Emulator must be running to step");
+                else if (!paused)
+                    ImGui::SetTooltip("Emulator must be paused to step");
+                else
+                    ImGui::SetTooltip("Run until this subroutine returns to its caller");
+            }
             ImGui::EndDisabled();
 
             if (running) {
@@ -176,6 +229,9 @@ void DebuggerCPUView::Draw()
                                       "~14k-17k entries/frame on A500 (~3.7 MB)");
                 }
             }
+
+            if (!m_stepError.empty())
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", m_stepError.c_str());
 
             ImGui::Separator();
 

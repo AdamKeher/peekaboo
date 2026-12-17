@@ -89,11 +89,12 @@ uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size
 
     const auto* rows = static_cast<const uint8_t*>(data);
     const size_t rowBytes = static_cast<size_t>(width) * bytesPerPixel;
-    // A pitch narrower than a row would mean the caller has the geometry wrong; hashing off
-    // the end of the buffer is not the way to find that out.
-    const size_t stride = pitch >= rowBytes ? pitch : rowBytes;
+    // A pitch narrower than a row means the caller has the geometry wrong. The buffer is then
+    // height * pitch bytes, so stepping a whole row at a time would read past its end.
+    if (pitch < rowBytes)
+        return 0;
     for (unsigned y = 0; y < height; ++y)
-        hash = Fnv1a64(rows + static_cast<size_t>(y) * stride, rowBytes, hash);
+        hash = Fnv1a64(rows + static_cast<size_t>(y) * pitch, rowBytes, hash);
 
     return hash;
 }
@@ -104,7 +105,8 @@ uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size
 {
     if (exclusions.Empty())
         return HashFramebuffer(data, width, height, pitch, bytesPerPixel, pixelFormat);
-    if (!data || width == 0 || height == 0 || bytesPerPixel == 0)
+    if (!data || width == 0 || height == 0 || bytesPerPixel == 0 ||
+        pitch < static_cast<size_t>(width) * bytesPerPixel)
         return 0;
 
     uint64_t hash = kFnvOffsetBasis;
@@ -138,12 +140,10 @@ uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size
     }
 
     const auto* rowsPtr = static_cast<const uint8_t*>(data);
-    const size_t rowBytes = static_cast<size_t>(width) * bytesPerPixel;
-    const size_t stride = pitch >= rowBytes ? pitch : rowBytes;
     for (unsigned y = 0; y < height; ++y) {
         if (exclusions.ExcludesRow(y))
             continue;
-        const uint8_t* row = rowsPtr + static_cast<size_t>(y) * stride;
+        const uint8_t* row = rowsPtr + static_cast<size_t>(y) * pitch;
         for (const auto& [x0, x1] : runs)
             hash = Fnv1a64(row + static_cast<size_t>(x0) * bytesPerPixel,
                            static_cast<size_t>(x1 - x0) * bytesPerPixel, hash);

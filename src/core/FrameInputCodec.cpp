@@ -1,6 +1,29 @@
 #include "FrameInputCodec.h"
 
+#include <bit>
+#include <cmath>
+
 namespace adm::core {
+
+namespace {
+
+constexpr uint8_t kHasAnalog = 0x01;
+constexpr uint8_t kHasPen = 0x02;
+constexpr uint8_t kPenTrigger = 0x01;
+constexpr uint8_t kPenInside = 0x02;
+
+bool AnyAxis(const FrameInput& in)
+{
+    for (const auto& port : in.analog)
+        for (int16_t axis : port)
+            if (axis != 0)
+                return true;
+    return false;
+}
+
+bool PlausibleFraction(double f) { return std::isfinite(f) && f >= 0.0 && f <= 1.0; }
+
+} // namespace
 
 void WriteFrameInput(std::vector<uint8_t>& out, const FrameInput& in)
 {
@@ -19,10 +42,27 @@ void WriteFrameInput(std::vector<uint8_t>& out, const FrameInput& in)
         PutLE<uint16_t>(out, ev.key);
         PutLE<uint8_t>(out, ev.down ? 1u : 0u);
     }
+
+    // Version 2: the port devices.
+    const bool analog = AnyAxis(in);
+    PutLE<uint8_t>(out, static_cast<uint8_t>((analog ? kHasAnalog : 0) | (in.pen ? kHasPen : 0)));
+    if (analog)
+        for (const auto& port : in.analog)
+            for (int16_t axis : port)
+                PutLE<uint16_t>(out, static_cast<uint16_t>(axis));
+    if (in.pen) {
+        PutLE<uint64_t>(out, std::bit_cast<uint64_t>(in.pen->u));
+        PutLE<uint64_t>(out, std::bit_cast<uint64_t>(in.pen->v));
+        PutLE<uint8_t>(out, static_cast<uint8_t>((in.pen->trigger ? kPenTrigger : 0) |
+                                                 (in.pen->inside ? kPenInside : 0)));
+    }
 }
 
-bool ReadFrameInput(ByteReader& r, FrameInput& out)
+bool ReadFrameInput(ByteReader& r, FrameInput& out, uint32_t version)
 {
+    if (version < 1 || version > kFrameInputVersion)
+        return false;
+
     out.joypad[0] = r.Get<uint16_t>();
     out.joypad[1] = r.Get<uint16_t>();
     out.mouseDeltaX = static_cast<int16_t>(r.Get<uint16_t>());
@@ -47,6 +87,33 @@ bool ReadFrameInput(ByteReader& r, FrameInput& out)
         ev.key = r.Get<uint16_t>();
         ev.down = r.Get<uint8_t>() != 0;
         out.keyEvents.push_back(ev);
+    }
+
+    for (auto& port : out.analog)
+        for (int16_t& axis : port)
+            axis = 0;
+    out.pen.reset();
+    if (version < 2)
+        return r.Ok();
+
+    const uint8_t flags = r.Get<uint8_t>();
+    if (flags & ~(kHasAnalog | kHasPen))
+        return false;
+    if (flags & kHasAnalog)
+        for (auto& port : out.analog)
+            for (int16_t& axis : port)
+                axis = static_cast<int16_t>(r.Get<uint16_t>());
+    if (flags & kHasPen) {
+        FrameInput::Pen pen;
+        pen.u = std::bit_cast<double>(r.Get<uint64_t>());
+        pen.v = std::bit_cast<double>(r.Get<uint64_t>());
+        const uint8_t penFlags = r.Get<uint8_t>();
+        if (!r.Ok() || (penFlags & ~(kPenTrigger | kPenInside)) || !PlausibleFraction(pen.u) ||
+            !PlausibleFraction(pen.v))
+            return false;
+        pen.trigger = (penFlags & kPenTrigger) != 0;
+        pen.inside = (penFlags & kPenInside) != 0;
+        out.pen = pen;
     }
 
     return r.Ok();

@@ -11,6 +11,9 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -35,6 +38,23 @@ void DispatchLines(std::string& buffer, const std::function<void(const std::stri
             onLine(line);
     }
 }
+
+#ifndef _WIN32
+// A pipe whose ends close at exec. Atomic where the libc has pipe2: between pipe() and fcntl()
+// another thread's fork could still take a copy.
+bool OpenCloexecPipe(int fds[2])
+{
+#ifdef __linux__
+    return pipe2(fds, O_CLOEXEC) == 0;
+#else
+    if (pipe(fds) != 0)
+        return false;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#endif
+}
+#endif
 
 #ifdef _WIN32
 // Quote a single argument per the CommandLineToArgvW parsing rules so that CreateProcess
@@ -172,17 +192,42 @@ int Subprocess::Run(const std::vector<std::string>& args,
         }
     }
 
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = writePipe;
-    si.hStdError = errFile ? errFile : writePipe;
+    // Only the handles the child needs (EMU-07). Without the list it inherits every inheritable
+    // handle in the process - another thread's Run pipe among them, which then sees no EOF until
+    // this child exits. PipeProcess::Start does the same. Our stdin goes along only if it can.
+    HANDLE stdIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD stdInFlags = 0;
+    if (stdIn == INVALID_HANDLE_VALUE || !stdIn || !GetHandleInformation(stdIn, &stdInFlags) ||
+        !(stdInFlags & HANDLE_FLAG_INHERIT))
+        stdIn = nullptr;
+    HANDLE inherited[3] = {writePipe};
+    DWORD inheritedCount = 1;
+    if (errFile)
+        inherited[inheritedCount++] = errFile;
+    if (stdIn)
+        inherited[inheritedCount++] = stdIn;
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<char> attrBuffer(attrSize);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuffer.data());
+    const bool haveList =
+        InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+        UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                  inheritedCount * sizeof(HANDLE), nullptr, nullptr);
+
+    STARTUPINFOEXW si = {};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = stdIn;
+    si.StartupInfo.hStdOutput = writePipe;
+    si.StartupInfo.hStdError = errFile ? errFile : writePipe;
+    si.lpAttributeList = haveList ? attrs : nullptr;
 
     std::wstring wideCmd = WidenUtf8(cmdline);
     std::wstring envBlock;
     // Suspended until it is in the job, so nothing it starts can escape it
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    DWORD flags =
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | (haveList ? EXTENDED_STARTUPINFO_PRESENT : 0);
     if (!options.env.empty()) {
         envBlock = EnvironmentBlock(options.env);
         flags |= CREATE_UNICODE_ENVIRONMENT;
@@ -191,7 +236,9 @@ int Subprocess::Run(const std::vector<std::string>& args,
     PROCESS_INFORMATION pi = {};
     BOOL ok = CreateProcessW(nullptr, wideCmd.data(), nullptr, nullptr, TRUE, flags,
                              envBlock.empty() ? nullptr : envBlock.data(),
-                             wideDir.empty() ? nullptr : wideDir.c_str(), &si, &pi);
+                             wideDir.empty() ? nullptr : wideDir.c_str(), &si.StartupInfo, &pi);
+    if (haveList)
+        DeleteProcThreadAttributeList(attrs);
 
     // Parent never writes to the pipe; close our copy so ReadFile sees EOF when the child exits.
     CloseHandle(writePipe);
@@ -407,9 +454,15 @@ int Subprocess::Run(const std::vector<std::string>& args,
 
     m_cancelled.store(false);
 
+    // Close-on-exec (EMU-07): a child another thread starts must not keep this pipe open.
     int pipeFds[2];
-    if (pipe(pipeFds) != 0)
+    if (!OpenCloexecPipe(pipeFds))
         return -1;
+    // Where the child stops closing inherited descriptors, worked out before fork() like
+    // everything else the child uses.
+    long openMax = sysconf(_SC_OPEN_MAX);
+    if (openMax < 0 || openMax > 65536)
+        openMax = 65536;
 
     // Built BEFORE fork(): this process runs several threads (GDB/MCP/HTTP servers, download
     // workers), so the child may inherit a malloc lock held mid-allocation — anything between
@@ -465,6 +518,13 @@ int Subprocess::Run(const std::vector<std::string>& args,
         }
         close(pipeFds[0]);
         close(pipeFds[1]);
+        // Nothing past stderr goes to the target (EMU-07): a descriptor some library opened
+        // without close-on-exec would otherwise stay open for the child's whole life.
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+#endif
+            for (long fd = 3; fd < openMax; ++fd)
+                close(static_cast<int>(fd));
         if (dir && chdir(dir) != 0)
             _exit(126);
         if (!envp.empty())
@@ -542,14 +602,12 @@ bool PipeProcess::Start(const std::vector<std::string>& args, const std::filesys
         return false;
     }
 
+    // Close-on-exec, so a child some other thread starts does not keep this pipe open.
     int fds[2];
-    if (pipe(fds) != 0) {
+    if (!OpenCloexecPipe(fds)) {
         outError = "could not create a pipe";
         return false;
     }
-    // Close-on-exec, so a child some other thread starts does not keep this pipe open.
-    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 
     const int logFd = open(logFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (logFd < 0) {

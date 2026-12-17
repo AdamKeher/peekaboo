@@ -166,16 +166,32 @@ void AppendLong(std::vector<SavestateRegisterWord>& out, uint16_t offset, uint32
     AppendWord(out, static_cast<uint16_t>(offset + 2), static_cast<uint16_t>(value & 0xFFFF));
 }
 
+// save_custom() stores more than DIWHIGH in DIWHIGH's word: bit 15 says whether the program
+// ever wrote it, bit 14 and bit 7 carry the display window's horizontal and vertical state
+// (waiting for the stop, waiting for the start). Those bits are not the register: copied
+// through, an OCS machine that never wrote DIWHIGH read $4080 after every restore, and the
+// screen mode decoded its window from it ("?x?"). The register's own bits never use 15, 14, 7
+// or 6.
+uint16_t DiwhighFromSavestate(uint16_t word)
+{
+    constexpr uint16_t kWritten = 0x8000;
+    constexpr uint16_t kStateBits = 0x8000 | 0x4000 | 0x0080;
+    return (word & kWritten) ? static_cast<uint16_t>(word & ~kStateBits) : 0;
+}
+
 bool ParseChipChunk(const Chunk& c, std::vector<SavestateRegisterWord>& out)
 {
     Reader r(c.data, c.len);
     r.U32(); // currprefs.chipset_mask, not a register
 
+    constexpr uint16_t kDiwhigh = 0x1E4;
     for (const auto& run : kChipRuns) {
         for (uint16_t off = run.first; off <= run.last;
              off = static_cast<uint16_t>(off + run.width))
             if (run.width == 4)
                 AppendLong(out, off, r.U32());
+            else if (off == kDiwhigh)
+                AppendWord(out, off, DiwhighFromSavestate(r.U16()));
             else
                 AppendWord(out, off, r.U16());
     }

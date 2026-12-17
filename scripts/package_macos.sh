@@ -5,10 +5,13 @@
 # workspaces, the sanitised preferences, the TOSEC database, the extras - and is put together on
 # Windows by scripts/package_peekaboo.ps1 -Public from a real build's settings. So this takes that
 # zip, removes its five Windows files (peekaboo.exe, the three MinGW runtime DLLs and
-# emulation/puae_libretro.dll), puts the macOS peekaboo and emulation/puae_libretro.dylib in
-# their place and writes a macOS README. The two downloads hold the same data.
+# emulation/puae_libretro.dll), puts the macOS peekaboo, peekaboo-headless and
+# emulation/puae_libretro.dylib in their place and writes a macOS README. The two downloads hold
+# the same data.
 #
 #   scripts/package_macos.sh [--any-version] <windows -public.zip> <peekaboo> <puae_libretro.dylib> <out dir>
+#
+# peekaboo-headless is taken from beside <peekaboo>: cmake builds both into the same folder.
 #
 # --any-version allows a Windows package of another version (a test build against the last
 # release's package); the zip is then named ...-test. Prints the path of the zip it wrote.
@@ -25,7 +28,8 @@ win_zip=$1; exe=$2; core=$3; out_dir=$4
 die() { echo "package_macos.sh: $*" >&2; exit 1; }
 
 [[ "$OSTYPE" == darwin* ]] || die "run this on macOS"
-for f in "$win_zip" "$exe" "$core"; do [[ -f "$f" ]] || die "missing $f"; done
+headless="$(dirname "$exe")/peekaboo-headless"
+for f in "$win_zip" "$exe" "$headless" "$core"; do [[ -f "$f" ]] || die "missing $f"; done
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -nE 's/^project\(peekaboo VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$repo/CMakeLists.txt")
@@ -37,9 +41,9 @@ if [[ "$win_name" != "Peekaboo-$version-"* ]]; then
     [[ $any_version -eq 1 ]] || die "$win_name is not a $version package (--any-version for a test build)"
 fi
 
-# Both binaries arm64, and nothing loaded from outside macOS itself: a Homebrew or vcpkg dylib
+# Every binary arm64, and nothing loaded from outside macOS itself: a Homebrew or vcpkg dylib
 # would be on the build machine only.
-for f in "$exe" "$core"; do
+for f in "$exe" "$headless" "$core"; do
     lipo -archs "$f" | grep -qw arm64 || die "$f is not arm64 ($(lipo -archs "$f"))"
     foreign=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/|/usr/local/)|vcpkg' || true)
     [[ -z "$foreign" ]] || die "$(basename "$f") loads libraries a Mac will not have:"$'\n'"$foreign"
@@ -78,7 +82,8 @@ fi
 left=$(cd "$stage" && find . -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)
 [[ -z "$left" ]] || die "Windows files the script does not know about:"$'\n'"$left"
 cp "$exe" "$stage/peekaboo"
-chmod 755 "$stage/peekaboo"
+cp "$headless" "$stage/peekaboo-headless"
+chmod 755 "$stage/peekaboo" "$stage/peekaboo-headless"
 cp "$core" "$stage/emulation/puae_libretro.dylib"
 
 cat > "$stage/README.txt" <<EOF
@@ -102,9 +107,12 @@ Source and new releases: https://github.com/AdamKeher/peekaboo
 
 What is in here
 ---------------
-  peekaboo       The program
-  emulation/     Patched PuAE emulator core (Kickstart ROMs are not included - see below)
-  extras/        Claude MCP bridge, VS Code "compile & run" extension, Chrome extension
+  peekaboo            The program
+  peekaboo-headless   The emulator and its MCP tools with no window, for agents and scripts:
+                      ./peekaboo-headless --mcp-token <token> prints the port it listens on.
+                      See "Headless" in the README on GitHub.
+  emulation/          Patched PuAE emulator core (Kickstart ROMs are not included - see below)
+  extras/             Claude MCP bridge, VS Code "compile & run" extension, Chrome extension
   THIRD_PARTY_NOTICES.md   What Peekaboo is built on, and the licences
 
 Kickstart ROMs and Workbench

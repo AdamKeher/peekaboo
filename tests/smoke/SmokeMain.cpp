@@ -90,6 +90,9 @@ Options
   --video <PAL|NTSC>     Video standard                      (default: PAL)
   --notes <text>         create: manifest note
   --ram-interval <n>     Sample a RAM digest every n frames. 0 = off (default: 0)
+  --dump-ram <dir>       With --ram-interval: also write each sample's RAM into <dir>,
+                         one file per region (ram-<frame>-<address>.bin), to compare
+                         byte for byte with another run's
   --keyframe-interval <n>  Capture a thumbnail every n frames (default: 50)
   --ignore-rows START,END[,START,END...]
                          Leave these pixel rows out of the video digest (zero-based,
@@ -192,6 +195,9 @@ struct MachineOptions
     std::filesystem::path adfPath;
     std::string modelId;
     std::string videoStandard;
+    // What the scenario had in each port, and its analog stick mouse.
+    PortDevice portDevices[2] = {PortDevice::Default, PortDevice::Default};
+    AnalogMouseConfig analogMouse;
 };
 
 // Builds the machine a scenario expects and mounts its media. The emulator is heap
@@ -246,6 +252,15 @@ std::unique_ptr<adm::AmigaEmulator> BuildMachine(const MachineOptions& options, 
     emu->SetSystemDirectory(std::filesystem::absolute(options.systemDir).string());
     emu->SelectModelPreset(model);
     emu->SetUserVariable("puae_video_standard", options.videoStandard);
+    // Plugged in before anything loads, as a recording machine had them: the core is told after
+    // every load, and the analog stick mouse is a core option it reads at the start.
+    {
+        InputConfig input = emu->GetInputConfig();
+        input.portDevices[0] = options.portDevices[0];
+        input.portDevices[1] = options.portDevices[1];
+        input.analogMouse = options.analogMouse;
+        emu->SetInputConfig(input);
+    }
 
     const std::string corePath = std::filesystem::absolute(options.corePath).string();
     // LoadCore only null-checks the libretro entry points, while the adm_* exports are
@@ -331,6 +346,11 @@ void PrintManifest(const ScenarioFile& scn)
         }
         std::cout << "\n";
     }
+    if (m.portDevices[0] != PortDevice::Default || m.portDevices[1] != PortDevice::Default)
+        std::cout << "  ports         0: " << PortDeviceName(m.portDevices[0])
+                  << ", 1: " << PortDeviceName(m.portDevices[1]) << "\n";
+    if (m.analogMouse.stick != AnalogMouseStick::Off)
+        std::cout << "  analog mouse  " << AnalogMouseStickName(m.analogMouse.stick) << " stick\n";
     if (!m.notes.empty())
         std::cout << "  notes         " << m.notes << "\n";
 }
@@ -389,6 +409,7 @@ int main(int argc, char** argv)
     ScenarioPlayer::Options playOptions;
     playOptions.present = false;
     playOptions.ramInterval = ArgumentU64(argc, argv, "--ram-interval", 0);
+    playOptions.ramDumpDir = Argument(argc, argv, "--dump-ram", "");
     playOptions.keyframeInterval =
         ArgumentU64(argc, argv, "--keyframe-interval", ScenarioFile::kDefaultKeyframeInterval);
 
@@ -541,6 +562,9 @@ int main(int argc, char** argv)
         machine.modelId = scn.manifest.model;
     if (!scn.manifest.videoStandard.empty())
         machine.videoStandard = scn.manifest.videoStandard;
+    machine.portDevices[0] = scn.manifest.portDevices[0];
+    machine.portDevices[1] = scn.manifest.portDevices[1];
+    machine.analogMouse = scn.manifest.analogMouse;
 
     if (machine.adfPath.empty()) {
         std::cerr << "error: this scenario names no media; pass --adf\n";
@@ -560,6 +584,8 @@ int main(int argc, char** argv)
         actual.videoStandard = machine.videoStandard;
         actual.videoResolution = scn.manifest.videoResolution;
         actual.media = DescribeMedia(machine.adfPath);
+        actual.portDevices[0] = emu->GetPortDevice(0);
+        actual.portDevices[1] = emu->GetPortDevice(1);
         // Present mode exists to pass a changed program whose pictures did not change, so the
         // disk it is on is allowed to differ; every other mode pins the media by MD5.
         if (presentMode)

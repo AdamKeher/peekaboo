@@ -1,0 +1,33 @@
+{
+  "args": ["--rtc", "2026-01-01"],
+  "benchmarks": [
+    {
+      "name": "a500-boot",
+      "model": "A500",
+      "frames": 1000
+    },
+    {
+      "name": "a500-validation",
+      "model": "A500",
+      "frames": 900,
+      "media": "tests/amiga_validation/fixtures/peekaboo_validation.adf"
+    },
+    {
+      "name": "a500-cosmicorbs",
+      "model": "A500",
+      "frames": 2000,
+      "media": "tests/smoke/fixtures/local/enchantedglitch-cosmicorbs.adf",
+      "optional": true
+    },
+    {
+      "name": "a1200-boot",
+      "model": "A1200",
+      "frames": 500
+    },
+    {
+      "name": "a4040-boot",
+      "model": "A4040",
+      "frames": 500
+    }
+  ]
+}

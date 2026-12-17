@@ -151,6 +151,36 @@ std::string BreakpointModel::NormalizeAddress(const std::string& token) const
     return {};
 }
 
+void BreakpointModel::ClearEntryWatchIgnores(int index)
+{
+    if (index >= 0 && index < static_cast<int>(m_entries.size()))
+        m_entries[static_cast<size_t>(index)].cond.ignoreAddrs.clear();
+}
+
+uint64_t BreakpointModel::GetHitCount(const std::string& address) const
+{
+    const auto it = m_hitCounts.find(address);
+    return it != m_hitCounts.end() ? it->second : 0;
+}
+
+const BreakpointModel::HitInfo* BreakpointModel::GetLastHit(const std::string& address) const
+{
+    const auto it = m_lastHit.find(address);
+    return it != m_lastHit.end() ? &it->second : nullptr;
+}
+
+void BreakpointModel::ResetHits(const std::string& address)
+{
+    m_hitCounts.erase(address);
+    m_lastHit.erase(address);
+}
+
+const std::string* BreakpointModel::FindBreakpointOrigin(const std::string& address) const
+{
+    const auto it = m_origins.find(address);
+    return it != m_origins.end() ? &it->second : nullptr;
+}
+
 bool BreakpointModel::RunCoreCommand(const std::string& uaeCmd)
 {
     if (!IsMachineRunning())
@@ -340,7 +370,7 @@ std::string BreakpointModel::BuildAddCommand(const BreakpointEntry& e) const
     // gives a meaningful break PC. Widening to Copper/Blitter/DMA catches async hardware
     // accesses, but then the break surfaces at an unrelated CPU instruction.
     const char* src = e.source.empty() ? "CPU" : e.source.c_str();
-    char buf[96];
+    char buf[128];
     if (valueInCore) {
         // "V <value>": break only when the written value matches. UAE infers the value
         // width from the digit count, so pad to the access width for an unambiguous
@@ -353,7 +383,11 @@ std::string BreakpointModel::BuildAddCommand(const BreakpointEntry& e) const
     } else {
         snprintf(buf, sizeof(buf), "w %d %s %X %s %s", e.slot, watchAddr.c_str(), sz, src, flags);
     }
-    return buf;
+    std::string cmd = buf;
+    // UAE memwatch's writer filter: only the instruction at this PC fires it.
+    if (e.cond.pcEnabled)
+        cmd += fmt::format(" PC {:X}", e.cond.pc);
+    return cmd;
 }
 
 std::string BreakpointModel::BuildRemoveCommand(const BreakpointEntry& e) const
@@ -471,7 +505,7 @@ void BreakpointModel::RefreshFromCore()
     if (reissued && emu->HasArmDebug())
         emu->ArmDebugTrace();
 
-    OnEntriesRefreshed();
+    NotifyEntriesChanged(EntriesChange::Refreshed);
 }
 
 bool BreakpointModel::ExecuteAdd(const std::string& addr, const std::string& type, int size,
@@ -545,7 +579,7 @@ void BreakpointModel::ExecuteRemove(int index)
     if (e.type == "PC")
         m_origins.erase(e.address);
     m_entries.erase(m_entries.begin() + index);
-    OnEntryRemoved();
+    NotifyEntriesChanged(EntriesChange::Removed);
     m_needsRefresh = true; // re-query fl when running to confirm
 }
 
@@ -663,6 +697,8 @@ nlohmann::json BreakpointModel::ExportEntries() const
                     c["addrMask"] = e.cond.addrMask;
                 if (!e.cond.ignoreAddrs.empty())
                     c["ignore"] = e.cond.ignoreAddrs;
+                if (e.cond.pcEnabled)
+                    c["pc"] = e.cond.pc;
                 node["cond"] = std::move(c);
             }
         } else if (e.hasHostMeta()) {
@@ -707,7 +743,7 @@ void BreakpointModel::ImportEntries(const nlohmann::json& j)
     ClearAllByType("");
     m_entries.clear();
     m_disabledEntries.clear();
-    OnEntriesCleared();
+    NotifyEntriesChanged(EntriesChange::Cleared);
 
     // Exception / beam break state (re-armed by ReinjectionToCore below).
     m_exceptionMask = j.value("exceptionMask", 0ull);
@@ -764,6 +800,8 @@ void BreakpointModel::ImportEntries(const nlohmann::json& j)
                 entry.cond.addrMask = c.value("addrMask", 0xFFFFFFFFu);
                 if (c.contains("ignore") && c["ignore"].is_array())
                     entry.cond.ignoreAddrs = c["ignore"].get<std::vector<uint32_t>>();
+                entry.cond.pcEnabled = c.contains("pc");
+                entry.cond.pc = c.value("pc", 0u);
             }
             entry.slot = -1;
             // Smart PC breakpoint metadata (v2+). Slots are reallocated by ReinjectionToCore.
@@ -1239,7 +1277,7 @@ void BreakpointModel::ClearAllByType(const std::string& type)
         m_lastHit.erase(it->address);
         it = m_entries.erase(it);
     }
-    OnEntriesCleared();
+    NotifyEntriesChanged(EntriesChange::Cleared);
     // Removing breakpoints clears SPCFLAG_BRK globally; re-arm if any remain enabled.
     if (IsMachineRunning()) {
         bool anyEnabled = std::any_of(m_entries.begin(), m_entries.end(),

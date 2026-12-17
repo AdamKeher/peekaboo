@@ -256,4 +256,50 @@ TEST(AmigaModelConfiguration, PresetsBootWithTheAddressSpaceTheirCpuActuallyHas)
     }
 }
 
+// The same A1200 after a CPU option changes while it runs (a Preferences Apply). Every update
+// re-runs the core's cpu_model block, whose live path set address_space_24 =
+// (cpu_model < 68020): false for the 68EC020. UAE copies that into the running machine with
+// the next CPU change - here the compatibility - and the A1200 went on with 32-bit addressing.
+TEST(AmigaModelConfiguration, ACpuOptionChangedWhileRunningKeepsTheA1200At24Bits)
+{
+#if defined(_WIN32)
+    constexpr const char* coreName = "puae_libretro.dll";
+#elif defined(__APPLE__)
+    constexpr const char* coreName = "puae_libretro.dylib";
+#else
+    constexpr const char* coreName = "puae_libretro.so";
+#endif
+    const auto systemDirectory = std::filesystem::absolute("emulation");
+    const auto corePath = systemDirectory / coreName;
+    if (!std::filesystem::is_regular_file(corePath))
+        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+    if (!std::filesystem::is_regular_file(systemDirectory / "kick40068.A1200"))
+        GTEST_SKIP() << "kick40068.A1200 is not present in " << systemDirectory;
+
+    auto emulator = std::make_unique<adm::AmigaEmulator>();
+    emulator->SetMuted(true);
+    emulator->SetSystemDirectory(systemDirectory.string());
+    ASSERT_TRUE(emulator->SelectModelPreset(adm::AmigaModel::A1200));
+    ASSERT_TRUE(emulator->LoadCore(corePath.string()));
+    ASSERT_TRUE(emulator->StartEmpty());
+    if (!emulator->HasMachineConfig())
+        GTEST_SKIP() << "the bundled core does not export adm_get_machine_config";
+    for (int i = 0; i < 5; ++i)
+        emulator->StepOneFrame(false);
+    ASSERT_EQ(adm::core::AddressBits(*emulator->GetMachineConfig()), 24);
+
+    // compatibility one way and back: each is a CPU change, applied on the next frame
+    for (const char* compatibility : {"compatible", "normal"}) {
+        emulator->SetUserVariable("puae_cpu_compatibility", compatibility);
+        for (int i = 0; i < 5; ++i)
+            emulator->StepOneFrame(false);
+    }
+
+    const auto config = emulator->GetMachineConfig();
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(adm::core::AddressBits(*config), 24)
+        << "the A1200 went on from a CPU option change with a " << adm::core::AddressBits(*config)
+        << "-bit address space";
+}
+
 } // namespace

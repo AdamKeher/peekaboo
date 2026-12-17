@@ -21,6 +21,10 @@ std::string RomIdentity::VersionLabel() const
 {
     if (!identified)
         return {};
+    // The database gives the FMV ROM the Kickstart it came with (3.1) and its own revision; only
+    // the revision tells the two dumps apart.
+    if (IsCd32Fmv())
+        return fmt::format("CD32 FMV module (rev {}.{})", romVersion, romRevision);
     // Both numbers: "1.3" is what people call it, "34.5" is what the file is named after.
     return fmt::format("Kickstart {}.{} (rev {}.{})", version, revision, romVersion, romRevision);
 }

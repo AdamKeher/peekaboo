@@ -1,4 +1,6 @@
 #include "Application.h"
+#include "EmulatorMemoryAccess.h"
+#include "ProgramDebugHooks.h"
 
 #include "MD5.h"
 
@@ -6,20 +8,22 @@
 
 #include <GLFW/glfw3.h>
 #include "../ui/DmaColors.h"
+#include "../ui/FileDrop.h"
 #include "../ui/FontRoles.h"
 #include "../ui/TableLayout.h"
 #ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #endif
-#include <nfd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <tuple>
+#include "FileDialogs.h"
 
 // Font Awesome & ImGui
 #include <imgui_internal.h>
@@ -29,12 +33,14 @@
 #include <nanosvg.h>
 #include <nanosvgrast.h>
 
+#include "BlankDisk.h"
 #include "CapsImageLoader.h"
 #include "Constants.h"
 #include "DmsConverter.h"
-#include "EmulatorStateOps.h"
 #include "ExtAdfConverter.h"
+#include "FdiConverter.h"
 #include "FrameDigest.h"
+#include "GzipUtils.h"
 #include "HexUtil.h"
 #include "IpfConverter.h"
 #include "ScpConverter.h"
@@ -52,16 +58,18 @@
 #include "../ui/ExocetVideoComposer.h"
 #include "../ui/views/ARConsoleView.h"
 #include "../ui/views/AdvancedFindView.h"
+#include "../ui/views/AmigaKeyboardView.h"
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/BitmapView.h"
-#include "../ui/views/BlitOpPresets.h"
 #include "../ui/views/BlitterMintermView.h"
 #include "../ui/views/BlitterView.h"
 #include "../ui/views/BlockEditorView.h"
 #include "../ui/views/BlockMapView.h"
 #include "../ui/views/BootBlockView.h"
 #include "../ui/views/BreakpointsView.h"
+#include "../ui/views/CdTraceView.h"
 #include "../ui/views/ChangeMapView.h"
+#include "../ui/views/ChipChecksView.h"
 #include "../ui/views/DebuggerDisassemblyView.h"
 #include "../ui/views/DebuggerMemoryView.h"
 #include "../ui/views/DebuggerTrainerView.h"
@@ -69,13 +77,13 @@
 #include "../ui/views/DiskIoView.h"
 #include "../ui/views/DmaStatsView.h"
 #include "../ui/views/DmsView.h"
-#include "../ui/views/EmulatorHostHooks.h"
 #include "../ui/views/EmulatorView.h"
 #include "../ui/views/ExocetControlView.h"
 #include "../ui/views/ExocetDiskMapView.h"
 #include "../ui/views/ExocetMemoryView.h"
 #include "../ui/views/ExocetMusicView.h"
 #include "../ui/views/ExocetView.h"
+#include "../ui/views/FaultInjectionView.h"
 #include "../ui/views/FileListView.h"
 #include "../ui/views/FileViewer.h"
 #include "../ui/views/FloppyDiskView.h"
@@ -89,8 +97,10 @@
 #include "../ui/views/NDOSView.h"
 #include "../ui/views/PanelView.h"
 #include "../ui/views/RegisterOpsView.h"
+#include "../ui/views/SaveStatesView.h"
 #include "../ui/views/TosecBrowserView.h"
 #include "../ui/views/ValidationView.h"
+#include "../ui/views/WaveformView.h"
 #include "AudioModule.h"
 #include "DebugFrame.h"
 #include "DebugInline.h"
@@ -101,6 +111,7 @@
 #include "DiskValidator.h"
 #include "ExocetPack.h"
 #include "ExocetSession.h"
+#include "HunkDebugInfo.h"
 #include "HunkParser.h"
 #include "Logger.h"
 #include "MemoryLocks.h"
@@ -138,15 +149,16 @@ Application::Application()
       m_identifyView(std::make_unique<ui::IdentifyView>(&m_textureManager)),
       m_floppyDiskView(std::make_unique<ui::FloppyDiskView>()),
       m_floppyDrivesView(std::make_unique<ui::FloppyDrivesView>()),
-      m_emulatorView(std::make_unique<ui::EmulatorView>()),
+      m_emulatorView(std::make_unique<ui::EmulatorView>(*m_machine)),
       m_debuggerView(std::make_unique<ui::DebuggerView>(m_emulatorView.get())),
       m_memoryMapView(std::make_unique<ui::MemoryMapView>(m_emulatorView.get(), &m_textureManager)),
-      m_blitProfiler(std::make_unique<core::BlitProfiler>()),
-      m_regWriteProfiler(std::make_unique<core::RegWriteProfiler>()),
-      m_diskProfiler(std::make_unique<core::DiskProfiler>()),
-      m_blitterView(std::make_unique<ui::BlitterView>(m_blitProfiler.get())),
-      m_registerOpsView(std::make_unique<ui::RegisterOpsView>(m_regWriteProfiler.get())),
-      m_diskIoView(std::make_unique<ui::DiskIoView>(m_diskProfiler.get())),
+      m_machineLogs(std::make_unique<core::MachineLogs>(
+          [this]() -> AmigaEmulator* { return m_machine ? &m_machine->Emulator() : nullptr; })),
+      m_blitterView(std::make_unique<ui::BlitterView>(m_machineLogs->Blit())),
+      m_registerOpsView(std::make_unique<ui::RegisterOpsView>(m_machineLogs->Reg())),
+      m_saveStatesView(std::make_unique<ui::SaveStatesView>(&m_machine->States())),
+      m_amigaKeyboardView(std::make_unique<ui::AmigaKeyboardView>()),
+      m_diskIoView(std::make_unique<ui::DiskIoView>(m_machineLogs->Disk())),
       m_exocet(std::make_unique<core::ExocetSession>()),
       m_exocetView(std::make_unique<ui::ExocetView>(m_exocet.get())),
       m_exocetControlView(std::make_unique<ui::ExocetControlView>(m_exocet.get())),
@@ -155,6 +167,10 @@ Application::Application()
       m_exocetMusicView(std::make_unique<ui::ExocetMusicView>(m_exocet.get())),
       m_blitterMintermView(std::make_unique<ui::BlitterMintermView>(&m_textureManager)),
       m_dmaStatsView(std::make_unique<ui::DmaStatsView>(m_emulatorView->GetEmulator())),
+      m_chipChecksView(std::make_unique<ui::ChipChecksView>(m_emulatorView->GetEmulator())),
+      m_waveformView(std::make_unique<ui::WaveformView>(m_emulatorView->GetEmulator())),
+      m_faultInjectionView(std::make_unique<ui::FaultInjectionView>(m_emulatorView->GetEmulator())),
+      m_cdTraceView(std::make_unique<ui::CdTraceView>(m_emulatorView->GetEmulator())),
       m_logView(std::make_unique<ui::LogView>()),
       m_advancedFindView(std::make_unique<ui::AdvancedFindView>()),
       m_tosecBrowserView(std::make_unique<ui::TosecBrowserView>(&m_textureManager))
@@ -165,10 +181,21 @@ Application::Application()
     if (core::PrivateFeatures())
         Logger::Info("Startup: private features (Exocet, crAss engine tools) shown");
 
-    m_logSnapshots.Init(m_emulatorView.get(), m_blitProfiler.get(), m_regWriteProfiler.get(),
-                        m_diskProfiler.get(), m_registerOpsView.get());
-
-    m_compiledProgram.Init(m_emulatorView.get(), &m_httpServer);
+    {
+        core::CompiledProgram::Ops ops;
+        ops.emulator = [this]() -> AmigaEmulator* {
+            return m_machine ? &m_machine->Emulator() : nullptr;
+        };
+        ops.isRunning = [this]() { return m_machine && m_machine->IsRunning(); };
+        ops.isPaused = [this]() { return m_machine && m_machine->IsPaused(); };
+        ops.runExecutable = [this](const std::vector<uint8_t>& exe, const std::string& name,
+                                   std::string& error) {
+            return m_emulatorView && m_emulatorView->RunExecutable(exe, name, error);
+        };
+        m_compiledProgram.Init(std::move(ops), &m_httpServer);
+    }
+    WireGuestDebug();
+    WireSourceDebug();
 
     core::DocumentTransferOps transferOps;
     transferOps.findDocument = [this](uint32_t docId) -> DiskDocument* {
@@ -217,8 +244,13 @@ Application::Application()
     m_viewerLauncher.Init(&m_fontManager, &m_textureManager, &m_audioEngine, &m_userPrefs,
                           std::move(viewerOps));
 
-    m_debugSession.Init(m_emulatorView.get(), m_debuggerView.get(), &m_gdbServer,
-                        &m_cpuTraceHistory, &m_timeline, &m_compiledProgram);
+    m_debugSession.Init(
+        m_machine.get(),
+        [this]() {
+            if (m_debuggerView)
+                m_debuggerView->NotifyDebugBreak();
+        },
+        &m_gdbServer, &m_cpuTraceHistory, &m_timeline, &m_compiledProgram);
 
     m_copperRasterCtl.Init(m_emulatorView.get(), m_debuggerView.get());
 
@@ -227,7 +259,7 @@ Application::Application()
     // know about.
     blitOps.syncMintermToBlit = [this](uint32_t lRef) { SyncMintermToBlit(lRef); };
     m_blitOverlay.Init(m_emulatorView.get(), m_debuggerView.get(), m_blitterView.get(),
-                       m_blitProfiler.get(), &m_userPrefs, std::move(blitOps));
+                       m_machineLogs->Blit(), &m_userPrefs, std::move(blitOps));
 
     m_documentsPanel = std::make_unique<ui::PanelView>("Documents", kDocumentsPanelDockId);
     m_documentsPanel->SetPermanent(true);
@@ -394,10 +426,59 @@ Application::Application()
 
 Application::~Application() { Shutdown(); }
 
+// --- core::MachineListener: what is the application's own to do about the machine ---------
+
+void Application::OnNewMachine()
+{
+    // A start or a reset invalidates everything keyed to the old machine. The machine has
+    // re-armed its breakpoints and dropped its DOS breakpoints, and the debugger's windows
+    // hear for themselves; the recorded instruction history is kept here.
+    m_cpuTraceHistory.Clear();
+}
+
+void Application::OnDebugBreak()
+{
+    // An attached DAP client gets its stopped event, after the debugger's windows and GDB have
+    // heard (DebuggerView and DebugSession are registered before this).
+    uint32_t stopAddr = 0;
+    const auto reason = m_debugSession.ClassifyGdbStop(&stopAddr);
+    using Cause = core::DapRequestHandler::StopCause;
+    using Reason = core::GdbPacketHandler::StopReason;
+    const Cause cause = reason == Reason::ReadWatch     ? Cause::ReadWatch
+                        : reason == Reason::WriteWatch  ? Cause::WriteWatch
+                        : reason == Reason::AccessWatch ? Cause::AccessWatch
+                                                        : Cause::Break;
+    m_dapServer.NotifyStopped(cause, stopAddr);
+}
+
+void Application::OnMachineRan()
+{
+    // Every run's telemetry as the run ends: a step_frame of several frames, or the frame a seek
+    // re-runs, is several runs within one redraw. Turbo's suppressed runs are left to the
+    // once-a-redraw harvest, as before.
+    if (!m_machine || !m_machine->IsRunning())
+        return;
+    auto* emu = &m_machine->Emulator();
+    if (!emu->IsDebugHarvestSuppressed())
+        HarvestRunTelemetry(emu);
+}
+
+void Application::OnBreakSwallowed()
+{
+    RearmSourceStep(); // the stop the machine's filter swallowed ended a source step's run
+}
+
+void Application::OnFrameComplete(uint64_t frame)
+{
+    if (m_exocet && core::PrivateFeatures())
+        m_exocet->OnFrame(frame); // the Exocet proofing record, every frame
+}
+
 void Application::Shutdown()
 {
     m_httpServer.Stop();
     m_mcpServer.Stop();
+    m_dapServer.Stop();
 
     // Tear down the boot block preview emulator + delete its duplicated core file.
     DestroyBootBlockPreview();
@@ -432,8 +513,14 @@ void Application::Shutdown()
     m_aboutView.reset();
     m_identifyView.reset();
     m_floppyDiskView.reset();
+    // Nothing hears about the machine from here on: the listeners are about to go.
+    m_machineSubscriptions.clear();
     m_emulatorView.reset();
     m_debuggerView.reset();
+    // The emulator goes here - its core unloaded, its audio device closed - as it did when the
+    // emulator window owned it: after the windows that draw it, before the profilers it feeds
+    // and long before the GL context.
+    m_machine.reset();
     m_memoryMapView.reset();
     m_blitterMintermView.reset();
     m_blitterView.reset();
@@ -446,8 +533,11 @@ void Application::Shutdown()
     m_exocetListen.reset();
     m_exocet.reset(); // joins a kit command still running
     m_dmaStatsView.reset();
-    m_blitProfiler.reset();
-    m_diskProfiler.reset();
+    m_chipChecksView.reset();
+    m_waveformView.reset();
+    m_faultInjectionView.reset();
+    m_cdTraceView.reset();
+    m_machineLogs.reset();
     m_logView.reset();
     m_advancedFindView.reset();
     m_tosecBrowserView.reset();
@@ -545,64 +635,37 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     // Build the emulator display-filter GL resources up front (see EmulatorView::InitGraphics).
     m_emulatorView->InitGraphics();
 
-    // Fans out rather than replacing: the debugger window still gets its break banner, and an
-    // attached GDB gets the stop reply it has been waiting for since the last resume. This runs
-    // AFTER the break filter below, so log-mode watchpoint hits the UI deliberately swallows do
-    // not reach GDB either.
-    m_emulatorView->SetOnDebugBreak([this]() {
-        m_debuggerView->NotifyDebugBreak();
-        uint32_t stopAddr = 0;
-        const auto reason = m_debugSession.ClassifyGdbStop(&stopAddr);
-        m_gdbServer.NotifyStopped(reason, stopAddr);
-    });
-    // Two things can decide a stop was not worth showing: a log-mode watchpoint
-    // (which records and keeps going) and a DOS breakpoint whose name predicate
-    // did not match. Either one saying "keep running" resumes.
-    m_emulatorView->SetDebugBreakFilter([this]() {
-        // The stop-on-entry trap is ours and must not surface as a user-visible break.
-        if (m_debugSession.ConsumeStopOnEntryWatch())
-            return true;
-        auto* bps = m_debuggerView->GetBreakpointsView();
-        // An access to an address the watchpoint was told to ignore (TRAIN IGNORE) is the
-        // second; a DOS breakpoint whose predicate did not match the third.
-        if ((bps && bps->ConsumeLogModeBreak()) || (bps && bps->ConsumeIgnoredWatchBreak()) ||
-            ConsumeDosBreak()) {
-            RearmSourceStep(); // the stop ended a source step's run in the core
-            return true;
-        }
-        // A source step running over a call or to a return: its own stops are swallowed.
-        return FilterSourceStepBreak();
-    });
-    if (auto* console = m_debuggerView->GetConsoleView())
+    // A saved state is recorded against the focused document, and restored only onto it.
+    m_machine->SetDocumentPathSource([this]() { return ActiveDocumentPath(); });
+
+    // Who hears what the machine does, in the order they are told (core::MachineListener). The
+    // emulator window registered itself when it was made, so it is first. A stop reaches the
+    // debugger's windows before an attached GDB gets its stop reply, and an attached DAP client
+    // its stopped event after that (Application::OnDebugBreak); every whole emulated frame
+    // reaches the frame history, then the scenario recorder, then Exocet's proofing record.
+    m_machineSubscriptions.push_back(m_machine->Listen(*m_debuggerView));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_debugSession));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_timeline));
+    m_machineSubscriptions.push_back(m_machine->Listen(m_scenarioRecorder));
+    m_machineSubscriptions.push_back(m_machine->Listen(*this));
+
+    // The machine's own filter decides a stop was not worth showing when it was a log-mode
+    // watchpoint (which records and keeps going), an access a watchpoint was told to ignore
+    // (TRAIN IGNORE), a catch's AddTask stop on the way to its task, or a DOS breakpoint whose
+    // name predicate did not match. The application adds one filter before that and one after.
+    // The stop-on-entry trap is ours and must not surface as a user-visible break.
+    m_machineSubscriptions.push_back(
+        m_machine->AddBreakFilter(core::Machine::BreakStage::BeforeBuiltin,
+                                  [this]() { return m_debugSession.ConsumeStopOnEntryWatch(); }));
+    // A source step running over a call or to a return: its own stops are swallowed.
+    m_machineSubscriptions.push_back(m_machine->AddBreakFilter(
+        core::Machine::BreakStage::AfterBuiltin, [this]() { return FilterSourceStepBreak(); }));
+    if (auto* console = m_debuggerView->GetConsoleView()) {
         console->SetSourceDebugHooks(MakeSourceDebugHooks());
-
-    // Every whole emulated frame, at its boundary. The frame-history recorder hangs off
-    // this rather than sampling once per redraw because Update() runs a catch-up batch of
-    // up to a dozen frames when the host misses a beat, and a sampled recorder saw only the
-    // last of them - every frame it missed was a hole that later stranded a seek or stopped
-    // a playback dead in the middle of a range.
-    // There is one callback slot, and three things need every frame: the timeline recorder,
-    // the scenario recorder and Exocet's proofing record. Fanned out here rather than either of
-    // them owning it.
-    if (auto* emu = m_emulatorView->GetEmulator())
-        emu->SetOnFrameComplete([this](uint64_t frame) {
-            m_timeline.RecordFrame(frame);
-            m_scenarioRecorder.OnFrameComplete(frame);
-            if (m_exocet && core::PrivateFeatures())
-                m_exocet->OnFrame(frame); // the Exocet proofing record, every frame
-        });
-
-    // Anything that runs the machine live takes it back off the timeline first. Without one
-    // choke point the transport carries on replaying into a machine that is running
-    // underneath it, and the picture stops matching the playhead. Routed through the view
-    // so every caller is covered - toolbar, hotkey, console, MCP - rather than only the one
-    // button that remembered to ask.
-    m_emulatorView->SetOnBeforeMachineRuns([this]() {
-        // A replayed frame runs through the very same step path; it must not release the
-        // timeline it is being driven by.
-        if (!m_timeline.IsReplayInProgress())
-            ReleaseTimelineMachine();
-    });
+        console->SetReverseHooks(MakeReverseHooks());
+        console->SetCatches(&m_machine->Catches());
+    }
+    m_debuggerView->SetReverseHooks(MakeReverseHooks());
 
     // GIF capture on a stopped emulator boots the active document, same as the Run action.
     m_emulatorView->SetOnStartEmulator([this]() { RunAdf(); });
@@ -637,24 +700,15 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
             });
     }
 
-    m_emulatorView->SetOnEmulatorReset([this]() {
-        // A reset invalidates everything keyed to the old machine: the recorded
-        // instruction history, and the DOS breakpoints whose addresses came from
-        // library bases that no longer exist.
-        m_cpuTraceHistory.Clear();
-        m_dosBreakpoints.Clear();
-        if (m_debuggerView) {
-            m_debuggerView->MarkMemoryRegionsDirty();
-            // Reset() reloads the core synchronously, wiping the UAE-side breakpoints. Tell the
-            // breakpoints view so it re-injects them on the next frame (same path as stop→start).
-            if (auto* bpv = m_debuggerView->GetBreakpointsView())
-                bpv->NotifyEmulatorReset();
-        }
-    });
-
     m_emulatorView->SetGetDocumentInfos([this]() { return GetDiskDocumentInfos(); });
     m_emulatorView->SetOnMountDocument(
         [this](int drive, uint32_t docId) { MountDocumentToDrive(drive, docId); });
+    m_emulatorView->SetOnDropOnDrive(
+        [this](int drive, std::vector<std::string> paths) { DropOnDrive(drive, paths); });
+    m_emulatorView->SetOnDropAndReset([this](std::vector<std::string> paths) {
+        if (DropOnDrive(0, paths))
+            ResetEmulator();
+    });
     m_emulatorView->SetOnSetWriteProtect(
         [this](int drive, bool writeProtected) { SetDriveWriteProtected(drive, writeProtected); });
     m_emulatorView->SetOnOpenHostDirectory([this](const core::HostDirectoryMount& mount) {
@@ -671,6 +725,8 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
         m_emulatorView->SetControllerType(name, type);
     }
     m_emulatorView->SetKeyboardJoystickEnabled(prefs.keyboardJoystick);
+    m_emulatorView->SetInputConfig(prefs.inputConfig, false);
+    m_amigaKeyboardView->getEmulator = [this]() { return m_emulatorView->GetEmulator(); };
 
     // Set up the preferences window
     // The Kickstart ROM directory is where the core looks for everything it resolves by name -
@@ -706,6 +762,8 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     m_emulatorView->SetUserPreferences(&m_userPrefs);
     m_emulatorView->SetConfiguredHostMounts(prefs.hostDirectoryMounts, false);
     m_emulatorView->SetHardDriveControllerRoms(prefs.hardDriveControllerRoms, false);
+    m_emulatorView->SetCd32Fmv({prefs.cd32FmvEnabled, std::filesystem::u8path(prefs.cd32FmvRom)},
+                               false);
     m_emulatorView->RestoreCdImage(prefs.cdImagePath);
     // Only a port the user chose goes to the core; see AmigaEmulator::SetSerialPort.
     if (!prefs.serialPort.empty()) {
@@ -818,6 +876,9 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     // regardless of core-load order; LoadCore/LoadADF re-assert it before the machine boots.
     if (auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr) {
         emu->SetBartmanDebugSupport(prefs.bartmanDebugEnabled);
+        emu->SetClipboardSharing(prefs.clipboardSharing);
+        for (int d = 0; d < 4; ++d)
+            emu->SetFloppyDriveType(d, prefs.floppyDriveTypes[static_cast<size_t>(d)]);
         // Chipset display options (Debugger -> Display). Held host-side and re-pushed by
         // LoadCore, so setting them before a core exists is fine.
         emu->SetPaletteVisEnabled(prefs.paletteVis);
@@ -864,6 +925,8 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
         rs.showCopperWanted = rp.showCopperWanted;
         rs.showBlanking = rp.showBlanking;
         rs.showGeometryEvents = rp.showGeometryEvents;
+        rs.showCpuWaits = rp.showCpuWaits;
+        rs.showCheckpoints = rp.showCheckpoints;
         rs.channelMask = static_cast<uint16_t>(rp.channelMask);
         rs.opacity = rp.opacity;
         m_debuggerView->SetRasterSettings(rs);
@@ -1085,7 +1148,7 @@ bool Application::OpenHostDirectoryDocument(const std::string& path, bool readOn
         if (found == ptr->hostEntryIds.end())
             return;
         const nfdpathset_t* paths = nullptr;
-        if (NFD_OpenDialogMultiple(&paths, nullptr, 0, nullptr) != NFD_OKAY)
+        if (core::NfdOpenDialogMultiple(&paths, nullptr, 0, nullptr) != NFD_OKAY)
             return;
         nfdpathsetsize_t count = 0;
         NFD_PathSet_GetCount(paths, &count);
@@ -1234,6 +1297,34 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
     StartPackerJobs(doc);
 }
 
+core::floppy_archive::Extractor Application::ArchiveExtractor()
+{
+    adm::AmigaEmulator* emulator = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    if (!emulator)
+        return {};
+    // Extraction is a stateless core export; it needs the DLL, not a running machine.
+    if (!emulator->HasArchiveExtraction() && !m_emulatorView->IsCoreLoaded())
+        emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
+    if (!emulator->HasArchiveExtraction())
+        return {};
+    return
+        [emulator](const std::filesystem::path& archive, const std::filesystem::path& destination) {
+            return emulator->ExtractArchive(archive, destination);
+        };
+}
+
+bool Application::SevenZipHoldsFloppy(const std::string& path)
+{
+    const auto file = std::filesystem::u8path(path);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec || size > core::floppy_archive::kMaxFloppyArchiveBytes)
+        return false;
+    core::floppy_archive::Member member;
+    std::string error;
+    return core::floppy_archive::ExtractFloppy(file, ArchiveExtractor(), member, error);
+}
+
 bool Application::LoadAdfImpl(const std::string& pathRef, bool force, bool interactive,
                               bool reloadIfOpen)
 {
@@ -1251,9 +1342,28 @@ bool Application::LoadAdfImpl(const std::string& pathRef, bool force, bool inter
             OpenSessionFromPath(path);
             return true;
         }
-        // A disc image, or a .7z of one, goes into CD0 rather than becoming a document.
-        if (ext == ".cue" || ext == ".ccd" || ext == ".mds" || ext == ".nrg" || ext == ".chd" ||
-            ext == ".iso" || ext == ".7z") {
+        // A playlist of disks becomes DF0's disk swapper list, and its first disk goes in.
+        if (core::DiskSwapper::IsPlaylist(path)) {
+            std::string error;
+            if (!SetSwapList(0, {path}, /*append*/ false, error) || !SwapToDisk(0, 0, error)) {
+                Logger::Error("Playlist {}: {}", path, error);
+                if (interactive) {
+                    m_errorMessage = "Could not load the playlist: " + error;
+                    m_showErrorModal = true;
+                }
+                return false;
+            }
+            return true;
+        }
+        // A UAE state file is a machine to restore, not a document.
+        if (ext == ".uss")
+            return ImportUssFile(path, interactive);
+        // A disc image, or a .7z of one, goes into CD0 rather than becoming a document. A .7z
+        // is also how TOSEC ships floppy sets: one that holds a floppy image is opened as a
+        // document like any other below.
+        const bool floppySevenZip = ext == ".7z" && SevenZipHoldsFloppy(path);
+        if (!floppySevenZip && (ext == ".cue" || ext == ".ccd" || ext == ".mds" || ext == ".nrg" ||
+                                ext == ".chd" || ext == ".iso" || ext == ".7z")) {
             std::string error;
             if (!m_emulatorView->InsertCd(std::filesystem::u8path(path), error)) {
                 Logger::Error("CD: {}", error);
@@ -1436,7 +1546,7 @@ bool Application::LoadAdfInternal(const std::string& path)
     if (!adfBytes) {
         Logger::Error("Not a recognized Amiga file format: {}", path);
         m_errorMessage = "Not a recognized Amiga file format (expected HUNK executable or "
-                         "ADF/extended-ADF/DMS/IPF/SCP/ZIP disk image).";
+                         "ADF/ADZ/extended-ADF/DMS/IPF/SCP/FDI/ZIP/7z disk image).";
         m_showErrorModal = true;
         return false;
     }
@@ -1454,6 +1564,15 @@ bool Application::LoadAdfInternal(const std::string& path)
         doc->loadedZipPath = path;
         doc->loadedZipEntryName = decodeInfo.zipEntryName;
     }
+    if (!decodeInfo.sevenZipEntryName.empty()) {
+        doc->loaded7zPath = path;
+        Logger::Info("Loaded disk from 7-Zip archive: {} [{}]", path, decodeInfo.sevenZipEntryName);
+    }
+    // A gzipped image straight from its own file (not out of an archive): Save writes it
+    // back compressed.
+    if (decodeInfo.gzipped && decodeInfo.zipEntryName.empty() &&
+        decodeInfo.sevenZipEntryName.empty())
+        doc->loadedAdzPath = path;
 
     switch (decodeInfo.kind) {
         case AdfSourceKind::Dms:
@@ -1497,6 +1616,19 @@ bool Application::LoadAdfInternal(const std::string& path)
             doc->fileListView->SetIpfTracks(doc->ipfTracks);
             Logger::Info("Loaded disk from SuperCard Pro flux image: {}", path);
             break;
+        case AdfSourceKind::Fdi:
+            doc->loadedFdiPath = path;
+            doc->ipfTracks = std::move(decodeInfo.ipfTracks);
+            // Hand the raw FDI to the emulator: the core's fdi2raw reads every track type,
+            // the flux ones this side leaves blank included.
+            doc->emulatorImageBytes = std::move(decodeInfo.rawImageBytes);
+            doc->fileListView->SetIpfTracks(doc->ipfTracks);
+            Logger::Info("Loaded disk from FDI image: {}", path);
+            break;
+        case AdfSourceKind::Gzip:
+            Logger::Info("Loaded disk from gzip-compressed image: {}", path);
+            break;
+        case AdfSourceKind::SevenZip:
         case AdfSourceKind::Adf:
             break;
     }
@@ -1549,6 +1681,25 @@ bool Application::LoadAdfInternal(const std::string& path)
             Logger::Warn("Debugger: found sibling .elf but could not parse its symbol table: {}",
                          *elfPath);
         }
+    } else if (decodeInfo.kind == AdfSourceKind::Executable && decodeInfo.zipEntryName.empty()) {
+        // No .elf: an assembler program built straight to a hunk executable may carry its own
+        // labels and LINE debug blocks (vasm -linedebug).
+        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+        const std::vector<uint8_t> exe((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+        core::HunkDebugInfo info;
+        std::string err;
+        auto syms = std::make_unique<core::DebugSymbols>();
+        auto lines = std::make_unique<core::DebugLines>();
+        std::vector<core::MappedSection> sections;
+        if (core::ReadHunkDebugInfo(exe, info, err) &&
+            core::BuildHunkDebugReaders(info, *syms, *lines, sections)) {
+            Logger::Info("Debugger: hunk debug info in {}: {} line rows, {} labels", path,
+                         lines->RowCount(), syms->AllSymbols().size());
+            doc->debugSymbols = std::move(syms);
+            if (lines->IsLoaded())
+                doc->debugLines = std::move(lines);
+        }
     }
 
     // The Exocet sync pack, found by the same rules as the .elf. Only JSON is read here; nothing
@@ -1586,7 +1737,7 @@ bool Application::LoadHardfileDocument(std::unique_ptr<DiskDocument> doc, const 
                                        bool compressed)
 {
     // The whole image lives in memory (MemoryDevice), so there is a ceiling. A larger image can
-    // still be mounted on DH0/DH1 - the emulator reads it from disk.
+    // still be mounted on a hard drive - the emulator reads it from disk.
     constexpr uint64_t kMaxDocumentBytes = 1ull << 30;
     std::vector<uint8_t> bytes;
     std::error_code ec;
@@ -1602,7 +1753,7 @@ bool Application::LoadHardfileDocument(std::unique_ptr<DiskDocument> doc, const 
                 return false;
             case core::HardfileInspector::GunzipResult::TooLarge:
                 m_errorMessage = "This hardfile decompresses to more than 1 GB, too large to "
-                                 "open as a document. It can still be mounted on DH0/DH1.";
+                                 "open as a document. It can still be mounted on a hard drive.";
                 m_showErrorModal = true;
                 return false;
             case core::HardfileInspector::GunzipResult::Damaged:
@@ -1620,7 +1771,7 @@ bool Application::LoadHardfileDocument(std::unique_ptr<DiskDocument> doc, const 
         if (size > kMaxDocumentBytes) {
             m_errorMessage = fmt::format(
                 "'{}' is {:.0f} MB, too large to open as a document (the limit is 1024 MB). It "
-                "can still be mounted on DH0/DH1 in the Hard Drives window.",
+                "can still be mounted on a hard drive in the Hard Drives window.",
                 std::filesystem::path(path).filename().string(),
                 static_cast<double>(size) / (1024.0 * 1024.0));
             m_showErrorModal = true;
@@ -2002,6 +2153,80 @@ Application::ConvertToAdfBytes(std::vector<uint8_t> bytes, const std::string& fi
         return decoded;
     }
 
+    // gzip: an .adz is a gzipped ADF, and name.adf.gz the same under another name.
+    // Re-enter on what it holds, under its inner name, so any format can be inside.
+    // The size cap is what keeps a small file from inflating without end, so unlike
+    // an archive this may sit inside a ZIP or a 7z.
+    if (core::gzip::IsGzip(bytes)) {
+        if (outInfo)
+            outInfo->kind = AdfSourceKind::Gzip;
+        if (zipDepth > 1) {
+            Logger::Error("Refusing to open a gzip stream nested inside '{}'", filename);
+            return std::nullopt;
+        }
+        constexpr size_t kMaxGzipImage = 64u * 1024 * 1024;
+        std::vector<uint8_t> inner;
+        std::string error;
+        if (!core::gzip::Decompress(bytes, kMaxGzipImage, inner, error)) {
+            Logger::Error("Failed to decompress '{}': {}", filename, error);
+            return std::nullopt;
+        }
+        auto decoded = ConvertToAdfBytes(std::move(inner), core::gzip::InnerName(filename), "",
+                                         outIsExecutable, outInfo, zipDepth + 1);
+        if (outInfo) {
+            // As for a ZIP: the inner image's own kind wins, a plain ADF reports the
+            // container. The flag survives either way, for Save.
+            if (outInfo->kind == AdfSourceKind::Adf)
+                outInfo->kind = AdfSourceKind::Gzip;
+            outInfo->gzipped = true;
+        }
+        return decoded;
+    }
+
+    // A 7-Zip archive, as TOSEC ships floppy sets. The core's archivers extract it.
+    if (core::floppy_archive::IsSevenZip(bytes)) {
+        if (outInfo)
+            outInfo->kind = AdfSourceKind::SevenZip;
+        if (zipDepth > 0) {
+            Logger::Error("Refusing to open an archive nested inside '{}'", filename);
+            return std::nullopt;
+        }
+        core::floppy_archive::Member member;
+        std::string error;
+        if (!core::floppy_archive::ExtractFloppy(bytes, ArchiveExtractor(), member, error)) {
+            Logger::Error("Failed to open 7-Zip archive '{}': {}", filename, error);
+            return std::nullopt;
+        }
+        Logger::Info("Extracted {} from 7-Zip archive", member.name);
+        const std::string memberName = member.name;
+        auto decoded =
+            ConvertToAdfBytes(std::move(member.bytes), memberName, "", outIsExecutable, outInfo, 1);
+        if (outInfo) {
+            if (outInfo->kind == AdfSourceKind::Adf)
+                outInfo->kind = AdfSourceKind::SevenZip;
+            outInfo->sevenZipEntryName = memberName;
+        }
+        return decoded;
+    }
+
+    // FDI ("Formatted Disk Image"). The emulator runs the raw image through the core's
+    // own fdi2raw; the decoded ADF is for browsing.
+    if (core::FdiConverter::IsFdi(bytes)) {
+        if (outInfo) {
+            outInfo->kind = AdfSourceKind::Fdi;
+            outInfo->rawImageBytes = bytes;
+        }
+        std::vector<core::IpfTrackInfo> tracks;
+        auto adfBytes = core::FdiConverter::ConvertToBuffer(bytes, &tracks);
+        if (!adfBytes) {
+            Logger::Error("Failed to decode FDI image '{}'", filename);
+            return std::nullopt;
+        }
+        if (outInfo)
+            outInfo->ipfTracks = std::move(tracks);
+        return std::move(*adfBytes);
+    }
+
     // Extended ADF (UAE-1ADF). Detected by content magic — the extension is
     // usually a plain ".adf", so this must run before the raw-ADF fallthrough.
     if (core::ExtAdfConverter::IsExtAdf(bytes)) {
@@ -2245,6 +2470,11 @@ void Application::PollDownloads()
             doc->ipfTracks = std::move(decodeInfo.ipfTracks);
             doc->emulatorImageBytes = std::move(decodeInfo.rawImageBytes);
             doc->fileListView->SetIpfTracks(doc->ipfTracks);
+        } else if (decodeInfo.kind == AdfSourceKind::Fdi) {
+            doc->loadedFdiPath = filename;
+            doc->ipfTracks = std::move(decodeInfo.ipfTracks);
+            doc->emulatorImageBytes = std::move(decodeInfo.rawImageBytes);
+            doc->fileListView->SetIpfTracks(doc->ipfTracks);
         }
         doc->loadState = core::DocLoadState::Ready;
         doc->download.reset();
@@ -2263,6 +2493,30 @@ void Application::PollDownloads()
         Logger::Info("Download: mounted '{}' as in-memory document", filename);
     }
 }
+
+namespace {
+
+// The block the editor's Root button goes to. The mounted filesystem's own root when it has
+// one. Without one, a floppy's root is always mid-disk - 880 on a DD disk, 1760 on an HD one -
+// whatever its bootblock says: that field reads 880 on both. Anything else trusts the
+// bootblock's field, then falls back to the middle.
+uint32_t EditorRootBlock(uint32_t rootPtr, uint32_t totalBlocks, AdfHandler& volume)
+{
+    if (rootPtr != 0)
+        return rootPtr;
+    if (totalBlocks == 1760 || totalBlocks == 3520)
+        return totalBlocks / 2;
+    uint32_t rootBlock = 0;
+    const auto bootData = volume.ReadBlock(0);
+    if (bootData.size() >= 12)
+        rootBlock = ((uint32_t)bootData[8] << 24) | ((uint32_t)bootData[9] << 16) |
+                    ((uint32_t)bootData[10] << 8) | (uint32_t)bootData[11];
+    if (rootBlock == 0 && totalBlocks > 0)
+        rootBlock = totalBlocks / 2;
+    return rootBlock;
+}
+
+} // namespace
 
 void Application::PopulateDataTypes(DiskDocument* doc, FileNode& node)
 {
@@ -2297,7 +2551,9 @@ void Application::ProcessDiskWriteEvents()
     // (adm_record_disk_write is only called when !opt_floppy_write_redirect).
     // No need to re-check the user variable here.
 
-    constexpr int kTrackBytes = 11 * 512; // 5632 bytes per DD track
+    // Room for an HD track (22 sectors). The read returns the track's own size, 5632 bytes on
+    // a DD disk, and that is what sets the sectors a track below.
+    constexpr int kTrackBytes = 22 * 512;
     if (m_trackScratch.size() != static_cast<size_t>(kTrackBytes))
         m_trackScratch.resize(kTrackBytes);
     uint8_t* trackBuf = m_trackScratch.data();
@@ -2335,8 +2591,8 @@ void Application::ProcessDiskWriteEvents()
         if (bytesRead <= 0)
             continue;
 
-        int firstBlock = track * 11;
         int numSectors = bytesRead / 512;
+        int firstBlock = track * numSectors;
         std::vector<uint8_t> blockVec(512);
 
         for (int s = 0; s < numSectors; s++) {
@@ -2417,19 +2673,7 @@ void Application::UpdateDocumentViews(DiskDocument* doc, bool preserveNavigation
         m_hexEditorView->SetGeometry(info.heads, info.sectors);
 
         uint32_t totalBlocks = info.cylinders * info.heads * info.sectors;
-        uint32_t rootBlock = rootInfo.rootPtr;
-
-        if (rootBlock == 0) {
-            auto bootData = doc->volume.ReadBlock(0);
-            if (bootData.size() >= 12) {
-                rootBlock = ((uint32_t)bootData[8] << 24) | ((uint32_t)bootData[9] << 16) |
-                            ((uint32_t)bootData[10] << 8) | (uint32_t)bootData[11];
-            }
-        }
-
-        if (rootBlock == 0 && totalBlocks > 0) {
-            rootBlock = totalBlocks / 2;
-        }
+        const uint32_t rootBlock = EditorRootBlock(rootInfo.rootPtr, totalBlocks, doc->volume);
 
         m_hexEditorView->SetDiskLayout(totalBlocks, rootBlock);
         m_hexEditorView->SetIsFFS(info.type == "FFS");
@@ -2531,18 +2775,7 @@ void Application::SwitchActiveDocument(DiskDocument* doc)
     m_hexEditorView->SetGeometry(info.heads, info.sectors);
 
     uint32_t totalBlocks = info.cylinders * info.heads * info.sectors;
-    uint32_t rootBlock = rootInfo.rootPtr;
-
-    if (rootBlock == 0) {
-        auto bootData = doc->volume.ReadBlock(0);
-        if (bootData.size() >= 12) {
-            rootBlock = ((uint32_t)bootData[8] << 24) | ((uint32_t)bootData[9] << 16) |
-                        ((uint32_t)bootData[10] << 8) | (uint32_t)bootData[11];
-        }
-    }
-    if (rootBlock == 0 && totalBlocks > 0) {
-        rootBlock = totalBlocks / 2;
-    }
+    const uint32_t rootBlock = EditorRootBlock(rootInfo.rootPtr, totalBlocks, doc->volume);
 
     m_hexEditorView->SetDiskLayout(totalBlocks, rootBlock);
     m_hexEditorView->SetIsFFS(info.type == "FFS");
@@ -2663,8 +2896,19 @@ void Application::CloseDocument(DiskDocument* doc)
 
 void Application::RunFramePumpIntegrations()
 {
-    if (ImGui::IsKeyPressed(ImGuiKey_F12, false) && ImGui::GetIO().KeyShift) {
-        m_debuggerView->ToggleConsole();
+    // F12 is the one key the Amiga never gets, so its chords work while the machine has the
+    // mouse: Shift+F12 the console, Ctrl+F12 / Ctrl+Shift+F12 the next / previous swapper disk,
+    // Alt+F12 the freezer cartridge's button (which says why when there is nothing to press).
+    if (ImGui::IsKeyPressed(ImGuiKey_F12, false)) {
+        const ImGuiIO& io = ImGui::GetIO();
+        if (io.KeyAlt) {
+            if (!io.KeyCtrl && !io.KeyShift)
+                FreezeCartridge();
+        } else if (io.KeyCtrl) {
+            SwapStep(io.KeyShift ? -1 : 1);
+        } else if (io.KeyShift) {
+            m_debuggerView->ToggleConsole();
+        }
     }
 
     // Keep MemorySearcher regions up to date with the live emulator memory
@@ -2691,6 +2935,8 @@ void Application::RunFramePumpIntegrations()
             SyncSourceDebugContext();
             return m_mcpHandler->Handle(name, args);
         });
+        // The events an agent subscribed to.
+        m_mcpHandler->Tick();
     }
 
     // Halt a stop-on-entry launch as soon as its seglist appears.
@@ -2712,6 +2958,7 @@ void Application::RunFramePumpIntegrations()
     // readers, and monitor commands reach the debugger console.
     SyncSourceDebugContext();
     m_gdbServer.Pump();
+    m_dapServer.Pump();
 
     // Convert + mount any download documents whose transfer has finished.
     PollDownloads();
@@ -2842,10 +3089,10 @@ void Application::RunFrameDrawDocuments()
                 const auto& service = m_emulatorView->GetEmulator()->GetHostMountService();
                 const auto state = service.GetRuntimeState(*device);
                 const size_t index = static_cast<size_t>(*device);
-                const auto& effectiveMount = service.GetEffectiveMounts()[index];
+                const auto* effectiveMount = service.FindEffectiveMount(*device);
                 const bool sameRoot =
-                    effectiveMount.enabled &&
-                    effectiveMount.hostDirectory == doc->hostDirectory->GetCanonicalRoot();
+                    effectiveMount && effectiveMount->enabled &&
+                    effectiveMount->hostDirectory == doc->hostDirectory->GetCanonicalRoot();
                 const char* stateName = "assigned";
                 if (sameRoot) {
                     switch (state) {
@@ -3040,113 +3287,30 @@ void Application::RunFrameHarvestTelemetry()
         m_blitOverlay.SyncDestCapture();
         m_blitOverlay.SyncProvenance();
 
+        // The Blitter window's Sources toggle reads the A/B/C channels out of the DMA record, so
+        // keep the record on while that is wanted (a restart resets it, hence every frame). The
+        // other consumers re-arm it every frame too, so dropping it on the falling edge costs
+        // them a frame at most. Off while turbo runs, like DMA Stats.
+        {
+            const bool want = m_blitterView && m_blitterView->IsOpen() &&
+                              m_blitterView->IsCaptureSources() &&
+                              !emu->IsDebugHarvestSuppressed() && emu->HasDmaDebug();
+            if (want && emu->GetDebugDma() == 0)
+                emu->SetDebugDma(1);
+            else if (!want && m_blitSourcesArmed && emu->HasDmaDebug())
+                emu->SetDebugDma(0);
+            m_blitSourcesArmed = want;
+        }
+
         // Settings only - the recording itself rides the emulator's frame-complete hook.
         // Outside the run-count gate below so arming responds to a debugger window opening
         // while the machine is paused.
         m_timeline.UpdateSettings();
 
-        const uint64_t emuRun = emu->GetRunCount();
-        if (emuRun != m_lastDebuggerRun) {
-            m_lastDebuggerRun = emuRun;
-            m_blitProfiler->Update(m_emulatorView->IsRunning() ? m_emulatorView->GetEmulator()
-                                                               : nullptr);
-            {
-                // Fetched here rather than inside the profiler so the profiler stays free of
-                // any emulator/UI dependency (and unit-testable); same shape as copperBuf below.
-                static adm::AmigaEmulator::RegWriteEvent
-                    regWriteBuf[adm::AmigaEmulator::kMaxRegWriteEvents];
-                const int n = m_emulatorView->GetRegWriteEvents(
-                    regWriteBuf, adm::AmigaEmulator::kMaxRegWriteEvents);
-                m_regWriteProfiler->UpdateFromEvents(regWriteBuf, n);
-            }
-
-            // Repaint the provenance overlay from this frame's spans. Cheap no-op when the
-            // feature is off — the core reports zero spans and the texture is released. Only for
-            // the overlay: a recording that armed the map paints its own (the Exocet video).
-            const auto& blitSettings = m_debuggerView->GetBlitOverlaySettings();
-            if (emu->IsBlitterVisEnabled() && blitSettings.enabled && blitSettings.useProvenance)
-                m_blitOverlay.UpdateProvenance(*emu);
-
-            // Session-scoped, so this accumulates rather than rebuilding per frame.
-            auto* view = m_emulatorView.get();
-            m_diskProfiler->Update(
-                emu->GetDiskDmaEvents(), emu->GetDiskDmaEventCount(),
-                [view](uint32_t off, uint32_t len, uint8_t* out) {
-                    return view->GetDiskDmaPayload(off, len, out);
-                },
-                static_cast<uint32_t>(emu->GetTotalFrameCount()), emu->GetFrameStartCycle());
-
-            // Flag the transfers whose track actually landed in the backing ADF. This
-            // runs after the ingest above so this frame's writes are already recorded.
-            const int wcount = emu->GetDiskWriteEventCount();
-            const auto* wevents = emu->GetDiskWriteEvents();
-            for (int i = 0; i < wcount; ++i)
-                m_diskProfiler->MarkPersisted(wevents[i].drive, wevents[i].track);
-
-            if (m_copperEventScratch.empty())
-                m_copperEventScratch.resize(adm::AmigaEmulator::kMaxCopperExecEvents);
-            auto* copperBuf = m_copperEventScratch.data();
-            int copperCount =
-                emu->GetCopperExecEvents(copperBuf, adm::AmigaEmulator::kMaxCopperExecEvents);
-            std::vector<adm::AmigaEmulator::CopperExecEvent> copperVec(copperBuf,
-                                                                       copperBuf + copperCount);
-            m_debuggerView->SetScrubberData(m_blitProfiler->GetCurrentFrame(), copperVec,
-                                            emu->GetFrameStartCycle());
-
-            // Bartman idle-region markers (debug_start_idle/stop_idle) → scrubber Idle row.
-            if (m_idleEventScratch.empty())
-                m_idleEventScratch.resize(adm::AmigaEmulator::kMaxIdleEvents);
-            auto* idleBuf = m_idleEventScratch.data();
-            int idleCount = emu->GetIdleEvents(idleBuf, adm::AmigaEmulator::kMaxIdleEvents);
-            m_debuggerView->SetScrubberIdleEvents(
-                std::vector<adm::AmigaEmulator::IdleEvent>(idleBuf, idleBuf + idleCount));
-
-            // Mid-frame breakpoint: mark the scrubber with a playhead at the break beam position
-            // and dim the not-yet-executed region. The event rows are already clipped to the break.
-            const uint32_t breakLRef = static_cast<uint32_t>(emu->GetBreakVpos()) *
-                                           adm::core::constants::beam::CCKPerLine +
-                                       static_cast<uint32_t>(emu->GetBreakHpos());
-            m_debuggerView->SetScrubberBreakMarker(emu->IsPartialFrame(), breakLRef);
-
-            // Forward CPU trace (non-empty only when tracing is enabled).
-            if (emu->IsCpuTraceEnabled()) {
-                // DebuggerView takes one owned snapshot and shares it with its lazy consumers.
-                m_debuggerView->SetCpuTraceData(emu->GetCpuTracePtr(), emu->GetCpuTraceCount(),
-                                                emu->GetFrameStartCycle());
-
-                // Fold the frame into the rolling history so find_in_trace and the
-                // library-call tracer can look back past this frame. No-op unless
-                // configure_cpu_trace_history turned recording on.
-                m_cpuTraceHistory.AppendFrame(emu->GetCpuTracePtr(), emu->GetCpuTraceCount(),
-                                              emu->GetTotalFrameCount(), emu->GetFrameStartCycle());
-            }
-
-            // Source-level debug info, re-pushed after every run so the seglist walk follows
-            // the program's load base. Pushed regardless of CPU tracing: the Disassembly
-            // window's interleaved source needs the line table in Live mode, where no trace
-            // exists. (A change of readers between runs is SyncSourceDebugContext's job.)
-            PushSourceDebugContext();
-
-            // Forward DMA record data to the frame scrubber. At a mid-frame breakpoint stop, use
-            // the in-progress (live) buffer so the DMA heatmap matches the partial frame the rest
-            // of the timeline shows; otherwise the completed previous frame.
-            if (emu->HasDmaDebug()) {
-                AmigaEmulator::DmaSlotRecord* dmaPtr = nullptr;
-                int hposCount = 0, vposCount = 0;
-                const bool ok = emu->IsPartialFrame()
-                                    ? emu->GetDmaRecordLive(&dmaPtr, hposCount, vposCount)
-                                    : emu->GetDmaRecord(&dmaPtr, hposCount, vposCount);
-                if (ok && dmaPtr) {
-                    m_debuggerView->SetScrubberDmaData(dmaPtr, hposCount, vposCount);
-                    m_copperRasterCtl.Update(emu, dmaPtr, hposCount, vposCount, copperVec);
-                } else {
-                    m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
-                }
-            } else {
-                // No DMA debug in this core: the copper trace alone still makes a useful raster.
-                m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
-            }
-        }
+        // Normally harvested already, as the run ended (HarvestRunTelemetry from the run
+        // control); a run that went round it is caught here.
+        if (emu->GetRunCount() != m_lastDebuggerRun)
+            HarvestRunTelemetry(emu);
 
         // Keep this live while paused: debugger register pokes and display-mask changes can alter
         // the decoded geometry without running the core.
@@ -3158,9 +3322,84 @@ void Application::RunFrameHarvestTelemetry()
     } else {
         if (m_lastDebuggerRun != UINT64_MAX) {
             m_lastDebuggerRun = UINT64_MAX;
-            m_blitProfiler->Clear();
+            m_machineLogs->OnMachineStopped();
             m_debuggerView->Clear();
         }
+    }
+}
+
+void Application::HarvestRunTelemetry(AmigaEmulator* emu)
+{
+    m_lastDebuggerRun = emu->GetRunCount();
+    // The blitter, register-write and disk logs: peekaboo-headless harvests the same.
+    m_machineLogs->Harvest(*emu);
+
+    // Repaint the provenance overlay from this frame's spans. Cheap no-op when the
+    // feature is off — the core reports zero spans and the texture is released. Only for
+    // the overlay: a recording that armed the map paints its own (the Exocet video).
+    const auto& blitSettings = m_debuggerView->GetBlitOverlaySettings();
+    if (emu->IsBlitterVisEnabled() && blitSettings.enabled && blitSettings.useProvenance)
+        m_blitOverlay.UpdateProvenance(*emu);
+
+    if (m_copperEventScratch.empty())
+        m_copperEventScratch.resize(adm::AmigaEmulator::kMaxCopperExecEvents);
+    auto* copperBuf = m_copperEventScratch.data();
+    int copperCount = emu->GetCopperExecEvents(copperBuf, adm::AmigaEmulator::kMaxCopperExecEvents);
+    std::vector<adm::AmigaEmulator::CopperExecEvent> copperVec(copperBuf, copperBuf + copperCount);
+    m_debuggerView->SetScrubberData(m_machineLogs->Blit()->GetCurrentFrame(), copperVec,
+                                    emu->GetFrameStartCycle());
+
+    // Bartman idle-region markers (debug_start_idle/stop_idle) → scrubber Idle row.
+    if (m_idleEventScratch.empty())
+        m_idleEventScratch.resize(adm::AmigaEmulator::kMaxIdleEvents);
+    auto* idleBuf = m_idleEventScratch.data();
+    int idleCount = emu->GetIdleEvents(idleBuf, adm::AmigaEmulator::kMaxIdleEvents);
+    m_debuggerView->SetScrubberIdleEvents(
+        std::vector<adm::AmigaEmulator::IdleEvent>(idleBuf, idleBuf + idleCount));
+
+    // Mid-frame breakpoint: mark the scrubber with a playhead at the break beam position
+    // and dim the not-yet-executed region. The event rows are already clipped to the break.
+    const uint32_t breakLRef =
+        static_cast<uint32_t>(emu->GetBreakVpos()) * adm::core::constants::beam::CCKPerLine +
+        static_cast<uint32_t>(emu->GetBreakHpos());
+    m_debuggerView->SetScrubberBreakMarker(emu->IsPartialFrame(), breakLRef);
+
+    // Forward CPU trace (non-empty only when tracing is enabled).
+    if (emu->IsCpuTraceEnabled()) {
+        // DebuggerView takes one owned snapshot and shares it with its lazy consumers.
+        m_debuggerView->SetCpuTraceData(emu->GetCpuTracePtr(), emu->GetCpuTraceCount(),
+                                        emu->GetFrameStartCycle());
+
+        // Fold the frame into the rolling history so find_in_trace and the
+        // library-call tracer can look back past this frame. No-op unless
+        // configure_cpu_trace_history turned recording on.
+        m_cpuTraceHistory.AppendFrame(emu->GetCpuTracePtr(), emu->GetCpuTraceCount(),
+                                      emu->GetTotalFrameCount(), emu->GetFrameStartCycle());
+    }
+
+    // Source-level debug info, re-pushed after every run so the seglist walk follows
+    // the program's load base. Pushed regardless of CPU tracing: the Disassembly
+    // window's interleaved source needs the line table in Live mode, where no trace
+    // exists. (A change of readers between runs is SyncSourceDebugContext's job.)
+    PushSourceDebugContext();
+
+    // Forward DMA record data to the frame scrubber. At a mid-frame breakpoint stop, use
+    // the in-progress (live) buffer so the DMA heatmap matches the partial frame the rest
+    // of the timeline shows; otherwise the completed previous frame.
+    if (emu->HasDmaDebug()) {
+        AmigaEmulator::DmaSlotRecord* dmaPtr = nullptr;
+        int hposCount = 0, vposCount = 0;
+        const bool ok = emu->IsPartialFrame() ? emu->GetDmaRecordLive(&dmaPtr, hposCount, vposCount)
+                                              : emu->GetDmaRecord(&dmaPtr, hposCount, vposCount);
+        if (ok && dmaPtr) {
+            m_debuggerView->SetScrubberDmaData(dmaPtr, hposCount, vposCount);
+            m_copperRasterCtl.Update(emu, dmaPtr, hposCount, vposCount, copperVec);
+        } else {
+            m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
+        }
+    } else {
+        // No DMA debug in this core: the copper trace alone still makes a useful raster.
+        m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
     }
 }
 
@@ -3198,6 +3437,12 @@ void Application::RunFrameFinishFrame()
     if (auto* emu = m_emulatorView->GetEmulator())
         m_registerOpsView->SetCoreSupported(emu->HasRegWriteLog());
     m_registerOpsView->Draw();
+    {
+        auto* emu = m_emulatorView->GetEmulator();
+        m_saveStatesView->SetMachineRunning(emu && emu->IsGameLoaded());
+    }
+    m_saveStatesView->Draw();
+    m_amigaKeyboardView->Draw();
     m_diskIoView->Draw();
     if (core::PrivateFeatures()) {
         UpdateExocet();
@@ -3215,6 +3460,10 @@ void Application::RunFrameFinishFrame()
     }
     m_blitterMintermView->Draw();
     m_dmaStatsView->Draw();
+    m_chipChecksView->Draw();
+    m_waveformView->Draw();
+    m_faultInjectionView->Draw();
+    m_cdTraceView->Draw();
     m_logView->Draw();
     if (m_mcpActivityView)
         m_mcpActivityView->Draw();
@@ -3293,6 +3542,15 @@ void Application::RunFrameFinishFrame()
 // One phase method per stage of the frame; the phases run in the original order and the
 // fullscreen early-out keeps its place between integration pumping and workspace drawing.
 void Application::RunFrame()
+{
+    // A file dropped on the window since the last frame is offered to whatever is under the
+    // cursor while this frame draws; HandleUnclaimedFileDrop opens what nothing took.
+    ui::file_drop::BeginFrame();
+    RunFrameDraw();
+    HandleUnclaimedFileDrop();
+}
+
+void Application::RunFrameDraw()
 {
     RunFramePumpIntegrations();
 
@@ -3582,66 +3840,7 @@ void Application::WireDebuggerCallbacks()
         [this](const std::string& path, bool force) { return LoadDocumentExternal(path, force); });
     m_debuggerView->SetOnGetRecentFiles([this]() { return GetRecentFiles(); });
 
-    // STATE console command. Deliberately the same store and the same EmulatorStateOps
-    // helpers the save_state/load_state MCP tools use, so a snapshot taken from one front
-    // end is visible to the other and both apply identical compatibility checks.
     {
-        auto emulator = [this]() -> adm::AmigaEmulator* {
-            return m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-        };
-        auto documentPath = [this]() -> std::string {
-            auto* doc = GetActiveDocument();
-            return doc ? doc->currentFilePath : std::string{};
-        };
-        m_debuggerView->SetStateSnapshotHooks(
-            [this, emulator, documentPath](const std::string& name, bool persist,
-                                           std::string& outWarning) -> std::string {
-                auto* emu = emulator();
-                if (!emu)
-                    return "emulator not available";
-                const auto r =
-                    core::SaveEmulatorState(*emu, m_stateStore, name, documentPath(), persist);
-                // A save state captures the emulated machine, not the drive. Nothing in
-                // the blob describes where a physical head is or what disk is in the
-                // drive, so a later restore silently puts the two out of step. Saving is
-                // still allowed - the state is fine for everything except the live slot -
-                // but it must not look clean.
-                if (m_emulatorView && m_emulatorView->AnyDriveBridged() && r.error.empty()) {
-                    const std::string note =
-                        "A drive is backed by real hardware; this state does not capture the "
-                        "physical disk or head position and will not restore it.";
-                    outWarning = outWarning.empty() ? note : outWarning + " " + note;
-                    return r.error;
-                }
-                outWarning = r.warning;
-                return r.error;
-            },
-            [this, emulator, documentPath](const std::string& name) -> std::string {
-                auto* emu = emulator();
-                if (!emu)
-                    return "emulator not available";
-                // Restoring a named state puts the machine somewhere the timeline knows
-                // nothing about, so it cannot go on replaying onto it: playback walks
-                // forward by re-running the next frame on top of the last, and that is only
-                // sound while the machine is where the playhead says it is.
-                ReleaseTimelineMachine();
-                const auto r = core::LoadEmulatorState(*emu, m_stateStore, name, documentPath());
-                if (!r.ok)
-                    return r.error;
-                // The restore may have replaced the core's breakpoint/watchpoint tables, so
-                // make the Breakpoints window re-read them instead of trusting its cache.
-                if (auto* bps = m_debuggerView->GetBreakpointsView())
-                    bps->MarkNeedsRefresh();
-                return {};
-            },
-            [this](const std::string& name) { return m_stateStore.Remove(name); },
-            [this]() {
-                std::vector<core::ArHost::StateEntry> out;
-                for (const auto& s : m_stateStore.List())
-                    out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
-                return out;
-            });
-
         m_debuggerView->SetOnScrubberSeekFrame([this](uint64_t frame) {
             const std::string err = SeekToRecordedFrame(frame);
             if (!err.empty())
@@ -3751,19 +3950,29 @@ void Application::WireDebuggerCallbacks()
         },
         [this](const core::HostDirectoryMount& mount, std::string& error) {
             auto mounts = m_emulatorView->GetConfiguredHostMounts();
-            mounts[static_cast<size_t>(mount.device)] = mount;
+            core::EnsureHostMount(mounts, mount.device) = mount;
             auto validated = mounts;
             if (!core::UaeConfigBuilder::ValidateMounts(validated, error, false))
                 return false;
             m_emulatorView->SetConfiguredHostMounts(validated);
             return true;
         },
+        [this](core::HostMountDevice device, std::string& error) {
+            auto mounts = m_emulatorView->GetConfiguredHostMounts();
+            if (!core::RemoveHostMount(mounts, device)) {
+                error = std::string("there is no ") + core::HostMountDeviceName(device);
+                return false;
+            }
+            m_emulatorView->SetConfiguredHostMounts(mounts);
+            return true;
+        },
         [this](std::string& error) { return m_emulatorView->ApplyHostMountsAndRestart(error); },
         [this](core::HostMountDevice device) {
-            const auto& mount =
-                m_emulatorView->GetConfiguredHostMounts()[static_cast<size_t>(device)];
-            if (!mount.enabled)
+            const auto* found =
+                core::FindHostMount(m_emulatorView->GetConfiguredHostMounts(), device);
+            if (!found || !found->enabled)
                 return false;
+            const auto mount = *found;
             if (mount.IsHardfile())
                 return LoadAdf(mount.hardfilePath.string());
             return OpenHostDirectoryDocument(mount.hostDirectory.string(), mount.readOnly, device,
@@ -3771,8 +3980,9 @@ void Application::WireDebuggerCallbacks()
         },
         [this](core::HostMountDevice device) {
             bool refreshed = false;
-            const auto& mount =
-                m_emulatorView->GetConfiguredHostMounts()[static_cast<size_t>(device)];
+            const auto* found =
+                core::FindHostMount(m_emulatorView->GetConfiguredHostMounts(), device);
+            const auto mount = found ? *found : core::DefaultHostMount(device);
             if (mount.enabled && mount.IsHardfile()) {
                 // Re-read the image from disk so the document shows what the guest wrote.
                 std::error_code ec;
@@ -3829,7 +4039,7 @@ void Application::WireDebuggerCallbacks()
     m_debuggerView->SetOnStartEmulator([this]() { RunAdf(); });
     m_debuggerView->SetOnStopEmulator([this]() { m_emulatorView->Stop(); });
     m_debuggerView->SetOnGetBlitLog(
-        [this](int limit) { return m_logSnapshots.MakeBlitLogSnapshot(limit); });
+        [this](int limit) { return m_machineLogs->Snapshots().MakeBlitLogSnapshot(limit); });
     // EXO answers out of core/ExocetQuery.h, as the Exocet MCP tools do
     if (core::PrivateFeatures())
         m_debuggerView->SetOnExocetSession([this]() { return m_exocet.get(); });
@@ -3841,18 +4051,64 @@ void Application::WireDebuggerCallbacks()
             return m_mcpHandler->Handle(
                 "line_coverage", nlohmann::json{{"file", file}, {"line", line}, {"frame", frame}});
         });
+    {
+        core::ArHost::FloppyHooks floppy;
+        floppy.drives = [this]() {
+            std::vector<core::ArHost::FloppyHooks::Drive> out(4);
+            for (int d = 0; d < 4; ++d) {
+                auto& dr = out[static_cast<size_t>(d)];
+                const auto& list = m_diskSwapper.Get(d);
+                dr.disks = list.disks;
+                dr.current = list.current;
+                if (!m_emulatorView)
+                    continue;
+                const auto& st = m_emulatorView->GetDriveState(d);
+                dr.enabled = d == 0 || st.enabled;
+                if (st.hasDisk || st.isBridged)
+                    dr.inDrive = st.isBridged ? std::string("live drive") : st.diskName;
+            }
+            return out;
+        };
+        floppy.setList = [this](int drive, const std::vector<std::string>& paths, bool append,
+                                std::string& error) {
+            return SetSwapList(drive, paths, append, error);
+        };
+        floppy.clearList = [this](int drive) { m_diskSwapper.Clear(drive); };
+        floppy.swapTo = [this](int drive, int index, std::string& error) {
+            return SwapToDisk(drive, index, error);
+        };
+        floppy.insert = [this](int drive, const std::string& path, std::string& error) {
+            if (!InsertFloppyPath(drive, path, error))
+                return false;
+            FlashInsertedDisk(drive, path);
+            return true;
+        };
+        floppy.eject = [this](int drive) {
+            if (m_emulatorView && drive >= 0 && drive < 4)
+                m_emulatorView->EjectDrive(drive);
+        };
+        m_debuggerView->SetFloppyHooks(std::move(floppy));
+    }
+    m_debuggerView->SetOnExportProfile(
+        [this](const std::string& kind, const std::string& path, uint64_t frame) -> nlohmann::json {
+            if (!m_mcpHandler)
+                return nlohmann::json{{"error", "export unavailable"}};
+            return m_mcpHandler->Handle(
+                "export_profile", nlohmann::json{{"kind", kind}, {"path", path}, {"frame", frame}});
+        });
     m_debuggerView->SetOnTraceHistory([this]() { return m_cpuTraceHistory.IsEnabled(); },
                                       [this](bool on) { m_cpuTraceHistory.SetEnabled(on); });
     m_debuggerView->SetOnGetRegLog(
-        [this](int limit) { return m_logSnapshots.MakeRegLogSnapshot(limit); });
+        [this](int limit) { return m_machineLogs->Snapshots().MakeRegLogSnapshot(limit); });
     m_debuggerView->SetOnGetAudioStats([this] { return MakeAudioLogSnapshot(); });
     m_debuggerView->WirePaulaState();
     m_debuggerView->SetOnAudioRecord(
         [this](const core::AudioRecordRequest& r) { return ApplyAudioRecordRequest(r); });
     m_debuggerView->SetOnScenario(
         [this](const core::ScenarioRequest& r) { return ApplyScenarioRequest(r); });
-    m_debuggerView->SetOnGetDiskLog(
-        [this](const core::DiskLogQuery& q) { return m_logSnapshots.MakeDiskLogSnapshot(q); });
+    m_debuggerView->SetOnGetDiskLog([this](const core::DiskLogQuery& q) {
+        return m_machineLogs->Snapshots().MakeDiskLogSnapshot(q);
+    });
 
     // Wire frame scrubber → blitter view (and the Minterm window when synced)
     m_debuggerView->m_onScrubberChanged = [this](uint32_t lRef) {
@@ -3889,6 +4145,15 @@ void Application::WireDebuggerCallbacks()
     // Wire Register Operations row click → sync every time-aware window to this write's L-Ref,
     // then make the jump source-aware: a copper write selects the MOVE that made it in the
     // Copper trace, a CPU write points the disassembly at the instruction that made it.
+    m_saveStatesView->onSave = [this](const std::string& name, std::string& warning) {
+        return SaveNamedState(name, true, warning);
+    };
+    m_saveStatesView->onLoad = [this](const std::string& name) { return LoadNamedState(name); };
+    m_saveStatesView->onDelete = [this](const std::string& name) {
+        return m_machine->States().Remove(name) ? std::string{}
+                                                : "no snapshot named '" + name + "'";
+    };
+
     m_registerOpsView->m_onJumpToLRef = [this](uint32_t lRef, bool fromCopper, uint32_t pc) {
         m_debuggerView->JumpToLRef(lRef);
         if (fromCopper)
@@ -3989,6 +4254,7 @@ void Application::WireEmulatorOverlayCallbacks()
         m_debuggerView->DrawSpritesOverlay(dl, mn, mx);
         m_debuggerView->DrawOverlays(dl, mn, mx);
         m_blitOverlay.Draw(dl, mn, mx);
+        m_debuggerView->DrawBartmanOverlay(dl, mn, mx);
     });
 
     // Block mouse capture in the emulator window when the geometry overlay or the pixel
@@ -4012,6 +4278,7 @@ void Application::WireAddressContexts()
 {
     m_memoryMapView->SetAddressContext(m_debuggerView->GetAddressContext());
     m_registerOpsView->SetAddressContext(m_debuggerView->GetAddressContext());
+    m_chipChecksView->SetAddressContext(m_debuggerView->GetAddressContext());
 
     // Wire "jump to memory" from SpritesView through to the Memory tab
     m_debuggerView->SetSpritesJumpMemory(
@@ -4036,7 +4303,8 @@ void Application::WireFindDataCallbacks()
         if (!m_activeDocument)
             return;
         nfdchar_t* outPath = nullptr;
-        nfdresult_t nfdResult = NFD_SaveDialog(&outPath, nullptr, 0, nullptr, filename.c_str());
+        nfdresult_t nfdResult =
+            core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, filename.c_str());
 
         if (nfdResult == NFD_OKAY) {
             std::vector<uint8_t> buffer;
@@ -4155,7 +4423,7 @@ void Application::WireFindDataCallbacks()
             return;
         }
         nfdchar_t* outPath = nullptr;
-        if (NFD_SaveDialog(&outPath, nullptr, 0, nullptr, filename.c_str()) == NFD_OKAY) {
+        if (core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, filename.c_str()) == NFD_OKAY) {
             std::ofstream outfile(outPath, std::ios::binary);
             if (outfile) {
                 outfile.write((char*)buffer.data(), buffer.size());
@@ -4270,8 +4538,11 @@ void Application::WireMediaCallbacks()
         src.hasFile = !doc->currentFilePath.empty() &&
                       std::filesystem::is_regular_file(doc->currentFilePath, ec);
         // A container holds the image rather than being one, so its bytes win over its path;
-        // and a document with no file behind it has nothing but its bytes.
-        const bool isContainer = !doc->loadedZipPath.empty() || !doc->loadedDmsPath.empty();
+        // and a document with no file behind it has nothing but its bytes. gw reads none of
+        // .adz, .7z or .fdi, so those write from their decoded bytes too.
+        const bool isContainer = !doc->loadedZipPath.empty() || !doc->loadedDmsPath.empty() ||
+                                 !doc->loadedAdzPath.empty() || !doc->loaded7zPath.empty() ||
+                                 !doc->loadedFdiPath.empty();
         src.hasBytes = doc->volume.IsMounted() && (isContainer || !src.hasFile);
         return src;
     });
@@ -4382,6 +4653,14 @@ void Application::WireMediaCallbacks()
     });
     m_floppyDrivesView->SetOnSetWriteProtect(
         [this](int slot, bool writeProtected) { SetDriveWriteProtected(slot, writeProtected); });
+    m_floppyDrivesView->SetOnGetSwapList([this](int slot) {
+        const auto& list = m_diskSwapper.Get(slot);
+        return ui::FloppyDrivesView::SwapList{list.disks, list.current};
+    });
+    m_floppyDrivesView->SetOnSwapAction([this](int slot, ui::FloppyDrivesView::SwapAction action,
+                                               int index) { OnSwapAction(slot, action, index); });
+    m_floppyDrivesView->SetOnDropFiles(
+        [this](int slot, std::vector<std::string> paths) { DropOnDrive(slot, paths); });
 
     // Restore the saved bridge configuration, one per slot - configuration only. A slot
     // is never re-attached on startup: live hardware state cannot be restored, and
@@ -4406,6 +4685,7 @@ void Application::WireMediaCallbacks()
 
     SetupMcpServer();
     SetupGdbServer();
+    SetupDapServer();
 }
 
 // Wiring is grouped by collaborator; the calls run in the original single-function
@@ -4435,7 +4715,7 @@ std::string Application::GenerateMcpToken()
 
 core::AudioLogSnapshot Application::MakeAudioLogSnapshot() const
 {
-    return m_logSnapshots.MakeAudioLogSnapshot();
+    return m_machineLogs->Snapshots().MakeAudioLogSnapshot();
 }
 
 core::ScenarioResult Application::ApplyScenarioRequest(const core::ScenarioRequest& req)
@@ -4517,9 +4797,13 @@ core::ScenarioResult Application::ApplyScenarioRequest(const core::ScenarioReque
                     if (key == "puae_video_standard")
                         actual.videoStandard = value;
                 actual.media = DescribeMountedMedia();
+                actual.portDevices[0] = emu->GetPortDevice(0);
+                actual.portDevices[1] = emu->GetPortDevice(1);
                 std::string why;
                 if (!scenario.MachineMatches(actual, why)) {
                     out.message = "Error: not the machine this was recorded on - " + why;
+                    if (why.rfind("port ", 0) == 0)
+                        out.message += " (Preferences > Input > Ports, or MCP configure_input)";
                     return out;
                 }
             }
@@ -4543,6 +4827,11 @@ core::ScenarioResult Application::ApplyScenarioRequest(const core::ScenarioReque
                 const core::ScenarioComparison cmp = core::CompareToGolden(scenario.golden, result);
                 out.message += cmp.matched ? " - matched its goldens" : " - " + cmp.summary;
             }
+            // Not refused (a scenario whose sticks never moved replays the same either way),
+            // but a stick that did move the mouse moved it by these settings.
+            if (!(emu->GetInputConfig().analogMouse == scenario.manifest.analogMouse))
+                out.message += " (note: the analog stick mouse is set differently from the "
+                               "recording)";
             return out;
         }
     }
@@ -4581,13 +4870,13 @@ std::vector<core::ScenarioMedia> Application::DescribeMountedMedia() const
 
 core::AudioRecordResult Application::ApplyAudioRecordRequest(const core::AudioRecordRequest& req)
 {
-    return m_logSnapshots.ApplyAudioRecordRequest(req);
+    return m_machineLogs->Snapshots().ApplyAudioRecordRequest(req);
 }
 
 bool Application::ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo,
-                               uint32_t addrHi) const
+                               uint32_t addrHi)
 {
-    auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    auto* bps = Breakpoints();
     return bps && bps->ArmDiskBreak(access, cyl, side, sector, addrLo, addrHi);
 }
 
@@ -4623,49 +4912,11 @@ void Application::PushSourceDebugContext()
     m_pushedDebugInfo = debugInfo;
     m_pushedProgramDebugEpoch = programEpoch;
 
-    core::SourceDebugContext ctx;
+    // The same context peekaboo-headless builds (core/ProgramDebugHooks).
+    core::SourceDebugContext ctx = core::BuildSourceDebugContext(
+        debugInfo, m_compiledProgram,
+        m_emulatorView->IsRunning() ? m_emulatorView->GetEmulator() : nullptr);
     ctx.epoch = m_sourceDebugEpoch;
-    // Without a symbol table there is nothing to hand the views (as before: line info alone
-    // is not pushed).
-    if (debugInfo.symbols) {
-        ctx.symbols = debugInfo.symbols;
-        ctx.lines = debugInfo.lines;
-        ctx.inlines = debugInfo.inlines;
-        ctx.frames = debugInfo.frames;
-        ctx.variables = debugInfo.variables;
-        // Only offer the hunk map once it has been relocated; before that its
-        // link->runtime answers would be the ELF's own addresses, not this run's.
-        ctx.hunkMap =
-            m_compiledProgram.HunkMap().IsRelocated() ? &m_compiledProgram.HunkMap() : nullptr;
-        // Recover the running program's load base by walking the AmigaDOS seglist. Needs a
-        // machine; without one the views get the readers and no segments.
-        if (m_emulatorView->IsRunning()) {
-            const auto regions = m_emulatorView->GetFreshMemoryRegions();
-            auto readLong = [&regions](uint32_t addr, bool& ok) -> uint32_t {
-                for (const auto& r : regions) {
-                    if (r.hostPtr && addr >= r.amigaAddr &&
-                        static_cast<uint64_t>(addr) + 4 <= r.amigaAddr + r.size) {
-                        const uint8_t* p = r.hostPtr + (addr - r.amigaAddr);
-                        return (static_cast<uint32_t>(p[0]) << 24) |
-                               (static_cast<uint32_t>(p[1]) << 16) |
-                               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-                    }
-                }
-                ok = false;
-                return 0;
-            };
-            auto readByte = [&regions](uint32_t addr, bool& ok) -> uint8_t {
-                for (const auto& r : regions) {
-                    if (r.hostPtr && addr >= r.amigaAddr && addr < r.amigaAddr + r.size) {
-                        return r.hostPtr[addr - r.amigaAddr];
-                    }
-                }
-                ok = false;
-                return 0;
-            };
-            ctx.segments = core::SegListResolver::ResolveActiveProcess(readLong, readByte);
-        }
-    }
     m_debuggerView->SetSourceDebugContext(std::move(ctx));
 }
 
@@ -4676,31 +4927,6 @@ void Application::SyncSourceDebugContext()
         return;
     }
     PushSourceDebugContext();
-}
-
-bool Application::ConsumeDosBreak()
-{
-    if (m_dosBreakpoints.Empty())
-        return false;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-    if (!emu)
-        return false;
-    adm::AmigaEmulator::CpuState cpu{};
-    if (!emu->GetCpuState(cpu))
-        return false;
-
-    auto decision = m_dosBreakpoints.OnBreak(
-        cpu.pc, core::DosBreakpoints::CpuRegisterReader(cpu.d, cpu.a), MakeExecReaders());
-    if (!decision.ours)
-        return false;
-    if (decision.resume)
-        return true;
-
-    // A real stop: say which rule and what it carried, so the break banner is
-    // not just an address.
-    if (auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr)
-        console->AddOutputLine(core::DosBreakpoints::StopBanner(decision));
-    return false;
 }
 
 core::exec::Readers Application::MakeExecReaders()
@@ -4761,13 +4987,6 @@ static std::string ReadBstr(core::ArMemoryAccess& mem, uint32_t bptr)
         out.push_back(static_cast<char>(c));
     }
     return out;
-}
-
-// The Breakpoints window lives inside DebuggerView; reach it through there so GDB shares the
-// exact same breakpoint list the UI shows.
-ui::BreakpointsView* Application::BreakpointsViewPtr()
-{
-    return m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
 }
 
 void Application::SetupDocumentCallbacks(DiskDocument* doc)
@@ -4881,7 +5100,7 @@ void Application::SetupDocumentCallbacks(DiskDocument* doc)
 
     doc->fileListView->SetOnSaveFile([this, doc](uint32_t sector, const std::string& fileName) {
         nfdchar_t* outPath = nullptr;
-        nfdresult_t result = NFD_SaveDialog(&outPath, nullptr, 0, nullptr, fileName.c_str());
+        nfdresult_t result = core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, fileName.c_str());
 
         if (result == NFD_OKAY) {
             std::string content = doc->volume.ReadFileContent(sector);
@@ -4900,7 +5119,7 @@ void Application::SetupDocumentCallbacks(DiskDocument* doc)
         } else if (result == NFD_CANCEL) {
             Logger::Info("Save cancelled.");
         } else {
-            Logger::Error("Error: {}", NFD_GetError());
+            Logger::Error("Error: {}", core::NfdError());
         }
     });
 
@@ -5330,10 +5549,10 @@ void Application::OnSaveBlocks(const std::set<uint32_t>& blocks)
 
 void Application::SyncMintermToBlit(uint32_t ref)
 {
-    if (ref == UINT32_MAX || !m_blitProfiler || !m_blitterMintermView)
+    if (ref == UINT32_MAX || !m_machineLogs || !m_blitterMintermView)
         return;
 
-    const auto& records = m_blitProfiler->GetCurrentFrame();
+    const auto& records = m_machineLogs->Blit()->GetCurrentFrame();
 
     // An exact hit wins over any range test, and is looked for across the whole frame first: a
     // click in the Blitter window passes that row's own L-Ref, and one blit's [start, start +
@@ -5471,9 +5690,42 @@ bool Application::SaveAdf()
     // blank in it, and an SCP holds three revolutions of raw flux that no 880 KB
     // ADF can represent. Redirect so the original image survives.
     if (!doc->loadedIpfPath.empty() || !doc->loadedExtAdfPath.empty() ||
-        !doc->loadedScpPath.empty()) {
+        !doc->loadedScpPath.empty() || !doc->loadedFdiPath.empty()) {
         Logger::Info("Preservation images are read-only. Redirecting to Save As ADF...");
         return SaveAdfAs();
+    }
+
+    // Nothing here writes 7-Zip, so a disk that came out of one is saved as a plain ADF.
+    if (!doc->loaded7zPath.empty()) {
+        Logger::Info("7-Zip archives are read-only. Redirecting to Save As ADF...");
+        return SaveAdfAs();
+    }
+
+    // An .adz is written back the way it was read: the image, gzip-compressed.
+    if (!doc->loadedAdzPath.empty()) {
+        std::vector<uint8_t> packed;
+        std::string error;
+        if (!core::gzip::Compress(doc->volume.GetFileContent(), packed, error)) {
+            Logger::Error("Failed to compress '{}': {}", doc->loadedAdzPath, error);
+            m_errorMessage = "Failed to compress the disk image: " + error;
+            m_showErrorModal = true;
+            return false;
+        }
+        std::ofstream out(std::filesystem::u8path(doc->loadedAdzPath),
+                          std::ios::binary | std::ios::trunc);
+        if (!out || !out.write(reinterpret_cast<const char*>(packed.data()),
+                               static_cast<std::streamsize>(packed.size()))) {
+            Logger::Error("Failed to write '{}'", doc->loadedAdzPath);
+            m_errorMessage = "Failed to write the compressed disk image.";
+            m_showErrorModal = true;
+            return false;
+        }
+        out.close();
+        Logger::Info("Saved {} (gzip, {} bytes)", doc->loadedAdzPath, packed.size());
+        doc->volume.ClearModifiedState();
+        auto info = doc->volume.GetDiskInfo();
+        m_changeMapView->SetData(info, doc->volume.GetBlockModificationStatus());
+        return true;
     }
 
     // If loaded from a remote URL, there is no local path to save to
@@ -5577,7 +5829,7 @@ bool Application::SaveAdfAs()
 
     nfdchar_t* outPath = nullptr;
     nfdfilteritem_t filterItem[1] = {{"Amiga Disk File", "adf"}};
-    nfdresult_t result = NFD_SaveDialog(&outPath, filterItem, 1, nullptr, "disk.adf");
+    nfdresult_t result = core::NfdSaveDialog(&outPath, filterItem, 1, nullptr, "disk.adf");
 
     // Reset ImGui input state because NFD_SaveDialog blocks and can miss key-up events
     ImGui::GetIO().ClearInputKeys();
@@ -5592,6 +5844,8 @@ bool Application::SaveAdfAs()
             doc->loadedZipPath.clear();
             doc->loadedZipEntryName.clear();
             doc->loadedDmsPath.clear();
+            doc->loadedAdzPath.clear();
+            doc->loaded7zPath.clear();
             doc->loadedFromUrl.clear();
             doc->forceUnsaved = false;
 
@@ -5614,7 +5868,7 @@ bool Application::SaveAdfAs()
     } else if (result == NFD_CANCEL) {
         Logger::Info("Save As cancelled.");
     } else {
-        Logger::Error("NFD Error: {}", NFD_GetError());
+        Logger::Error("NFD Error: {}", core::NfdError());
     }
     return false;
 }
@@ -5731,6 +5985,14 @@ void Application::ScanDiskTemplates()
             }
         }
         std::sort(m_diskTemplates.begin(), m_diskTemplates.end());
+        // Which can be made HD: only the boot block's DOS type is needed.
+        m_diskTemplatesHd.clear();
+        for (const auto& name : m_diskTemplates) {
+            std::vector<uint8_t> head(4, 0);
+            std::ifstream in(std::filesystem::path("images") / name, std::ios::binary);
+            in.read(reinterpret_cast<char*>(head.data()), 4);
+            m_diskTemplatesHd.push_back(in.gcount() == 4 && core::blank_disk::CanMakeHd(head));
+        }
     } else {
         Logger::Error("Images directory not found.");
     }
@@ -5750,16 +6012,33 @@ std::optional<std::vector<uint8_t>> Application::ReadDiskTemplate(const std::str
                                 std::istreambuf_iterator<char>());
 }
 
-void Application::OnNewDiskRequested(const std::string& templateName)
+std::optional<std::vector<uint8_t>> Application::ReadDiskTemplate(const std::string& templateName,
+                                                                  bool hd)
 {
     auto bytes = ReadDiskTemplate(templateName);
+    if (!bytes || !hd)
+        return bytes;
+    auto hdBytes = core::blank_disk::MakeHd(*bytes);
+    if (!hdBytes) {
+        Logger::Error("Could not make an HD disk like template {}", templateName);
+        m_errorMessage =
+            fmt::format("An HD disk cannot be made with the filesystem of\n{}", templateName);
+        m_showErrorModal = true;
+    }
+    return hdBytes;
+}
+
+void Application::OnNewDiskRequested(const std::string& templateName, bool hd)
+{
+    auto bytes = ReadDiskTemplate(templateName, hd);
     if (!bytes)
         return; // ReadDiskTemplate already surfaced the error
 
     // Create the disk purely in memory and mark it unsaved — no filename is
     // requested up front; the user is only prompted when they choose to Save.
     if (CreateInMemoryDiskDocument(std::move(*bytes), "Untitled.adf"))
-        Logger::Info("Created new in-memory disk from template: {}", templateName);
+        Logger::Info("Created new in-memory {} disk from template: {}", hd ? "HD" : "DD",
+                     templateName);
     else {
         m_errorMessage = "Failed to create new disk.";
         m_showErrorModal = true;
@@ -5768,7 +6047,7 @@ void Application::OnNewDiskRequested(const std::string& templateName)
 
 void Application::OnNewDiskAdvanced(const std::string& templateName, const std::string& label,
                                     bool bootable, const std::string& bootBlockName,
-                                    bool emptyStartup)
+                                    bool emptyStartup, bool hd)
 {
     // Resolve the boot block bytes up front so we can fail before touching disk.
     std::vector<uint8_t> bbData;
@@ -5782,7 +6061,7 @@ void Application::OnNewDiskAdvanced(const std::string& templateName, const std::
         }
     }
 
-    auto bytes = ReadDiskTemplate(templateName);
+    auto bytes = ReadDiskTemplate(templateName, hd);
     if (!bytes)
         return; // ReadDiskTemplate already surfaced the error
 
@@ -6272,7 +6551,7 @@ void Application::MountDocumentToDrive(int drive, uint32_t docId)
         return;
     if (doc->IsHardfile()) {
         m_errorMessage =
-            fmt::format("'{}' is a hard-disk image. Mount it on DH0 or DH1 in the "
+            fmt::format("'{}' is a hard-disk image. Mount it on a hard drive in the "
                         "Hard Drives window instead of a floppy drive.",
                         std::filesystem::path(doc->currentFilePath).filename().string());
         m_showErrorModal = true;
@@ -6283,8 +6562,9 @@ void Application::MountDocumentToDrive(int drive, uint32_t docId)
     const auto& bytes = useRaw ? doc->emulatorImageBytes : doc->volume.GetImageContent();
     // PuAE detects the format by content magic, but the temp file's extension
     // routes the libretro loader: ".ipf" → CAPS, ".scp" → the flux reader,
-    // everything else → the native reader (which handles raw ADF and UAE-1ADF
-    // alike). Only IPF starts "CAPS" and only a flux dump starts "SCP".
+    // ".fdi" → fdi2raw, everything else → the native reader (which handles raw ADF
+    // and UAE-1ADF alike). Only IPF starts "CAPS", only a flux dump starts "SCP"
+    // and only an FDI starts with its signature.
     const bool isIpfBytes = bytes.size() >= 4 && bytes[0] == 'C' && bytes[1] == 'A' &&
                             bytes[2] == 'P' && bytes[3] == 'S';
     const bool isScpBytes =
@@ -6294,6 +6574,8 @@ void Application::MountDocumentToDrive(int drive, uint32_t docId)
         fileExt = "ipf";
     else if (useRaw && isScpBytes)
         fileExt = "scp";
+    else if (useRaw && core::FdiConverter::IsFdi(bytes))
+        fileExt = "fdi";
 
     std::string name = doc->currentFilePath.empty()
                            ? "Untitled"
@@ -6314,8 +6596,8 @@ void Application::MountFileToDriveAsDocument(int drive)
     }
 
     nfdchar_t* outPath = nullptr;
-    nfdfilteritem_t filters[1] = {{"Amiga disk image", "adf,dms,ipf,scp,zip"}};
-    const nfdresult_t result = NFD_OpenDialog(&outPath, filters, 1, nullptr);
+    nfdfilteritem_t filters[1] = {{"Amiga disk image", "adf,adz,dms,ipf,scp,fdi,raw,zip,7z"}};
+    const nfdresult_t result = core::NfdOpenDialog(&outPath, filters, 1, nullptr);
 
     // NFD_OpenDialog blocks and can miss key-up events.
     ImGui::GetIO().ClearInputKeys();
@@ -6343,6 +6625,14 @@ std::string DocSourceKind(const DiskDocument* doc)
 {
     if (doc->IsHardfile())
         return "hardfile";
+    // Every format the emulator is handed raw has its own kind: they were all "ipf" once,
+    // and a restored FDI came back tagged IPF.
+    if (!doc->loadedExtAdfPath.empty())
+        return "extadf";
+    if (!doc->loadedScpPath.empty())
+        return "scp";
+    if (!doc->loadedFdiPath.empty())
+        return "fdi";
     if (!doc->loadedIpfPath.empty() || !doc->emulatorImageBytes.empty())
         return "ipf";
     if (!doc->loadedDmsPath.empty())
@@ -6389,12 +6679,12 @@ core::PeekSession Application::BuildPeekSession()
             pd.readOnly = doc->hostDirectory->IsReadOnly();
             pd.directoryFingerprint = doc->hostDirectory->GetScan().fingerprint;
             if (pd.assignedDevice) {
-                const auto& effective =
-                    m_emulatorView->GetEmulator()
-                        ->GetHostMountService()
-                        .GetEffectiveMounts()[static_cast<size_t>(*pd.assignedDevice)];
-                pd.effectiveMount = effective.enabled && effective.hostDirectory ==
-                                                             doc->hostDirectory->GetCanonicalRoot();
+                const auto* effective =
+                    m_emulatorView->GetEmulator()->GetHostMountService().FindEffectiveMount(
+                        *pd.assignedDevice);
+                pd.effectiveMount =
+                    effective && effective->enabled &&
+                    effective->hostDirectory == doc->hostDirectory->GetCanonicalRoot();
             }
         } else if (doc->IsHardfile()) {
             // Referenced, never embedded: a hardfile can be a gigabyte.
@@ -6421,21 +6711,21 @@ core::PeekSession Application::BuildPeekSession()
     const auto& mountService = m_emulatorView->GetEmulator()->GetHostMountService();
     const auto& mounts = m_emulatorView->IsRunning() ? mountService.GetEffectiveMounts()
                                                      : mountService.GetConfiguredMounts();
-    for (size_t index = 0; index < mounts.size(); ++index) {
-        if (!mounts[index].enabled)
+    for (const auto& mount : mounts) {
+        if (!mount.enabled)
             continue;
         core::PeekMountReference reference;
-        reference.descriptor = mounts[index];
+        reference.descriptor = mount;
         reference.descriptor.source = core::HostMountSource::RestoredSession;
-        if (mounts[index].IsHardfile()) {
+        if (mount.IsHardfile()) {
             // A hardfile is referenced, never embedded, and has no directory fingerprint.
-            reference.originalPath = mounts[index].hardfilePath.string();
-            s.hostMounts[index] = std::move(reference);
+            reference.originalPath = mount.hardfilePath.string();
+            s.hostMounts.push_back(std::move(reference));
             continue;
         }
         for (const auto& doc : s.documents) {
             if (doc.kind != core::DocumentKind::HostDirectory ||
-                doc.canonicalPath != mounts[index].hostDirectory.string())
+                doc.canonicalPath != mount.hostDirectory.string())
                 continue;
             reference.originalPath = doc.originalPath;
             reference.documentId = doc.id;
@@ -6443,17 +6733,17 @@ core::PeekSession Application::BuildPeekSession()
             break;
         }
         if (reference.originalPath.empty())
-            reference.originalPath = mounts[index].hostDirectory.string();
+            reference.originalPath = mount.hostDirectory.string();
         if (reference.documentId == 0) {
             core::HostDirectoryDocument fingerprintSource;
             std::string fingerprintError;
-            if (fingerprintSource.Open(mounts[index].hostDirectory, true, fingerprintError))
+            if (fingerprintSource.Open(mount.hostDirectory, true, fingerprintError))
                 reference.directoryFingerprint = fingerprintSource.GetScan().fingerprint;
             else
                 Logger::Warn("Session save: unable to fingerprint '{}': {}",
-                             mounts[index].hostDirectory.string(), fingerprintError);
+                             mount.hostDirectory.string(), fingerprintError);
         }
-        s.hostMounts[index] = std::move(reference);
+        s.hostMounts.push_back(std::move(reference));
     }
     s.hardDriveControllerRoms = mountService.GetControllerRoms();
     s.cdImage = m_emulatorView->GetCdStatus().source.string();
@@ -6516,7 +6806,7 @@ core::PeekSession Application::BuildPeekSession()
     }
 
     // Breakpoints / watchpoints.
-    if (auto* bpv = m_debuggerView->GetBreakpointsView())
+    if (auto* bpv = Breakpoints())
         s.breakpoints = bpv->ExportEntries();
 
     // View / navigation state.
@@ -6620,7 +6910,7 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
             if (found == docPtr->hostEntryIds.end())
                 return;
             const nfdpathset_t* paths = nullptr;
-            if (NFD_OpenDialogMultiple(&paths, nullptr, 0, nullptr) != NFD_OKAY)
+            if (core::NfdOpenDialogMultiple(&paths, nullptr, 0, nullptr) != NFD_OKAY)
                 return;
             nfdpathsetsize_t count = 0;
             NFD_PathSet_GetCount(paths, &count);
@@ -6704,7 +6994,7 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
         doc->fileListView->SetOnLocateDirectory([this, docPtr](uint32_t) {
             nfdchar_t* selected = nullptr;
             const auto original = docPtr->hostDirectory->GetOriginalRoot().string();
-            if (NFD_PickFolder(&selected, original.empty() ? nullptr : original.c_str()) !=
+            if (core::NfdPickFolder(&selected, original.empty() ? nullptr : original.c_str()) !=
                     NFD_OKAY ||
                 !selected)
                 return;
@@ -6765,8 +7055,16 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
     doc->loadedZipEntryName = pd.zipEntryName;
     doc->forceUnsaved = pd.forceUnsaved;
     doc->lastHexViewBlock = pd.lastHexViewBlock;
-    if (pd.sourceKind == "ipf" && !pd.ipfBytes.empty()) {
-        doc->loadedIpfPath = pd.originalPath;
+    if (!pd.ipfBytes.empty() && (pd.sourceKind == "ipf" || pd.sourceKind == "extadf" ||
+                                 pd.sourceKind == "scp" || pd.sourceKind == "fdi")) {
+        // The raw image the emulator runs. A session written before the formats had kinds
+        // of their own calls them all "ipf": the bytes say which they are.
+        const auto& raw = pd.ipfBytes;
+        std::string& path = core::FdiConverter::IsFdi(raw)         ? doc->loadedFdiPath
+                            : core::ScpConverter::IsScp(raw)       ? doc->loadedScpPath
+                            : core::ExtAdfConverter::IsExtAdf(raw) ? doc->loadedExtAdfPath
+                                                                   : doc->loadedIpfPath;
+        path = pd.originalPath;
         doc->emulatorImageBytes = pd.ipfBytes;
     } else if (pd.sourceKind == "dms") {
         doc->loadedDmsPath = pd.originalPath;
@@ -6809,9 +7107,7 @@ bool Application::RecoverRestoredHostMount(DiskDocument* doc, std::string& outEr
         profile.modelId = m_emulatorView->GetCurrentModelId();
 
     const auto device = *doc->hostDirectory->GetAssignedDevice();
-    const size_t index = static_cast<size_t>(device);
-    auto& mount = profile.mounts[index];
-    mount.device = device;
+    auto& mount = core::EnsureHostMount(profile.mounts, device);
     mount.enabled = true;
     mount.hostDirectory = doc->hostDirectory->GetCanonicalRoot();
     mount.volumeLabel = doc->hostDirectory->GetVolumeLabel().empty()
@@ -6870,7 +7166,7 @@ bool Application::RestorePeekSession(core::PeekSession& session)
 
     const bool hasRestoredMounts =
         std::any_of(session.hostMounts.begin(), session.hostMounts.end(),
-                    [](const auto& mount) { return mount && mount->descriptor.enabled; });
+                    [](const auto& mount) { return mount.descriptor.enabled; });
     if (m_documents.empty() && !hasRestoredMounts) {
         Logger::Warn("Session restore: no documents in .peek");
         m_sessionNotes = session.notes;
@@ -6962,48 +7258,49 @@ bool Application::RestorePeekSession(core::PeekSession& session)
         profile.modelId = session.modelId;
         profile.controllerRoms = session.hardDriveControllerRoms;
         profile.cdImage = m_emulatorView->GetEmulator()->GetConfiguredCdImage();
-        for (size_t index = 0; index < session.hostMounts.size(); ++index) {
-            profile.mounts[index].device = static_cast<core::HostMountDevice>(index);
-            if (!session.hostMounts[index])
-                continue;
-            profile.mounts[index] = session.hostMounts[index]->descriptor;
-            profile.mounts[index].source = core::HostMountSource::RestoredSession;
+        for (const auto& reference : session.hostMounts) {
+            auto mount = reference.descriptor;
+            mount.source = core::HostMountSource::RestoredSession;
             std::error_code ec;
-            if (profile.mounts[index].IsHardfile()) {
-                if (!std::filesystem::is_regular_file(profile.mounts[index].hardfilePath, ec)) {
+            if (mount.IsHardfile()) {
+                const auto* saved =
+                    core::FindHostMount(m_userPrefs.Get().hostDirectoryMounts, mount.device);
+                if (!std::filesystem::is_regular_file(mount.hardfilePath, ec)) {
                     Logger::Warn("Session restore: hardfile '{}' is missing; {} left empty",
-                                 profile.mounts[index].hardfilePath.string(),
-                                 core::HostMountDeviceName(profile.mounts[index].device));
-                    profile.mounts[index].enabled = false;
-                } else if (!profile.mounts[index].readOnly &&
+                                 mount.hardfilePath.string(),
+                                 core::HostMountDeviceName(mount.device));
+                    mount.enabled = false;
+                } else if (!mount.readOnly &&
                            !core::RestoredHardfileMayWrite(
-                               profile.mounts[index],
-                               m_userPrefs.Get().hostDirectoryMounts[index])) {
-                    profile.mounts[index].readOnly = true;
-                    readOnlyHardfiles.push_back(fmt::format(
-                        "{} ({})", core::HostMountDeviceName(profile.mounts[index].device),
-                        profile.mounts[index].hardfilePath.string()));
+                               mount, saved ? *saved : core::DefaultHostMount(mount.device))) {
+                    mount.readOnly = true;
+                    readOnlyHardfiles.push_back(fmt::format("{} ({})",
+                                                            core::HostMountDeviceName(mount.device),
+                                                            mount.hardfilePath.string()));
                 }
-            } else if (!std::filesystem::is_directory(profile.mounts[index].hostDirectory, ec)) {
-                profile.mounts[index].enabled = false;
-            } else if (session.hostMounts[index]->documentId == 0) {
+            } else if (!std::filesystem::is_directory(mount.hostDirectory, ec)) {
+                mount.enabled = false;
+            } else if (reference.documentId == 0) {
                 core::HostDirectoryDocument fingerprintSource;
                 std::string fingerprintError;
-                if (fingerprintSource.Open(profile.mounts[index].hostDirectory, true,
-                                           fingerprintError) &&
-                    fingerprintSource.GetScan().fingerprint !=
-                        session.hostMounts[index]->directoryFingerprint) {
-                    changedMountDirectories.push_back(profile.mounts[index].hostDirectory.string());
+                if (fingerprintSource.Open(mount.hostDirectory, true, fingerprintError) &&
+                    fingerprintSource.GetScan().fingerprint != reference.directoryFingerprint) {
+                    changedMountDirectories.push_back(mount.hostDirectory.string());
                     Logger::Warn("Session restore: mounted directory '{}' changed since snapshot",
-                                 profile.mounts[index].hostDirectory.string());
+                                 mount.hostDirectory.string());
                 }
             }
+            core::EnsureHostMount(profile.mounts, mount.device) = std::move(mount);
         }
+        // Through the machine, as PowerOn() below is: the core is verified, the breakpoints and
+        // everything else keyed to the old machine hear of the new one. Like PowerOn(), it
+        // leaves the pause, a pending run-until-frame and turbo as they are.
         std::string error;
-        auto* emulator = m_emulatorView->GetEmulator();
-        if (!m_emulatorView->IsCoreLoaded())
-            emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
-        booted = emulator->StartHostMountProfile(profile, error);
+        core::BootRequest request;
+        request.kind = core::BootRequest::Kind::MountProfile;
+        request.profile = profile;
+        request.freshRunState = false;
+        booted = m_machine->Boot(request, error);
         if (booted)
             m_emulatorView->FlushPendingDisks();
         else if (!error.empty())
@@ -7075,7 +7372,7 @@ bool Application::RestorePeekSession(core::PeekSession& session)
 
         // 7. Re-inject breakpoints. The core has now executed frames (during warm-up and
         //    inside retro_unserialize), so the debugger accepts "f"/"w" commands.
-        if (auto* bpv = m_debuggerView->GetBreakpointsView())
+        if (auto* bpv = Breakpoints())
             bpv->ImportEntries(session.breakpoints);
     }
 
@@ -7171,14 +7468,14 @@ void Application::SaveSessionAs()
 
     nfdchar_t* outPath = nullptr;
     nfdfilteritem_t filterItem[1] = {{"PEEKaboo Session", "peek"}};
-    nfdresult_t result = NFD_SaveDialog(&outPath, filterItem, 1, nullptr, defaultName.c_str());
+    nfdresult_t result = core::NfdSaveDialog(&outPath, filterItem, 1, nullptr, defaultName.c_str());
 
     // NFD_SaveDialog blocks and can miss key-up events.
     ImGui::GetIO().ClearInputKeys();
 
     if (result != NFD_OKAY) {
         if (result == NFD_ERROR)
-            Logger::Error("NFD Error: {}", NFD_GetError());
+            Logger::Error("NFD Error: {}", core::NfdError());
         return;
     }
 
@@ -7195,13 +7492,13 @@ void Application::OpenSession()
 {
     nfdchar_t* outPath = nullptr;
     nfdfilteritem_t filterItem[1] = {{"PEEKaboo Session", "peek"}};
-    nfdresult_t result = NFD_OpenDialog(&outPath, filterItem, 1, nullptr);
+    nfdresult_t result = core::NfdOpenDialog(&outPath, filterItem, 1, nullptr);
 
     ImGui::GetIO().ClearInputKeys();
 
     if (result != NFD_OKAY) {
         if (result == NFD_ERROR)
-            Logger::Error("NFD Error: {}", NFD_GetError());
+            Logger::Error("NFD Error: {}", core::NfdError());
         return;
     }
 
@@ -7443,7 +7740,7 @@ void Application::StepInstructionEmulator()
             if (!m_emulatorView->IsPaused()) {
                 m_emulatorView->TogglePause();
             }
-            m_emulatorView->StepInstruction();
+            m_emulatorView->StepInstructionOrWake();
         }
     }
 }
@@ -7458,11 +7755,9 @@ void Application::ResetEmulator()
 {
     if (!m_emulatorView || !m_emulatorView->IsRunning())
         return;
+    // The machine's memory map is rebuilt by the reset; the debugger's windows hear of the new
+    // machine themselves (DebuggerView::OnNewMachine) and re-read their regions.
     m_emulatorView->Reset();
-    // The machine's memory map is rebuilt by the reset, so the debugger's cached regions are
-    // stale - the toolbar's Reset button does the same.
-    if (m_debuggerView)
-        m_debuggerView->MarkMemoryRegionsDirty();
 }
 
 void Application::EjectEmulatorDisk()
@@ -7496,6 +7791,131 @@ bool Application::IsEmulatorTurbo() const
     return false;
 }
 
+std::string Application::SaveNamedState(const std::string& name, bool persist, std::string& warning)
+{
+    warning.clear();
+    if (!m_machine)
+        return "emulator not available";
+    // The machine's one save path, the console's and the tools' too: the store's own warning
+    // and what a registered caveat says (a drive backed by real hardware) come back in it.
+    const auto r = m_machine->SaveState(name, persist);
+    warning = r.warning;
+    return r.error;
+}
+
+std::string Application::LoadNamedState(const std::string& name)
+{
+    if (!m_machine)
+        return "emulator not available";
+    // The machine's one restore path: the breakpoints are re-read and the listeners hear of the
+    // restore - the timeline stops replaying onto a machine it no longer describes, and the
+    // debugger re-reads its memory map. A refused restore disturbs nothing.
+    const auto r = m_machine->LoadState(name);
+    return r.ok ? std::string{} : r.error;
+}
+
+bool Application::ImportUssFile(const std::string& path, bool interactive)
+{
+    auto* emu = m_machine ? &m_machine->Emulator() : nullptr;
+    // A state needs a machine to be restored onto; it brings its own CPU, chipset and memory.
+    if (emu && !emu->IsGameLoaded())
+        RunAdf();
+    const auto file = std::filesystem::u8path(path);
+    const std::string name = core::UssSnapshotName(file);
+    core::UssImportResult r;
+    if (!emu || !emu->IsGameLoaded()) {
+        r.error = "no machine could be started to restore it onto";
+    } else {
+        // Followed by what LoadNamedState's restore is (core::Machine::ImportUssState).
+        r = m_machine->ImportUssState(file, name);
+    }
+    for (const auto& note : r.notes)
+        Logger::Info("State import: {}", note);
+    if (!r.ok) {
+        Logger::Error("State import {}: {}", path, r.error);
+        if (interactive) {
+            m_errorMessage = "Could not import the state: " + r.error;
+            m_showErrorModal = true;
+        }
+        return false;
+    }
+    const std::string fileName = reinterpret_cast<const char*>(file.filename().u8string().c_str());
+    m_emulatorView->FlashMessage("Imported " + fileName);
+    // What is missing is worth more on the status line than what was found.
+    std::string caveats;
+    for (const auto& note : r.notes)
+        if (note.find("is not in the ROM folder") != std::string::npos ||
+            note.find("not on this PC") != std::string::npos)
+            caveats += (caveats.empty() ? "" : "; ") + note;
+    if (!r.warning.empty())
+        caveats += (caveats.empty() ? "" : "; ") + r.warning;
+    m_saveStatesView->SetStatus(
+        fmt::format("Imported {} as '{}'.{}", fileName, name, caveats.empty() ? "" : " " + caveats),
+        false);
+    m_saveStatesView->Select(name);
+    Logger::Info("State import: {} restored, kept as '{}'", path, name);
+    m_emulatorView->Open();
+    return true;
+}
+
+void Application::SaveStateSlot(int slot)
+{
+    if (slot < 1 || slot > core::EmulatorStateStore::kSlotCount)
+        return;
+    const std::string name = core::EmulatorStateStore::SlotName(slot);
+    std::string warning;
+    const std::string err = SaveNamedState(name, true, warning);
+    const std::string text =
+        err.empty() ? fmt::format("Saved slot {}", slot) : fmt::format("Slot {}: {}", slot, err);
+    m_emulatorView->FlashMessage(text);
+    m_saveStatesView->SetStatus(err.empty() ? text + (warning.empty() ? "." : ". " + warning) : err,
+                                !err.empty());
+    if (err.empty())
+        m_saveStatesView->Select(name);
+    Logger::Info("Save states: {}{}", text, warning.empty() ? "" : " (" + warning + ")");
+}
+
+void Application::LoadStateSlot(int slot)
+{
+    if (slot < 1 || slot > core::EmulatorStateStore::kSlotCount)
+        return;
+    const std::string name = core::EmulatorStateStore::SlotName(slot);
+    const std::string err = LoadNamedState(name);
+    const std::string text =
+        err.empty() ? fmt::format("Loaded slot {}", slot) : fmt::format("Slot {}: {}", slot, err);
+    m_emulatorView->FlashMessage(text);
+    m_saveStatesView->SetStatus(err.empty() ? text + "." : err, !err.empty());
+    if (err.empty())
+        m_saveStatesView->Select(name);
+    Logger::Info("Save states: {}", text);
+}
+
+void Application::FreezeCartridge()
+{
+    if (!m_emulatorView)
+        return;
+    std::string message;
+    const bool ok = m_emulatorView->GetRunControl().FreezeCartridge(message);
+    const std::string text = ok ? "Frozen: " + message : "Freeze: " + message;
+    m_emulatorView->FlashMessage(text);
+    Logger::Info("Freezer cartridge: {}", text);
+}
+
+bool Application::IsCartridgePlugged() const
+{
+    const auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    return emu && emu->GetCartridgeKind() != 0;
+}
+
+uint32_t Application::UsedStateSlots()
+{
+    uint32_t used = 0;
+    for (int i = 1; i <= core::EmulatorStateStore::kSlotCount; ++i)
+        if (m_machine && m_machine->States().Info(core::EmulatorStateStore::SlotName(i)))
+            used |= 1u << i;
+    return used;
+}
+
 bool Application::IsEmulatorRunning() const
 {
     if (m_emulatorView)
@@ -7522,6 +7942,8 @@ void Application::ShowPreferences() { m_preferencesView->Open(); }
 void Application::ShowAppearancePreferences() { m_preferencesView->OpenAppearance(); }
 
 void Application::ShowSystemFilesPreferences() { m_preferencesView->OpenSystemFiles(); }
+
+void Application::ShowInputPreferences() { m_preferencesView->OpenInput(); }
 
 void Application::ShowSetupWizard() { m_onboardingView->Open(); }
 
@@ -7860,7 +8282,7 @@ std::vector<uint32_t> Application::DropBreakpointsFromPreviousBuild(const std::s
     const auto& map = m_compiledProgram.HunkMap();
     if (!map.IsRelocated())
         return dropped;
-    auto* bps = m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    auto* bps = Breakpoints();
     if (!bps)
         return dropped;
     for (const auto& b : bps->ListPcBreakpoints()) {
@@ -7884,6 +8306,15 @@ std::vector<uint32_t> Application::DropBreakpointsFromPreviousBuild(const std::s
 
 void Application::OnPeekabooRunRequested(const PeekabooRunRequest& request)
 {
+    std::string error;
+    if (!RunCompiledProgram(request, error)) {
+        m_errorMessage = error;
+        m_showErrorModal = true;
+    }
+}
+
+bool Application::RunCompiledProgram(const PeekabooRunRequest& request, std::string& error)
+{
     Logger::Info("Peekaboo: launching compiled executable — {}", request.program);
     // Before LoadDebugInfo replaces the section map that says where the last build lived.
     m_compiledProgram.SetDroppedBreakpoints(DropBreakpointsFromPreviousBuild(request.program));
@@ -7896,9 +8327,8 @@ void Application::OnPeekabooRunRequested(const PeekabooRunRequest& request)
         if (!launched) {
             if (launchMode == "host_directory") {
                 Logger::Error("Peekaboo: host-directory launch failed — {}", fastLaunchError);
-                m_errorMessage = "Fast compile-and-run failed:\n" + fastLaunchError;
-                m_showErrorModal = true;
-                return;
+                error = "Fast compile-and-run failed:\n" + fastLaunchError;
+                return false;
             }
             Logger::Warn("Peekaboo: host-directory launch failed; using bootable ADF — {}",
                          fastLaunchError);
@@ -7911,9 +8341,8 @@ void Application::OnPeekabooRunRequested(const PeekabooRunRequest& request)
         std::string adfError;
         if (!m_compiledProgram.RunViaBootableAdf(request.program, adfError)) {
             Logger::Error("Peekaboo: compatibility launch failed — {}", adfError);
-            m_errorMessage = "Compile-and-run failed:\n" + adfError;
-            m_showErrorModal = true;
-            return;
+            error = "Compile-and-run failed:\n" + adfError;
+            return false;
         }
     }
     m_compiledProgram.LoadDebugInfo(request.program);
@@ -7925,6 +8354,7 @@ void Application::OnPeekabooRunRequested(const PeekabooRunRequest& request)
     }
     if (request.focus)
         FocusWindow();
+    return true;
 }
 
 std::vector<ui::WindowState> Application::GetWindowStates()
@@ -7936,6 +8366,10 @@ std::vector<ui::WindowState> Application::GetWindowStates()
     std::vector<ui::WindowState> states = {
         {"Amiga Emulator", m_emulatorView->GetOpenStatePtr(), true, "", ICON_FA_GAMEPAD,
          "Amiga Emulator"},
+        {"Save States", m_saveStatesView->GetOpenStatePtr(), false, "", ICON_FA_TABLE_LIST,
+         "Save States"},
+        {"Amiga Keyboard", m_amigaKeyboardView->GetOpenStatePtr(), false, "", ICON_FA_TABLE_CELLS,
+         "Amiga Keyboard"},
         // The "Disk" group is the top-level Disk menu, which lists these itself in a deliberate
         // order - View > Windows skips the group, so this is not their menu home. Kept together
         // and in menu order here so the registry reads the way the menu does.
@@ -8044,6 +8478,14 @@ std::vector<ui::WindowState> Application::GetWindowStates()
          ICON_FA_CALCULATOR, "Blitter Minterm"},
         {"DMA Stats", m_dmaStatsView->GetOpenStatePtr(), false, "Debugger", ICON_FA_CHART_COLUMN,
          "DMA Stats##dma_stats"},
+        {"Chipset Checks", m_chipChecksView->GetOpenStatePtr(), false, "Debugger",
+         ICON_FA_TRIANGLE_EXCLAMATION, "Chipset Checks"},
+        {"Waveform", m_waveformView->GetOpenStatePtr(), false, "Debugger", ICON_FA_CLOCK,
+         "Waveform"},
+        {"Fault Injection", m_faultInjectionView->GetOpenStatePtr(), false, "Debugger",
+         ICON_FA_FLASK, "FaultInjection"},
+        {"CD Trace", m_cdTraceView->GetOpenStatePtr(), false, "Debugger", ICON_FA_COMPACT_DISC,
+         "CdTrace"},
         // Grouped so View > Windows skips it: its menu home is Search > Advanced Find..., which
         // already toggles this same flag and ticks when the window is open. The entry stays in
         // the registry because workspaces and the MCP UI tools address it by name.
@@ -8307,7 +8749,7 @@ void Application::RenderToolbar(float dpi_scale)
     // File Group
     if (ImGui::Button(ICON_FA_FOLDER_OPEN "##Open", btnSize)) {
         nfdchar_t* outPath;
-        if (NFD_OpenDialog(&outPath, nullptr, 0, nullptr) == NFD_OKAY) {
+        if (core::NfdOpenDialog(&outPath, nullptr, 0, nullptr) == NFD_OKAY) {
             LoadAdf(outPath);
             NFD_FreePath(outPath);
         }
@@ -8457,7 +8899,6 @@ void Application::RenderToolbar(float dpi_scale)
     ImGui::BeginDisabled(!emuRunning);
     if (ImGui::Button(ICON_FA_ARROW_ROTATE_RIGHT "##Reset", btnSize)) {
         m_emulatorView->Reset();
-        m_debuggerView->MarkMemoryRegionsDirty();
     }
     ImGui::SetItemTooltip("Reset Emulator");
     ImGui::EndDisabled();
@@ -8469,6 +8910,25 @@ void Application::RenderToolbar(float dpi_scale)
     }
     ImGui::SetItemTooltip("Eject Disk from Emulator");
     ImGui::EndDisabled();
+
+    // The freezer cartridge's button, red like the one on the cartridge. The same press as
+    // Emulator > Freeze Cartridge and Alt+F12, and enabled when that is.
+    ImGui::SameLine();
+    {
+        const bool cartridge = IsCartridgePlugged();
+        ImGui::BeginDisabled(!emuRunning || !cartridge);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.12f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.18f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.95f, 0.28f, 0.28f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        if (ImGui::Button(ICON_FA_SNOWFLAKE "##Freeze", btnSize))
+            FreezeCartridge();
+        ImGui::PopStyleColor(4);
+        ImGui::SetItemTooltip(cartridge ? "Freeze (Alt+F12)"
+                                        : "Freeze (Alt+F12) - choose a freezer cartridge in "
+                                          "Preferences > CPU & Chipset");
+        ImGui::EndDisabled();
+    }
 
     ImGui::SameLine();
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
@@ -8498,7 +8958,7 @@ void Application::RenderToolbar(float dpi_scale)
     ImGui::SameLine();
     ImGui::BeginDisabled(!emuRunning || !m_emulatorView->IsPaused());
     if (ImGui::Button(ICON_FA_ANGLE_RIGHT "##StepInstruction", btnSize)) {
-        m_emulatorView->StepInstruction();
+        m_emulatorView->StepInstructionOrWake();
     }
     ImGui::SetItemTooltip("Step Instruction");
     ImGui::EndDisabled();
@@ -8522,10 +8982,15 @@ void Application::RenderToolbar(float dpi_scale)
     if (ImGui::Button(ICON_FA_SHARE "##NextLine", btnSize))
         SourceStepEmulator(core::SourceStepKind::Over);
     ImGui::SetItemTooltip("Next Line (F10)");
+    ImGui::EndDisabled();
+    // Step Out needs no line table: without one it is the CPU-level step out.
     ImGui::SameLine();
+    ImGui::BeginDisabled(!(emuRunning && m_emulatorView->IsPaused()));
     if (ImGui::Button(ICON_FA_ARROW_TURN_UP "##StepOut", btnSize))
         SourceStepEmulator(core::SourceStepKind::Out);
-    ImGui::SetItemTooltip("Step Out (Shift+F11)");
+    ImGui::SetItemTooltip(HasSourceLines() ? "Step Out (Shift+F11)"
+                                           : "Step Out (Shift+F11): run until this subroutine "
+                                             "returns");
     ImGui::EndDisabled();
 
     ImGui::SameLine();

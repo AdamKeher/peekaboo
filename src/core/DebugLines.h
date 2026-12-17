@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -132,6 +133,25 @@ public:
 
     /// Source paths this line table covers.
     [[nodiscard]] const std::vector<std::string>& Files() const { return m_files; }
+
+    // A line table built from something other than DWARF (a hunk executable's LINE debug
+    // blocks): rows in address order, each running to the next and the last to `end`. Every
+    // row is a statement start. AddFile gives the fileId for a path.
+    struct SequenceRow
+    {
+        uint32_t address = 0;
+        uint32_t line = 0;
+        uint32_t fileId = 0;
+    };
+    uint32_t AddFile(const std::string& path) { return InternFile(path); }
+    void AddSequence(const std::vector<SequenceRow>& rows, uint32_t end);
+    void AddSequence(const std::string& file,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& addressLine, uint32_t end);
+
+    // Every stretch of code with a line: [lo, hi) link-time, the file id (into Files()) and the
+    // line. In address order; a line usually comes up several times.
+    void ForEachRange(const std::function<void(uint32_t lo, uint32_t hi, uint32_t fileId,
+                                               uint32_t line)>& fn) const;
 
     /**
      * @brief Score how well a DWARF path matches a path the editor supplied.

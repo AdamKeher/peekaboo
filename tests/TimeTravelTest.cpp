@@ -1,232 +1,297 @@
 #include <gtest/gtest.h>
 
-#include <cstring>
-#include <map>
+#include <algorithm>
+#include <cstddef>
 #include <string>
+#include <vector>
 
 #include "core/TimeTravel.h"
 
-using adm::core::TimePosition;
 using adm::core::TimeTravel;
+using adm::core::WriteRecord;
 
 namespace {
 
 /**
- * A toy deterministic machine: executing instruction i of frame f puts the PC at a value
- * derived from (f, i). That makes "did the replay land where history says" checkable exactly,
- * which is the property TimeTravel exists to guarantee.
+ * A deterministic toy machine. Position p always runs at PcAt(p); a frame-start state exists
+ * every kFrame instructions from `oldestEntry` to `newestEntry`; history wrote `writes`. The
+ * ring covers positions at or after `ringFloor`. That makes "did the replay land where
+ * history says" checkable exactly, which is what TimeTravel exists to guarantee.
  */
 struct FakeMachine
 {
-    static constexpr uint32_t kInstructionsPerFrame = 5000;
+    static constexpr uint64_t kFrame = 1000;
 
-    uint64_t frame = 0;
-    uint32_t index = 0;
-    uint64_t oldest = 0, newest = 0;
+    uint64_t pos = 0;
+    uint64_t oldestEntry = 0;
+    uint64_t newestEntry = 0;
+    uint64_t ringFloor = 0;
+    bool diverge = false; // replay reaches each position at a different PC than history
+    bool quiet = false;
+    bool ranLoud = false; // a replay ran while not quiet
+    int restores = 0;
+    int runs = 0;
+    std::vector<WriteRecord> writes; // what history wrote, in position order
+    uint32_t watchLo = 0, watchHi = 0;
+    std::vector<WriteRecord> logged;
 
-    int restores = 0;      // frame restores performed
-    int loads = 0;         // checkpoint restores performed
-    uint64_t replayed = 0; // instructions replayed, the cost this class is meant to minimise
-
-    // Flip to make replay produce different PCs than history recorded.
-    bool diverge = false;
-
-    static uint32_t PcAt(uint64_t f, uint32_t i)
-    {
-        return 0x00C00000u + static_cast<uint32_t>(f * 0x100 + i * 2);
-    }
-    uint32_t Pc() const { return PcAt(frame, index) + (diverge ? 0x2000u : 0u); }
+    static uint32_t PcAt(uint64_t p) { return 0x00010000u + static_cast<uint32_t>(p % 4096) * 2; }
 
     TimeTravel::Deps Deps()
     {
         TimeTravel::Deps d;
-        d.restoreFrame = [this](uint64_t f) {
-            if (f < oldest || f > newest)
+        d.position = [this] { return pos; };
+        d.restoreBefore = [this](uint64_t target, uint64_t& landed, std::string& err) {
+            if (target < oldestEntry) {
+                err = "before history";
                 return false;
+            }
+            landed = std::min(newestEntry, target - (target - oldestEntry) % kFrame);
+            pos = landed;
             ++restores;
-            frame = f;
-            index = 0;
             return true;
         };
-        d.recordedRange = [this](uint64_t& o, uint64_t& n) {
-            o = oldest;
-            n = newest;
-            return true;
+        d.runToward = [this](uint64_t target, std::string&) {
+            ++runs;
+            if (!quiet)
+                ranLoud = true;
+            const uint64_t frameEnd = (pos / kFrame + 1) * kFrame;
+            const uint64_t stop = std::min(target, frameEnd);
+            for (const auto& w : writes) {
+                if (w.pos >= pos && w.pos < stop && w.addr < watchHi && w.addr + w.size > watchLo)
+                    logged.push_back(w);
+            }
+            pos = stop;
+            return pos == target ? 1 : 0;
         };
-        d.replayInstructions = [this](uint32_t n) {
-            index += n;
-            replayed += n;
-            return true;
-        };
-        d.currentPc = [this] { return Pc(); };
-        d.recordedPc = [this](uint64_t f, uint32_t i, uint32_t& out) {
-            if (f < oldest || f > newest || i > kInstructionsPerFrame)
+        d.currentPc = [this] { return PcAt(pos) + (diverge ? 0x2000u : 0u); };
+        d.recordedPc = [this](uint64_t p, uint32_t& pc) {
+            if (p < ringFloor)
                 return false;
-            out = PcAt(f, i); // history, unaffected by `diverge`
+            pc = PcAt(p);
             return true;
         };
-        d.frameInstructionCount = [this](uint64_t f, uint32_t& out) {
-            if (f < oldest || f > newest)
-                return false;
-            out = kInstructionsPerFrame + 1; // indices 0..kInstructionsPerFrame
+        d.findPc = [this](uint64_t from, uint64_t lo, const std::vector<uint32_t>& pcs,
+                          uint64_t& found, uint64_t& covered) {
+            covered = from;
+            for (uint64_t p = from; p > lo && p > ringFloor;) {
+                --p;
+                covered = p;
+                if (std::find(pcs.begin(), pcs.end(), PcAt(p)) != pcs.end()) {
+                    found = p;
+                    return true;
+                }
+            }
+            return false;
+        };
+        d.oldestPosition = [this](uint64_t& o) {
+            o = oldestEntry;
             return true;
         };
-        d.saveState = [this] {
-            // Encode the position; enough for the checkpoint ladder to be exercised.
-            std::vector<uint8_t> s(12);
-            std::memcpy(s.data(), &frame, 8);
-            std::memcpy(s.data() + 8, &index, 4);
-            return s;
+        d.setQuiet = [this](bool q) { quiet = q; };
+        d.setWriteWatch = [this](uint32_t lo, uint32_t hi) {
+            watchLo = lo;
+            watchHi = hi;
+            logged.clear();
         };
-        d.loadState = [this](const std::vector<uint8_t>& s) {
-            if (s.size() != 12)
-                return false;
-            ++loads;
-            std::memcpy(&frame, s.data(), 8);
-            std::memcpy(&index, s.data() + 8, 4);
-            return true;
-        };
+        d.takeWrites = [this] { return logged; };
         return d;
     }
 };
 
+WriteRecord Write(uint64_t pos, uint32_t addr, uint32_t value = 0, uint8_t source = 0)
+{
+    WriteRecord w;
+    w.pos = pos;
+    w.pc = FakeMachine::PcAt(pos);
+    w.addr = addr;
+    w.value = value;
+    w.size = 2;
+    w.source = source;
+    return w;
+}
+
 } // namespace
 
-TEST(TimeTravelTest, SeeksToAnExactPosition)
+// The core copies adm_wlog_entry_t out byte for byte.
+TEST(TimeTravelTest, WriteRecordLayoutMatchesTheCore)
+{
+    EXPECT_EQ(offsetof(WriteRecord, pos), 0u);
+    EXPECT_EQ(offsetof(WriteRecord, pc), 8u);
+    EXPECT_EQ(offsetof(WriteRecord, addr), 12u);
+    EXPECT_EQ(offsetof(WriteRecord, value), 16u);
+    EXPECT_EQ(offsetof(WriteRecord, size), 20u);
+    EXPECT_EQ(offsetof(WriteRecord, source), 21u);
+}
+
+TEST(TimeTravelTest, SeeksToAnExactPositionAndVerifiesIt)
 {
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
+    m.pos = 5200;
+    m.newestEntry = 5000;
     TimeTravel tt;
     tt.SetDeps(m.Deps());
 
     std::string err;
-    ASSERT_TRUE(tt.SeekTo(TimePosition{15, 300, 0}, err)) << err;
-    EXPECT_EQ(m.frame, 15u);
-    EXPECT_EQ(m.index, 300u);
-    EXPECT_EQ(m.Pc(), FakeMachine::PcAt(15, 300));
+    ASSERT_TRUE(tt.SeekTo(3456, err)) << err;
+    EXPECT_EQ(m.pos, 3456u);
+    EXPECT_TRUE(tt.LastSeekVerified());
+    EXPECT_EQ(m.restores, 1); // from the frame start at 3000, never from further back
+    EXPECT_FALSE(m.ranLoud);
+    EXPECT_FALSE(m.quiet); // quiet only while it drove the machine
 }
 
+// The bug the old binding had: replaying from a frame boundary must start at that boundary, so
+// one step back lands exactly one instruction earlier - also from the first instruction of a
+// frame, which needs the previous frame's state.
 TEST(TimeTravelTest, StepBackMovesExactlyOneInstruction)
 {
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
+    m.pos = 4002;
+    m.newestEntry = 4000;
     TimeTravel tt;
     tt.SetDeps(m.Deps());
 
     std::string err;
-    TimePosition at{15, 100, 0};
-    ASSERT_TRUE(tt.SeekTo(at, err)) << err;
-
-    for (uint32_t expected = 99; expected > 95; --expected) {
-        ASSERT_TRUE(tt.StepBack(at, err)) << err;
-        EXPECT_EQ(at.index, expected);
-        EXPECT_EQ(at.pc, FakeMachine::PcAt(15, expected));
+    for (uint64_t expected = 4001; expected >= 3998; --expected) {
+        ASSERT_TRUE(tt.StepBack(1, err)) << err;
+        EXPECT_EQ(m.pos, expected);
+        EXPECT_EQ(m.Deps().currentPc(), FakeMachine::PcAt(expected));
     }
+    ASSERT_TRUE(tt.StepBack(500, err)) << err;
+    EXPECT_EQ(m.pos, 3498u);
 }
 
 TEST(TimeTravelTest, RefusesToPresentADivergentReplayAsHistory)
 {
-    // The property that matters most. A savestate does not carry the host filesystem or
-    // in-flight disk DMA, so a replay can legitimately produce different execution. Showing
-    // that as "what happened" would be a lie, and a silently wrong machine state is far worse
-    // than a refusal.
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
-    TimeTravel tt;
-    tt.SetDeps(m.Deps());
-
-    std::string err;
-    ASSERT_TRUE(tt.SeekTo(TimePosition{15, 50, 0}, err)) << err;
-
+    m.pos = 2500;
+    m.newestEntry = 2000;
     m.diverge = true;
-    tt.Clear(); // force a real replay rather than a checkpoint restore
-    EXPECT_FALSE(tt.SeekTo(TimePosition{15, 200, 0}, err));
+    TimeTravel tt;
+    tt.SetDeps(m.Deps());
+
+    std::string err;
+    EXPECT_FALSE(tt.StepBack(1, err));
     EXPECT_NE(err.find("diverged"), std::string::npos) << err;
-    EXPECT_NE(err.find("not reproducible"), std::string::npos) << err;
 }
 
-TEST(TimeTravelTest, CheckpointsMakeRepeatedStepBackCheap)
-{
-    // Without a checkpoint ladder every step back replays from the frame start, so walking back
-    // N instructions costs O(N^2). This is the whole reason the ladder exists.
-    FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
-    TimeTravel tt;
-    tt.SetDeps(m.Deps());
-    tt.SetCheckpointStride(64);
-
-    std::string err;
-    TimePosition at{15, 4000, 0};
-    ASSERT_TRUE(tt.SeekTo(at, err)) << err;
-
-    const uint64_t afterSeek = m.replayed;
-    for (int i = 0; i < 20; ++i)
-        ASSERT_TRUE(tt.StepBack(at, err)) << err;
-
-    const uint64_t stepCost = m.replayed - afterSeek;
-    // Twenty steps back from 4000 would replay ~80,000 instructions without checkpoints.
-    EXPECT_LT(stepCost, 20u * 64u * 3u) << "replayed " << stepCost << " instructions";
-    EXPECT_GT(m.loads, 0) << "checkpoints were never used";
-    EXPECT_EQ(at.index, 3980u);
-}
-
-TEST(TimeTravelTest, StepBackCrossesAFrameBoundary)
+TEST(TimeTravelTest, ATargetOlderThanTheRingLandsUnverified)
 {
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
+    m.pos = 9000;
+    m.newestEntry = 9000;
+    m.ringFloor = 5000;
     TimeTravel tt;
     tt.SetDeps(m.Deps());
 
     std::string err;
-    TimePosition at{15, 0, 0};
-    ASSERT_TRUE(tt.SeekTo(at, err)) << err;
-    ASSERT_TRUE(tt.StepBack(at, err)) << err;
-    EXPECT_EQ(at.frame, 14u) << "must land in the previous frame";
-    EXPECT_EQ(at.index, FakeMachine::kInstructionsPerFrame);
+    ASSERT_TRUE(tt.SeekTo(1234, err)) << err;
+    EXPECT_EQ(m.pos, 1234u);
+    EXPECT_FALSE(tt.LastSeekVerified());
 }
 
-TEST(TimeTravelTest, RunningOutOfHistoryIsReportedNotFaked)
+TEST(TimeTravelTest, StepBackPastTheStartOfHistoryFails)
 {
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
+    m.pos = 2100;
+    m.oldestEntry = 2000;
+    m.newestEntry = 2000;
     TimeTravel tt;
     tt.SetDeps(m.Deps());
 
     std::string err;
-    TimePosition at{10, 0, 0};
-    ASSERT_TRUE(tt.SeekTo(at, err)) << err;
-    EXPECT_FALSE(tt.StepBack(at, err));
-    EXPECT_NE(err.find("no more reverse history"), std::string::npos) << err;
+    EXPECT_FALSE(tt.StepBack(200, err));
+    EXPECT_EQ(m.pos, 2100u);
 }
 
-TEST(TimeTravelTest, ReverseContinueStopsOnABreakpoint)
+TEST(TimeTravelTest, ReverseContinueStopsAtTheNewestEarlierBreakpoint)
 {
     FakeMachine m;
-    m.oldest = 10;
-    m.newest = 20;
+    m.pos = 7000;
+    m.newestEntry = 7000;
+    TimeTravel tt;
+    tt.SetDeps(m.Deps());
+
+    // PcAt repeats every 4096 positions: 6100 and 2004 share a PC, as do 6000 and 1904.
+    const std::vector<uint32_t> bps{FakeMachine::PcAt(6000), FakeMachine::PcAt(6100)};
+    std::string err;
+    ASSERT_TRUE(tt.ReverseContinue(bps, err)) << err;
+    EXPECT_EQ(m.pos, 6100u);
+    // From a breakpoint, the next reverse-continue finds the one before it, not itself.
+    ASSERT_TRUE(tt.ReverseContinue(bps, err)) << err;
+    EXPECT_EQ(m.pos, 6000u);
+}
+
+TEST(TimeTravelTest, ReverseContinueWithNothingInReachStaysPut)
+{
+    FakeMachine m;
+    m.pos = 7000;
+    m.oldestEntry = 3000;
+    m.newestEntry = 7000;
     TimeTravel tt;
     tt.SetDeps(m.Deps());
 
     std::string err;
-    TimePosition at{15, 100, 0};
-    ASSERT_TRUE(tt.SeekTo(at, err)) << err;
-
-    const uint32_t wanted = FakeMachine::PcAt(15, 60);
-    ASSERT_TRUE(tt.ReverseContinue({wanted}, at, err)) << err;
-    EXPECT_EQ(at.index, 60u);
-    EXPECT_EQ(at.pc, wanted);
+    EXPECT_FALSE(tt.ReverseContinue({0x00FC0000u}, err));
+    EXPECT_EQ(m.pos, 7000u);
+    EXPECT_NE(err.find("4000 instructions"), std::string::npos) << err;
+    EXPECT_FALSE(tt.ReverseContinue({}, err));
 }
 
-TEST(TimeTravelTest, ReachabilityIsHonestWhenNothingIsRecorded)
+TEST(TimeTravelTest, LastWriterFindsTheNewestWriteAndPutsTheMachineBack)
 {
-    TimeTravel tt; // no deps at all
-    const auto reach = tt.Reachable();
-    EXPECT_FALSE(reach.available);
-    EXPECT_FALSE(reach.hint.empty());
+    FakeMachine m;
+    m.pos = 5200;
+    m.newestEntry = 5000;
+    m.writes = {Write(1500, 0x100, 0x1111), Write(3500, 0x100, 0x3333), Write(4500, 0x200)};
+    TimeTravel tt;
+    tt.SetDeps(m.Deps());
+
+    TimeTravel::WriterResult r;
+    std::string err;
+    ASSERT_TRUE(tt.LastWriter(0x100, 2, /*seek=*/false, r, err)) << err;
+    ASSERT_TRUE(r.found);
+    EXPECT_EQ(r.write.pos, 3500u);
+    EXPECT_EQ(r.write.value, 0x3333u);
+    EXPECT_EQ(r.frames, 3u); // [5000,5200), [4000,5000), [3000,4000)
+    EXPECT_EQ(r.from, 5200u);
+    EXPECT_FALSE(r.moved);
+    EXPECT_EQ(m.pos, 5200u);
+    EXPECT_EQ(m.watchHi, 0u); // the log is off again
+    EXPECT_FALSE(m.ranLoud);
+}
+
+TEST(TimeTravelTest, LastWriterCanLeaveTheMachineBeforeTheWriter)
+{
+    FakeMachine m;
+    m.pos = 5200;
+    m.newestEntry = 5000;
+    m.writes = {Write(3500, 0x101)}; // a byte inside the watched word
+    TimeTravel tt;
+    tt.SetDeps(m.Deps());
+
+    TimeTravel::WriterResult r;
+    std::string err;
+    ASSERT_TRUE(tt.LastWriter(0x100, 2, /*seek=*/true, r, err)) << err;
+    ASSERT_TRUE(r.found);
+    EXPECT_TRUE(r.moved);
+    EXPECT_EQ(m.pos, 3500u);
+}
+
+TEST(TimeTravelTest, LastWriterReportsNothingWhenHistoryHasNoWrite)
+{
+    FakeMachine m;
+    m.pos = 3300;
+    m.oldestEntry = 1000;
+    m.newestEntry = 3000;
+    TimeTravel tt;
+    tt.SetDeps(m.Deps());
+
+    TimeTravel::WriterResult r;
+    std::string err;
+    ASSERT_TRUE(tt.LastWriter(0x100, 2, true, r, err)) << err;
+    EXPECT_FALSE(r.found);
+    EXPECT_EQ(r.searchedTo, 1000u);
+    EXPECT_EQ(m.pos, 3300u);
 }

@@ -86,6 +86,8 @@ struct Options
 
     // Bit per DMARECORD_* type; bit 0 (idle) is ignored. Zero draws no DMA layer at all.
     uint16_t channelMask = 0;
+    // Colour clocks where the CPU waited for the bus, in the colour of the channel that held it.
+    bool showCpuWaits = false;
 
     // Slots at or past this L-Ref are dimmed as "not yet executed", for a mid-frame breakpoint.
     // UINT32_MAX disables it.
@@ -102,6 +104,7 @@ struct Cell
     uint8_t dmaType = 0;       // DMARECORD_*
     bool waitBlocked = false;  // inside a WAIT's stalled run
     bool copperWanted = false; // Copper was refused the bus here
+    uint8_t cpuWaitOwner = 0;  // the CPU waited here; cpuwait::Owner of the slot, 0 = no wait
 };
 
 struct Input
@@ -111,6 +114,11 @@ struct Input
     int vposCount = 0;
     const AmigaEmulator::CopperExecEvent* copperEvents = nullptr;
     int copperEventCount = 0;
+    // CPU wait map (core 1.113.0): an owner code per colour clock, cpuWaitLines rows of
+    // cpuWaitStride clocks. Null draws no CPU wait layer.
+    const uint8_t* cpuWaitMap = nullptr;
+    int cpuWaitLines = 0;
+    int cpuWaitStride = 0;
 };
 
 struct Result
@@ -139,6 +147,7 @@ struct Result
     // Populated counts, so the UI can tell "nothing is showing" from "nothing was recorded".
     int copperCells = 0;
     int dmaCells = 0;
+    int cpuWaitCells = 0;
 
     const Cell* At(int cc, int line) const
     {

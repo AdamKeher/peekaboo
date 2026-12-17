@@ -540,6 +540,28 @@ json HandleUiClick(const json& args, const McpHost& host)
                            json{{"action", action}, {"button", button}, {"x", ev.x}, {"y", ev.y}});
 }
 
+json HandleUiDropFiles(const json& args, const McpHost& host)
+{
+    if (!host.injectUiInput)
+        return Unavailable("the UI input hooks are not wired up");
+    if (!args.contains("x") || !args.contains("y"))
+        return Err("x and y are required (application coordinates)");
+    if (!args.contains("paths") || !args["paths"].is_array() || args["paths"].empty())
+        return Err("paths is required: an array of host file paths");
+
+    UiInputEvent ev;
+    ev.kind = UiInputEvent::Kind::FileDrop;
+    for (const auto& p : args["paths"]) {
+        if (!p.is_string())
+            return Err("paths must all be strings");
+        ev.paths.push_back(p.get<std::string>());
+    }
+    ev.x = args.value("x", 0.0f);
+    ev.y = args.value("y", 0.0f);
+    ev.holdFrames = 2;
+    return InjectAndReport(host, ev, json{{"x", ev.x}, {"y", ev.y}, {"count", ev.paths.size()}});
+}
+
 json HandleUiPressKey(const json& args, const McpHost& host)
 {
     if (!host.injectUiInput)
@@ -582,7 +604,7 @@ const std::vector<std::string> kToolNames = {
     "focus_window",       "dock_window",       "screenshot_app", "screenshot_window",
     "list_workspaces",    "load_workspace",    "save_workspace", "get_ui_log",
     "get_imgui_ini",      "ui_click",          "ui_press_key",   "ui_type_text",
-    "set_screen_profile",
+    "set_screen_profile", "ui_drop_files",
 };
 
 // Repeated in several descriptions: the single most important thing to know about this group.
@@ -857,6 +879,23 @@ void AppendMcpUiToolManifest(json& tools)
          {"super", {{"type", "boolean"}}}},
         json::array({"key"}));
 
+    tool("ui_drop_files",
+         std::string(kHostNotGuest) +
+             "Drop host files on Peekaboo's window at a point, as if dragged from the file "
+             "manager. Whatever is under the point takes them: a floppy drive chip (Floppy Drives "
+             "window) or a DFn readout (Amiga Emulator status bar) inserts into that drive, the "
+             "Amiga Emulator picture inserts floppy images into DF0, and anywhere else opens each "
+             "file as a document. Several disks, or an .m3u playlist, become the drive's disk "
+             "swapper list and the first goes in. Coordinates are application coordinates, as "
+             "for ui_click.",
+         {{"x", {{"type", "number"}, {"description", "application x coordinate"}}},
+          {"y", {{"type", "number"}, {"description", "application y coordinate"}}},
+          {"paths",
+           {{"type", "array"},
+            {"items", {{"type", "string"}}},
+            {"description", "absolute host paths"}}}},
+         json::array({"x", "y", "paths"}));
+
     tool(
         "ui_type_text",
         std::string(kHostNotGuest) +
@@ -871,6 +910,10 @@ void AppendMcpUiToolManifest(json& tools)
 std::optional<json> DispatchMcpUiTool(const std::string& name, const json& args,
                                       const McpHost& host)
 {
+    if (!host.hasWindows &&
+        std::find(kToolNames.begin(), kToolNames.end(), name) != kToolNames.end())
+        return Err(name + " works on Peekaboo's own windows, and this program has none "
+                          "(peekaboo-headless). Every tool that reaches the machine works here.");
     if (name == "list_windows")
         return HandleListWindows(args, host);
     if (name == "get_window_layout")
@@ -905,6 +948,8 @@ std::optional<json> DispatchMcpUiTool(const std::string& name, const json& args,
         return HandleUiPressKey(args, host);
     if (name == "ui_type_text")
         return HandleUiTypeText(args, host);
+    if (name == "ui_drop_files")
+        return HandleUiDropFiles(args, host);
     return std::nullopt;
 }
 

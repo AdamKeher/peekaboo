@@ -1,8 +1,12 @@
 #pragma once
 
+#include <cstdint>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 #include "EmulatorStateStore.h"
+#include "UssState.h"
 
 namespace adm {
 class AmigaEmulator;
@@ -41,8 +45,32 @@ struct StateOpResult
 StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
                                 const std::string& name, const std::string& document, bool persist);
 
-// Restore the snapshot called `name` onto the running machine.
+// The picture a snapshot carries: the screen as last presented, scaled to at most
+// `maxWidth` pixels across, as PNG. Empty when there is no frame yet. GL thread only (it reads
+// the display texture back, or the in-memory frame without one).
+std::vector<uint8_t> MakeStateThumbnailPng(const AmigaEmulator& emu, int maxWidth = 320);
+
+// Restore the snapshot called `name` onto the running machine. A restore that is refused has
+// disturbed nothing.
 StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
                                 const std::string& name, const std::string& document);
+
+// A UAE state file (.uss) - WinUAE's, FS-UAE's or this core's - restored onto the running
+// machine. The state carries its own CPU, chipset and memory, and the core puts the machine
+// back to them; the Kickstart it names is used where its path exists on this PC, otherwise one
+// with the same CRC from the ROM folder (GetSystemDirectory), otherwise the running one stays.
+// The state is then kept as the persisted snapshot `name`, so load_state and the Save States
+// window reach it again. `notes` says what was found and what is missing (ROMs, disk images,
+// host filesystems of the PC that saved it).
+struct UssImportResult : StateOpResult
+{
+    UssInfo uss;
+    std::vector<std::string> notes;
+};
+UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
+                               const std::filesystem::path& file, const std::string& name);
+
+// A snapshot name for an imported file: its stem, with what a name cannot hold replaced.
+std::string UssSnapshotName(const std::filesystem::path& file);
 
 } // namespace adm::core

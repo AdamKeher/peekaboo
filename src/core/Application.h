@@ -52,8 +52,10 @@
 #include "BootBlockLibrary.h"
 #include "BootBlockPreview.h"
 #include "BrainFile.h"
+#include "Catches.h"
 #include "CompiledProgram.h"
 #include "CpuTraceHistory.h"
+#include "DapServer.h"
 #include "DataTypeManager.h"
 #include "DebugSession.h"
 #include "DefinitionManager.h"
@@ -61,23 +63,27 @@
 #include "DiskDocumentInfo.h"
 #include "DiskLogSnapshot.h"
 #include "DiskProfiler.h"
+#include "DiskSwapper.h"
 #include "DocumentTransfer.h"
 #include "DosBreakpoints.h"
 #include "ElfHunkMap.h"
-#include "EmulatorStateStore.h"
 #include "ExecIntrospect.h"
 #include "FileOperationService.h"
+#include "FloppyArchive.h"
 #include "FrameHistory.h"
 #include "FrameThumbnails.h"
 #include "FrameTimeline.h"
 #include "GdbServer.h"
 #include "GuestDebug.h"
+#include "GuestDebugService.h"
 #include "ImageLoader.h"
 #include "IpfTypes.h"
 #include "LaunchOptions.h"
 #include "LibraryCallTracer.h"
 #include "LineCoverage.h"
 #include "LogSnapshots.h"
+#include "Machine.h"
+#include "MachineLogs.h"
 #include "McpServer.h"
 #include "McpToolHandler.h"
 #include "MemorySearcher.h"
@@ -88,6 +94,7 @@
 #include "ScenarioRequest.h"
 #include "ScenarioRunner.h"
 #include "SessionSerializer.h"
+#include "SourceDebugEngine.h"
 #include "SourceDebugHooks.h"
 #include "TimeTravel.h"
 #include "UserPreferences.h"
@@ -127,6 +134,8 @@ class LogView;
 class MemoryMapView;
 class BlitterView;
 class RegisterOpsView;
+class SaveStatesView;
+class AmigaKeyboardView;
 class DiskIoView;
 class ExocetView;
 class ExocetControlView;
@@ -135,6 +144,10 @@ class ExocetDiskMapView;
 class ExocetMusicView;
 class AudioPlayer;
 class BlitterMintermView;
+class ChipChecksView;
+class WaveformView;
+class FaultInjectionView;
+class CdTraceView;
 class DmaStatsView;
 class PanelView;
 class McpActivityView;
@@ -162,7 +175,7 @@ class DebugSymbols;
  * DiskDocument with its own FileListView. Shared views (hex editor, bitmap, etc.)
  * reflect the currently focused/active document.
  */
-class Application
+class Application : private core::MachineListener
 {
 public:
     Application();
@@ -601,6 +614,7 @@ public:
     core::ExocetSession* GetExocetSession() const { return m_exocet.get(); }
     ui::BlitterMintermView* GetBlitterMintermView() const { return m_blitterMintermView.get(); }
     ui::DmaStatsView* GetDmaStatsView() const { return m_dmaStatsView.get(); }
+    ui::ChipChecksView* GetChipChecksView() const { return m_chipChecksView.get(); }
 
     /// True while the picture on screen is a Picasso96 (RTG) screen rather than the chipset's.
     /// The raster, sprite and blit overlays all sit on beam geometry an RTG frame does not
@@ -646,8 +660,9 @@ public:
     /**
      * @brief Handle request to create a new disk from a template.
      * @param templateName Name of the template (filename with extension).
+     * @param hd A high-density disk with the template's filesystem, rather than the template.
      */
-    void OnNewDiskRequested(const std::string& templateName);
+    void OnNewDiskRequested(const std::string& templateName, bool hd = false);
 
     /**
      * @brief Handle request to create a new disk via the New Disk dialog.
@@ -656,9 +671,10 @@ public:
      * @param bootable If true, install the selected boot block onto blocks 0 & 1.
      * @param bootBlockName Name of the library boot block to install (when bootable).
      * @param emptyStartup If true, create an empty S/startup-sequence.
+     * @param hd A high-density disk with the template's filesystem, rather than the template.
      */
     void OnNewDiskAdvanced(const std::string& templateName, const std::string& label, bool bootable,
-                           const std::string& bootBlockName, bool emptyStartup);
+                           const std::string& bootBlockName, bool emptyStartup, bool hd = false);
 
     /**
      * @brief Reformat the active disk image in place, destroying everything on it.
@@ -692,6 +708,8 @@ public:
      * @brief Get available disk templates.
      */
     const std::vector<std::string>& GetDiskTemplates() const { return m_diskTemplates; }
+    // Per template: whether an HD disk can be made with its filesystem (not the long-name ones).
+    const std::vector<bool>& GetDiskTemplatesHd() const { return m_diskTemplatesHd; }
 
     /**
      * @brief Get the names of boot blocks in the library.
@@ -739,6 +757,7 @@ public:
     void ShowAppearancePreferences();
     // Preferences, opened on the System Files tab (the ROM folder, finding the user's ROMs).
     void ShowSystemFilesPreferences();
+    void ShowInputPreferences();
     // The setup wizard (Help > Setup Wizard).
     void ShowSetupWizard();
     // On a first start, once the screen profile is chosen: the setup wizard, unless the ROM
@@ -796,13 +815,37 @@ public:
      * in Documents like any other image - browsable while the machine reads it.
      */
     void MountFileToDriveAsDocument(int drive);
+
+    // --- Disk swapper and file drops (ApplicationDiskSwapper.cpp) ---
+    // Put a disk image into a floppy drive. An open document for the path goes in as it is
+    // (so what the machine wrote to it is kept); otherwise the file opens as a document first,
+    // without becoming the active one.
+    bool InsertFloppyPath(int drive, const std::string& path, std::string& error);
+    // Insert disk `index` of the drive's swapper list.
+    bool SwapToDisk(int drive, int index, std::string& error);
+    // Ctrl+F12 / Ctrl+Shift+F12: the next or previous disk of the default drive's list. (Alt+F12
+    // is the freezer cartridge's button, FreezeCartridge.)
+    void SwapStep(int delta);
+    // The drive's list becomes `paths`, or gains them with `append`; playlists are expanded and
+    // every disk is opened as a document now, so a swap mid-game only has to insert it.
+    bool SetSwapList(int drive, const std::vector<std::string>& paths, bool append,
+                     std::string& error);
+    // Files dropped on a drive: one disk goes in; several, or a playlist, become its list and
+    // the first goes in. Failures are shown, as for anything done with the mouse.
+    // False when nothing went in (the error is shown).
+    bool DropOnDrive(int drive, const std::vector<std::string>& paths);
+    // Files dropped where nothing took them: opened as documents, a playlist into DF0.
+    void HandleUnclaimedFileDrop();
+    void OnSwapAction(int drive, ui::FloppyDrivesView::SwapAction action, int index);
+    DiskDocument* FindDocumentByPath(const std::string& path);
+    void FlashInsertedDisk(int drive, const std::string& path);
     void TogglePauseEmulator();
     void ToggleTurboEmulator();
     void SetEmulatorMuted(bool mute);
 
     // Health of the emulator's audio path, for the AR console AUDIO command, the MCP
     // get_audio_stats tool and the --record-audio startup flag. Session-scoped, not per frame.
-    // Both of these forward to m_logSnapshots; they stay on Application because main.cpp
+    // Both of these forward to m_machineLogs; they stay on Application because main.cpp
     // calls them for the startup flag.
     core::AudioLogSnapshot MakeAudioLogSnapshot() const;
 
@@ -815,6 +858,23 @@ public:
     // What is in the emulated drives, for a scenario manifest: file-backed slots only,
     // identified by content MD5. A slot bridged to real hardware describes nothing.
     std::vector<core::ScenarioMedia> DescribeMountedMedia() const;
+    // Save / restore a whole-machine snapshot by name, as the console, the Save States window
+    // and the slot hotkeys do (persisted, with a picture). An error, empty on success;
+    // `warning` carries a caveat of a save that worked.
+    std::string SaveNamedState(const std::string& name, bool persist, std::string& warning);
+    std::string LoadNamedState(const std::string& name);
+    // A WinUAE / FS-UAE state file (.uss): restored onto the machine (started first when none
+    // is running) and kept as a snapshot named after the file. File > Open, drag and drop and
+    // load_document all come here.
+    bool ImportUssFile(const std::string& path, bool interactive);
+    // Quick slots 1-9 (Ctrl+Shift+N saves, Ctrl+N loads). The result flashes on the picture.
+    void SaveStateSlot(int slot);
+    void LoadStateSlot(int slot);
+    // Bit n set: slot n holds a snapshot.
+    uint32_t UsedStateSlots();
+    // The freezer cartridge's button (Emulator menu); the result flashes on the picture.
+    void FreezeCartridge();
+    bool IsCartridgePlugged() const;
     void StepFrameEmulator();
     // Step back one recorded frame (Shift+F6). Pauses first, like StepFrameEmulator.
     void StepFrameBackEmulator();
@@ -894,6 +954,8 @@ private:
     void WireBlockGridCallbacks();
     void WireMediaCallbacks();
 
+    // Everything RunFrame draws, between handing out a file drop and opening what nobody took.
+    void RunFrameDraw();
     // RunFrame phases, executed in this order each frame (the fullscreen early-out sits
     // between the first two).
     void RunFramePumpIntegrations();
@@ -901,6 +963,10 @@ private:
     void RunFrameDrawDocuments();
     void RunFrameDrawSharedViews();
     void RunFrameHarvestTelemetry();
+    // One run's telemetry into the logs, the debugger views and the trace history. Called as
+    // the run ends (the run control's onMachineRan), so a step of several frames feeds every
+    // one; RunFrameHarvestTelemetry catches a run that did not go through the run control.
+    void HarvestRunTelemetry(AmigaEmulator* emu);
     void RunFrameFinishFrame();
     void SetupDocumentCallbacks(DiskDocument* doc);
     void LoadFonts(ImGuiIO& io, float scale = 1.0f);
@@ -947,11 +1013,10 @@ private:
     void LoadLogoTexture();
     void ProcessDiskWriteEvents();
 
-    // Arms/disarms the disk DMA breakpoint through BreakpointsView, so it shares the
+    // Arms/disarms the disk DMA breakpoint through the machine's breakpoints, so it shares the
     // window, session persistence and re-arm-on-reset with the other special breaks.
     // access < 0 disarms. Returns false when the core does not support it.
-    bool ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo,
-                      uint32_t addrHi) const;
+    bool ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo, uint32_t addrHi);
 
     // Multi-document state
     std::vector<std::unique_ptr<DiskDocument>> m_documents;
@@ -980,6 +1045,7 @@ private:
     // The compile-and-run target: its debug info, its hunk map, and whether it has loaded yet.
     // Init()ed in the constructor body.
     core::CompiledProgram m_compiledProgram;
+    core::DiskSwapper m_diskSwapper;
     // Used to detect when identification transitions to Done so the TOSEC Browser can refresh
     DiskDocument* m_prevTrackedDoc = nullptr;
     core::IdentifyState m_prevIdentifyState = core::IdentifyState::Idle;
@@ -1018,6 +1084,7 @@ private:
     std::function<void()> m_onScreenProfileChanged;
     ui::TextureManager m_textureManager;
     std::vector<std::string> m_diskTemplates;
+    std::vector<bool> m_diskTemplatesHd;
     BrainFile m_brainFile;
     BootBlockLibrary m_bootBlockLibrary;
 
@@ -1036,6 +1103,18 @@ private:
     std::unique_ptr<ui::IdentifyView> m_identifyView;
     std::unique_ptr<ui::FloppyDiskView> m_floppyDiskView;
     std::unique_ptr<ui::FloppyDrivesView> m_floppyDrivesView;
+    // The emulated machine: the emulator, its run control, its breakpoints and DOS breakpoints.
+    // Before the windows that draw it, so it outlives them; Shutdown() destroys it right after
+    // them, while the GL context and the window still exist, and it is null from then on.
+    std::unique_ptr<core::Machine> m_machine = std::make_unique<core::Machine>();
+    // What Initialize() registered on it: the listeners, in the order they are told, and the
+    // application's two break filters.
+    std::vector<core::Subscription> m_machineSubscriptions;
+    void OnNewMachine() override;
+    void OnDebugBreak() override;
+    void OnMachineRan() override;
+    void OnBreakSwallowed() override;
+    void OnFrameComplete(uint64_t frame) override;
     std::unique_ptr<ui::EmulatorView> m_emulatorView;
 
     // Isolated second emulator instance backing the Boot Block Viewer's live-preview tab.
@@ -1050,11 +1129,13 @@ private:
     // silently creates a dangling pointer used every frame.
     std::unique_ptr<ui::DebuggerView> m_debuggerView;
     std::unique_ptr<ui::MemoryMapView> m_memoryMapView;
-    std::unique_ptr<core::BlitProfiler> m_blitProfiler;
-    std::unique_ptr<core::RegWriteProfiler> m_regWriteProfiler;
-    std::unique_ptr<core::DiskProfiler> m_diskProfiler;
+    // The blitter, register-write and disk logs, and the console/MCP snapshots of them; the
+    // Blitter, Register Operations and Disk I/O windows below draw its profilers.
+    std::unique_ptr<core::MachineLogs> m_machineLogs;
     std::unique_ptr<ui::BlitterView> m_blitterView;
     std::unique_ptr<ui::RegisterOpsView> m_registerOpsView;
+    std::unique_ptr<ui::SaveStatesView> m_saveStatesView;
+    std::unique_ptr<ui::AmigaKeyboardView> m_amigaKeyboardView;
     std::unique_ptr<ui::DiskIoView> m_diskIoView;
 
     // Exocet: the active document's sync pack, its kit, edits, push and
@@ -1074,10 +1155,6 @@ private:
     // no Python or tools directory: found once, at startup, where the working directory is it.
     std::string m_exocetBundledPython, m_exocetBundledTools;
 
-    // Reads the three profilers above plus the emulator to build the AR console / MCP log
-    // snapshots. Init()ed in the constructor body, once its sources exist.
-    core::LogSnapshots m_logSnapshots;
-
     // Stop-at-entry handshake and reverse-execution position for the GDB server. Init()ed in
     // the constructor body; SetupGdbServer() below binds its hooks to this.
     core::DebugSession m_debugSession;
@@ -1092,6 +1169,8 @@ private:
     // Core-run serial last forwarded to the debugger. This advances on frames, instruction steps,
     // and partial breakpoint returns, while remaining fixed across redundant ImGui redraws.
     uint64_t m_lastDebuggerRun = UINT64_MAX;
+    // The Blitter window's Sources toggle has the DMA record on (see the debugger frame hook).
+    bool m_blitSourcesArmed = false;
 
     // Pushes the debugger's memory locks into the core's protection table when they change.
     // Revision-gated rather than per-frame: the table only moves when the user adds, removes,
@@ -1105,6 +1184,10 @@ private:
     // the Blitter Minterm window when its Sync toggle is on. UINT32_MAX = no selection (ignored).
     void SyncMintermToBlit(uint32_t ref);
     std::unique_ptr<ui::DmaStatsView> m_dmaStatsView;
+    std::unique_ptr<ui::ChipChecksView> m_chipChecksView;
+    std::unique_ptr<ui::WaveformView> m_waveformView;
+    std::unique_ptr<ui::FaultInjectionView> m_faultInjectionView;
+    std::unique_ptr<ui::CdTraceView> m_cdTraceView;
     std::unique_ptr<ui::LogView> m_logView;
     std::unique_ptr<ui::AdvancedFindView> m_advancedFindView;
     bool m_showAdvancedFind = false;
@@ -1184,6 +1267,8 @@ private:
     core::McpServer m_mcpServer;
     // GDB remote-serial-protocol server (opt-in) -- see SetupGdbServer().
     core::GdbServer m_gdbServer;
+    // Debug Adapter Protocol server (opt-in) -- see SetupDapServer().
+    core::DapServer m_dapServer;
     // Deferred capture of Peekaboo's own framebuffer, serviced from main.cpp at end-of-frame.
     core::AppCapture m_appCapture;
     // Synthetic input into Peekaboo's own ImGui, applied from main.cpp before ImGui::NewFrame.
@@ -1194,8 +1279,6 @@ private:
     ImGuiID m_mainDockId = 0;
     // Everything the UI introspection/mutation helpers need about the current window registry.
     ui::UiSources MakeUiSources();
-    // Named machine-state snapshots used by the save_state / load_state MCP tools.
-    core::EmulatorStateStore m_stateStore;
     // Named raw memory snapshots for the snapshot_memory / diff_snapshots tools.
     core::MemorySnapshotStore m_memorySnapshots;
     // Rolling instruction history behind get_cpu_trace / find_in_trace / library-call tracing.
@@ -1211,8 +1294,6 @@ private:
     std::string m_scenarioPath; // where SCEN STOP will write
     // LVO tables + argument metadata for trace_library_calls and add_dos_breakpoint.
     core::LibraryCallTracer m_libraryTracer;
-    // Library-entry breakpoints with a string predicate (add_dos_breakpoint).
-    core::DosBreakpoints m_dosBreakpoints;
     // Accessors onto emulated memory in the shape ExecIntrospect/SegListResolver expect.
     core::exec::Readers MakeExecReaders();
 
@@ -1233,73 +1314,52 @@ private:
     uint64_t m_pushedProgramDebugEpoch = 0;
     uint64_t m_sourceDebugEpoch = 0;
 
-    // Called from the debug-break filter. Returns true when the stop belonged to a DOS
-    // breakpoint whose name predicate did not match, so execution should silently resume.
-    bool ConsumeDosBreak();
-
-    // The source-level debugger (ApplicationSourceDebug.cpp): step/next/finish, breakpoint
-    // locations in source terms, print and locals.
-    core::SourceStepper m_sourceStepper;
-    bool m_sourceStepEndedByBreak = false; // the break pipeline already reported the stop
-    uint64_t m_sourceStepSeq = 0;
-    std::optional<core::SourceStepReport> m_lastSourceStep;
-    bool BeginSourceStep(core::SourceStepKind kind, std::string& error);
-    core::SourceStepMachine MakeSourceStepMachine();
-    // From the break filter, while a step is running the machine: true swallows the stop.
-    bool FilterSourceStepBreak();
-    // Another filter swallowed a stop during a step's run, which ends the run in the core.
-    void RearmSourceStep();
-    // Every frame: single-step the line on, notice a cancel, report a finished step.
-    void ServiceSourceStep();
-    // Abandon the step; one that is running the machine has its core trace disarmed too.
-    void CancelSourceStep(const std::string& why);
-    std::string DescribeSourceStep(const core::SourceStepResult& r);
-    std::optional<core::VariableFrame> MakeVariableFrame(std::string& error);
-    core::SourceDebugHooks MakeSourceDebugHooks();
-
-    // ENGINE9000's guest debug registers (ApplicationGuestDebug.cpp): what the running program
-    // asked for through them, for the guest_debug MCP tool.
-    struct GuestDebugState
+    // The source-level debugger: step/next/finish, breakpoint locations in source terms, print
+    // and locals (core/SourceDebugEngine, which peekaboo-headless owns one of too; wired in
+    // ApplicationSourceDebug.cpp to this window's context, console, GDB and DAP).
+    core::SourceDebugEngine m_sourceDebug;
+    void WireSourceDebug();
+    bool BeginSourceStep(core::SourceStepKind kind, std::string& error)
     {
-        struct Section
-        {
-            int kind = 0; // 0 text, 1 data, 2 bss
-            uint32_t base = 0;
-            std::optional<uint32_t> size; // given by the pushed form only
-            std::string placed;           // the ELF section put there, if any
-        };
-        struct Exit
-        {
-            uint64_t frame = 0;
-            uint32_t pc = 0;
-        };
-        std::vector<Section> sections;
-        std::array<int, core::kGuestSectionKinds> pushed{}; // pushed sections of each kind
-        std::vector<uint32_t> breakpoints;
-        std::optional<Exit> exit;
-        uint64_t presents = 0;
-        std::optional<bool> started; // the last write to $FC0028: capture on or off
-        uint64_t events = 0;
-        uint64_t dropped = 0;
-    };
-    GuestDebugState m_guestDebug;
+        return m_sourceDebug.BeginStep(kind, error);
+    }
+    // From the break filter, while a step is running the machine: true swallows the stop.
+    bool FilterSourceStepBreak() { return m_sourceDebug.FilterBreak(); }
+    // Another filter swallowed a stop during a step's run, which ends the run in the core.
+    void RearmSourceStep() { m_sourceDebug.Rearm(); }
+    // Every frame: single-step the line on, notice a cancel, report a finished step.
+    void ServiceSourceStep() { m_sourceDebug.Service(); }
+    // Abandon the step; one that is running the machine has its core trace disarmed too.
+    void CancelSourceStep(const std::string& why) { m_sourceDebug.Cancel(why); }
+    core::SourceDebugHooks MakeSourceDebugHooks() { return m_sourceDebug.MakeHooks(); }
+    // Reverse execution for the console, MCP and the CPU window (ApplicationDebugServers.cpp).
+    core::ReverseHooks MakeReverseHooks();
+
+    // ENGINE9000's guest debug registers, checkpoints and frame timing (core/GuestDebugService,
+    // wired in ApplicationGuestDebug.cpp): the same service peekaboo-headless owns.
+    core::GuestDebugService m_guestDebug;
+    void WireGuestDebug();
     // Every frame: act on the program's register writes (breakpoints, bases, exit).
     void ServiceGuestDebug();
     // Frame timing: records into the Checkpoints window's log, and --frame-timing's CSV.
     void ServiceFrameTiming();
-    std::FILE* m_frameTimingCsv = nullptr;
-    bool m_frameTimingCsvFailed = false;
-    bool m_frameTimingWasCapturing = false;
-    void HandleGuestDebugEvent(const core::GuestDebugEvent& e);
-    nlohmann::json GuestDebugReport(const nlohmann::json& args, std::string& error);
     std::unique_ptr<core::McpToolHandler> m_mcpHandler;
     std::unique_ptr<ui::McpActivityView> m_mcpActivityView;
     // Builds the MCP tool handler + activity view and starts the server if enabled in prefs.
     void SetupMcpServer();
     // Wire GdbTargetOps onto the emulator and start the server if the pref is on.
     // Why the machine stopped, for the GDB stop reply.
-    ui::BreakpointsView* BreakpointsViewPtr();
+    // The machine's breakpoints: the list the Breakpoints window shows, shared with GDB.
+    core::BreakpointModel* Breakpoints() { return m_machine ? &m_machine->Breakpoints() : nullptr; }
+    // The focused document's file, or empty: what a saved state is recorded against, and what
+    // the tools that take a document default to.
+    std::string ActiveDocumentPath() const
+    {
+        return m_activeDocument ? m_activeDocument->currentFilePath : std::string{};
+    }
     void SetupGdbServer();
+    // Wire DapTargetOps onto the emulator and start the DAP server if the pref is on.
+    void SetupDapServer();
     // Watches for the launched program's seglist to appear and halts it at its entry point.
     // Called once per frame; a no-op unless a stop-on-entry launch is in flight.
     // Generates a random token for gating the local MCP HTTP API.
@@ -1309,6 +1369,9 @@ private:
     core::DownloadManager m_downloadManager;
     void OnPeekabooLoadRequested(const core::PeekabooLoadEvent& ev);
     void OnPeekabooRunRequested(const PeekabooRunRequest& request);
+    // The launch itself, for /api/run and DAP alike: false with the reason when the program
+    // could not be started. OnPeekabooRunRequested shows the reason in a modal; DAP returns it.
+    bool RunCompiledProgram(const PeekabooRunRequest& request, std::string& error);
     // Before a compile-and-run of a program whose bytes differ from the last run's: removes the
     // PC breakpoints inside the last build's relocated sections, which would otherwise sit
     // mid-instruction in the new build and stop it every pass. Returns the addresses removed.
@@ -1319,7 +1382,7 @@ private:
     void PollDownloads();
 
     // Which source format ConvertToAdfBytes detected for a given buffer.
-    enum class AdfSourceKind { Adf, Dms, Zip, Executable, Ipf, ExtAdf, Scp };
+    enum class AdfSourceKind { Adf, Dms, Zip, Executable, Ipf, ExtAdf, Scp, Fdi, Gzip, SevenZip };
 
     // Detection result reported back by ConvertToAdfBytes, used by callers that
     // need to track the on-disk provenance (e.g. local opens populating the DMS
@@ -1330,19 +1393,26 @@ private:
         // Set whenever the bytes came out of a ZIP. The kind then describes the
         // *member's* own format, so a zipped IPF reports Ipf, not Zip.
         std::string zipEntryName;
-        std::vector<core::IpfTrackInfo> ipfTracks; // set when kind == Ipf, ExtAdf or Scp
+        // The same for a .7z: the member the image came from. A .7z cannot be written
+        // back, so unlike a ZIP it only names the provenance.
+        std::string sevenZipEntryName;
+        // The image was gzip-compressed (an .adz, or name.adf.gz). Set on top of the
+        // inner image's own kind, so Save can compress it back the way it came.
+        bool gzipped = false;
+        std::vector<core::IpfTrackInfo> ipfTracks; // set when kind == Ipf, ExtAdf, Scp or Fdi
         // Original, undecoded image bytes for flux/track-level formats the emulator
-        // can run natively (IPF, UAE-1ADF, SCP). The decoded ADF is fine for browsing
-        // but cannot carry copy protection, so the emulator needs the raw image
-        // instead.
-        std::vector<uint8_t> rawImageBytes; // set when kind == Ipf, ExtAdf or Scp
+        // can run natively (IPF, UAE-1ADF, SCP, FDI). The decoded ADF is fine for
+        // browsing but cannot carry copy protection, so the emulator needs the raw
+        // image instead.
+        std::vector<uint8_t> rawImageBytes; // set when kind == Ipf, ExtAdf, Scp or Fdi
     };
 
     // Convert raw downloaded/in-memory bytes into mountable ADF bytes, handling
-    // HUNK executables, DMS, ZIP, and raw ADF. Returns nullopt on failure. When
-    // outInfo is non-null it receives the detected source kind (set as soon as the
-    // format is recognised, even if the subsequent decode fails). A ZIP re-enters
-    // this function with its member; zipDepth caps that at one level.
+    // HUNK executables, DMS, ZIP, 7z, gzip (ADZ), IPF, SCP, FDI, extended and raw ADF.
+    // Returns nullopt on failure. When outInfo is non-null it receives the detected
+    // source kind (set as soon as the format is recognised, even if the subsequent
+    // decode fails). A ZIP or 7z re-enters this function with its member, and a gzip
+    // stream with what it holds; zipDepth counts those levels (archives one, gzip two).
     std::optional<std::vector<uint8_t>>
     ConvertToAdfBytes(std::vector<uint8_t> bytes, const std::string& filename, std::string fileType,
                       bool& outIsExecutable, AdfDecodeInfo* outInfo = nullptr, int zipDepth = 0);
@@ -1356,6 +1426,12 @@ private:
     // makes it active. Assumes any document being replaced has already been dealt
     // with by the caller.
     bool LoadAdfInternal(const std::string& path);
+    // The core's archivers, for a .7z floppy set: loads the core first when nothing has
+    // yet (extraction needs no running machine). Empty when there is no core to load.
+    core::floppy_archive::Extractor ArchiveExtractor();
+    // True when the .7z at `path` is a floppy set rather than a disc set - small enough,
+    // and holding an image the decode pipeline takes. Extracts it to find out.
+    bool SevenZipHoldsFloppy(const std::string& path);
 
     // Shared post-mount document setup (services, searcher, identifier, bootblock).
     // Used by LoadAdf, LoadAdfFromTosec, and the download-completion path.
@@ -1376,6 +1452,8 @@ private:
     // Reads a disk template image from images/<templateName> into memory.
     // Surfaces an error modal and returns nullopt if the template is missing.
     std::optional<std::vector<uint8_t>> ReadDiskTemplate(const std::string& templateName);
+    // The template, or with `hd` a blank HD disk with its filesystem and label.
+    std::optional<std::vector<uint8_t>> ReadDiskTemplate(const std::string& templateName, bool hd);
 
     // .peek session helpers
     // Gathers the current session (documents, snapshot, breakpoints, view state, notes).

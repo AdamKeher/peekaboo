@@ -24,6 +24,12 @@ constexpr size_t kDataBytes = AmigaMfmDecoder::kSectorSize;
 constexpr size_t kSectorBodyBits =
     (kInfoBytes + kLabelBytes + kHdrCkBytes + kDataCkBytes + kDataBytes) * 2 * 8;
 
+// The most sync marks one call decodes a sector after. A real track has 11 (22 HD) a revolution
+// and a flux read a few revolutions; each attempt reads a whole sector body, so a track that is
+// nothing but sync marks (one every 16 cells) cost thousands of attempts a revolution - a
+// crafted 160 KB .scp took 40 s to open. 256 is several times any real read.
+constexpr size_t kMaxSectorAttempts = 256;
+
 // XOR of big-endian longs over an MFM-encoded region, masked to the data bits.
 // This is the trackdisk header/data checksum algorithm.
 uint32_t MfmChecksum(const uint8_t* enc, size_t len)
@@ -131,30 +137,36 @@ private:
 
 } // namespace
 
-AmigaMfmDecoder::Track AmigaMfmDecoder::DecodeTrack(const uint8_t* mfm, size_t mfmLenBytes)
+AmigaMfmDecoder::Track AmigaMfmDecoder::DecodeTrack(const uint8_t* mfm, size_t mfmLenBytes,
+                                                    int sectorsPerTrack)
 {
     Track track;
-    if (!mfm || mfmLenBytes < 4)
+    if (!mfm || mfmLenBytes < 4 || sectorsPerTrack < 1 || sectorsPerTrack > 255)
         return track;
 
     BitReader reader(mfm, mfmLenBytes);
     const size_t total = reader.totalBits();
 
     // First checksum-valid copy of each sector number wins.
-    std::array<std::optional<Sector>, kSectorsPerTrack> found{};
+    std::vector<std::optional<Sector>> found(static_cast<size_t>(sectorsPerTrack));
 
     // Slide a 32-bit window over the bitstream; every time it equals the two
     // 0x4489 sync words, attempt to decode the sector body that follows.
     uint32_t window = 0;
     std::vector<uint8_t> dataEnc(kDataBytes * 2);
-    for (size_t pos = 0; pos < total; ++pos) {
+    size_t attempts = 0;
+    for (size_t pos = 0; pos < total && attempts < kMaxSectorAttempts; ++pos) {
         window = (window << 1) | reader.bitAt(pos);
-        if (window != kSyncMark)
+        // The mark's top bit is a 0, which the empty window already holds: at pos 30 the
+        // window can match on 31 cells of the track. A mark needs all 32, or syncCell
+        // (pos - 31) wraps.
+        if (pos < 31 || window != kSyncMark)
             continue;
 
         size_t bit = pos + 1;
         if (bit + kSectorBodyBits > total)
             continue;
+        ++attempts;
 
         uint8_t info[kInfoBytes], infoEnc[kInfoBytes * 2];
         uint8_t label[kLabelBytes], labelEnc[kLabelBytes * 2];
@@ -199,7 +211,7 @@ AmigaMfmDecoder::Track AmigaMfmDecoder::DecodeTrack(const uint8_t* mfm, size_t m
         sec.dataChecksumOk = (dataCalc == sec.dataChecksum);
         sec.checksumOk = sec.headerChecksumOk && sec.dataChecksumOk;
 
-        if (sec.sectorNumber >= kSectorsPerTrack)
+        if (sec.sectorNumber >= sectorsPerTrack)
             continue;
         // A flux read spans several revolutions, so the same sector normally shows up more than
         // once. Take the first copy that passes both checksums; only fall back to a failing copy
@@ -217,7 +229,7 @@ AmigaMfmDecoder::Track AmigaMfmDecoder::DecodeTrack(const uint8_t* mfm, size_t m
                 ++validCount;
         }
     }
-    track.isStandard = (validCount == kSectorsPerTrack);
+    track.isStandard = (validCount == sectorsPerTrack);
     return track;
 }
 

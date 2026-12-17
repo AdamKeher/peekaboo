@@ -3,11 +3,13 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "FrameHistory.h"
 #include "FrameThumbnails.h"
+#include "MachineListener.h"
 
 namespace adm {
 class AmigaEmulator;
@@ -63,15 +65,39 @@ struct FrameTimelineOps
  * The recorder is armed only while something is looking at it - see UpdateSettings() for why
  * the machine's own state capture is armed on a wider condition than the recording is.
  */
-class FrameTimeline
+class FrameTimeline : public MachineListener
 {
 public:
     FrameTimeline() = default;
 
+    // What the timeline hears from the machine it records (core::Machine::Listen). Every whole
+    // emulated frame is recorded. And anything that runs the machine live takes it back off the
+    // timeline first: without that one choke point the transport carries on replaying into a
+    // machine that is running underneath it, and the picture stops matching the playhead. A
+    // replayed frame runs through the very same step path, and must not release the timeline
+    // it is being driven by.
+    void OnFrameComplete(uint64_t frame) override { RecordFrame(frame); }
+    void OnWillRun() override
+    {
+        if (!IsReplayInProgress())
+            ReleaseMachine();
+    }
+    // A named state has put the machine somewhere the timeline knows nothing about, so it
+    // cannot go on replaying onto it. Not ReleaseMachine(): that hands the recorded frame back,
+    // and here there is nothing to hand back - the restored state is the machine now, and a
+    // re-run still marked as held would be loaded over it the next time the machine ran.
+    void OnStateRestored() override
+    {
+        ClearMachineHoldsReplayedFrame();
+        ClearLoop();
+    }
+
     FrameTimeline(const FrameTimeline&) = delete;
     FrameTimeline& operator=(const FrameTimeline&) = delete;
 
-    /// Wire up the machine hooks and the preferences store. Both outlive this object.
+    /// Wire up the machine hooks and the preferences store. Both outlive this object. With
+    /// no store (peekaboo-headless keeps no preferences) the settings are this object's own,
+    /// at the preferences' defaults, and ApplySettings changes them for the session.
     void Init(FrameTimelineOps ops, UserPreferences* prefs);
 
     /// Which way the timeline is played back. Ping-pong runs A->B then B->A, which is how you
@@ -153,6 +179,10 @@ public:
     /// Apply the Frame History menu's settings. Persisted through UserPreferences.
     void ApplySettings(bool enabled, int budgetMB, bool persistInSession, bool thumbnails,
                        int thumbnailInterval);
+    /// Record for an agent (MCP get_frame_history record:true), window or no window, for this
+    /// session only: the saved preference is left alone. Takes effect at the next redraw.
+    void SetAgentRecording(bool on) { m_agentRecording = on; }
+    bool AgentRecording() const { return m_agentRecording; }
 
     // --- queries ---
 
@@ -181,7 +211,8 @@ public:
     /// one frame would destroy everything ahead of it.
     bool IsReplayInProgress() const { return m_replayInProgress; }
 
-    /// The machine no longer holds a re-run frame - it ran this one live.
+    /// The machine no longer holds a re-run frame - it ran this one live, or a saved state was
+    /// loaded over it.
     void ClearMachineHoldsReplayedFrame() { m_machineHoldsReplayedFrame = false; }
 
     /**
@@ -206,6 +237,34 @@ public:
      */
     std::string DiffFrames(uint64_t a, uint64_t b, std::vector<FrameDiffRun>& out, size_t maxRuns,
                            bool& truncated) const;
+
+    // --- instruction positions (reverse execution, core/TimeTravel) ---
+
+    /// The oldest instruction position a recorded frame-start state can restore.
+    bool OldestPosition(uint64_t& out) const;
+
+    /// The input the frame now in progress is running with. A reverse seek that replays past
+    /// the newest recorded frame needs it, and once the seek starts the machine is driven by
+    /// replayed input, so it is taken before the first restore.
+    void CaptureLiveInput();
+
+    /**
+     * @brief Restore the newest recorded frame-start state taken at or before instruction
+     * `target`, and put the core's position back to the one it was taken at (`landed`).
+     *
+     * Leaves the machine paused and holding that state, not a re-run frame, so nothing hands a
+     * recording back over it afterwards. Returns an error string, empty on success.
+     */
+    std::string RestoreForPosition(uint64_t target, uint64_t& landed);
+
+    /**
+     * @brief Run one replayed frame, or the rest of one, stopping before instruction `target`.
+     *
+     * Feeds the frame's recorded input (the captured live input for a frame not recorded yet)
+     * and is not recorded itself. 1 stopped at the target, 0 ran on without reaching it, -1 no
+     * machine (`error` says why).
+     */
+    int ReplayTowardPosition(uint64_t target, std::string& error);
 
 private:
     /// The seek itself. The public SeekTo() takes the transport off play first; playback's own
@@ -239,8 +298,21 @@ private:
     bool DebuggerOpen() const;
     bool McpRunning() const;
 
+    /// The Frame History settings, from the preferences store or, without one, m_ownSettings.
+    struct Settings
+    {
+        bool enabled = false;
+        int budgetMB = 256;
+        int keyframeInterval = 60;
+        bool persistInSession = false;
+        bool thumbnails = true;
+        int thumbnailInterval = 10;
+    };
+    Settings CurrentSettings() const;
+
     FrameTimelineOps m_ops;
     UserPreferences* m_prefs = nullptr;
+    Settings m_ownSettings;
 
     /// Rolling per-frame save-state timeline behind rewind / frame seeking. Armed only while a
     /// debugger window is open - see UpdateSettings().
@@ -267,6 +339,14 @@ private:
     /// Reconstructed save state handed to the core by a seek. Held rather than allocated per
     /// call because playback restores one every frame and a save state is megabytes.
     std::vector<uint8_t> m_seekStateScratch;
+    /// The instruction position each recorded frame's state was taken at, for the entries whose
+    /// state was a frame-start capture. Pruned with the history; a frame missing here is never
+    /// a reverse-execution restore point.
+    std::map<uint64_t, uint64_t> m_framePosition;
+    /// Set by SetAgentRecording().
+    bool m_agentRecording = false;
+    /// The in-progress frame's input, taken by CaptureLiveInput().
+    core::FrameInput m_liveInput;
     /// True while the machine holds a frame the timeline *re-ran* rather than the recorded
     /// state for that frame. Those differ, and only the recording is a machine worth
     /// continuing from. See HandBackRecordedFrame().
@@ -293,5 +373,39 @@ private:
     bool m_replayInProgress = false;
     std::string m_stopReason;
 };
+
+// Fills the frame-history hooks of a core::McpHost from `timeline`: the application and
+// peekaboo-headless serve the same transport through the same wiring.
+template <typename Host> void WireFrameHistoryHostHooks(Host& host, FrameTimeline* timeline)
+{
+    host.getFrameHistory = [timeline]() { return timeline->Stats(); };
+    host.getFrameHistoryPosition = [timeline]() { return timeline->Position(); };
+    host.frameHistorySeek = [timeline](uint64_t frame) { return timeline->SeekTo(frame); };
+    host.frameHistoryRewind = [timeline](uint64_t count) { return timeline->Rewind(count); };
+    host.frameHistoryLoop = [timeline](uint64_t a, uint64_t b) { return timeline->SetLoop(a, b); };
+    host.frameHistoryClear = [timeline]() { timeline->Clear(); };
+    host.frameHistoryRecord = [timeline](bool on) { timeline->SetAgentRecording(on); };
+    host.frameHistoryPlay = [timeline](bool playing) { timeline->SetPlaying(playing); };
+    host.frameHistoryStep = [timeline](int delta) { return timeline->Step(delta); };
+    host.frameHistoryPlayMode = [timeline](int mode) {
+        timeline->SetPlayMode(static_cast<FrameTimeline::PlayMode>(mode));
+    };
+    host.frameHistoryPlaySpeed = [timeline](double speed) { timeline->SetSpeed(speed); };
+    host.frameHistoryPlayback = [timeline]() {
+        const FrameTimeline::Playback tp = timeline->GetPlayback();
+        typename Host::FrameHistoryPlayback pb;
+        pb.playing = tp.playing;
+        pb.mode = static_cast<int>(tp.mode);
+        pb.speed = tp.speed;
+        pb.looping = tp.looping;
+        pb.loopStart = tp.loopStart;
+        pb.loopEnd = tp.loopEnd;
+        return pb;
+    };
+    host.frameHistoryDiff = [timeline](uint64_t a, uint64_t b, std::vector<FrameDiffRun>& out,
+                                       size_t maxRuns, bool& truncated) {
+        return timeline->DiffFrames(a, b, out, maxRuns, truncated);
+    };
+}
 
 } // namespace adm::core

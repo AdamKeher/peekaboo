@@ -49,7 +49,8 @@ struct FoundHardfile
 
 struct SystemFileScan
 {
-    std::vector<RomIdentity> roms; // Kickstarts and extended ROMs, one per CRC, oldest first
+    // Kickstarts, extended ROMs and the CD32 FMV module's ROM, one per CRC, oldest first
+    std::vector<RomIdentity> roms;
     std::vector<std::filesystem::path> romKeys; // every rom.key seen
     std::vector<FoundDisk> disks;               // AmigaOS disks (Workbench, Extras, Install, ...)
     std::vector<FoundHardfile> hardfiles;       // .hdf
@@ -64,8 +65,9 @@ struct ScanLimits
 };
 
 // Walks `root` for system files. A ROM-sized file (128 KB - 2 MB, plus Amiga Forever's 11-byte
-// header) is offered to `identify`, with its own folder as the rom.key folder; only Kickstarts and
-// extended ROMs are kept. ADFs are kept when their volume is an AmigaOS disk's.
+// header) is offered to `identify`, with its own folder as the rom.key folder; only Kickstarts,
+// extended ROMs and the CD32 FMV ROM are kept. ADFs are kept when their volume is an AmigaOS
+// disk's.
 SystemFileScan ScanForSystemFiles(const std::filesystem::path& root, const RomIdentifier& identify,
                                   const ScanLimits& limits = {});
 
@@ -74,7 +76,10 @@ void MergeScan(SystemFileScan& into, const SystemFileScan& more);
 
 // The file name the machine presets load this ROM by ("kick34005.A500", "kick40068.A1200",
 // "kick40060.CD32.ext", ...). Empty for a ROM no preset uses (an A3000 ROM, Kickstart 3.2, ...):
-// it is still copied, under its own name, and can be picked in Preferences.
+// it is still copied, under its own name, and can be picked in Preferences. The CD32 FMV ROM is
+// found by its contents (core/Cd32Fmv.h), so its name only has to say what it is: Amiga
+// Forever's, amiga-crt-310-cd32-fmv.rom.
+inline constexpr const char* kCd32FmvRomName = "amiga-crt-310-cd32-fmv.rom";
 std::string CanonicalRomName(const RomIdentity& rom);
 
 // The Amiga Forever name the core also accepts for a canonical one ("amiga-os-130.rom"), or empty.

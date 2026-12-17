@@ -5,7 +5,6 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
-#include <nfd.h>
 #include <stb_image_write.h> // declarations only; implementation in external/stb
 #include <algorithm>
 #include <cctype>
@@ -21,6 +20,8 @@
 #include <unordered_set>
 #include "../../core/CdMedia.h"
 #include "../../core/ClipboardImage.h"
+#include "../../core/DiskSwapper.h"
+#include "../../core/FileDialogs.h"
 #include "../../core/HardfileInspector.h"
 #include "../../core/JsonRead.h"
 #include "../../core/Logger.h"
@@ -31,6 +32,9 @@
 #include "../ColorManager.h"
 #include "../DriveChips.h"
 #include "../EmulatorFilter.h" // glad.h — must precede any GL/GLFW header
+#include "../FileDrop.h"
+#include "../HostClipboard.h"
+#include "../HostKeyNames.h"
 #include "../IconsFontAwesome6.h"
 #include "../MenuIcons.h"
 #include "../RemoteSession.h"
@@ -94,34 +98,38 @@ bool WriteBinaryFile(const std::filesystem::path& path, const std::vector<uint8_
 
 } // namespace
 
-EmulatorView::EmulatorView() : m_emulator(std::make_unique<adm::AmigaEmulator>())
+EmulatorView::EmulatorView(core::Machine& machine)
+    : m_machine(machine), m_emulator(&machine.Emulator()), m_run(machine.Run())
 {
-    try {
-        std::filesystem::path emuPath = std::filesystem::canonical("./emulation");
-        m_emulator->SetSystemDirectory(emuPath.string());
-    } catch (const std::exception& e) {
-        adm::core::Logger::Error("Emulator: Failed to resolve emulation directory: {}", e.what());
-    }
-
     // DF0 and DF1 enabled by default; DF2 and DF3 disabled
     m_drives[0].enabled = true;
     m_drives[1].enabled = true;
     m_drives[2].enabled = false;
     m_drives[3].enabled = false;
 
-    // What this window adds to the shared run control (core/MachineRunControl.h): the machine
-    // is taken off frame-history playback before it runs, the mouse is let go when it pauses,
-    // turbo is refused while a live drive needs servicing in real time, the user's own mute
-    // outlasts turbo's, and a GIF being recorded takes every frame that ran.
-    m_run.onWillRun = [this]() { NotifyMachineWillRun(); };
-    m_run.onPaused = [this]() { ReleaseMouse(); };
-    m_run.canEnterTurbo = [this]() { return !AnyDriveBridged(); };
+    // What this window adds to the machine: it listens (OnPaused, OnAdvanced), turbo is refused
+    // while a live drive needs servicing in real time, and the user's own mute outlasts turbo's.
+    m_machineListening = m_machine.Listen(*this);
+    m_turboGuard = m_machine.AddTurboGuard([this]() { return !AnyDriveBridged(); });
+    // A saved state captures the emulated machine, not the drive. Nothing in it describes
+    // where a physical head is or what disk is in the drive, so a later restore silently puts
+    // the two out of step. Saving is still allowed - the state is fine for everything except
+    // the live slot - but it must not look clean.
+    m_saveStateCaveat = m_machine.AddSaveStateCaveat([this]() -> std::string {
+        if (!AnyDriveBridged())
+            return {};
+        return "A drive is backed by real hardware; this state does not capture the physical "
+               "disk or head position and will not restore it.";
+    });
     m_run.isUserMuted = [this]() { return m_isMuted; };
-    m_run.onAdvanced = [this]() { CaptureGifFrameIfRecording(); };
 }
 
 EmulatorView::~EmulatorView()
 {
+    // The machine outlives this window. What was registered comes off with its Subscription;
+    // the mute hook is a plain slot on the run control and has to be cleared by hand, or the
+    // next ApplyTurbo() asks a window that is gone.
+    m_run.isUserMuted = nullptr;
     // The extraction thread calls into the core; it has to finish before the emulator goes.
     if (m_cdExtraction && m_cdExtraction->worker.joinable())
         m_cdExtraction->worker.join();
@@ -145,72 +153,52 @@ void EmulatorView::UnloadCore() { m_emulator->UnloadCore(); }
 
 bool EmulatorView::LoadUaeConfig(const std::string& configPath)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-
-    Open();
-    SetFocus();
+    if (!PrepareBoot())
+        return false;
     const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
-    std::string error;
-    bool ok = hasHostMount ? m_emulator->StartConfiguredHostMounts(error, configPath)
-                           : m_emulator->LoadUaeConfig(configPath);
-    if (!ok && !error.empty())
-        adm::core::Logger::Error("Emulator: {}", error);
+    core::BootRequest request;
+    if (hasHostMount) {
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = std::filesystem::path(configPath);
+    } else {
+        request.kind = core::BootRequest::Kind::UaeConfig;
+        request.path = configPath;
+    }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
         m_selectedBaseUaeConfig = std::filesystem::path(configPath);
         m_selectedCustomConfigurationName.clear();
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
 
+// The start routes below are launches, not a power-on of what the drive slots hold: the window
+// is opened but the slots are left alone, and the new machine starts with a fresh run state.
 bool EmulatorView::RunHostExecutable(const std::string& programPath, std::string& outError)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-            outError = "failed to load the bundled PuAE core";
-            return false;
-        }
-    }
-
+    if (!m_machine.EnsureCoreLoaded(outError))
+        return false;
     Open();
-    bool ok = m_emulator->RunHostExecutable(programPath, outError);
-    if (ok) {
-        m_run.ClearPause();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
-    }
-    return ok;
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::HostExecutable;
+    request.path = programPath;
+    return m_machine.Boot(request, outError);
 }
 
 bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std::string& filename,
                                  std::string& outError)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-            outError = "failed to load the bundled PuAE core";
-            return false;
-        }
-    }
-
-    Open();
-    bool ok = m_emulator->RunExecutable(exeData, filename);
-    if (!ok) {
-        outError = "failed to create or boot the compatibility ADF";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
-    m_run.ClearPause();
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
-    return true;
+    Open();
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::Executable;
+    request.bytes = exeData;
+    request.name = filename;
+    return m_machine.Boot(request, outError);
 }
 
 void EmulatorView::ClearUaeConfig()
@@ -319,7 +307,8 @@ bool EmulatorView::WriteCustomConfiguration(const std::string& name, bool allowO
 
     profile["hostMounts"] = nlohmann::json::array();
     for (const auto& mount : GetConfiguredHostMounts()) {
-        nlohmann::json savedMount = {{"enabled", mount.enabled},
+        nlohmann::json savedMount = {{"device", core::HostMountDeviceName(mount.device)},
+                                     {"enabled", mount.enabled},
                                      {"path", PathToUtf8(mount.hostDirectory)},
                                      {"volumeLabel", mount.volumeLabel},
                                      {"readOnly", mount.readOnly},
@@ -455,22 +444,32 @@ bool EmulatorView::LoadCustomConfiguration(const std::string& configPath, std::s
         m_userPreferences->SetEmulatorSettings(
             std::map<std::string, std::string>(variables.begin(), variables.end()));
 
-    std::array<core::HostDirectoryMount, 2> mounts{};
-    for (size_t index = 0; index < mounts.size(); ++index) {
-        mounts[index].device = static_cast<core::HostMountDevice>(index);
-        mounts[index].volumeLabel = core::HostMountDeviceName(mounts[index].device);
-        if (profile.contains("hostMounts") && profile["hostMounts"].is_array() &&
-            index < profile["hostMounts"].size()) {
-            const auto& saved = profile["hostMounts"][index];
-            mounts[index].enabled = core::jsonread::ReadOr(saved, "enabled", false);
-            mounts[index].hostDirectory = PathFromUtf8(core::jsonread::ReadOr(saved, "path", ""));
-            mounts[index].volumeLabel =
-                core::jsonread::ReadOr(saved, "volumeLabel", mounts[index].volumeLabel);
-            mounts[index].readOnly = core::jsonread::ReadOr(saved, "readOnly", true);
-            mounts[index].bootPriority = core::jsonread::ReadOr(saved, "bootPriority", -128);
-            core::ReadHardfileFields(saved, mounts[index]);
+    core::HostMountList mounts;
+    if (profile.contains("hostMounts") && profile["hostMounts"].is_array()) {
+        const auto& savedMounts = profile["hostMounts"];
+        for (size_t index = 0; index < savedMounts.size(); ++index) {
+            const auto& saved = savedMounts[index];
+            if (!saved.is_object())
+                continue;
+            // Configurations saved before DH2 existed name no device; theirs are DH0 then DH1.
+            std::optional<core::HostMountDevice> device;
+            if (saved.contains("device") && saved["device"].is_string())
+                device = core::ParseHostMountDevice(saved["device"].get<std::string>());
+            else if (index < core::kMaxHostMounts)
+                device = static_cast<core::HostMountDevice>(index);
+            if (!device || core::FindHostMount(mounts, *device))
+                continue;
+            auto mount = core::DefaultHostMount(*device);
+            mount.enabled = core::jsonread::ReadOr(saved, "enabled", false);
+            mount.hostDirectory = PathFromUtf8(core::jsonread::ReadOr(saved, "path", ""));
+            mount.volumeLabel = core::jsonread::ReadOr(saved, "volumeLabel", mount.volumeLabel);
+            mount.readOnly = core::jsonread::ReadOr(saved, "readOnly", true);
+            mount.bootPriority = core::jsonread::ReadOr(saved, "bootPriority", -128);
+            core::ReadHardfileFields(saved, mount);
+            mounts.push_back(std::move(mount));
         }
     }
+    core::NormalizeHostMounts(mounts);
     SetConfiguredHostMounts(mounts);
     if (profile.contains("hardDriveControllerRoms"))
         SetHardDriveControllerRoms(
@@ -664,8 +663,7 @@ bool EmulatorView::RenameCustomConfiguration(const std::string& configPath,
     return true;
 }
 
-void EmulatorView::SetConfiguredHostMounts(const std::array<core::HostDirectoryMount, 2>& mounts,
-                                           bool persist)
+void EmulatorView::SetConfiguredHostMounts(const core::HostMountList& mounts, bool persist)
 {
     m_selectedCustomConfigurationName.clear();
     m_emulator->GetHostMountService().SetConfiguredMounts(mounts);
@@ -683,7 +681,14 @@ void EmulatorView::SetHardDriveControllerRoms(const core::HardDriveControllerRom
         m_userPreferences->SetHardDriveControllerRoms(roms);
 }
 
-const std::array<core::HostDirectoryMount, 2>& EmulatorView::GetConfiguredHostMounts() const
+void EmulatorView::SetCd32Fmv(const core::Cd32FmvSettings& settings, bool persist)
+{
+    m_emulator->SetCd32Fmv(settings);
+    if (persist && m_userPreferences)
+        m_userPreferences->SetCd32Fmv(settings.enabled, PathToUtf8(settings.rom));
+}
+
+const core::HostMountList& EmulatorView::GetConfiguredHostMounts() const
 {
     return m_emulator->GetHostMountService().GetConfiguredMounts();
 }
@@ -699,30 +704,26 @@ bool EmulatorView::ApplyHostMountsAndRestart(std::string& outError)
 bool EmulatorView::StartHostMountProfile(const core::EmulatorLaunchProfile& profile,
                                          std::string& outError)
 {
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     Open();
-    if (!m_emulator->StartHostMountProfile(profile, outError))
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::MountProfile;
+    request.profile = profile;
+    if (!m_machine.Boot(request, outError))
         return false;
     if (std::any_of(profile.mounts.begin(), profile.mounts.end(),
                     [](const auto& mount) { return mount.enabled; }))
         m_hardDriveEditorOpen = true;
     FlushPendingDisks();
-    m_run.ClearPause();
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
     return true;
 }
 
 bool EmulatorView::LaunchWhdload(const std::filesystem::path& input, std::string& outError)
 {
     outError.clear();
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     const auto source = core::WhdloadLaunch::Resolve(input, outError);
     if (!source)
         return false;
@@ -773,26 +774,24 @@ bool EmulatorView::LaunchWhdload(const std::filesystem::path& input, std::string
 bool EmulatorView::RunHardfile(const std::filesystem::path& image, std::string& outError)
 {
     outError.clear();
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     std::error_code ec;
     if (image.empty() || !std::filesystem::is_regular_file(image, ec)) {
         outError = "the hardfile is not on disk: " + PathToUtf8(image);
         return false;
     }
 
-    // Built the way a WHDLoad launch is: from the configured profile, so DH1, the controller
-    // ROMs and any base config survive, with DH0 replaced for this run. A fresh descriptor, not
-    // the saved slot's: a controller, unit or geometry left over from another image has no
-    // business here. Read-only, because the document is open in the app and an image the guest
-    // writes would lock it; UAE's own hardfile device, because every model has one.
+    // Built the way a WHDLoad launch is: from the configured profile, so the other drives, the
+    // controller ROMs and any base config survive, with DH0 replaced for this run. A fresh
+    // descriptor, not the saved slot's: a controller, unit or geometry left over from another image
+    // has no business here. Read-only, because the document is open in the app and an image the
+    // guest writes would lock it; UAE's own hardfile device, because every model has one.
     auto profile = m_emulator->CreateLaunchProfile(m_selectedBaseUaeConfig);
     profile.transient = true;
     profile.minimalBootRom = false;
     profile.bootIntent = core::EmulatorBootIntent::Directory;
-    auto& boot = profile.mounts[0];
+    auto& boot = core::EnsureHostMount(profile.mounts, core::HostMountDevice::DH0);
     boot = core::HostDirectoryMount{};
     boot.device = core::HostMountDevice::DH0;
     boot.enabled = true;
@@ -802,9 +801,10 @@ bool EmulatorView::RunHardfile(const std::filesystem::path& image, std::string& 
     boot.readOnly = true;
     boot.bootPriority = 0;
     boot.source = core::HostMountSource::TransientDocument;
-    auto& other = profile.mounts[1];
-    if (other.enabled) {
-        other.bootPriority = -128; // the document boots, whatever DH1 is set to
+    for (auto& other : profile.mounts) {
+        if (other.device == core::HostMountDevice::DH0 || !other.enabled)
+            continue;
+        other.bootPriority = -128; // the document boots, whatever the others are set to
         other.source = core::HostMountSource::TransientDocument;
     }
     if (!StartHostMountProfile(profile, outError))
@@ -852,6 +852,98 @@ void EmulatorView::DrawCdDriveMenu()
     if (!status.lastError.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", status.lastError.c_str());
     ImGui::EndMenu();
+}
+
+void EmulatorView::DrawPcmciaMenu()
+{
+    using Kind = AmigaEmulator::PcmciaCardKind;
+    const auto status = m_emulator->GetPcmciaStatus();
+    const bool running = IsRunning();
+    std::string name = status.kind == Kind::None ? std::string("[Empty]")
+                       : !status.image.empty()   ? status.image.filename().string()
+                                                 : AmigaEmulator::PcmciaCardKindName(status.kind);
+    const std::string label = fmt::format("{} PCMCIA: {}###PcmciaMenu", ICON_FA_MEMORY, name);
+    if (!ImGui::BeginMenu(label.c_str()))
+        return;
+    const bool canChange = running && status.hasSlot && m_emulator->HasPcmciaControl();
+    ImGui::BeginDisabled(!canChange);
+    if (ImGui::MenuItem("Insert SRAM Card..."))
+        PickPcmciaCard(Kind::Sram);
+    if (ImGui::MenuItem("Insert CompactFlash Card..."))
+        PickPcmciaCard(Kind::CompactFlash);
+    if (ImGui::BeginMenu("New SRAM Card")) {
+        for (const size_t kb : {512u, 1024u, 2048u, 4096u}) {
+            const std::string size =
+                kb < 1024 ? fmt::format("{} KB...", kb) : fmt::format("{} MB...", kb / 1024);
+            if (ImGui::MenuItem(size.c_str()))
+                CreateAndInsertSramCard(kb * 1024);
+        }
+        ImGui::EndMenu();
+    }
+    ImGui::MenuItem("Write-Protect", nullptr, &m_pcmciaWriteProtect);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!canChange || status.kind == Kind::None);
+    if (ImGui::MenuItem("Eject")) {
+        std::string error;
+        m_pcmciaError = m_emulator->EjectPcmciaCard(error) ? std::string() : error;
+    }
+    ImGui::EndDisabled();
+    ImGui::Separator();
+    // Always the same rows, empty or not, so the menu does not change shape as a card goes in.
+    ImGui::TextDisabled("Card:    %s%s", AmigaEmulator::PcmciaCardKindName(status.kind),
+                        status.kind != Kind::None && status.readOnly ? ", write-protected" : "");
+    ImGui::TextDisabled("Image:   %s",
+                        status.image.empty() ? "-" : PathToUtf8(status.image).c_str());
+    ImGui::TextDisabled("Machine: %s", !running                          ? "powered off"
+                                       : !m_emulator->HasPcmciaControl() ? "core too old"
+                                       : !status.hasSlot                 ? "no PCMCIA slot"
+                                       : status.insertPending            ? "card going in"
+                                       : status.ejectPending             ? "card coming out"
+                                       : status.kind == Kind::None       ? "slot empty"
+                                                                         : "card in slot");
+    if (status.memoryHidden)
+        ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.15f, 1.0f),
+                           "Fast RAM at $600000 hides the card's memory.");
+    if (status.lastInsertFailed)
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "The card's image would not open.");
+    if (!m_pcmciaError.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", m_pcmciaError.c_str());
+    ImGui::EndMenu();
+}
+
+void EmulatorView::PickPcmciaCard(AmigaEmulator::PcmciaCardKind kind)
+{
+    nfdchar_t* selected = nullptr;
+    const nfdresult_t result = core::NfdOpenDialog(&selected, nullptr, 0, nullptr);
+    ImGui::GetIO().ClearInputKeys();
+    if (result != NFD_OKAY || !selected)
+        return;
+    std::string error;
+    m_pcmciaError =
+        m_emulator->InsertPcmciaCard(kind, PathFromUtf8(selected), m_pcmciaWriteProtect, error)
+            ? std::string()
+            : error;
+    NFD_FreePath(selected);
+}
+
+void EmulatorView::CreateAndInsertSramCard(size_t bytes)
+{
+    nfdchar_t* selected = nullptr;
+    nfdfilteritem_t filters[1] = {{"SRAM card image", "sram"}};
+    const nfdresult_t result = core::NfdSaveDialog(&selected, filters, 1, nullptr, "card.sram");
+    ImGui::GetIO().ClearInputKeys();
+    if (result != NFD_OKAY || !selected)
+        return;
+    const auto image = PathFromUtf8(selected);
+    NFD_FreePath(selected);
+    std::string error;
+    if (!AmigaEmulator::CreateBlankSramCard(image, bytes, error) ||
+        !m_emulator->InsertPcmciaCard(AmigaEmulator::PcmciaCardKind::Sram, image,
+                                      m_pcmciaWriteProtect, error)) {
+        m_pcmciaError = error;
+        return;
+    }
+    m_pcmciaError.clear();
 }
 
 namespace {
@@ -1131,7 +1223,7 @@ void EmulatorView::PickWhdloadArchive()
 {
     nfdchar_t* selected = nullptr;
     nfdfilteritem_t filters[1] = {{"WHDLoad archive or slave", "lha,lzh,lzx,slave,info"}};
-    const nfdresult_t result = NFD_OpenDialog(&selected, filters, 1, nullptr);
+    const nfdresult_t result = core::NfdOpenDialog(&selected, filters, 1, nullptr);
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY || !selected)
         return;
@@ -1148,7 +1240,7 @@ std::string EmulatorView::GetCopyToGuestUnavailableReason() const
     if (!IsRunning())
         return "Start the emulator first.";
     if (!m_emulator->GetHostMountService().DropTargetDevice())
-        return "No writable directory is mounted. Give DH0 or DH1 a host directory in Hard "
+        return "No writable directory is mounted. Give a hard drive a host directory in Hard "
                "Drives and turn off read-only.";
     return {};
 }
@@ -1160,7 +1252,7 @@ void EmulatorView::PickFileToCopyToGuest()
 
     nfdchar_t* selected = nullptr;
     // No filter: anything the guest might want, from an ADF to a text file.
-    const nfdresult_t result = NFD_OpenDialog(&selected, nullptr, 0, nullptr);
+    const nfdresult_t result = core::NfdOpenDialog(&selected, nullptr, 0, nullptr);
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY || !selected)
         return;
@@ -1193,10 +1285,11 @@ void EmulatorView::SetWhdloadSettings(const core::WhdloadSettings& settings)
 std::optional<core::HostDirectoryMount> EmulatorView::GetActiveWhdloadGame() const
 {
     const auto& effective = m_emulator->GetHostMountService().GetEffectiveProfile();
-    if (!effective || effective->mounts[0].source != core::HostMountSource::TransientWhdload ||
-        !effective->mounts[0].enabled)
+    const auto* game =
+        effective ? core::FindHostMount(effective->mounts, core::HostMountDevice::DH0) : nullptr;
+    if (!game || game->source != core::HostMountSource::TransientWhdload || !game->enabled)
         return std::nullopt;
-    return effective->mounts[0];
+    return *game;
 }
 
 std::filesystem::path EmulatorView::WhdloadSavesDirectory()
@@ -1229,10 +1322,8 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
         return true;
     }
 
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     if (!m_emulator->HasArchiveExtraction()) {
         outError = "this PuAE core cannot extract archives (needs core 1.84.0 or later)";
         return false;
@@ -1251,7 +1342,7 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
     adm::core::Logger::Info("CD: extracting '{}' into '{}'", job->archive.string(),
                             job->directory.string());
     auto* raw = job.get();
-    const auto* emulator = m_emulator.get();
+    const auto* emulator = m_emulator;
     job->worker = std::thread([raw, emulator]() {
         // The core's archivers are self-contained; nothing here touches the running machine.
         raw->ok = emulator->ExtractArchive(raw->archive, raw->staging);
@@ -1259,6 +1350,128 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
     });
     m_cdExtraction = std::move(job);
     return true;
+}
+
+namespace {
+
+// FNV-1a over the size and pixels: enough to tell a picture from the last one.
+uint64_t PictureHash(const std::vector<uint8_t>& rgb, int width, int height)
+{
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint8_t b) {
+        h ^= b;
+        h *= 1099511628211ull;
+    };
+    for (int i = 0; i < 4; ++i) {
+        mix(static_cast<uint8_t>(width >> (i * 8)));
+        mix(static_cast<uint8_t>(height >> (i * 8)));
+    }
+    for (const uint8_t b : rgb)
+        mix(b);
+    return h;
+}
+
+} // namespace
+
+void EmulatorView::SyncClipboard()
+{
+    const bool running =
+        m_emulator && m_emulator->GetClipboardSharing() && m_emulator->IsGameLoaded();
+    if (!running) {
+        m_clipboardMachineSeen = false;
+        return;
+    }
+    if (!m_clipboardMachineSeen) {
+        // A new machine: offer it what the host holds now (the core keeps it until the
+        // Amiga's side is up), and take the Amiga's clips from here on.
+        m_clipboardMachineSeen = true;
+        m_clipboardLastText.clear();
+        m_emulator->GetAmigaClipboardText(m_clipboardLastText, &m_clipboardAmigaWrites);
+        m_clipboardLastText.clear();
+        m_clipboardLastPicture = 0;
+        m_clipboardHostDirty = true;
+        m_clipboardPollFrame = 0;
+    } else if (++m_clipboardPollFrame % 15 != 0) {
+        return;
+    }
+
+    std::string amigaText;
+    uint32_t writes = 0;
+    const bool amigaHasText = m_emulator->GetAmigaClipboardText(amigaText, &writes);
+    if (writes != m_clipboardAmigaWrites) {
+        m_clipboardAmigaWrites = writes;
+        if (amigaHasText) {
+            if (amigaText != m_clipboardLastText) {
+                WriteHostClipboardText(amigaText);
+                m_clipboardLastText = amigaText;
+            }
+        } else {
+            // A picture (core 1.134.9): decoded from its ILBM onto the host clipboard.
+            core::IlbmImage picture;
+            std::string error;
+            if (m_emulator->GetAmigaClipboardPicture(picture, error)) {
+                const uint64_t hash = PictureHash(picture.rgb, picture.width, picture.height);
+                if (hash != m_clipboardLastPicture &&
+                    core::CopyImageToClipboard(picture.rgb.data(), picture.width, picture.height,
+                                               error)) {
+                    m_clipboardLastPicture = hash;
+                    m_clipboardLastText.clear();
+                }
+            }
+            if (!error.empty())
+                core::Logger::Warn("Clipboard: the Amiga's picture: {}", error);
+        }
+        HostClipboardMayHaveChanged(); // our own write: nothing to send back
+        return;
+    }
+    if (HostClipboardMayHaveChanged())
+        m_clipboardHostDirty = true;
+    if (!m_clipboardHostDirty)
+        return;
+    const auto hostText = ReadHostClipboardText();
+    if (hostText && !hostText->empty()) {
+        if (*hostText == m_clipboardLastText) {
+            m_clipboardHostDirty = false;
+            return;
+        }
+        // Refused while the Amiga is still taking an earlier clip: tried again next time.
+        if (m_emulator->PutAmigaClipboardText(*hostText)) {
+            m_clipboardLastText = *hostText;
+            m_clipboardLastPicture = 0;
+            m_clipboardHostDirty = false;
+        }
+        return;
+    }
+    // No text: a picture, where the host can tell it has one without opening the clipboard.
+    if (!m_emulator->HasClipboardPictures() || !core::ClipboardHasImage()) {
+        m_clipboardHostDirty = false;
+        return;
+    }
+    std::vector<uint8_t> rgb;
+    int width = 0;
+    int height = 0;
+    std::string error;
+    if (!core::ReadImageFromClipboard(rgb, width, height, error)) {
+        if (!error.empty())
+            core::Logger::Warn("Clipboard: the host's picture: {}", error);
+        m_clipboardHostDirty = false;
+        return;
+    }
+    const uint64_t hash = PictureHash(rgb, width, height);
+    if (hash == m_clipboardLastPicture) {
+        m_clipboardHostDirty = false;
+        return;
+    }
+    const int put = m_emulator->PutAmigaClipboardPicture(rgb.data(), width, height);
+    if (put == 0)
+        return; // the Amiga is still taking an earlier clip: tried again next time
+    if (put < 0)
+        core::Logger::Warn("Clipboard: the host's picture is too big for the Amiga's clipboard "
+                           "({}x{})",
+                           width, height);
+    else
+        m_clipboardLastPicture = hash, m_clipboardLastText.clear();
+    m_clipboardHostDirty = false;
 }
 
 void EmulatorView::PollCdExtraction()
@@ -1356,7 +1569,7 @@ void EmulatorView::PickCdImage()
 {
     nfdchar_t* selected = nullptr;
     nfdfilteritem_t filters[1] = {{"CD image or archive of one", "cue,ccd,mds,nrg,chd,iso,7z,zip"}};
-    const nfdresult_t result = NFD_OpenDialog(&selected, filters, 1, nullptr);
+    const nfdresult_t result = core::NfdOpenDialog(&selected, filters, 1, nullptr);
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY || !selected)
         return;
@@ -1388,67 +1601,83 @@ bool EmulatorView::HasPendingHostMountRestart() const
     return m_emulator->GetHostMountService().HasPendingRestart();
 }
 
-void EmulatorView::PickHostDirectory(int deviceIndex)
+namespace {
+
+bool IsHostMountDeviceNumber(int device)
 {
-    if (deviceIndex < 0 || deviceIndex > 1)
+    return device >= 0 && static_cast<size_t>(device) < core::kMaxHostMounts;
+}
+
+} // namespace
+
+void EmulatorView::PickHostDirectory(int device)
+{
+    if (!IsHostMountDeviceNumber(device))
         return;
-    auto mounts = GetConfiguredHostMounts();
-    const std::string current = mounts[deviceIndex].hostDirectory.string();
+    const auto* existing =
+        core::FindHostMount(GetConfiguredHostMounts(), static_cast<core::HostMountDevice>(device));
+    const std::string current = existing ? existing->hostDirectory.string() : std::string();
     nfdchar_t* selected = nullptr;
     const nfdresult_t result =
-        NFD_PickFolder(&selected, current.empty() ? nullptr : current.c_str());
+        core::NfdPickFolder(&selected, current.empty() ? nullptr : current.c_str());
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY || !selected)
         return;
-    MountHostDirectory(deviceIndex, selected);
+    MountHostDirectory(device, selected);
     NFD_FreePath(selected);
 }
 
-void EmulatorView::PickHardfile(int deviceIndex)
+void EmulatorView::PickHardfile(int device)
 {
-    if (deviceIndex < 0 || deviceIndex > 1)
+    if (!IsHostMountDeviceNumber(device))
         return;
-    const auto& current = GetConfiguredHostMounts()[deviceIndex].hardfilePath;
-    const std::string start = current.empty() ? std::string() : current.parent_path().string();
+    const auto* existing =
+        core::FindHostMount(GetConfiguredHostMounts(), static_cast<core::HostMountDevice>(device));
+    const std::string start = existing && !existing->hardfilePath.empty()
+                                  ? existing->hardfilePath.parent_path().string()
+                                  : std::string();
     nfdchar_t* selected = nullptr;
     nfdfilteritem_t filters[1] = {{"Amiga hardfile", "hdf,hdz"}};
     const nfdresult_t result =
-        NFD_OpenDialog(&selected, filters, 1, start.empty() ? nullptr : start.c_str());
+        core::NfdOpenDialog(&selected, filters, 1, start.empty() ? nullptr : start.c_str());
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY || !selected)
         return;
-    MountHardfile(deviceIndex, selected);
+    MountHardfile(device, selected);
     NFD_FreePath(selected);
 }
 
-void EmulatorView::MountHardfile(int deviceIndex, const std::string& path)
+void EmulatorView::MountHardfile(int device, const std::string& path)
 {
-    if (deviceIndex < 0 || deviceIndex > 1 || path.empty())
+    if (!IsHostMountDeviceNumber(device) || path.empty())
         return;
     auto mounts = GetConfiguredHostMounts();
-    auto& mount = mounts[deviceIndex];
+    auto& mount = core::EnsureHostMount(mounts, static_cast<core::HostMountDevice>(device));
     mount.backingType = core::HostMountBackingType::HardfileImage;
     mount.hardfilePath = PathFromUtf8(path);
     mount.enabled = true;
     if (m_userPreferences)
         m_userPreferences->AddRecentFile(path);
     SetConfiguredHostMounts(mounts);
-    m_selectedHardDrive = deviceIndex;
+    m_selectedHardDrive = device;
     m_hardDriveEditorOpen = true;
 }
 
-void EmulatorView::MountHostDirectory(int deviceIndex, const std::string& path)
+void EmulatorView::MountHostDirectory(int device, const std::string& path)
 {
-    if (deviceIndex < 0 || deviceIndex > 1 || path.empty())
+    if (!IsHostMountDeviceNumber(device) || path.empty())
         return;
     auto mounts = GetConfiguredHostMounts();
-    mounts[deviceIndex].hostDirectory = PathFromUtf8(path);
-    mounts[deviceIndex].enabled = true;
-    if (mounts[deviceIndex].volumeLabel.empty())
-        mounts[deviceIndex].volumeLabel = core::HostMountDeviceName(mounts[deviceIndex].device);
+    auto& mount = core::EnsureHostMount(mounts, static_cast<core::HostMountDevice>(device));
+    mount.backingType = core::HostMountBackingType::Directory;
+    mount.hostDirectory = PathFromUtf8(path);
+    mount.enabled = true;
+    if (mount.volumeLabel.empty())
+        mount.volumeLabel = core::HostMountDeviceName(mount.device);
     if (m_userPreferences)
         m_userPreferences->AddRecentDirectory(path);
     SetConfiguredHostMounts(mounts);
+    m_selectedHardDrive = device;
     m_hardDriveEditorOpen = true;
 }
 
@@ -1536,13 +1765,14 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
                                "Apply and Restart returns to them.",
                                game->volumeLabel.c_str());
             ImGui::SetItemTooltip("%s", game->hostDirectory.string().c_str());
-        } else if (const auto& booted = service.GetEffectiveMounts()[0];
-                   booted.enabled && booted.source == core::HostMountSource::TransientDocument) {
+        } else if (const auto* booted = service.FindEffectiveMount(core::HostMountDevice::DH0);
+                   booted && booted->enabled &&
+                   booted->source == core::HostMountSource::TransientDocument) {
             ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.15f, 1.0f),
                                "'%s' is booted from DH0 for this run. Saved settings are "
                                "unchanged; Apply and Restart returns to them.",
-                               booted.hardfilePath.filename().string().c_str());
-            ImGui::SetItemTooltip("%s", booted.hardfilePath.string().c_str());
+                               booted->hardfilePath.filename().string().c_str());
+            ImGui::SetItemTooltip("%s", booted->hardfilePath.string().c_str());
         } else {
             ImGui::TextColored(
                 ImVec4(1.0f, 0.65f, 0.15f, 1.0f),
@@ -1553,14 +1783,20 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", service.GetLastError().c_str());
     }
 
-    // One chip per device, the same strip the Floppy Drives window uses. DH0/DH1 have no
-    // cylinder or motor, so they carry the indicators that mean something here: what backs the
-    // drive, read-only vs read-write, and whether the setting is live or only saved.
+    // One chip per drive, the same strip the Floppy Drives window uses, then a button that adds
+    // the lowest free DHn. A hard drive has no cylinder or motor, so its chip carries the
+    // indicators that mean something here: what backs the drive, read-only vs read-write, and
+    // whether the setting is live or only saved.
     {
+        if (!mounts.empty() &&
+            !core::FindHostMount(mounts, static_cast<core::HostMountDevice>(m_selectedHardDrive)))
+            m_selectedHardDrive = static_cast<int>(mounts.front().device);
         std::vector<DriveChip> chips;
-        chips.reserve(2);
-        for (int i = 0; i < 2; ++i) {
-            const auto& m = mounts[i];
+        chips.reserve(mounts.size());
+        int selectedChip = -1;
+        for (const auto& m : mounts) {
+            if (static_cast<int>(m.device) == m_selectedHardDrive)
+                selectedChip = static_cast<int>(chips.size());
             const auto state = service.GetRuntimeState(m.device);
             DriveChip chip;
             chip.name = core::HostMountDeviceName(m.device);
@@ -1583,17 +1819,50 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
                 HostMountStateLabel(state));
             chips.push_back(std::move(chip));
         }
-        const int clicked = DrawDriveChips("HardDriveChips", chips, m_selectedHardDrive);
+        const int clicked = DrawDriveChips("HardDriveChips", chips, selectedChip);
         if (clicked >= 0)
-            m_selectedHardDrive = clicked;
+            m_selectedHardDrive = static_cast<int>(mounts[static_cast<size_t>(clicked)].device);
+
+        // Square, and as tall as a chip with its subtitle line, so it reads as the strip's end.
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float addSize = ImGui::GetTextLineHeight() * 2.0f + style.ItemSpacing.y * 0.5f +
+                              style.FramePadding.y * 2.0f;
+        if (!chips.empty()) {
+            ImGui::SameLine(0.0f, style.ItemSpacing.x * 0.5f);
+            if (ImGui::GetContentRegionAvail().x < addSize)
+                ImGui::NewLine();
+        }
+        const auto next = core::NextFreeHostMountDevice(mounts);
+        ImGui::BeginDisabled(!next);
+        if (ImGui::Button(ICON_FA_PLUS "##AddHardDrive", ImVec2(addSize, addSize)) && next) {
+            core::EnsureHostMount(mounts, *next);
+            m_selectedHardDrive = static_cast<int>(*next);
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (next)
+                ImGui::SetTooltip("Add %s", core::HostMountDeviceName(*next));
+            else
+                ImGui::SetTooltip("All %d drives, DH0 to DH%d, are in use.",
+                                  static_cast<int>(core::kMaxHostMounts),
+                                  static_cast<int>(core::kMaxHostMounts) - 1);
+        }
         ImGui::Separator();
         ImGui::Spacing();
     }
 
     {
-        const int index =
-            (m_selectedHardDrive >= 0 && m_selectedHardDrive < 2) ? m_selectedHardDrive : 0;
-        auto& mount = mounts[index];
+        // With no drive at all the panel is still drawn, disabled, for a drive that does not
+        // exist, so the window shows what a drive has before there is one.
+        auto* selected =
+            core::FindHostMount(mounts, static_cast<core::HostMountDevice>(m_selectedHardDrive));
+        core::HostDirectoryMount placeholder = core::DefaultHostMount(core::HostMountDevice::DH0);
+        const bool noDrive = selected == nullptr;
+        auto& mount = noDrive ? placeholder : *selected;
+        const int index = static_cast<int>(mount.device);
+        bool removeRequested = false;
+        ImGui::BeginDisabled(noDrive);
         ImGui::PushID(index);
         const float labelColumn = ImGui::CalcTextSize("Controller ROM").x + 24.0f;
         const auto rowLabel = [&](const char* label) {
@@ -1691,10 +1960,11 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
                 nfdresult_t result = NFD_ERROR;
                 if (hardfile) {
                     nfdfilteritem_t filters[1] = {{"Amiga hardfile", "hdf,hdz"}};
-                    result = NFD_OpenDialog(&selected, filters, 1,
-                                            current.empty() ? nullptr : current.c_str());
+                    result = core::NfdOpenDialog(&selected, filters, 1,
+                                                 current.empty() ? nullptr : current.c_str());
                 } else {
-                    result = NFD_PickFolder(&selected, current.empty() ? nullptr : current.c_str());
+                    result =
+                        core::NfdPickFolder(&selected, current.empty() ? nullptr : current.c_str());
                 }
                 ImGui::GetIO().ClearInputKeys();
                 if (result == NFD_OKAY && selected) {
@@ -1839,7 +2109,7 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
             if (ImGui::Button("Browse...##Rom")) {
                 nfdchar_t* selected = nullptr;
                 nfdfilteritem_t filters[1] = {{"ROM image", "rom,bin"}};
-                const nfdresult_t result = NFD_OpenDialog(&selected, filters, 1, nullptr);
+                const nfdresult_t result = core::NfdOpenDialog(&selected, filters, 1, nullptr);
                 ImGui::GetIO().ClearInputKeys();
                 if (result == NFD_OKAY && selected) {
                     rom = PathFromUtf8(selected);
@@ -1887,7 +2157,7 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
             ImGui::EndDisabled();
         }
 
-        DrawHardfilePartitionTable(index, mount);
+        DrawHardfilePartitionTable(mount);
         ImGui::EndDisabled();
 
         ImGui::Spacing();
@@ -1903,20 +2173,20 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Button("Clear")) {
-            mount.enabled = false;
-            mount.hostDirectory.clear();
-            mount.hardfilePath.clear();
-            mount.backingType = core::HostMountBackingType::Directory;
-            mount.controller = core::HardDriveController::Uae;
-            mount.controllerUnit = 0;
-            mount.geometry = {};
-            mount.volumeLabel = core::HostMountDeviceName(mount.device);
-            mount.readOnly = true;
-            mount.bootPriority = -128;
+        if (ImGui::Button(ICON_FA_TRASH " Remove Drive"))
+            removeRequested = true;
+        ImGui::PopID();
+        ImGui::EndDisabled();
+
+        if (removeRequested && !noDrive) {
+            // The selection moves to the drive after it, or the one before when it was last.
+            const auto position = static_cast<size_t>(selected - mounts.data());
+            core::RemoveHostMount(mounts, mount.device);
+            if (!mounts.empty())
+                m_selectedHardDrive =
+                    static_cast<int>(mounts[std::min(position, mounts.size() - 1)].device);
             changed = true;
         }
-        ImGui::PopID();
     }
 
     if (changed)
@@ -1926,17 +2196,24 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
         ImGui::OpenPopup("Enable read-write host access?");
     if (ImGui::BeginPopupModal("Enable read-write host access?", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
-        const bool hardfileWarning = m_rwWarningMount >= 0 && m_rwWarningMount < 2 &&
-                                     GetConfiguredHostMounts()[m_rwWarningMount].IsHardfile();
+        const auto* warned =
+            IsHostMountDeviceNumber(m_rwWarningMount)
+                ? core::FindHostMount(GetConfiguredHostMounts(),
+                                      static_cast<core::HostMountDevice>(m_rwWarningMount))
+                : nullptr;
+        const bool hardfileWarning = warned && warned->IsHardfile();
         ImGui::TextWrapped(hardfileWarning
                                ? "Guest writes go straight into the hardfile. Continue?"
                                : "Guest changes affect the real host directory immediately. "
                                  "Continue?");
         if (ImGui::Button("Enable Read-write", ImVec2(150, 0))) {
-            if (m_rwWarningMount >= 0 && m_rwWarningMount < 2) {
+            if (warned) {
                 mounts = GetConfiguredHostMounts();
-                mounts[m_rwWarningMount].readOnly = false;
-                SetConfiguredHostMounts(mounts);
+                if (auto* target = core::FindHostMount(
+                        mounts, static_cast<core::HostMountDevice>(m_rwWarningMount))) {
+                    target->readOnly = false;
+                    SetConfiguredHostMounts(mounts);
+                }
             }
             m_rwWarningMount = -1;
             ImGui::CloseCurrentPopup();
@@ -1980,14 +2257,18 @@ void EmulatorView::DrawHardDriveEditor(bool embedded)
         ImGui::End();
 }
 
-void EmulatorView::DrawHardfilePartitionTable(int slot, const core::HostDirectoryMount& mount)
+void EmulatorView::DrawHardfilePartitionTable(const core::HostDirectoryMount& mount)
 {
-    if (slot < 0 || slot > 1)
+    const size_t slot = static_cast<size_t>(mount.device);
+    if (slot >= m_hardfileInspection.size())
         return;
-    auto& cache = m_hardfileInspection[static_cast<size_t>(slot)];
+    auto& cache = m_hardfileInspection[slot];
     if (mount.IsHardfile() && !mount.hardfilePath.empty()) {
         // Re-read only when the file itself changed. A stat per frame is cheap; parsing the RDB
         // every frame is not worth it.
+        // A file that cannot be stat'ed reads as the same error value every frame, and that is
+        // what is kept: storing 0 instead never matched, so a missing hardfile was inspected
+        // again on every frame (APP-12).
         std::error_code timeError;
         std::error_code sizeError;
         const auto mtime = std::filesystem::last_write_time(mount.hardfilePath, timeError);
@@ -1995,7 +2276,7 @@ void EmulatorView::DrawHardfilePartitionTable(int slot, const core::HostDirector
         if (cache.path != mount.hardfilePath || cache.mtime != mtime || cache.size != size) {
             cache.path = mount.hardfilePath;
             cache.mtime = mtime;
-            cache.size = sizeError ? 0 : size;
+            cache.size = size;
             cache.error.clear();
             cache.info = core::HardfileInspector::Inspect(mount.hardfilePath, cache.error);
         }
@@ -2076,30 +2357,45 @@ void EmulatorView::DrawHardfilePartitionTable(int slot, const core::HostDirector
     }
 }
 
-bool EmulatorView::StartEmpty()
+// What this window does before core::Machine::Boot on its three plain start paths: the core is
+// loaded, the drive slots' enabled state goes to the emulator and the window comes forward.
+// Afterwards each path puts the media its slots hold into the new machine's drives.
+bool EmulatorView::PrepareBoot()
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
+    std::string error;
+    if (!m_machine.EnsureCoreLoaded(error))
+        return false;
     // Sync drive enabled state to emulator before starting
     for (int i = 0; i < 4; i++)
         m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-
     Open();
     SetFocus();
-    const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
+    return true;
+}
+
+bool EmulatorView::BootMachine(core::BootRequest& request)
+{
+    // These paths have never touched the pause, a pending run-until-frame or turbo.
+    request.freshRunState = false;
     std::string error;
-    bool ok = hasHostMount ? m_emulator->StartConfiguredHostMounts(error, m_selectedBaseUaeConfig)
-                           : m_emulator->StartEmpty();
-    if (!ok && !error.empty())
-        adm::core::Logger::Error("Emulator: {}", error);
+    return m_machine.Boot(request, error);
+}
+
+bool EmulatorView::StartEmpty()
+{
+    if (!PrepareBoot())
+        return false;
+    const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
+    core::BootRequest request;
+    if (hasHostMount) {
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = m_selectedBaseUaeConfig;
+    }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2107,17 +2403,10 @@ bool EmulatorView::StartEmpty()
 bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documentId,
                            const std::string& fileExt)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    // Sync drive enabled state to emulator before loading game
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-    Open();
-    SetFocus();
+    if (!PrepareBoot())
+        return false;
     const bool hasHostMount = m_emulator->NeedsGeneratedConfig();
-    bool ok = false;
+    core::BootRequest request;
     if (hasHostMount) {
         // Queue DF0 before loading the generated config. FlushPendingDisks inserts it through the
         // existing multidrive disk-control API before the first emulated frame runs.
@@ -2125,13 +2414,14 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
         m_drives[0].documentId = documentId;
         m_drives[0].pendingData = adfData;
         m_drives[0].fileExt = fileExt;
-        std::string error;
-        ok = m_emulator->StartConfiguredHostMounts(error, m_selectedBaseUaeConfig);
-        if (!ok && !error.empty())
-            adm::core::Logger::Error("Emulator: {}", error);
+        request.kind = core::BootRequest::Kind::ConfiguredMounts;
+        request.baseUaeConfig = m_selectedBaseUaeConfig;
     } else {
-        ok = m_emulator->LoadADF(adfData, fileExt);
+        request.kind = core::BootRequest::Kind::Disk;
+        request.bytes = adfData;
+        request.ext = fileExt;
     }
+    const bool ok = BootMachine(request);
     if (ok) {
         if (hasHostMount)
             PersistNormalizedHostMounts();
@@ -2142,8 +2432,6 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
         m_drives[0].documentId = documentId;
         m_drives[0].pendingData = adfData;
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2151,21 +2439,16 @@ bool EmulatorView::LoadADF(const std::vector<uint8_t>& adfData, uint32_t documen
 bool EmulatorView::RunExecutable(const std::vector<uint8_t>& exeData, const std::string& name,
                                  uint32_t documentId)
 {
-    if (!IsCoreLoaded()) {
-        if (!m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath()))
-            return false;
-    }
-    // Sync drive enabled state to emulator before loading game
-    for (int i = 0; i < 4; i++)
-        m_emulator->SetDriveEnabled(i, m_drives[i].enabled);
-    Open();
-    SetFocus();
-    bool ok = m_emulator->RunExecutable(exeData, name);
+    if (!PrepareBoot())
+        return false;
+    core::BootRequest request;
+    request.kind = core::BootRequest::Kind::Executable;
+    request.bytes = exeData;
+    request.name = name;
+    const bool ok = BootMachine(request);
     if (ok) {
         m_drives[0].documentId = documentId;
         FlushPendingDisks();
-        if (m_onEmulatorReset)
-            m_onEmulatorReset();
     }
     return ok;
 }
@@ -2192,6 +2475,10 @@ void EmulatorView::StepInstruction() { m_run.StepInstruction(); }
 
 bool EmulatorView::StepOver() { return m_run.StepOver(); }
 
+std::string EmulatorView::StepOut() { return m_run.StepOut(); }
+
+std::string EmulatorView::StepOutOfRom() { return m_run.StepOutOfRom(); }
+
 bool EmulatorView::ResumeForStep() { return m_run.ResumeForStep(); }
 
 void EmulatorView::PauseForStep() { m_run.PauseForStep(); }
@@ -2204,12 +2491,11 @@ void EmulatorView::Stop()
         m_gifStatus = fmt::format("Saved {} frame(s) — stopped (emulator stopped): {}",
                                   m_gifFramesCaptured, m_gifPath);
     }
-    m_emulator->UnloadCore();
-    // UnloadCore drops the emulator's own record of which slots were bridged. This
+    // Unloading the core drops the emulator's own record of which slots were bridged. This
     // view's record deliberately stays: the assignment ("DF0 is the XCopy on COM4")
     // is the user's, not the core's, and the next start re-applies it through
     // FlushPendingDisks(). Until then IsBridgePending() is true for those slots.
-    m_run.ClearPause();
+    m_machine.Stop();
     // Forget held keys: keys held across a core reload would otherwise emit a phantom
     // release into the freshly started core.
     m_prevKeys.fill(false);
@@ -2222,14 +2508,11 @@ void EmulatorView::Reset()
     // Warm boot: the machine stays up and every drive keeps its disk, so the disk that was
     // booted before the reset boots again. Frames have to keep running for the injected
     // Ctrl+Amiga+Amiga to be released, hence the unpause before anything else.
-    m_run.ClearPause();
-    if (!m_emulator->Reset()) {
+    if (!m_machine.Reset()) {
         // Cold fallback rebuilt the machine from the config/DF0 image alone — put the media
         // this view tracks back into the other drives.
         FlushPendingDisks();
     }
-    if (m_onEmulatorReset)
-        m_onEmulatorReset();
 }
 
 void EmulatorView::Eject() { EjectDrive(0); }
@@ -2610,6 +2893,20 @@ void EmulatorView::FlushPendingDisks()
     }
 }
 
+void EmulatorView::SetFloppyDriveType(int drive, int type)
+{
+    if (drive < 0 || drive > 3 || !m_emulator)
+        return;
+    const int before = m_emulator->GetEffectiveFloppyDriveType(drive);
+    m_emulator->SetFloppyDriveType(drive, type);
+    if (m_userPreferences)
+        m_userPreferences->SetFloppyDriveType(drive, type);
+    // A running drive takes its type with the next disk: put the one in it back in now.
+    if (m_emulator->IsGameLoaded() && m_drives[drive].hasDisk && !m_drives[drive].isBridged &&
+        m_emulator->GetEffectiveFloppyDriveType(drive) != before)
+        m_emulator->ReinsertDisk(static_cast<unsigned>(drive));
+}
+
 void EmulatorView::SetDriveEnabled(int drive, bool enabled)
 {
     if (drive < 0 || drive > 3)
@@ -2650,14 +2947,16 @@ bool EmulatorView::IsDocumentLoaded(uint32_t documentId) const
 void EmulatorView::Draw()
 {
     // Every host frame regardless of window visibility: the frame clock and the core-side
-    // debug harvest track the pause / turbo state at once.
-    m_run.BeginHostFrame();
+    // debug harvest track the pause / turbo state at once, and the breakpoints keep in step
+    // with the core whether or not their window is open.
+    m_machine.BeginHostFrame();
 
     // The Display Filters window is independent of the emulator window, so draw it before the
     // early-out below — the user can tweak filters with the emulator window closed.
     DrawFiltersWindow();
     DrawGifCaptureWindow();
     PollCdExtraction();
+    SyncClipboard();
     // Not while fullscreen: the workspace dockspaces aren't submitted then, so a docked window
     // drawn now finds no host node and undocks (see the emulator window below).
     if (m_hardDriveEditorOpen && !m_isFullscreen)
@@ -2709,9 +3008,10 @@ void EmulatorView::Draw()
 
     // Window was closed via the X button — unload the core
     if (wasOpen && !m_isOpen) {
-        if (IsCoreLoaded()) {
-            m_emulator->UnloadCore();
-        }
+        // Through Stop(), as the toolbar's Stop does: a pending run-until-frame goes with the
+        // machine, and a GIF being recorded is closed before its framebuffer disappears.
+        if (IsCoreLoaded())
+            Stop();
         m_run.ClearPause();
         ReleaseMouse();
 
@@ -2971,7 +3271,8 @@ void EmulatorView::DrawGifCaptureWindow()
         std::string defaultName = m_gifPath.empty()
                                       ? "capture.gif"
                                       : std::filesystem::path(m_gifPath).filename().string();
-        nfdresult_t result = NFD_SaveDialog(&outPath, filters, 1, nullptr, defaultName.c_str());
+        nfdresult_t result =
+            core::NfdSaveDialog(&outPath, filters, 1, nullptr, defaultName.c_str());
 
         // NFD blocks and can swallow key-up events; clear ImGui's key state afterwards.
         ImGui::GetIO().ClearInputKeys();
@@ -3261,7 +3562,7 @@ void EmulatorView::DrawVideoCaptureSection()
         const std::string defaultName =
             m_videoPath.empty() ? hint : PathFromUtf8(m_videoPath).filename().string();
         const nfdresult_t result =
-            NFD_SaveDialog(&outPath, filters, 1, nullptr, defaultName.c_str());
+            core::NfdSaveDialog(&outPath, filters, 1, nullptr, defaultName.c_str());
         // NFD blocks and can swallow key-up events; clear ImGui's key state afterwards.
         ImGui::GetIO().ClearInputKeys();
         if (result == NFD_OKAY && outPath) {
@@ -3370,9 +3671,9 @@ void EmulatorView::DrawVideoCaptureSection()
         nfdchar_t* outPath = nullptr;
 #ifdef _WIN32
         nfdfilteritem_t filters[1] = {{"FFmpeg", "exe"}};
-        const nfdresult_t result = NFD_OpenDialog(&outPath, filters, 1, nullptr);
+        const nfdresult_t result = core::NfdOpenDialog(&outPath, filters, 1, nullptr);
 #else
-        const nfdresult_t result = NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+        const nfdresult_t result = core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
 #endif
         ImGui::GetIO().ClearInputKeys();
         if (result == NFD_OKAY && outPath) {
@@ -3565,7 +3866,7 @@ void EmulatorView::SaveScreenshotToFile()
 
     nfdchar_t* outPath = nullptr;
     nfdfilteritem_t filters[1] = {{"PNG Image", "png"}};
-    nfdresult_t result = NFD_SaveDialog(&outPath, filters, 1, nullptr, "screenshot.png");
+    nfdresult_t result = core::NfdSaveDialog(&outPath, filters, 1, nullptr, "screenshot.png");
 
     // NFD blocks and can swallow key-up events; clear ImGui's key state afterwards.
     ImGui::GetIO().ClearInputKeys();
@@ -3749,8 +4050,59 @@ void EmulatorView::RenderEmulatorImage()
         DrawPerfOverlay(ImGui::GetWindowDrawList(), imgMin, imgMax);
     }
 
+    {
+        const ImVec2 imgMin = ImGui::GetItemRectMin();
+        const ImVec2 imgMax = ImGui::GetItemRectMax();
+        m_pictureMin = imgMin;
+        m_pictureMax = imgMax;
+        // Floppy images dropped on the picture go into DF0, as a disk goes into a real machine;
+        // dropped on the band along its bottom they also reset the machine, to boot from them.
+        // Anything else - a CD image, a WHDLoad archive, a program - is left for the application,
+        // which opens it and routes it to the right drive itself.
+        const float resetTop = imgMax.y - (imgMax.y - imgMin.y) * kInsertAndResetBand;
+        if (file_drop::Pending() && m_onDropOnDrive && ImGui::IsMouseHoveringRect(imgMin, imgMax) &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            const auto& paths = file_drop::Paths();
+            if (std::all_of(paths.begin(), paths.end(), core::DiskSwapper::IsFloppyPath)) {
+                if (m_onDropAndReset && ImGui::GetIO().MousePos.y >= resetTop)
+                    m_onDropAndReset(file_drop::Take());
+                else
+                    m_onDropOnDrive(0, file_drop::Take());
+            }
+        }
+        // GLFW says nothing of a drag until the drop, so the two zones show while the button is
+        // held outside Peekaboo with the cursor over the picture.
+        double dragX = 0.0;
+        double dragY = 0.0;
+        if (m_onDropAndReset && ExternalDragOverWindow(m_window, dragX, dragY) &&
+            dragX >= imgMin.x && dragX < imgMax.x && dragY >= imgMin.y && dragY < imgMax.y)
+            DrawDropZones(ImGui::GetWindowDrawList(), imgMin, imgMax, resetTop,
+                          static_cast<float>(dragY) >= resetTop);
+        DrawFlashMessage(ImGui::GetWindowDrawList(), imgMin, imgMax);
+    }
+
     if (m_pixelPick)
         DrawPixelPick(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), ImGui::IsItemHovered());
+}
+
+void EmulatorView::DrawDropZones(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax, float resetTop,
+                                 bool overReset)
+{
+    const ImU32 dim = IM_COL32(0, 0, 0, 110);
+    const ImU32 lit = IM_COL32(60, 140, 255, 90);
+    const ImU32 edge = IM_COL32(120, 180, 255, 220);
+    const ImVec2 insertMax{imgMax.x, resetTop};
+    const ImVec2 resetMin{imgMin.x, resetTop};
+    dl->AddRectFilled(imgMin, insertMax, overReset ? dim : lit);
+    dl->AddRectFilled(resetMin, imgMax, overReset ? lit : dim);
+    dl->AddRect(overReset ? resetMin : imgMin, overReset ? imgMax : insertMax, edge, 0.0f, 0, 2.0f);
+    auto label = [&](ImVec2 a, ImVec2 b, const char* text) {
+        const ImVec2 size = ImGui::CalcTextSize(text);
+        dl->AddText(ImVec2((a.x + b.x - size.x) * 0.5f, (a.y + b.y - size.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 235), text);
+    };
+    label(imgMin, insertMax, "Insert in DF0");
+    label(resetMin, imgMax, "Insert in DF0 and Reset");
 }
 
 void EmulatorView::BeginPixelPick(std::function<void(bool, uint32_t)> done)
@@ -4034,14 +4386,7 @@ void EmulatorView::DrawToolbar()
             }
         }
 
-        const auto& hostMounts = m_emulator->GetHostMountService().GetEffectiveMounts();
-        const int hostCount = static_cast<int>(std::count_if(
-            hostMounts.begin(), hostMounts.end(), [](const auto& mount) { return mount.enabled; }));
-        if (hostCount > 0) {
-            const int indicators = m_emulator->HasPerUnitHdActivity() ? hostCount : 1;
-            const float hostWidth = ImGui::CalcTextSize("DH0:").x + gap + radius * 2 + gap * 2;
-            rightWidth += hostWidth * indicators;
-        }
+        rightWidth += HardDriveActivityWidth(gap, radius);
         if (m_emulator->HasCdDrive())
             rightWidth += ImGui::CalcTextSize("CD0:").x + gap + radius * 2 + gap * 2;
     }
@@ -4070,8 +4415,8 @@ void EmulatorView::MountFromFileDialog(int drive)
         return;
 
     nfdchar_t* outPath = nullptr;
-    nfdfilteritem_t filters[1] = {{"Amiga Disk File", "adf,zip"}};
-    nfdresult_t result = NFD_OpenDialog(&outPath, filters, 1, nullptr);
+    nfdfilteritem_t filters[1] = {{"Amiga disk image", "adf,adz,dms,ipf,scp,fdi,raw,zip"}};
+    nfdresult_t result = core::NfdOpenDialog(&outPath, filters, 1, nullptr);
 
     // Reset ImGui input state because NFD_OpenDialog blocks and can miss key-up events
     ImGui::GetIO().ClearInputKeys();
@@ -4101,12 +4446,17 @@ void EmulatorView::MountFromFileDialog(int drive)
             adm::core::Logger::Error("Emulator: Drive menu: {}", error);
         }
     } else {
-        // Read ADF file
+        // The core reads these itself: .adz and .dms through its zfile layer, .ipf through
+        // CAPS, .scp and .fdi by content. The temp file's extension is what routes the first
+        // three, so it has to come along. Anything else (.adf, a .raw sector dump) is an ADF.
+        std::string fileExt = "adf";
+        if (ext == ".adz" || ext == ".dms" || ext == ".ipf" || ext == ".scp" || ext == ".fdi")
+            fileExt = ext.substr(1);
         std::ifstream file(filePath, std::ios::binary);
         if (file) {
             std::vector<uint8_t> adfData((std::istreambuf_iterator<char>(file)),
                                          std::istreambuf_iterator<char>());
-            MountDisk(drive, adfData, diskName);
+            MountDisk(drive, adfData, diskName, 0, fileExt);
             m_drives[drive].sourcePath = filePath;
         }
     }
@@ -4121,13 +4471,22 @@ void EmulatorView::DrawDriveMenu()
     if (ImGui::BeginPopup("DrivesPopup")) {
         if (ImGui::MenuItem("Hard Drives..."))
             m_hardDriveEditorOpen = true;
-        for (int slot = 0; slot < 2; ++slot) {
-            const std::string label = fmt::format("Mount Hardfile on DH{}...", slot);
+        // One item per drive there is, then one that adds the next.
+        for (const auto& mount : GetConfiguredHostMounts()) {
+            const std::string label =
+                fmt::format("Mount Hardfile on {}...", core::HostMountDeviceName(mount.device));
             if (ImGui::MenuItem(label.c_str()))
-                PickHardfile(slot);
+                PickHardfile(static_cast<int>(mount.device));
+        }
+        if (const auto next = core::NextFreeHostMountDevice(GetConfiguredHostMounts())) {
+            const std::string label =
+                fmt::format("Mount Hardfile on New {}...", core::HostMountDeviceName(*next));
+            if (ImGui::MenuItem(label.c_str()))
+                PickHardfile(static_cast<int>(*next));
         }
         ImGui::Separator();
         DrawCdDriveMenu();
+        DrawPcmciaMenu();
         ImGui::Separator();
         if (ImGui::MenuItem("Launch WHDLoad Archive..."))
             PickWhdloadArchive();
@@ -4224,6 +4583,21 @@ void EmulatorView::DrawDriveMenu()
                     ImGui::EndDisabled();
                 }
 
+                // Drive type. A live drive is whatever the hardware is.
+                ImGui::BeginDisabled(bridged || !m_emulator->HasFloppyDriveTypes());
+                if (ImGui::BeginMenu("Type")) {
+                    static const char* const kTypeNames[] = {"Automatic", "3.5\" DD", "3.5\" HD",
+                                                             "5.25\" SD"};
+                    const int current = m_emulator->GetFloppyDriveType(i);
+                    for (int t = AmigaEmulator::kFloppyTypeAuto; t <= AmigaEmulator::kFloppyType525;
+                         ++t) {
+                        if (ImGui::MenuItem(kTypeNames[t + 1], nullptr, current == t))
+                            SetFloppyDriveType(i, t);
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::EndDisabled();
+
                 // Images submenu: mount any open document directly
                 if (m_getDocumentInfos) {
                     auto docs = m_getDocumentInfos();
@@ -4243,8 +4617,8 @@ void EmulatorView::DrawDriveMenu()
                                 ImGui::EndDisabled();
                                 if (doc.isHardDiskImage &&
                                     ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                                    ImGui::SetTooltip("A hard-disk image - mount it on DH0/DH1 "
-                                                      "with Mount Hardfile above.");
+                                    ImGui::SetTooltip("A hard-disk image - mount it on a hard "
+                                                      "drive with Mount Hardfile above.");
                             }
                             ImGui::EndMenu();
                         } else {
@@ -4293,14 +4667,7 @@ void EmulatorView::DrawDiskActivity()
         }
     }
 
-    const auto& hostMounts = m_emulator->GetHostMountService().GetEffectiveMounts();
-    const int hostCount = static_cast<int>(std::count_if(
-        hostMounts.begin(), hostMounts.end(), [](const auto& mount) { return mount.enabled; }));
-    if (hostCount > 0) {
-        const int indicators = m_emulator->HasPerUnitHdActivity() ? hostCount : 1;
-        totalDriveWidth +=
-            (ImGui::CalcTextSize("DH0:").x + gap + radius * 2 + gap * 2) * indicators;
-    }
+    totalDriveWidth += HardDriveActivityWidth(gap, radius);
     if (m_emulator->HasCdDrive())
         totalDriveWidth += ImGui::CalcTextSize("CD0:").x + gap + radius * 2 + gap * 2;
 
@@ -4321,6 +4688,8 @@ void EmulatorView::DrawDiskActivity()
             snprintf(label, sizeof(label), "DF%d:", i);
             int track = m_emulator->GetCurrentTrack(i);
 
+            // Label and readout are one drop target: a disk dropped on them goes into this drive.
+            ImGui::BeginGroup();
             ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "%s", label);
             ImGui::SameLine();
 
@@ -4345,12 +4714,43 @@ void EmulatorView::DrawDiskActivity()
                                   !active   ? "idle"
                                   : writing ? "writing"
                                             : "reading");
+            ImGui::EndGroup();
+            if (file_drop::Pending() && m_onDropOnDrive &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+                m_onDropOnDrive(i, file_drop::Take());
 
             ImGui::SameLine(0.0f, gap * 2.0f);
         }
     }
     DrawHardDriveActivity();
     DrawCdActivity();
+}
+
+void EmulatorView::FlashMessage(std::string text, double seconds)
+{
+    m_flashText = std::move(text);
+    m_flashUntil = ImGui::GetTime() + seconds;
+}
+
+void EmulatorView::DrawFlashMessage(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax)
+{
+    if (m_flashText.empty())
+        return;
+    const double left = m_flashUntil - ImGui::GetTime();
+    if (left <= 0.0) {
+        m_flashText.clear();
+        return;
+    }
+    // Bottom left of the picture, clear of the performance overlay at the top; fades out over
+    // its last half second.
+    const float alpha = static_cast<float>(std::min(1.0, left / 0.5));
+    const float pad = 6.0f;
+    const ImVec2 size = ImGui::CalcTextSize(m_flashText.c_str());
+    const ImVec2 p0(imgMin.x + 8.0f, std::max(imgMin.y, imgMax.y - 8.0f - size.y - pad * 2.0f));
+    const ImVec2 p1(p0.x + size.x + pad * 2.0f, p0.y + size.y + pad * 2.0f);
+    dl->AddRectFilled(p0, p1, IM_COL32(10, 10, 10, static_cast<int>(200.0f * alpha)), 4.0f);
+    dl->AddText(ImVec2(p0.x + pad, p0.y + pad),
+                IM_COL32(240, 240, 240, static_cast<int>(255.0f * alpha)), m_flashText.c_str());
 }
 
 void EmulatorView::DrawCdActivity()
@@ -4445,20 +4845,39 @@ void EmulatorView::DrawHardDriveActivity()
         return;
     }
 
-    for (int index = 0; index < 2; ++index) {
-        if (!mounts[index].enabled)
+    for (const auto& mount : mounts) {
+        if (!mount.enabled)
             continue;
-        const auto device = static_cast<core::HostMountDevice>(index);
+        const auto device = mount.device;
         const int status = m_emulator->GetHostMountService().ConsumeActivity(device);
-        const auto& activity = service.GetActivity()[index];
+        const auto& activity = service.GetActivity()[static_cast<size_t>(device)];
         const std::string tooltip = fmt::format(
             "{}: {}\n{}\n{}\nReads: {}  Writes: {}", core::HostMountDeviceName(device),
-            DescribeMountForTooltip(mounts[index]), mounts[index].HostPath().string(),
-            mounts[index].readOnly ? "Read-only" : "Read-write", activity.reads, activity.writes);
-        char label[8];
-        std::snprintf(label, sizeof(label), "DH%d:", index);
-        drawIndicator(label, status, tooltip.c_str());
+            DescribeMountForTooltip(mount), mount.HostPath().string(),
+            mount.readOnly ? "Read-only" : "Read-write", activity.reads, activity.writes);
+        const std::string label = std::string(core::HostMountDeviceName(device)) + ":";
+        drawIndicator(label.c_str(), status, tooltip.c_str());
     }
+}
+
+float EmulatorView::HardDriveActivityWidth(float gap, float radius) const
+{
+    const auto& mounts = m_emulator->GetHostMountService().GetEffectiveMounts();
+    const auto lampWidth = [&](const char* label) {
+        return ImGui::CalcTextSize(label).x + gap + radius * 2 + gap * 2;
+    };
+    if (!m_emulator->HasPerUnitHdActivity()) {
+        const bool any = std::any_of(mounts.begin(), mounts.end(),
+                                     [](const auto& mount) { return mount.enabled; });
+        return any ? lampWidth("HD:") : 0.0f;
+    }
+    float width = 0.0f;
+    for (const auto& mount : mounts) {
+        if (mount.enabled)
+            width +=
+                lampWidth((std::string(core::HostMountDeviceName(mount.device)) + ":").c_str());
+    }
+    return width;
 }
 
 void EmulatorView::PersistNormalizedHostMounts()
@@ -4493,7 +4912,7 @@ void EmulatorView::DrawPowerLed()
     const bool hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemClicked()) {
         if (running) {
-            m_emulator->UnloadCore();
+            Stop();
         } else {
             PowerOn();
         }
@@ -4529,6 +4948,150 @@ void EmulatorView::DrawPowerLed()
                         1.0f);
 }
 
+namespace {
+
+// ImGui key -> RetroKey: the host keyboard as the Amiga sees it before any remap.
+using K = adm::AmigaEmulator::RetroKey;
+struct KeyMap
+{
+    ImGuiKey imgui;
+    K retro;
+};
+
+const KeyMap kKeys[] = {{ImGuiKey_Backspace, K::Backspace},
+                        {ImGuiKey_Tab, K::Tab},
+                        {ImGuiKey_Enter, K::Return},
+                        {ImGuiKey_Escape, K::Escape},
+                        {ImGuiKey_Space, K::Space},
+                        {ImGuiKey_Delete, K::Delete},
+                        {ImGuiKey_UpArrow, K::Up},
+                        {ImGuiKey_DownArrow, K::Down},
+                        {ImGuiKey_LeftArrow, K::Left},
+                        {ImGuiKey_RightArrow, K::Right},
+                        {ImGuiKey_Insert, K::Insert},
+                        {ImGuiKey_Home, K::Help},
+                        {ImGuiKey_End, K::End},
+                        {ImGuiKey_PageUp, K::PageUp},
+                        {ImGuiKey_PageDown, K::PageDown},
+                        {ImGuiKey_F1, K::F1},
+                        {ImGuiKey_F2, K::F2},
+                        {ImGuiKey_F3, K::F3},
+                        {ImGuiKey_F4, K::F4},
+                        {ImGuiKey_F5, K::F5},
+                        {ImGuiKey_F6, K::F6},
+                        {ImGuiKey_F7, K::F7},
+                        {ImGuiKey_F8, K::F8},
+                        {ImGuiKey_F9, K::F9},
+                        {ImGuiKey_F10, K::F10},
+                        {ImGuiKey_F11, K::F11},
+                        // Punctuation
+                        {ImGuiKey_GraveAccent, K::Backquote},
+                        {ImGuiKey_Minus, K::Minus},
+                        {ImGuiKey_Equal, K::Equals},
+                        {ImGuiKey_LeftBracket, K::LeftBracket},
+                        {ImGuiKey_RightBracket, K::RightBracket},
+                        {ImGuiKey_Backslash, K::Backslash},
+                        {ImGuiKey_Semicolon, K::Semicolon},
+                        {ImGuiKey_Apostrophe, K::Quote},
+                        {ImGuiKey_Comma, K::Comma},
+                        {ImGuiKey_Period, K::Period},
+                        {ImGuiKey_Slash, K::Slash},
+                        // Numbers
+                        {ImGuiKey_0, K::Num0},
+                        {ImGuiKey_1, K::Num1},
+                        {ImGuiKey_2, K::Num2},
+                        {ImGuiKey_3, K::Num3},
+                        {ImGuiKey_4, K::Num4},
+                        {ImGuiKey_5, K::Num5},
+                        {ImGuiKey_6, K::Num6},
+                        {ImGuiKey_7, K::Num7},
+                        {ImGuiKey_8, K::Num8},
+                        {ImGuiKey_9, K::Num9},
+                        // Letters
+                        {ImGuiKey_A, K::A},
+                        {ImGuiKey_B, K::B},
+                        {ImGuiKey_C, K::C},
+                        {ImGuiKey_D, K::D},
+                        {ImGuiKey_E, K::E},
+                        {ImGuiKey_F, K::F},
+                        {ImGuiKey_G, K::G},
+                        {ImGuiKey_H, K::H},
+                        {ImGuiKey_I, K::I},
+                        {ImGuiKey_J, K::J},
+                        {ImGuiKey_K, K::K},
+                        {ImGuiKey_L, K::L},
+                        {ImGuiKey_M, K::M},
+                        {ImGuiKey_N, K::N},
+                        {ImGuiKey_O, K::O},
+                        {ImGuiKey_P, K::P},
+                        {ImGuiKey_Q, K::Q},
+                        {ImGuiKey_R, K::R},
+                        {ImGuiKey_S, K::S},
+                        {ImGuiKey_T, K::T},
+                        {ImGuiKey_U, K::U},
+                        {ImGuiKey_V, K::V},
+                        {ImGuiKey_W, K::W},
+                        {ImGuiKey_X, K::X},
+                        {ImGuiKey_Y, K::Y},
+                        {ImGuiKey_Z, K::Z},
+                        // Modifiers
+                        {ImGuiKey_CapsLock, K::CapsLock},
+                        {ImGuiKey_LeftShift, K::LShift},
+                        {ImGuiKey_RightShift, K::RShift},
+                        {ImGuiKey_LeftCtrl, K::LCtrl},
+                        {ImGuiKey_RightCtrl, K::RCtrl},
+                        {ImGuiKey_LeftAlt, K::LAlt},
+                        {ImGuiKey_RightAlt, K::RAlt},
+                        {ImGuiKey_LeftSuper, K::LSuper},
+                        {ImGuiKey_RightSuper, K::RSuper},
+                        // Numeric keypad
+                        {ImGuiKey_NumLock, K::NumLock},
+                        {ImGuiKey_Keypad0, K::Kp0},
+                        {ImGuiKey_Keypad1, K::Kp1},
+                        {ImGuiKey_Keypad2, K::Kp2},
+                        {ImGuiKey_Keypad3, K::Kp3},
+                        {ImGuiKey_Keypad4, K::Kp4},
+                        {ImGuiKey_Keypad5, K::Kp5},
+                        {ImGuiKey_Keypad6, K::Kp6},
+                        {ImGuiKey_Keypad7, K::Kp7},
+                        {ImGuiKey_Keypad8, K::Kp8},
+                        {ImGuiKey_Keypad9, K::Kp9},
+                        {ImGuiKey_KeypadDecimal, K::KpPeriod},
+                        {ImGuiKey_KeypadDivide, K::KpDivide},
+                        {ImGuiKey_KeypadMultiply, K::KpMultiply},
+                        {ImGuiKey_KeypadSubtract, K::KpMinus},
+                        {ImGuiKey_KeypadAdd, K::KpPlus},
+                        {ImGuiKey_KeypadEnter, K::KpEnter},
+                        {ImGuiKey_KeypadEqual, K::KpEquals}};
+
+} // namespace
+
+void EmulatorView::RebuildHostKeyTable()
+{
+    const core::InputConfig& cfg = m_emulator->GetInputConfig();
+    m_hostKeyTable.clear();
+    std::unordered_set<int> remapped;
+    for (const auto& [hostName, code] : cfg.keyRemaps) {
+        const ImGuiKey key = HostKeyFromName(hostName);
+        if (key == ImGuiKey_None)
+            continue;
+        remapped.insert(key);
+        if (code >= 0 && code < static_cast<int>(kRetroKeyStates))
+            m_hostKeyTable.emplace_back(key, code);
+    }
+    for (const auto& map : kKeys)
+        if (!remapped.count(map.imgui))
+            m_hostKeyTable.emplace_back(map.imgui, static_cast<int>(map.retro));
+
+    m_kbJoyHostKeys.fill(ImGuiKey_None);
+    for (const auto& f : core::JoyFunctions()) {
+        auto it = cfg.keyboardJoystick.keys.find(f.name);
+        if (it != cfg.keyboardJoystick.keys.end() && f.joypadId >= 0 && f.joypadId < 16)
+            m_kbJoyHostKeys[f.joypadId] = HostKeyFromName(it->second);
+    }
+    m_hostKeyTableGeneration = m_emulator->GetInputConfigGeneration();
+}
+
 void EmulatorView::HandleInput()
 {
     ImGuiIO& io = ImGui::GetIO();
@@ -4539,25 +5102,40 @@ void EmulatorView::HandleInput()
     const bool applicationFocused =
         !m_window || glfwGetWindowAttrib(m_window, GLFW_FOCUSED) == GLFW_TRUE;
 
+    // A light pen or lightgun in port 1 is the host pointer itself, so capture leaves it visible.
+    const bool lightPen = m_emulator->HasLightPen();
+    // the eyedropper's click, the frame it ends on too, is the pick's and not the Amiga's
+    const bool captureBlocked = (m_mouseCaptureBlocker && m_mouseCaptureBlocker()) || m_pixelPick ||
+                                ImGui::GetFrameCount() <= m_pixelPickEndFrame + 1;
+
     // 1. Mouse Capture Management
+    if (m_mouseCaptured && lightPen && m_window &&
+        glfwGetInputMode(m_window, GLFW_CURSOR) != GLFW_CURSOR_NORMAL) {
+        // Plugged in while the mouse was held: let the pointer go, keep the keyboard.
+        if (m_remoteMouse)
+            ReleaseCursorClip();
+        m_remoteMouse = false;
+        glfwSetInputMode(m_window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+    }
     if (m_mouseCaptured) {
         // ImGui focus can briefly move between docked windows while processing a mouse click, so
         // it must not control capture lifetime. Release only for the explicit shortcuts or when
         // the operating-system window loses focus (for example, Alt-Tab).
+        // Ctrl+F12 is the disk swapper's, which works without letting go of the mouse; Alt+F12
+        // the freezer cartridge's, whose monitor then wants the keyboard the Amiga already has.
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
-            ImGui::IsKeyPressed(ImGuiKey_F12, false) || !applicationFocused)
+            (ImGui::IsKeyPressed(ImGuiKey_F12, false) && !ImGui::GetIO().KeyCtrl &&
+             !ImGui::GetIO().KeyAlt) ||
+            !applicationFocused)
             ReleaseMouse();
     } else {
         // Capture mouse on Left Click inside the display area (skipped when an overlay blocks
         // capture)
-        // the eyedropper's click, the frame it ends on too, is the pick's and not the Amiga's
-        bool captureBlocked = (m_mouseCaptureBlocker && m_mouseCaptureBlocker()) || m_pixelPick ||
-                              ImGui::GetFrameCount() <= m_pixelPickEndFrame + 1;
         if (isHovered && !captureBlocked && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             m_mouseCaptured = true;
             m_suppressCaptureClick = true;
             ImGui::SetWindowFocus();
-            if (m_window) {
+            if (m_window && !lightPen) {
                 // GLFW's disabled cursor fakes relative motion by warping the cursor back to the
                 // centre after every move. Over Remote Desktop the client keeps sending its own
                 // absolute pointer position and applies the warp late or not at all, so motion
@@ -4578,186 +5156,66 @@ void EmulatorView::HandleInput()
         }
     }
 
-    // Map ImGui keys to RetroKeys
-    using K = adm::AmigaEmulator::RetroKey;
-    struct KeyMap
-    {
-        ImGuiKey imgui;
-        K retro;
-    };
-
-    static const KeyMap kKeys[] = {{ImGuiKey_Backspace, K::Backspace},
-                                   {ImGuiKey_Tab, K::Tab},
-                                   {ImGuiKey_Enter, K::Return},
-                                   {ImGuiKey_Escape, K::Escape},
-                                   {ImGuiKey_Space, K::Space},
-                                   {ImGuiKey_Delete, K::Delete},
-                                   {ImGuiKey_UpArrow, K::Up},
-                                   {ImGuiKey_DownArrow, K::Down},
-                                   {ImGuiKey_LeftArrow, K::Left},
-                                   {ImGuiKey_RightArrow, K::Right},
-                                   {ImGuiKey_Insert, K::Insert},
-                                   {ImGuiKey_Home, K::Help},
-                                   {ImGuiKey_End, K::End},
-                                   {ImGuiKey_PageUp, K::PageUp},
-                                   {ImGuiKey_PageDown, K::PageDown},
-                                   {ImGuiKey_F1, K::F1},
-                                   {ImGuiKey_F2, K::F2},
-                                   {ImGuiKey_F3, K::F3},
-                                   {ImGuiKey_F4, K::F4},
-                                   {ImGuiKey_F5, K::F5},
-                                   {ImGuiKey_F6, K::F6},
-                                   {ImGuiKey_F7, K::F7},
-                                   {ImGuiKey_F8, K::F8},
-                                   {ImGuiKey_F9, K::F9},
-                                   {ImGuiKey_F10, K::F10},
-                                   {ImGuiKey_F11, K::F11},
-                                   // Punctuation
-                                   {ImGuiKey_GraveAccent, K::Backquote},
-                                   {ImGuiKey_Minus, K::Minus},
-                                   {ImGuiKey_Equal, K::Equals},
-                                   {ImGuiKey_LeftBracket, K::LeftBracket},
-                                   {ImGuiKey_RightBracket, K::RightBracket},
-                                   {ImGuiKey_Backslash, K::Backslash},
-                                   {ImGuiKey_Semicolon, K::Semicolon},
-                                   {ImGuiKey_Apostrophe, K::Quote},
-                                   {ImGuiKey_Comma, K::Comma},
-                                   {ImGuiKey_Period, K::Period},
-                                   {ImGuiKey_Slash, K::Slash},
-                                   // Numbers
-                                   {ImGuiKey_0, K::Num0},
-                                   {ImGuiKey_1, K::Num1},
-                                   {ImGuiKey_2, K::Num2},
-                                   {ImGuiKey_3, K::Num3},
-                                   {ImGuiKey_4, K::Num4},
-                                   {ImGuiKey_5, K::Num5},
-                                   {ImGuiKey_6, K::Num6},
-                                   {ImGuiKey_7, K::Num7},
-                                   {ImGuiKey_8, K::Num8},
-                                   {ImGuiKey_9, K::Num9},
-                                   // Letters
-                                   {ImGuiKey_A, K::A},
-                                   {ImGuiKey_B, K::B},
-                                   {ImGuiKey_C, K::C},
-                                   {ImGuiKey_D, K::D},
-                                   {ImGuiKey_E, K::E},
-                                   {ImGuiKey_F, K::F},
-                                   {ImGuiKey_G, K::G},
-                                   {ImGuiKey_H, K::H},
-                                   {ImGuiKey_I, K::I},
-                                   {ImGuiKey_J, K::J},
-                                   {ImGuiKey_K, K::K},
-                                   {ImGuiKey_L, K::L},
-                                   {ImGuiKey_M, K::M},
-                                   {ImGuiKey_N, K::N},
-                                   {ImGuiKey_O, K::O},
-                                   {ImGuiKey_P, K::P},
-                                   {ImGuiKey_Q, K::Q},
-                                   {ImGuiKey_R, K::R},
-                                   {ImGuiKey_S, K::S},
-                                   {ImGuiKey_T, K::T},
-                                   {ImGuiKey_U, K::U},
-                                   {ImGuiKey_V, K::V},
-                                   {ImGuiKey_W, K::W},
-                                   {ImGuiKey_X, K::X},
-                                   {ImGuiKey_Y, K::Y},
-                                   {ImGuiKey_Z, K::Z},
-                                   // Modifiers
-                                   {ImGuiKey_CapsLock, K::CapsLock},
-                                   {ImGuiKey_LeftShift, K::LShift},
-                                   {ImGuiKey_RightShift, K::RShift},
-                                   {ImGuiKey_LeftCtrl, K::LCtrl},
-                                   {ImGuiKey_RightCtrl, K::RCtrl},
-                                   {ImGuiKey_LeftAlt, K::LAlt},
-                                   {ImGuiKey_RightAlt, K::RAlt},
-                                   {ImGuiKey_LeftSuper, K::LSuper},
-                                   {ImGuiKey_RightSuper, K::RSuper},
-                                   // Numeric keypad
-                                   {ImGuiKey_NumLock, K::NumLock},
-                                   {ImGuiKey_Keypad0, K::Kp0},
-                                   {ImGuiKey_Keypad1, K::Kp1},
-                                   {ImGuiKey_Keypad2, K::Kp2},
-                                   {ImGuiKey_Keypad3, K::Kp3},
-                                   {ImGuiKey_Keypad4, K::Kp4},
-                                   {ImGuiKey_Keypad5, K::Kp5},
-                                   {ImGuiKey_Keypad6, K::Kp6},
-                                   {ImGuiKey_Keypad7, K::Kp7},
-                                   {ImGuiKey_Keypad8, K::Kp8},
-                                   {ImGuiKey_Keypad9, K::Kp9},
-                                   {ImGuiKey_KeypadDecimal, K::KpPeriod},
-                                   {ImGuiKey_KeypadDivide, K::KpDivide},
-                                   {ImGuiKey_KeypadMultiply, K::KpMultiply},
-                                   {ImGuiKey_KeypadSubtract, K::KpMinus},
-                                   {ImGuiKey_KeypadAdd, K::KpPlus},
-                                   {ImGuiKey_KeypadEnter, K::KpEnter},
-                                   {ImGuiKey_KeypadEqual, K::KpEquals}};
-
     bool handleKeyboard = m_mouseCaptured;
+    if (m_hostKeyTableGeneration != m_emulator->GetInputConfigGeneration())
+        RebuildHostKeyTable();
 
-    // When the keyboard joystick is active, the cursor keys and A/S keys drive
-    // the joystick instead of being delivered to the Amiga keyboard.
-    auto isJoystickKey = [](ImGuiKey k) {
-        return k == ImGuiKey_UpArrow || k == ImGuiKey_DownArrow || k == ImGuiKey_LeftArrow ||
-               k == ImGuiKey_RightArrow || k == ImGuiKey_A || k == ImGuiKey_S;
+    // When the keyboard joystick is active, its keys drive the joystick instead of being
+    // delivered to the Amiga keyboard.
+    auto isJoystickKey = [this](int k) {
+        return std::find(m_kbJoyHostKeys.begin(), m_kbJoyHostKeys.end(), k) !=
+               m_kbJoyHostKeys.end();
     };
 
     // Held-key state lives in members (not function-local statics): statics were shared
-    // across view instances and survived core Stop/Start, and the per-frame unordered_set
-    // rebuild was ~110 hash inserts + ~300 lookups per frame while captured.
-    auto prevDown = [this](int code) {
-        return code >= 0 && code < static_cast<int>(m_prevKeys.size()) && m_prevKeys[code];
-    };
+    // across view instances and survived core Stop/Start. The wanted state is gathered per
+    // Amiga key first, so two host keys sending the same Amiga key (a remap) release it only
+    // when both are up.
     if (handleKeyboard) {
         std::array<bool, kRetroKeyStates> currentKeys{};
-        for (const auto& map : kKeys) {
-            const int code = static_cast<int>(map.retro);
-            if (m_keyboardJoystickEnabled && isJoystickKey(map.imgui)) {
-                // If the key was previously held as a normal key, release it.
-                if (prevDown(code))
-                    m_emulator->SendKeyEvent(false, map.retro);
+        for (const auto& [imguiKey, code] : m_hostKeyTable) {
+            if (m_keyboardJoystickEnabled && isJoystickKey(imguiKey))
                 continue;
-            }
-            bool down = ImGui::IsKeyDown(map.imgui);
-            if (down && code >= 0 && code < static_cast<int>(currentKeys.size())) {
+            if (ImGui::IsKeyDown(static_cast<ImGuiKey>(imguiKey)))
                 currentKeys[code] = true;
-            }
-            // Press / release transitions
-            if (down && !prevDown(code)) {
-                m_emulator->SendKeyEvent(true, map.retro);
-            }
-            if (!down && prevDown(code)) {
-                m_emulator->SendKeyEvent(false, map.retro);
-            }
+        }
+        for (size_t code = 0; code < kRetroKeyStates; ++code) {
+            if (currentKeys[code] != m_prevKeys[code])
+                m_emulator->SendKeyEvent(currentKeys[code],
+                                         static_cast<adm::AmigaEmulator::RetroKey>(code));
         }
         m_prevKeys = currentKeys;
         m_keysActive = true;
     } else if (m_keysActive) {
-        for (const auto& map : kKeys) {
-            if (prevDown(static_cast<int>(map.retro))) {
-                m_emulator->SendKeyEvent(false, map.retro);
-            }
+        for (size_t code = 0; code < kRetroKeyStates; ++code) {
+            if (m_prevKeys[code])
+                m_emulator->SendKeyEvent(false, static_cast<adm::AmigaEmulator::RetroKey>(code));
         }
         m_prevKeys.fill(false);
         m_keysActive = false;
     }
 
-    // Keyboard joystick: drive port-1 joystick from cursor keys + A/S. Works
-    // whenever the emulator window is focused (no mouse capture required).
+    // Keyboard joystick: the configured keys drive the joystick in the port its routing
+    // names. Works whenever the emulator window is focused (no mouse capture required).
     if (m_keyboardJoystickEnabled && m_emulator) {
-        bool active = isFocused;
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_UP,
-                                         active && ImGui::IsKeyDown(ImGuiKey_UpArrow));
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_DOWN,
-                                         active && ImGui::IsKeyDown(ImGuiKey_DownArrow));
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_LEFT,
-                                         active && ImGui::IsKeyDown(ImGuiKey_LeftArrow));
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_RIGHT,
-                                         active && ImGui::IsKeyDown(ImGuiKey_RightArrow));
-        // A = fire button 1, S = fire button 2
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_B,
-                                         active && ImGui::IsKeyDown(ImGuiKey_A));
-        m_emulator->SetKeyboardJoyButton(RETRO_DEVICE_ID_JOYPAD_A,
-                                         active && ImGui::IsKeyDown(ImGuiKey_S));
+        const bool active = isFocused;
+        for (int id = 0; id < 16; ++id) {
+            const int key = m_kbJoyHostKeys[id];
+            m_emulator->SetKeyboardJoyButton(id, active && key != ImGuiKey_None &&
+                                                     ImGui::IsKeyDown(static_cast<ImGuiKey>(key)));
+        }
+    }
+
+    // The light pen points where the host pointer is over the picture, captured or not, and its
+    // switch (a gun's trigger) is the left button there. Off the picture it stays where it was.
+    if (lightPen) {
+        const bool over =
+            isHovered && !captureBlocked && ImGui::IsMouseHoveringRect(m_pictureMin, m_pictureMax);
+        if (over)
+            m_hostPenPoint = core::PenFromView(io.MousePos.x, io.MousePos.y, m_pictureMin.x,
+                                               m_pictureMin.y, m_pictureMax.x, m_pictureMax.y);
+        m_emulator->SetHostLightPen(m_hostPenPoint,
+                                    over && ImGui::IsMouseDown(ImGuiMouseButton_Left));
     }
 
     if (!m_mouseCaptured) {
@@ -4790,6 +5248,14 @@ void EmulatorView::SetControllerType(const std::string& name, const std::string&
     } else {
         m_emulator->SetControllerType(name, adm::ControllerType::StandardJoystick);
     }
+}
+
+void EmulatorView::SetInputConfig(const core::InputConfig& cfg, bool persist)
+{
+    if (m_emulator)
+        m_emulator->SetInputConfig(cfg);
+    if (persist && m_userPreferences)
+        m_userPreferences->SetInputConfig(cfg);
 }
 
 void EmulatorView::SetKeyboardJoystickEnabled(bool enabled)

@@ -274,7 +274,7 @@ TEST(RtgBoard, TheBoardSurvivesABootThroughTheGeneratedConfig)
     mount.hostDirectory = dh0;
     mount.volumeLabel = "DH0";
     mount.readOnly = false;
-    profile.mounts[0] = mount;
+    profile.mounts = {mount};
 
     std::string error;
     ASSERT_TRUE(emulator->StartHostMountProfile(profile, error)) << error;

@@ -85,6 +85,9 @@ private:
  *
  * Dimensions and pixel format are folded in first, so a resolution or format change reads
  * as a divergence rather than silently re-framing the comparison.
+ *
+ * Returns 0 for degenerate input, including a pitch narrower than `width * bytesPerPixel`:
+ * the buffer is `height * pitch` bytes, so there is no row-sized stride that stays inside it.
  */
 uint64_t HashFramebuffer(const void* data, unsigned width, unsigned height, size_t pitch,
                          unsigned bytesPerPixel, uint32_t pixelFormat);

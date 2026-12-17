@@ -21,6 +21,7 @@ struct LaunchOptions
     std::optional<int> httpPort;
     std::optional<int> mcpPort;
     std::optional<int> gdbPort;
+    std::optional<int> dapPort;
     std::optional<std::string> mcpToken;
     // Where user_prefs.json, workspaces.json, the table layouts, the memory annotations and locks,
     // the Exocet activity record and saved states live. Empty = the working directory.

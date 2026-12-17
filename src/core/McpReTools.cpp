@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 
@@ -10,14 +11,17 @@
 
 #include "AdfWrapper.h"
 #include "AmigaEmulator.h"
+#include "Catches.h"
 #include "DiskFileIndex.h"
 #include "DiskSearcher.h"
 #include "DocumentPackers.h"
 #include "EmulatorOptions.h"
+#include "GuruDecode.h"
 #include "HexUtil.h"
 #include "HunkParser.h"
 #include "McpToolHandler.h"
 #include "MemoryAnnotations.h"
+#include "ProfileExport.h"
 #include "SegListResolver.h"
 
 namespace adm::core {
@@ -1356,6 +1360,101 @@ json HandleListDosBreakpoints(const McpHost& host)
     return json{{"available", true}, {"count", arr.size()}, {"breakpoints", arr}};
 }
 
+json GuruToJson(uint32_t code)
+{
+    const auto d = guru::Decode(code);
+    return json{
+        {"code", Hex(code)},        {"deadEnd", d.deadEnd},         {"cpu", d.cpu},
+        {"subsystem", d.subsystem}, {"general", d.general},         {"object", d.object},
+        {"name", d.name},           {"description", d.description}, {"summary", d.Summary()}};
+}
+
+json CatchesToJson(const Catches& c)
+{
+    json tasks = json::array();
+    for (const auto& t : c.Tasks()) {
+        json j{{"id", t.id}, {"name", t.name}, {"switches", t.switches}};
+        j["task"] = t.task ? json(Hex(t.task)) : json(nullptr);
+        j["waiting"] = t.task == 0; // for AddTask
+        tasks.push_back(j);
+    }
+    json alert{{"armed", c.AlertArmed()}, {"hits", c.AlertHits()}};
+    if (c.AlertArmed())
+        alert["pc"] = Hex(c.AlertPc());
+    json j{{"available", true}, {"alert", alert}, {"tasks", tasks}};
+    if (!c.LastBanner().empty())
+        j["lastStop"] = c.LastBanner();
+    return j;
+}
+
+json HandleCatchAlert(const json& args, const McpHost& host)
+{
+    if (!host.catches)
+        return Unavailable("Catches need a running emulator.");
+    if (args.contains("enabled") && !args["enabled"].is_boolean())
+        return Err("enabled must be a boolean");
+    if (auto err = host.catches->CatchAlert(args.value("enabled", true)); !err.empty())
+        return Err(err);
+    if (host.onStateChanged)
+        host.onStateChanged();
+    json j = CatchesToJson(*host.catches);
+    j["ok"] = true;
+    return j;
+}
+
+json HandleCatchTask(const json& args, const McpHost& host)
+{
+    if (!host.catches)
+        return Unavailable("Catches need a running emulator.");
+    if (args.contains("remove")) {
+        if (!args["remove"].is_number_integer())
+            return Err("remove must be a catch id");
+        if (!host.catches->RemoveTask(args["remove"].get<int>()))
+            return Err("no task catch with that id");
+    } else if (args.value("clear", false)) {
+        host.catches->ClearTasks();
+    } else {
+        const auto name = args.value("name", std::string{});
+        if (name.empty())
+            return Err("name is required (or remove / clear)");
+        int id = 0;
+        if (auto err = host.catches->CatchTask(name, &id); !err.empty())
+            return Err(err);
+    }
+    if (host.onStateChanged)
+        host.onStateChanged();
+    json j = CatchesToJson(*host.catches);
+    j["ok"] = true;
+    return j;
+}
+
+json HandleDecodeGuru(const json& args, const McpHost& host)
+{
+    if (args.contains("code")) {
+        uint32_t code = 0;
+        if (args["code"].is_number_unsigned())
+            code = args["code"].get<uint32_t>();
+        else if (args["code"].is_string()) {
+            auto v = ParseHexAddress(args["code"].get<std::string>());
+            if (!v)
+                return Err("code must be a number or a hex string such as \"$80000003\"");
+            code = *v;
+        } else
+            return Err("code must be a number or a hex string");
+        return GuruToJson(code);
+    }
+    // exec keeps the last alert across a reset: 'HELP' at $0 and the number at $100.
+    if (!host.execReaders)
+        return Unavailable("Reading the last alert needs a running emulator.");
+    const auto r = host.execReaders();
+    if (r.Long(0) != 0x48454C50u)
+        return json{{"recorded", false}, {"hint", "no 'HELP' at $0: no alert since power-on"}};
+    json j = GuruToJson(r.Long(0x100));
+    j["recorded"] = true;
+    j["a5"] = Hex(r.Long(0x104));
+    return j;
+}
+
 // --- manifest ----------------------------------------------------------------
 
 const std::vector<std::string> kToolNames = {
@@ -1372,6 +1471,9 @@ const std::vector<std::string> kToolNames = {
     "resolve_source_line",   "line_coverage",
     "list_free_memory",      "get_debug_resources",
     "set_core_option",       "attach_symbols",
+    "catch_alert",           "catch_task",
+    "list_catches",          "decode_guru",
+    "export_profile",
 };
 
 } // namespace
@@ -1689,6 +1791,22 @@ void AppendMcpReToolManifest(json& tools)
                             "every frame still in the trace."}}}},
          {"file", "line"});
 
+    tool("export_profile",
+         "Write a file another tool reads. lcov: every source line with code and how many "
+         "instructions inside it the CPU trace history saw run (genhtml, editor coverage "
+         "gutters); needs a program with debug lines, relocated, and the history on. "
+         "speedscope / chrome: the last traced frame's call stacks as a speedscope evented "
+         "profile or Chrome trace-event JSON (speedscope.app, chrome://tracing, Perfetto), "
+         "timed in microseconds from the frame's colour clocks; needs set_cpu_trace on. "
+         "trace / trace-jsonl: the CPU trace history one instruction a line, as text or JSON "
+         "lines, with the registers. Answers the path written and what went in.",
+         {{"kind",
+           EnumSchema("what to write", {"lcov", "speedscope", "chrome", "trace", "trace-jsonl"})},
+          {"path", StrSchema("file to write; relative paths are from Peekaboo's working folder")},
+          {"frame", IntSchema("lcov and trace: only this emulated frame (default 0 = every "
+                              "frame in the history)")}},
+         {"kind", "path"});
+
     tool("add_dos_breakpoint",
          "Break when a library function is called, optionally only when a string argument "
          "matches — \"stop when anything opens a file called loader\", without knowing an address "
@@ -1713,11 +1831,81 @@ void AppendMcpReToolManifest(json& tools)
     tool("list_dos_breakpoints",
          "Every DOS breakpoint currently set, with the calls each has seen, how many actually "
          "stopped, and the last string argument observed.");
+
+    tool("catch_alert",
+         "Stop on a Guru Meditation: a breakpoint on exec's Alert() function itself (not its "
+         "jump-table slot, so ROM code calling it directly is caught too). The stop is reported "
+         "with the alert number in D7 decoded - subsystem, dead end or not, the named alert from "
+         "exec/alerts.h - in list_catches' lastStop and the console. Needs a booted OS.",
+         {{"enabled", BoolSchema("false removes the catch (default true)")}});
+
+    tool("catch_task",
+         "Stop when a task is switched in: a write watch on ExecBase->ThisTask for that task's "
+         "address. A task that does not exist yet is caught on AddTask() by name first. The stop "
+         "is in exec's dispatcher; step_out with rom:true then runs on into the task's own code. "
+         "Pass remove (an id) or clear to take catches away.",
+         {{"name", StrSchema("the task's name, case-insensitive (its ln_Name)")},
+          {"remove", IntSchema("id of a task catch to remove")},
+          {"clear", BoolSchema("remove every task catch")}});
+
+    tool("list_catches",
+         "The Alert catch and the task catches: whether each is armed, the task address once "
+         "known, the stops so far, and the banner of the last catch that stopped the machine.");
+
+    tool("decode_guru",
+         "Take an exec alert number apart: dead end or recoverable, subsystem, general error and "
+         "its object, and the alert's name and meaning from exec/alerts.h. Without code, decodes "
+         "the alert exec recorded before the last reset ('HELP' at $0, number at $100).",
+         {{"code", StrSchema("the alert number, e.g. \"$80000003\" (or an integer)")}});
+}
+
+json HandleExportProfile(const json& args, const McpHost& host)
+{
+    const std::string kind = args.value("kind", std::string{});
+    std::string path = args.value("path", std::string{});
+    if (kind.empty())
+        return Err("kind is required: lcov, speedscope, chrome, trace or trace-jsonl");
+    if (path.empty())
+        return Err("path is required");
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(std::filesystem::u8path(path), ec);
+    if (!ec) {
+        const std::u8string u8 = abs.u8string();
+        path.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+
+    profile_export::Sources s;
+    if (host.exportLineSources)
+        host.exportLineSources(s);
+    s.history = host.cpuTraceHistory;
+    if (host.getProfile)
+        s.flame = [&host]() {
+            ProfileQuery q;
+            q.view = ProfileView::Flame;
+            q.limit = 0;
+            return host.getProfile(q).frames;
+        };
+    AmigaEmulator* emu = host.emulator ? host.emulator() : nullptr;
+    if (emu && emu->IsGameLoaded()) {
+        s.frame = emu->GetTotalFrameCount();
+        s.disasm = [emu](uint32_t pc) {
+            char mnemo[128] = {}, hex[64] = {};
+            uint32_t next = 0;
+            return emu->Disassemble(pc, mnemo, sizeof mnemo, hex, sizeof hex, next)
+                       ? std::string(mnemo)
+                       : std::string();
+        };
+    }
+    if (s.history && s.history->Size() > 0 && (kind == "speedscope" || kind == "chrome"))
+        s.frame = s.history->NewestFrame(); // the frame the profiler last traced
+    return profile_export::Export(s, kind, path, args.value("frame", 0ull));
 }
 
 std::optional<json> DispatchMcpReTool(const std::string& name, const json& args,
                                       const McpHost& host)
 {
+    if (name == "export_profile")
+        return HandleExportProfile(args, host);
     if (name == "snapshot_memory")
         return HandleSnapshotMemory(args, host);
     if (name == "diff_snapshots")
@@ -1779,6 +1967,15 @@ std::optional<json> DispatchMcpReTool(const std::string& name, const json& args,
         return HandleRemoveDosBreakpoint(args, host);
     if (name == "list_dos_breakpoints")
         return HandleListDosBreakpoints(host);
+    if (name == "catch_alert")
+        return HandleCatchAlert(args, host);
+    if (name == "catch_task")
+        return HandleCatchTask(args, host);
+    if (name == "list_catches")
+        return host.catches ? CatchesToJson(*host.catches)
+                            : Unavailable("Catches need a running emulator.");
+    if (name == "decode_guru")
+        return HandleDecodeGuru(args, host);
     if (name == "list_free_memory")
         return HandleListFreeMemory(args, host);
     if (name == "get_debug_resources")

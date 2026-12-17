@@ -45,8 +45,7 @@ adm::core::HostMountService ServiceWithEffective(const adm::core::HostDirectoryM
     adm::core::HostMountService service;
     adm::core::EmulatorLaunchProfile profile;
     profile.modelId = "A1200";
-    profile.mounts[0] = dh0;
-    profile.mounts[1] = dh1;
+    profile.mounts = {dh0, dh1};
     service.MarkEffective(profile);
     return service;
 }

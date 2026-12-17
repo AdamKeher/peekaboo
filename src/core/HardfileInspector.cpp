@@ -204,14 +204,34 @@ HardfileInfo HardfileInspector::InspectBytes(std::span<const uint8_t> data, uint
         partition.highCylinder = Be32(part, env + 10 * 4);
         partition.bootPriority = static_cast<int32_t>(Be32(part, env + 15 * 4));
         partition.dosType = Be32(part, env + 16 * 4);
-        const uint64_t cylinderBlocks = uint64_t(partition.surfaces) * partition.blocksPerTrack;
-        partition.firstBlock = partition.lowCylinder * cylinderBlocks;
-        if (partition.highCylinder >= partition.lowCylinder)
-            partition.blockCount =
-                (uint64_t(partition.highCylinder) - partition.lowCylinder + 1) * cylinderBlocks;
-        if (sizeBytes > 0 && (partition.firstBlock + partition.blockCount) * 512 > sizeBytes)
-            info.warnings.push_back(
-                fmt::format("partition {} extends past the end of the image", partition.driveName));
+        // Surfaces and blocks per track count the filesystem's own blocks, de_SizeBlock
+        // longwords each: an SFS or PFS partition with 1 KB blocks is twice the bytes its
+        // cylinders suggest. Anything under 128 longwords is not a block size a filesystem
+        // uses, so it reads as the 512-byte default. Every product is checked: garbage
+        // cylinders must not wrap round to a size that fits the image.
+        const uint64_t blockBytes =
+            partition.sizeBlock >= 128 ? uint64_t(partition.sizeBlock) * 4 : 512;
+        const uint64_t cylinders =
+            partition.highCylinder >= partition.lowCylinder
+                ? uint64_t(partition.highCylinder) - partition.lowCylinder + 1
+                : 0;
+        uint64_t cylinderBytes = 0, offsetBytes = 0, lengthBytes = 0, endBytes = 0;
+        const bool overflow =
+            __builtin_mul_overflow(uint64_t(partition.surfaces) * partition.blocksPerTrack,
+                                   blockBytes, &cylinderBytes) ||
+            __builtin_mul_overflow(uint64_t(partition.lowCylinder), cylinderBytes, &offsetBytes) ||
+            __builtin_mul_overflow(cylinders, cylinderBytes, &lengthBytes) ||
+            __builtin_add_overflow(offsetBytes, lengthBytes, &endBytes);
+        if (overflow) {
+            info.warnings.push_back(fmt::format(
+                "partition {}'s geometry is larger than any image can hold", partition.driveName));
+        } else {
+            partition.firstBlock = offsetBytes / 512;
+            partition.blockCount = lengthBytes / 512;
+            if (sizeBytes > 0 && endBytes > sizeBytes)
+                info.warnings.push_back(fmt::format(
+                    "partition {} extends past the end of the image", partition.driveName));
+        }
         info.partitions.push_back(std::move(partition));
         next = Be32(part, 0x10);
     }

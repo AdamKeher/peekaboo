@@ -1017,7 +1017,9 @@ void ExocetVideoComposer::TakePalette(AmigaEmulator& emu)
     namespace beam = core::constants::beam;
     int sample = static_cast<int>(beam::CCKPerAgnusLine) / 2;
     if (m_map.valid) {
-        const float middle = static_cast<float>(m_map.hbase) + m_map.loresTexW * 0.5f;
+        // HOrigin, not hbase: a crop of a hires or super-hires frame can start half a lores
+        // pixel in, and the picture's middle moves with it.
+        const float middle = m_map.HOrigin() + m_map.loresTexW * 0.5f;
         sample = std::clamp(static_cast<int>(middle) / 2 + static_cast<int>(beam::DeniseLagCCK), 0,
                             static_cast<int>(beam::CCKPerAgnusLine) - 1);
     }

@@ -245,11 +245,16 @@ DmsInfo DmsParser::Parse(const std::string& path)
         if (fread(b1, 1, tInfo.packedLength, fi) != tInfo.packedLength)
             break;
 
+        // Only data that passes its CRC goes to the decompressors, as in xdms's own
+        // Process_Track: xdms's Heavy decoder writes past its tables on a damaged stream, and a
+        // bit-rotted banner or FILE_ID.DIZ is the commonest damaged stream there is.
+        const bool dataIntact = CreateCRC(b1, tInfo.packedLength) == tInfo.dcrc;
+
         // Decrypt if needed (Banner/DIZ/FakeBB usually not encrypted unless specified)
         // xdms says: if (pwd && (number != 80)) dms_decrypt...
         // We aren't handling passwords yet. Assume no password or handle later.
 
-        if (tInfo.number == 80) { // FILEID.DIZ
+        if (tInfo.number == 80 && dataIntact) { // FILEID.DIZ
             memset(b2, 0, tInfo.unpackedLength);
             if (UnpackTrack(b1, b2, pklen2, tInfo.unpackedLength, tInfo.cmode, tInfo.flags) ==
                 NO_PROBLEM) {
@@ -261,14 +266,14 @@ DmsInfo DmsParser::Parse(const std::string& path)
                 // Cleanup string: xdms might have nulls or special chars
                 info.fileIdDiz = s;
             }
-        } else if (tInfo.number == 0xFFFF) { // Banner
+        } else if (tInfo.number == 0xFFFF && dataIntact) { // Banner
             memset(b2, 0, tInfo.unpackedLength);
             if (UnpackTrack(b1, b2, pklen2, tInfo.unpackedLength, tInfo.cmode, tInfo.flags) ==
                 NO_PROBLEM) {
                 std::string s((char*)b2, tInfo.unpackedLength);
                 info.banner = s;
             }
-        } else {
+        } else if (tInfo.number != 80 && tInfo.number != 0xFFFF) {
             info.tracks.push_back(tInfo);
         }
     }

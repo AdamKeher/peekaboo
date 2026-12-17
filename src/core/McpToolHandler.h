@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,18 +18,22 @@
 #include "AddressDescriber.h"
 #include "AudioLogSnapshot.h"
 #include "BlitLogSnapshot.h"
+#include "CopperStepReport.h"
 #include "CpuExtState.h"
 #include "CpuTraceHistory.h"
 #include "CrassMemMap.h"
 #include "CrassProfile.h"
 #include "DiskLogSnapshot.h"
 #include "DosBreakpoints.h"
+#include "EmulatorStateOps.h"
 #include "ExecIntrospect.h"
 #include "ExocetBlock.h"
 #include "ExocetQuery.h"
 #include "FrameHistory.h"
+#include "InputConfig.h"
 #include "KprintfBreakpoints.h"
 #include "LibraryCallTracer.h"
+#include "McpAgentTools.h"
 #include "MemorySnapshotStore.h"
 #include "PaulaStateSnapshot.h"
 #include "ProfileSnapshot.h"
@@ -37,6 +42,7 @@
 #include "ResidentScanner.h"
 #include "RipHost.h"
 #include "SourceDebugHooks.h"
+#include "TimeTravel.h"
 #include "UiLayoutSnapshot.h"
 #include "WatchpointTypes.h"
 
@@ -57,6 +63,11 @@ class MemoryAnnotations;
 class EmulatorStateStore;
 class ExocetPack;
 class ExocetSession;
+class BlitProfiler;
+class Catches;
+namespace profile_export {
+struct Sources;
+}
 
 // What the reverse-engineering tools need to know about the loaded debug symbols.
 struct DebugSymbolsInfo
@@ -90,38 +101,59 @@ struct McpHost
 {
     std::function<adm::AmigaEmulator*()> emulator;
     MemoryAnnotations* annotations = nullptr;
-    // Named machine-state snapshots (save_state / load_state / list_states).
-    // null -> those tools report unavailable.
+    // Named machine-state snapshots: the machine's store (core::Machine::States), for
+    // list_states / delete_state. null -> the state tools report unavailable.
     EmulatorStateStore* states = nullptr;
-    // Path of the document currently mounted, recorded with a snapshot so a restore onto a
-    // different disk can be refused instead of silently producing a broken machine.
-    std::function<std::string()> activeDocumentPath;
-    // Re-read breakpoint/watchpoint state from the core after something (a state restore)
-    // may have changed it underneath the host. null -> skipped.
+    // save_state / load_state, and load_program's `state`: the machine's own SaveState /
+    // LoadState, which do the checks and everything a restore has to be followed by.
+    // (Wired by core::WireMachineHostHooks.) null -> those report unavailable.
+    std::function<StateOpResult(const std::string& name, bool persist)> saveState;
+    std::function<StateOpResult(const std::string& name)> loadState;
+    // import_state: the machine's ImportUssState, a .uss restored and kept as a snapshot, with
+    // the same sequence after it as load_state. (Wired by core::WireMachineHostHooks.)
+    std::function<UssImportResult(const std::filesystem::path& file, const std::string& name)>
+        importUssState;
+    // Re-read breakpoint/watchpoint state from the core after something other than a named
+    // restore (profile_state's excursion and return) may have changed it underneath the
+    // machine's model. (Wired by core::WireMachineHostHooks.) null -> skipped.
     std::function<void()> refreshBreakpoints;
+    // Path of the document currently mounted, for the tools that default to it.
+    std::function<std::string()> activeDocumentPath;
 
     // Execution state / control (wired to EmulatorView).
     std::function<bool()> isRunning;
     std::function<bool()> isPaused;
     std::function<void()> pause;
     std::function<void()> resume;
+    // The freezer cartridge's button; see MachineRunControl::FreezeCartridge.
+    std::function<bool(std::string& message)> freezeCartridge;
     std::function<void()> stepInto;
     std::function<bool()> stepOver;
+    // CPU step out (core 1.119.0) and run-out-of-ROM; asynchronous like a step over of a call.
+    // Empty on success, else why not.
+    std::function<std::string()> stepOut;
+    std::function<std::string()> stepOutOfRom;
+    // Copper single-step (core 1.112.0): runs to the Copper's next instruction. null -> none.
+    std::function<bool()> stepCopper;
+    std::function<CopperStepReport()> lastCopperStep;
     // Step one full emulated frame (emulator must be paused). null -> unavailable.
     std::function<void()> stepFrame;
     // Total emulated frames since reset. null -> unavailable.
     std::function<uint64_t()> getFrameCount;
     // Run until the emulated frame counter reaches targetFrame, then auto-pause. turbo
     // enables warp mode for the run. Returns false if not running or the target is
-    // at/behind the current frame. null -> unavailable. (Wired by WireEmulatorHostHooks.)
+    // at/behind the current frame. null -> unavailable. (Wired by core::WireMachineHostHooks.)
     std::function<bool(uint64_t targetFrame, bool turbo)> runUntilFrame;
+    // Drops a pending runUntilFrame target and the turbo it turned on (run_until's timeout).
+    std::function<void()> cancelRunUntilFrame;
 
     // Emulator session start/stop and end-of-frame (mirror the AR console START/STOP/EF).
     std::function<void()> startEmulator; // run the active document (Run/F5). null -> unavailable.
     std::function<void()> stopEmulator;  // stop the running emulator session. null -> unavailable.
     std::function<void()> endFrame;      // complete the current mid-execution frame (paused only).
 
-    // Breakpoints / watchpoints (wired to BreakpointsView so they stay in sync with the window).
+    // Breakpoints / watchpoints (wired to the machine's BreakpointModel, which the Breakpoints
+    // window draws).
     std::function<bool(uint32_t addr)> addBreakpoint;
     // Conditional / smart PC breakpoint (shared signature with ArHost::addSmartBreakpoint).
     std::function<bool(uint32_t addr, bool condEnabled, const std::string& reg,
@@ -157,6 +189,8 @@ struct McpHost
     std::function<nlohmann::json(const nlohmann::json& args, std::string& error)> frameTiming;
     // step_source, evaluate_expression, list_locals, add_breakpoint {location}.
     SourceDebugHooks source;
+    // reverse_step / reverse_continue / last_writer (core 1.117.0). Empty -> unavailable.
+    ReverseHooks reverse;
 
     // Break-on-KPrintF-text (shared signatures with ArHost — same store behind both).
     // addKprintfBreakpoint returns the new rule id, or 0 for a duplicate / uncompilable regex.
@@ -181,6 +215,11 @@ struct McpHost
     // Current frame's blitter operations (get_blitter_log tool). limit <= 0 returns all.
     // null -> tool reports unavailable.
     std::function<BlitLogSnapshot(int limit)> getBlitLog;
+
+    // The Blitter window's profiler, read by get_blit_channels for each blit's per-channel words
+    // (BlitRecord::destWords / channelWords). Owned by Application for its whole life; called
+    // on the main thread like every tool. null -> tool reports unavailable.
+    std::function<const BlitProfiler*()> blitProfiler;
 
     // The running Amiga program's own raster-line profiler, when it is a Crass-engine build
     // with PROFILE compiled in (get_crass_profile tool). Nothing to do with getProfile above,
@@ -208,6 +247,8 @@ struct McpHost
     // Transport over the recorded timeline: play/pause, one-frame steps, direction, speed,
     // and the state of all four for get_frame_history.
     std::function<void()> frameHistoryClear;
+    // get_frame_history record:true|false - recording for the agent, this session only.
+    std::function<void(bool on)> frameHistoryRecord;
     std::function<void(bool playing)> frameHistoryPlay;
     std::function<std::string(int delta)> frameHistoryStep;
     std::function<void(int mode)> frameHistoryPlayMode;
@@ -267,6 +308,9 @@ struct McpHost
     // saves it like the Preferences dialog when persist is true. Returns the reply.
     std::function<nlohmann::json(const std::string& key, const std::string& value, bool persist)>
         setCoreOption;
+    // configure_input: applies an input configuration and, with persist, saves it as the
+    // Preferences Input tab does. Null: the tool applies it to the emulator for the session.
+    std::function<void(const InputConfig& cfg, bool persist)> setInputConfig;
     // attach_symbols: places an ELF's sections at the given addresses (by section name or by
     // kind "text"/"data"/"bss"), finding the rest by their bytes. Returns the reply.
     std::function<nlohmann::json(const std::string& elf,
@@ -300,6 +344,15 @@ struct McpHost
      */
     std::function<nlohmann::json(const std::string& file, uint32_t line, uint64_t frame)>
         lineCoverage;
+    // export_profile's lcov: fills the line table and the link -> runtime mapping (relocating
+    // the program first when it can). Null where no program's debug info is ever loaded.
+    std::function<void(profile_export::Sources&)> exportLineSources;
+    // load_binary of a hunk executable: attach its own labels and LINE debug info, each hunk at
+    // the address it was laid out at. Answers {loaded, summary} or {loaded:false, why}. Null
+    // where there is no source-level debugger (headless).
+    std::function<nlohmann::json(const std::vector<uint8_t>& exe,
+                                 const std::vector<uint32_t>& hunkBases)>
+        attachHunkDebug;
     // Names/descriptions for a $DFF000 byte offset.
     std::function<std::string(uint32_t offset)> customRegName;
     std::function<std::string(uint32_t offset)> customRegDesc;
@@ -355,20 +408,28 @@ struct McpHost
     CpuTraceHistory* cpuTraceHistory = nullptr;
     LibraryCallTracer* libraryTracer = nullptr;
     DosBreakpoints* dosBreakpoints = nullptr;
+    // Alert / task-switch catches (Catches.h), owned beside the DOS breakpoints.
+    Catches* catches = nullptr;
 
     // Fired after any tool that may have mutated state, so dependent views refresh.
     std::function<void()> onStateChanged;
 
     std::string appVersion;
+    // False for a host with no windows (peekaboo-headless): the tools that drive Peekaboo's own
+    // user interface (McpUiToolNames) are left out of the manifest and refused by name.
+    bool hasWindows = true;
 };
 
 // Dispatches MCP tool calls against the live emulator + annotation store and records an activity
 // log of everything Claude does. Built once by Application; Handle()/Manifest() are the entry
 // points called from McpServer.
+class McpProfileTools;
+
 class McpToolHandler
 {
 public:
     explicit McpToolHandler(McpHost host);
+    ~McpToolHandler();
 
     // Executes a tool by name. Always returns a JSON object (an {"error": ...} object on failure).
     // Runs on the main thread.
@@ -395,6 +456,10 @@ public:
 
     const std::deque<ActivityEntry>& Activity() const { return m_activity; }
     void ClearActivity() { m_activity.clear(); }
+
+    // Once per host frame, after the pending calls: samples the machine for the events an
+    // agent subscribed to (subscribe_events). Cheap when nothing is subscribed.
+    void Tick();
 
 private:
     nlohmann::json Dispatch(const std::string& name, const nlohmann::json& args);
@@ -426,6 +491,8 @@ private:
                 double ms);
 
     McpHost m_host;
+    // size_profile, profile_state, profile_stream (the stream outlives a call).
+    std::unique_ptr<McpProfileTools> m_profileTools;
     nlohmann::json m_manifest;
     // Each tool's declared argument names, from m_manifest.
     std::map<std::string, std::set<std::string>> m_toolArgs;
@@ -453,6 +520,15 @@ private:
     };
     PendingSourceStep m_sourceStepWait;
 
+    // In-flight step_copper: re-dispatched each frame until the run-control reports the step.
+    struct PendingCopperStep
+    {
+        bool active = false;
+        uint64_t beforeSeq = 0;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingCopperStep m_copperStepWait;
+
     // In-flight capture_frame: the beam break is armed and the machine is running to it. Re-
     // dispatched once per frame like run_until_frame until the machine stops.
     struct PendingCapture
@@ -465,6 +541,82 @@ private:
     PendingCapture m_capture;
     // Everything capture_frame returns, read at the stop.
     nlohmann::json BuildFrameCapture(const nlohmann::json& args, AmigaEmulator* emu, int line);
+
+    // collect: the inspection calls a run verb evaluates where it stops.
+    nlohmann::json RunCollect(const std::vector<CollectCall>& calls);
+    // resume / step_over with collect: they return at once, so wait for the stop here.
+    nlohmann::json RunToStop(const std::string& name, const nlohmann::json& args);
+    struct PendingStop
+    {
+        bool active = false;
+        std::string name;
+        nlohmann::json args;
+        nlohmann::json result;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingStop m_stopWait;
+
+    // In-flight run_until, re-dispatched once per frame until the machine stops.
+    struct PendingRunUntil
+    {
+        bool active = false;
+        nlohmann::json args;
+        uint64_t startFrame = 0;
+        uint64_t frameTarget = 0;
+        std::string frameTargetWhich;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingRunUntil m_runUntil;
+
+    // In-flight move_mouse_to on a running machine: one move per two frames. Reset it with
+    // PendingMouse(), not {}: PointerSteer's default constructor is explicit, and clang
+    // refuses to copy-list-initialise it.
+    struct PendingMouse
+    {
+        bool active = false;
+        nlohmann::json args;
+        PointerSteer steer;
+        int tx = 0, ty = 0; // the target, in lores pixels and lines
+        uint64_t readyFrame = 0;
+        uint64_t startFrame = 0;
+        std::chrono::steady_clock::time_point deadline;
+        bool waiting = false; // atFrame: running, steering starts at atFrame
+        uint64_t atFrame = 0;
+    };
+    PendingMouse m_mouse;
+    // Where the pointer sprite is, in lores pixels and lines (sprite 0's first image this frame).
+    bool ReadPointer(AmigaEmulator* emu, int& hstart, int& vstart) const;
+    nlohmann::json MouseResult(AmigaEmulator* emu, bool reached, bool stalled, int steps,
+                               uint64_t frames, const nlohmann::json& args);
+
+    // Events (subscribe_events / poll_events).
+    McpEventQueue m_events;
+    struct PendingPoll
+    {
+        bool active = false;
+        nlohmann::json args;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    PendingPoll m_pollWait;
+    bool m_eventsDigestWasOn = false;
+    // What Tick() saw last.
+    uint64_t m_evSession = 0;
+    bool m_evRunning = false;
+    bool m_evPaused = false;
+    uint64_t m_evNextFrame = 0;
+    uint64_t m_evSerialSeq = 0;
+    bool m_evDisk[4] = {false, false, false, false};
+    // Interrupt / register events: the filters subscribe_events set, and the per-frame cap.
+    std::set<uint16_t> m_evRegisters; // empty = every register
+    int m_evRegisterLimit = 64;
+    uint8_t m_evIrqLevels = 0xFE; // bit n = level n
+    uint64_t m_evRegFrame = UINT64_MAX;
+    int m_evRegPushed = 0;
+    uint64_t m_evRegDropped = 0;
+    void PumpTapEvents(AmigaEmulator* emu);
+    void PumpCdBusEvents(AmigaEmulator* emu);
+    std::optional<uint16_t> CustomRegisterOffset(const std::string& name) const;
+    void ResetEventBaseline();
 
     std::deque<ActivityEntry> m_activity;
     static constexpr size_t kMaxActivity = 500;

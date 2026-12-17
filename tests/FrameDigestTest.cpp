@@ -70,12 +70,16 @@ TEST(FrameDigestTest, DegenerateInputsHashToZero)
     EXPECT_EQ(HashFramebuffer(buf.data(), 8, 8, 16, 0, 0), 0u);
 }
 
-// A pitch the caller got wrong must not walk off the end of the buffer. The digest is
-// allowed to be meaningless here; reading out of bounds is not.
-TEST(FrameDigestTest, SurvivesAPitchNarrowerThanARow)
+// A pitch the caller got wrong must not walk off the end of the buffer. The buffer here is
+// exactly height * pitch bytes, as a caller with that geometry would hand over: stepping a
+// whole 32-byte row at a time would read 128 bytes of a 16-byte buffer.
+TEST(FrameDigestTest, APitchNarrowerThanARowHashesToZero)
 {
-    const auto buf = MakeFrame(16, 4, 2, 0, 2, 0);
-    EXPECT_NO_FATAL_FAILURE(HashFramebuffer(buf.data(), 16, 4, 4, 2, 0));
+    const std::vector<uint8_t> buf(4 * 4, 0x5A);
+    EXPECT_EQ(HashFramebuffer(buf.data(), 16, 4, 4, 2, 0), 0u);
+    DigestExclusions ex;
+    ex.rows = {{0, 0}};
+    EXPECT_EQ(HashFramebuffer(buf.data(), 16, 4, 4, 2, 0, ex), 0u);
 }
 
 TEST(AudioDigestTest, BlockBoundariesDoNotChangeTheHash)

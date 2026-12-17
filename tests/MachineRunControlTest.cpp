@@ -130,6 +130,16 @@ TEST(RunControlHostHooks, WiredToNothingEveryHookIsSafe)
     host.stepInto();
     EXPECT_FALSE(host.stepOver());
     EXPECT_FALSE(host.runUntilFrame(10, false));
+    std::string message;
+    EXPECT_FALSE(host.freezeCartridge(message));
+    EXPECT_FALSE(message.empty());
+}
+
+TEST_F(RunControlFixture, NoCartridgeToFreezeWithoutAMachine)
+{
+    std::string message;
+    EXPECT_FALSE(run.FreezeCartridge(message));
+    EXPECT_EQ(message, "no machine is running");
 }
 
 TEST_F(RunControlFixture, HostPauseLeavesAStoppedMachineAlone)
@@ -140,17 +150,21 @@ TEST_F(RunControlFixture, HostPauseLeavesAStoppedMachineAlone)
     EXPECT_FALSE(run.IsPaused()); // nothing is running, so there is nothing to pause
 }
 
-// A window that keeps a selection over the entries, as BreakpointsView does.
+// The model with a window that keeps a selection over its entries, as BreakpointsView does.
 class SelectingModel : public BreakpointModel
 {
 public:
-    using BreakpointModel::BreakpointModel;
+    explicit SelectingModel(adm::core::MachineRunControl* run) : BreakpointModel(run)
+    {
+        SetOnEntriesChanged([this](EntriesChange change) {
+            if (change == EntriesChange::Cleared)
+                ++cleared;
+            else if (change == EntriesChange::Removed)
+                ++removed;
+        });
+    }
     int cleared = 0;
     int removed = 0;
-
-protected:
-    void OnEntriesCleared() override { ++cleared; }
-    void OnEntryRemoved() override { ++removed; }
 };
 
 struct BreakpointModelFixture : RunControlFixture

@@ -50,7 +50,7 @@ WINUAE_DIR="$EXTERNAL_DIR/winuae-picasso96"
 
 # The ADM patch revision, reported by adm_get_version() and logged by the host on core load.
 # Bump this on every rebuild so a stale DLL is visible. Keep it identical in build_puae.ps1.
-ADM_VERSION="1.111.1+$UPSTREAM_SHA7"
+ADM_VERSION="1.139.1+$UPSTREAM_SHA7"
 
 # Ensure directories exist
 mkdir -p "$EXTERNAL_DIR"
@@ -296,16 +296,16 @@ phase_install_floppybridge_lib() {
     echo "  + ADM floppybridge_lib installed (${#fb_lib_files[@]} files)"
 }
 
-# The three chipset-debug implementations that are #included by a core source rather than
+# The ADM implementations that are #included by a core source rather than
 # compiled on their own - each needs the including file's statics, so none of them can be its
 # own translation unit. Copied unconditionally so editing an .inc and re-running picks the
 # change up without a fresh extract, the same way the version string bumps in place.
 phase_install_adm_includes() {
     local f
-    for f in adm_palette_vis.inc adm_chipset_blocks.inc adm_protect.inc; do
+    for f in adm_palette_vis.inc adm_chipset_blocks.inc adm_protect.inc adm_fault.inc adm_cdtrace.inc adm_cputest.inc; do
         copy_adm_file "$PATCHES_DIR/$f" "$REPO_DIR/sources/src/$f"
     done
-    echo "  + adm_palette_vis.inc, adm_chipset_blocks.inc, adm_protect.inc installed"
+    echo "  + adm_palette_vis.inc, adm_chipset_blocks.inc, adm_protect.inc, adm_fault.inc, adm_cdtrace.inc, adm_cputest.inc installed"
 }
 
 # The blitter-vis implementation is appended to libretro-core.c rather than patched in: it is

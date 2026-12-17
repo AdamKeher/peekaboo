@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <string>
 #include <unordered_map>
 
@@ -105,9 +106,32 @@ constexpr std::array kGfxCardSize{Value{"0", "Disabled"}, Value{"1", "1 MB"}, Va
                                   Value{"4", "4 MB"},     Value{"8", "8 MB"}, Value{"16", "16 MB"},
                                   Value{"32", "32 MB"}};
 
-// Zorro II caps the board at 8 MB and needs a 24-bit machine; Zorro III is what an 020+ wants,
-// and the only way past 8 MB. These strings are matched against gfxboard_get_configname().
-constexpr std::array kGfxCardType{Value{"ZorroIII", "Zorro III"}, Value{"ZorroII", "Zorro II"}};
+// uaegfx first: Zorro II caps it at 8 MB and needs a 24-bit machine; Zorro III is what an 020+
+// wants, and the only way past 8 MB. Then the emulated hardware boards (core 1.136.0), the ones
+// that need no ROM image. The core matches these strings against gfxboard_get_configname(); a
+// "_Z3" name, or Rainbow III, is a Zorro III board.
+constexpr std::array kGfxCardType{Value{"ZorroIII", "uaegfx (Zorro III)"},
+                                  Value{"ZorroII", "uaegfx (Zorro II)"},
+                                  Value{"PicassoII", "Picasso II (Zorro II)"},
+                                  Value{"PicassoII+", "Picasso II+ (Zorro II)"},
+                                  Value{"Piccolo_Z2", "Piccolo (Zorro II)"},
+                                  Value{"Piccolo_Z3", "Piccolo (Zorro III)"},
+                                  Value{"PiccoloSD64_Z2", "Piccolo SD64 (Zorro II)"},
+                                  Value{"PiccoloSD64_Z3", "Piccolo SD64 (Zorro III)"},
+                                  Value{"Spectrum28/24_Z2", "Spectrum 28/24 (Zorro II)"},
+                                  Value{"Spectrum28/24_Z3", "Spectrum 28/24 (Zorro III)"},
+                                  Value{"CV64_Z3", "CyberVision 64 (Zorro III)"},
+                                  Value{"CV643D_Z2", "CyberVision 64/3D (Zorro II)"},
+                                  Value{"CV643D_Z3", "CyberVision 64/3D (Zorro III)"},
+                                  Value{"Retina_Z2", "Retina (Zorro II)"},
+                                  Value{"Retina_Z3", "Retina (Zorro III)"},
+                                  Value{"GraffityZ2", "Graffity (Zorro II)"},
+                                  Value{"GraffityZ3", "Graffity (Zorro III)"},
+                                  Value{"Visiona", "Visiona (Zorro II)"},
+                                  Value{"RainbowIII", "Rainbow III (Zorro III)"},
+                                  Value{"Domino", "Domino (Zorro II)"},
+                                  Value{"OmnibusET4000", "oMniBus ET4000 (Zorro II)"},
+                                  Value{"OmnibusET4000W32", "oMniBus ET4000/W32 (Zorro II)"}};
 
 // Video ------------------------------------------------------------------------------------
 
@@ -128,6 +152,58 @@ constexpr std::array kFramerate{Value{"disabled", "No Skip"}, Value{"1", "Skip 1
                                 Value{"2", "Skip 2 Frames"}};
 
 constexpr std::array kFlickerFixer{Value{"disabled", "Off"}, Value{"enabled", "On"}};
+
+// Display geometry. The sizes are the core's own presets in lores pixels, PAL; under NTSC the
+// first three are 240 lines high. "auto" fits the display window the program opened.
+constexpr std::array kCrop{
+    Value{"disabled", "Off (Full Overscan)"},   Value{"minimum", "Minimum (360 x 270)"},
+    Value{"smaller", "Smaller (348 x 264)"},    Value{"small", "Small (336 x 256)"},
+    Value{"medium", "Medium (320 x 240)"},      Value{"large", "Large (320 x 224)"},
+    Value{"larger", "Larger (320 x 216)"},      Value{"maximum", "Maximum (320 x 200)"},
+    Value{"auto", "Automatic (Display Window)"}};
+
+constexpr std::array kCropMode{Value{"both", "Horizontal + Vertical"},
+                               Value{"horizontal", "Horizontal"},
+                               Value{"vertical", "Vertical"},
+                               Value{"16:9", "16:9"},
+                               Value{"16:10", "16:10"},
+                               Value{"4:3", "4:3"},
+                               Value{"5:4", "5:4"}};
+
+// The core fills the position options in at runtime (CORE_OPTION_VALUE_RANGE): "auto", "0",
+// then 1..positiveMax, then -negativeMax..-1, in that order. "auto" centres; "0" is the core's
+// fixed default border, the others move the picture from there. Built once into storage that
+// never moves, since EmulatorOptionValue holds bare pointers.
+std::vector<Value> OffsetValues(int positiveMax, int negativeMax)
+{
+    // A deque: push_back never moves the strings already in it, so the pointers stay good.
+    static std::deque<std::string> s_text;
+    std::vector<Value> values{Value{"auto", "Automatic"}, Value{"0", "Default"}};
+    const auto add = [&values](int v) {
+        s_text.push_back(std::to_string(v));
+        const char* value = s_text.back().c_str();
+        s_text.push_back(v > 0 ? "+" + std::to_string(v) : std::to_string(v));
+        values.push_back(Value{value, s_text.back().c_str()});
+    };
+    for (int v = 1; v <= positiveMax; ++v)
+        add(v);
+    for (int v = -negativeMax; v <= -1; ++v)
+        add(v);
+    return values;
+}
+
+// The core's ranges: up 70 / down 20 lines, and 40 lores pixels either way.
+const std::vector<Value>& VerticalPositions()
+{
+    static const std::vector<Value> values = OffsetValues(70, 20);
+    return values;
+}
+
+const std::vector<Value>& HorizontalPositions()
+{
+    static const std::vector<Value> values = OffsetValues(40, 40);
+    return values;
+}
 
 // Audio ------------------------------------------------------------------------------------
 
@@ -160,6 +236,13 @@ constexpr std::array kSoundBoard{Value{"disabled", "None"},
                                  Value{"prelude1200", "Prelude 1200"},
                                  Value{"uaesnd_z2", "UAESND Zorro II"},
                                  Value{"uaesnd_z3", "UAESND Zorro III"}};
+
+// Core 1.124.0: a freezer cartridge; "file" plugs in the image named by puae_cartridge_file.
+// "ar5" is Peekaboo's, not the core's: the ROM shipped in assets/cartridges, which the core is
+// handed as "file" (AmigaEmulator::AnswerCoreVariable).
+constexpr std::array kCartridge{Value{"disabled", "None"}, Value{"hrtmon", "HRTMon (built-in)"},
+                                Value{"ar5", "Action Replay 5 (built-in)"},
+                                Value{"file", "ROM image file"}};
 
 // Floppy -----------------------------------------------------------------------------------
 
@@ -211,6 +294,12 @@ constexpr EmulatorOptionInfo Option(const char* key, const char* defaultValue,
     return EmulatorOptionInfo{key, defaultValue, values.data(), values.size()};
 }
 
+EmulatorOptionInfo Option(const char* key, const char* defaultValue,
+                          const std::vector<Value>& values)
+{
+    return EmulatorOptionInfo{key, defaultValue, values.data(), values.size()};
+}
+
 std::vector<EmulatorOptionInfo> BuildOptions()
 {
     return {
@@ -244,6 +333,12 @@ std::vector<EmulatorOptionInfo> BuildOptions()
         Option("puae_gfxcard_size", "0", kGfxCardSize),
         Option("puae_gfxcard_type", "ZorroIII", kGfxCardType),
 
+        // Freezer cartridge. Mapped at power-on, so a change needs a restart.
+        Option("puae_cartridge", "disabled", kCartridge),
+        // Free text: the ROM image when puae_cartridge is "file", "none" for none (a libretro
+        // option has to have a value).
+        EmulatorOptionInfo{"puae_cartridge_file", "none", nullptr, 0},
+
         // Video. PAL rather than the core's "PAL auto" so a disk that says nothing still boots
         // the machine most Amiga software was written for.
         Option("puae_video_standard", "PAL", kVideoStandard),
@@ -252,6 +347,13 @@ std::vector<EmulatorOptionInfo> BuildOptions()
         Option("puae_video_aspect", "auto", kVideoAspect),
         Option("puae_gfx_framerate", "disabled", kFramerate),
         Option("puae_gfx_flickerfixer", "disabled", kFlickerFixer),
+        // Display geometry, the core's own defaults: the whole overscan frame, centred. Crop
+        // and position change the picture while it runs; no restart.
+        Option("puae_crop", "disabled", kCrop),
+        Option("puae_crop_mode", "both", kCropMode),
+        Option("puae_crop_delay", "enabled", kOffOn),
+        Option("puae_horizontal_pos", "auto", HorizontalPositions()),
+        Option("puae_vertical_pos", "auto", VerticalPositions()),
 
         // Audio.
         Option("puae_sound_stereo_separation", "70%", kStereoSeparation),

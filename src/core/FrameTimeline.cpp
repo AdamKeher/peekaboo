@@ -42,14 +42,37 @@ bool FrameTimeline::DebuggerOpen() const { return m_ops.debuggerOpen && m_ops.de
 
 bool FrameTimeline::McpRunning() const { return m_ops.mcpRunning && m_ops.mcpRunning(); }
 
+FrameTimeline::Settings FrameTimeline::CurrentSettings() const
+{
+    if (!m_prefs)
+        return m_ownSettings;
+    const auto& prefs = m_prefs->Get();
+    Settings s;
+    s.enabled = prefs.frameHistoryEnabled;
+    s.budgetMB = prefs.frameHistoryBudgetMB;
+    s.keyframeInterval = prefs.frameHistoryKeyframeInterval;
+    s.persistInSession = prefs.frameHistoryPersistInSession;
+    s.thumbnails = prefs.frameHistoryThumbnails;
+    s.thumbnailInterval = prefs.frameHistoryThumbnailInterval;
+    return s;
+}
+
 void FrameTimeline::ApplySettings(bool enabled, int budgetMB, bool persistInSession,
                                   bool thumbnails, int thumbnailInterval)
 {
-    m_prefs->SetFrameHistoryEnabled(enabled);
-    m_prefs->SetFrameHistoryBudgetMB(budgetMB);
-    m_prefs->SetFrameHistoryPersistInSession(persistInSession);
-    m_prefs->SetFrameHistoryThumbnails(thumbnails);
-    m_prefs->SetFrameHistoryThumbnailInterval(thumbnailInterval);
+    if (m_prefs) {
+        m_prefs->SetFrameHistoryEnabled(enabled);
+        m_prefs->SetFrameHistoryBudgetMB(budgetMB);
+        m_prefs->SetFrameHistoryPersistInSession(persistInSession);
+        m_prefs->SetFrameHistoryThumbnails(thumbnails);
+        m_prefs->SetFrameHistoryThumbnailInterval(thumbnailInterval);
+    } else {
+        m_ownSettings.enabled = enabled;
+        m_ownSettings.budgetMB = budgetMB;
+        m_ownSettings.persistInSession = persistInSession;
+        m_ownSettings.thumbnails = thumbnails;
+        m_ownSettings.thumbnailInterval = std::max(1, thumbnailInterval);
+    }
     if (!thumbnails)
         m_thumbs.Clear();
     // UpdateFrameHistory pushes these into the recorder on the next emulated frame; a
@@ -62,10 +85,12 @@ void FrameTimeline::UpdateSettings()
     if (!emu)
         return;
 
-    const auto& prefs = m_prefs->Get();
+    const Settings prefs = CurrentSettings();
     // Recording a save state every frame is only worth paying for while something is
     // looking at it, so it follows the debugger rather than running for the whole session.
-    const bool arm = prefs.frameHistoryEnabled && DebuggerOpen();
+    // An agent that asked for recording over MCP (get_frame_history record:true) gets it
+    // without a window open: it has no window, and asking is the opt-in.
+    const bool arm = (prefs.enabled && DebuggerOpen()) || m_agentRecording;
 
     // The core's vpos-0 state capture, armed on the same principle but a wider condition.
     //
@@ -96,19 +121,17 @@ void FrameTimeline::UpdateSettings()
     }
     // Kept in step with arming so the capture stops the moment the timeline does; a
     // thumbnail nobody can seek to is pure cost.
-    emu->SetThumbnailCapture(arm && prefs.frameHistoryThumbnails,
-                             prefs.frameHistoryThumbnailInterval);
+    emu->SetThumbnailCapture(arm && prefs.thumbnails, prefs.thumbnailInterval);
     if (!arm)
         return;
 
-    m_history.SetBudgetBytes(static_cast<size_t>(std::max(1, prefs.frameHistoryBudgetMB)) * 1024 *
-                             1024);
-    m_history.SetKeyframeInterval(prefs.frameHistoryKeyframeInterval);
+    m_history.SetBudgetBytes(static_cast<size_t>(std::max(1, prefs.budgetMB)) * 1024 * 1024);
+    m_history.SetKeyframeInterval(prefs.keyframeInterval);
     // A slice of the same budget rather than a separate knob: previews are worth a few
     // percent of what the states cost, and never more than the timeline they annotate.
     m_thumbs.SetBudgetBytes(
         std::min(core::FrameThumbnails::kDefaultBudgetBytes,
-                 static_cast<size_t>(std::max(1, prefs.frameHistoryBudgetMB)) * 1024 * 1024 / 8));
+                 static_cast<size_t>(std::max(1, prefs.budgetMB)) * 1024 * 1024 / 8));
 }
 
 // One completed emulated frame. Driven by AmigaEmulator's frame-complete hook rather than
@@ -143,6 +166,7 @@ void FrameTimeline::RecordFrame(uint64_t frame)
         // a different future, so it goes, exactly as ENGINE9000 trims on seek-release.
         m_history.TrimAfter(frame > 0 ? frame - 1 : 0);
         m_thumbs.TrimAfter(frame > 0 ? frame - 1 : 0);
+        m_framePosition.erase(m_framePosition.lower_bound(frame), m_framePosition.end());
     }
 
     // Frame history exists to be rewound into, and a physical platter cannot be rewound:
@@ -157,6 +181,16 @@ void FrameTimeline::RecordFrame(uint64_t frame)
         return;
     const auto tSaved = std::chrono::steady_clock::now();
     m_history.Record(frame, m_saveBuffer, emu->LastFrameInput());
+    // Where in the instruction stream this state was taken, when it was a frame-start capture
+    // (an instruction boundary): that is what makes it a reverse-execution restore point.
+    uint64_t framePos = 0;
+    if (emu->GetFrameStartPosition(framePos))
+        m_framePosition[frame] = framePos;
+    else
+        m_framePosition.erase(frame);
+    // Drop positions for frames the history has evicted.
+    if (m_history.Range(oldest, newest))
+        m_framePosition.erase(m_framePosition.begin(), m_framePosition.lower_bound(oldest));
     const auto tRecorded = std::chrono::steady_clock::now();
     m_position = frame;
     // The machine ran this frame live, so it is no longer holding a re-run to hand back.
@@ -276,6 +310,10 @@ std::string FrameTimeline::SeekInternal(uint64_t frame)
 
     if (!emu->LoadState(m_seekStateScratch))
         return "the core rejected the restored state";
+    // The instruction count is not in a save state; put back the one this state was taken at,
+    // so reverse execution's positions stay true after a frame seek.
+    if (auto it = m_framePosition.find(base); it != m_framePosition.end())
+        emu->SetReversePosition(it->second);
     // The machine holds `base` from here on. If the re-run below fails, the playhead has to
     // say so rather than claim the frame that was asked for.
     m_position = base;
@@ -334,6 +372,98 @@ std::string FrameTimeline::ReplayRecordedFrame(uint64_t frame)
 
     m_position = frame;
     return {};
+}
+
+bool FrameTimeline::OldestPosition(uint64_t& out) const
+{
+    for (const auto& [frame, pos] : m_framePosition) {
+        if (m_history.Has(frame)) {
+            out = pos;
+            return true;
+        }
+    }
+    return false;
+}
+
+void FrameTimeline::CaptureLiveInput()
+{
+    if (auto* emu = Machine())
+        m_liveInput = emu->LastFrameInput();
+}
+
+std::string FrameTimeline::RestoreForPosition(uint64_t target, uint64_t& landed)
+{
+    if (!RunningMachine())
+        return "emulator not running";
+    auto* emu = Machine();
+    if (!emu)
+        return "emulator not available";
+    if (m_framePosition.empty())
+        return "no frame-start states are recorded yet - open a debugger window and let the "
+               "machine run";
+
+    // Newest frame whose state was taken at or before the target. Positions rise with frames,
+    // but a loaded save state can break that, so every entry is checked rather than bisected.
+    uint64_t frame = 0, pos = 0;
+    bool have = false;
+    for (auto it = m_framePosition.rbegin(); it != m_framePosition.rend(); ++it) {
+        if (it->second <= target && m_history.Has(it->first)) {
+            frame = it->first;
+            pos = it->second;
+            have = true;
+            break;
+        }
+    }
+    if (!have) {
+        uint64_t oldest = 0;
+        if (OldestPosition(oldest))
+            return fmt::format("instruction {} is older than recorded history, which starts at "
+                               "instruction {}",
+                               target, oldest);
+        return "no recorded frame can be restored";
+    }
+    if (!m_history.ReconstructInto(frame, m_seekStateScratch) || m_seekStateScratch.empty())
+        return fmt::format("frame {} could not be reconstructed", frame);
+
+    SetPaused(true);
+    if (!emu->LoadState(m_seekStateScratch))
+        return "the core rejected the restored state";
+    // A save state carries neither the instruction count nor the host's frame counter.
+    emu->SetReversePosition(pos);
+    emu->SetTotalFrameCount(frame);
+    m_position = frame;
+    // The machine holds the recorded state itself, so there is nothing to hand back.
+    m_machineHoldsReplayedFrame = false;
+    landed = pos;
+    return {};
+}
+
+int FrameTimeline::ReplayTowardPosition(uint64_t target, std::string& error)
+{
+    auto* emu = Machine();
+    if (!emu || !RunningMachine()) {
+        error = "emulator not running";
+        return -1;
+    }
+    // The frame this run belongs to is the one after the last whole frame. It replays with its
+    // recorded input, or - past the newest recorded frame - the input it was running with live.
+    core::FrameInput input;
+    if (!m_history.GetInput(emu->GetTotalFrameCount() + 1, input))
+        input = m_liveInput;
+
+    if (m_ops.isPaused && !m_ops.isPaused())
+        SetPaused(true);
+    emu->ArmReverseStop(target);
+    m_replayInProgress = true;
+    emu->BeginInputReplay();
+    emu->SetReplayInput(input);
+    emu->RunForStep();
+    emu->EndInputReplay();
+    m_replayInProgress = false;
+    const bool hit = emu->TakeReverseStopHit();
+    m_position = emu->GetTotalFrameCount();
+    m_machineHoldsReplayedFrame = false;
+    return hit ? 1 : 0;
 }
 
 std::string FrameTimeline::SetLoop(uint64_t a, uint64_t b)
@@ -403,6 +533,7 @@ void FrameTimeline::Clear()
     m_machineHoldsReplayedFrame = false;
     m_history.Clear();
     m_thumbs.Clear();
+    m_framePosition.clear();
     m_position = 0;
     // Nothing is parked on a recorded frame any more, so the next frame the machine runs is
     // an ordinary live one rather than something the recorder should skip.
@@ -480,8 +611,10 @@ void FrameTimeline::HandBackRecordedFrame()
         return;
     }
     // The save state does not carry the host-side frame counter, so re-base it or every
-    // frame-keyed consumer drifts from here on.
+    // frame-keyed consumer drifts from here on. Nor the instruction count.
     emu->SetTotalFrameCount(frame);
+    if (auto it = m_framePosition.find(frame); it != m_framePosition.end())
+        emu->SetReversePosition(it->second);
     Logger::Info("Timeline handback: machine resumed from recorded frame {}", frame);
 }
 

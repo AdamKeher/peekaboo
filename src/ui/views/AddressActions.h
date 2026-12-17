@@ -9,9 +9,11 @@ namespace adm::core {
 class MemoryAnnotations;
 }
 
-namespace adm::ui {
+namespace adm::core {
+class BreakpointModel;
+}
 
-class BreakpointsView;
+namespace adm::ui {
 
 // Where an address hyperlink lives. Governs whether "Memory dump" / "Disassemble" print into the
 // console (Console) or open the dedicated windows (Window).
@@ -33,7 +35,7 @@ enum class AddressDefault {
 // by DebuggerView and shared (by pointer) with every view that draws an address link.
 struct AddressActionContext
 {
-    BreakpointsView* breakpoints = nullptr;         // breakpoint + watchpoint backend
+    core::BreakpointModel* breakpoints = nullptr;   // breakpoint + watchpoint backend
     core::MemoryAnnotations* annotations = nullptr; // label / comment store
 
     // Window navigation (used when the link is NOT in the console).

@@ -5,20 +5,23 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <utility>
+#include "../../core/FileDialogs.h"
 
+#include "../../core/BlitOpPresets.h"
 #include "../../core/BlitScreenMapper.h"
 #include "../../core/Constants.h"
 #include "../../core/DebugInline.h"
 #include "../../core/DebugLines.h"
 #include "../../core/DebugSymbols.h"
 #include "../../core/M68kCycles.h"
+#include "../../core/ProfileExport.h"
 #include "../AddressLink.h"
 #include "../DmaColors.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
-#include "BlitOpPresets.h"
 #include "TurboSuppressedPlaceholder.h"
 
 namespace adm::ui {
@@ -213,12 +216,15 @@ void DebuggerFrameScrubberView::EnsureCpuTraceProcessed()
 void DebuggerFrameScrubberView::SetFunctionSymbols(const adm::core::DebugSymbols* syms,
                                                    const adm::core::DebugLines* lines,
                                                    const adm::core::DebugInline* inlines,
-                                                   std::vector<adm::core::AmigaSegment> segments)
+                                                   std::vector<adm::core::AmigaSegment> segments,
+                                                   adm::core::ProgramPcToLink toLink)
 {
     m_debugSymbols = syms;
     m_debugLines = lines;
     m_debugInline = inlines;
     m_segments = std::move(segments);
+    m_placed = static_cast<bool>(toLink);
+    m_toLink = toLink ? std::move(toLink) : core::CodeHunkToLink(m_segments);
     m_bandsDirty = true;
 }
 
@@ -252,114 +258,20 @@ void DebuggerFrameScrubberView::RebuildBands()
     m_flatFrames.clear();
     m_callFrames.clear();
     m_callMaxDepth = 0;
-    if (!m_debugSymbols || m_segments.empty() || m_cpuSpans.empty())
+    if (!m_debugSymbols || !HasSegments() || m_cpuSpans.empty())
         return;
-
-    const uint32_t base = m_segments.front().base;
-    const uint32_t codeEnd = base + m_segments.front().size;
-    const core::DebugSymbols* syms = m_debugSymbols;
-    const bool haveInline = m_debugInline && m_debugInline->IsLoaded();
-
-    // --- FLAT: consecutive same-function instructions merged into one depth-0 band. ---
-    {
-        bool haveCur = false;
-        for (const CpuInstrSpan& s : m_cpuSpans) {
-            const core::FunctionSymbol* fn =
-                (s.pc >= base && s.pc < codeEnd) ? syms->ResolvePc(s.pc - base) : nullptr;
-            if (!fn) {
-                haveCur = false;
-                continue;
-            }
-            if (haveCur && m_flatFrames.back().name == fn->name)
-                m_flatFrames.back().endLRef = std::max(m_flatFrames.back().endLRef, s.endLRef);
-            else {
-                m_flatFrames.push_back({s.startLRef, s.endLRef, 0, fn->address, fn->name});
-                haveCur = true;
-            }
-        }
-    }
-
-    // --- FLAME (full Bartman match): real call stack + inline expansion. ---
-    //
-    // Real-call frames come from the stack pointer + DWARF function identity, NOT
-    // BSR/JSR opcodes: A7 gives exact depth (a call pushes a return address; an
-    // interrupt pushes a whole exception frame; RTE/RTS restore A7), and DWARF tells
-    // us which function each PC is in. Robust where BSR/JSR reconstruction staircased —
-    // interrupts nest correctly because their SP drop then restore is just a deeper
-    // frame that pops on return. On top we append the inlined functions at the current
-    // PC (DebugInline), giving _start -> main -> ... -> voxel_c2p_kick ->
-    // voxel_c2p_pass2 -> system_wait_blt. This same structure feeds the Call Stack
-    // window (a vertical slice at the playhead).
-    struct RealFrame
-    {
-        std::string name;
-        uint32_t entrySp;
-    };
-    std::vector<RealFrame> callStack;
-    std::vector<int> open; // per-depth currently-open frame index (or -1)
-
-    auto emit = [&](int depth, const std::string& name, const CpuInstrSpan& s) {
-        if (static_cast<int>(open.size()) <= depth)
-            open.resize(depth + 1, -1);
-        if (open[depth] >= 0 && m_callFrames[static_cast<size_t>(open[depth])].name == name) {
-            m_callFrames[static_cast<size_t>(open[depth])].endLRef = s.endLRef;
-        } else {
-            open[depth] = static_cast<int>(m_callFrames.size());
-            m_callFrames.push_back({s.startLRef, s.endLRef, depth, 0u, name});
-            m_callMaxDepth = std::max(m_callMaxDepth, depth);
-        }
-    };
-
-    for (const CpuInstrSpan& s : m_cpuSpans) {
-        const bool inCode = (s.pc >= base && s.pc < codeEnd);
-
-        std::vector<std::string> inl;
-        std::string funcName;
-        if (inCode && haveInline)
-            inl = m_debugInline->ResolveInlineStack(s.pc - base);
-        if (!inl.empty())
-            funcName = inl[0];
-        else if (inCode) {
-            if (const core::FunctionSymbol* fn = syms->ResolvePc(s.pc - base))
-                funcName = fn->name;
-        }
-
-        if (funcName.empty()) {
-            callStack.clear();
-            std::fill(open.begin(), open.end(), -1);
-            continue;
-        }
-
-        // Update the real-call stack: pop returned frames (entry SP at/below current SP
-        // and not the function we're now in), then push if this is a new activation.
-        const uint32_t sp = s.sp;
-        while (!callStack.empty() && callStack.back().entrySp <= sp &&
-               callStack.back().name != funcName)
-            callStack.pop_back();
-        if (callStack.empty() || callStack.back().name != funcName)
-            callStack.push_back({funcName, sp});
-
-        int depth = 0;
-        for (const RealFrame& rf : callStack)
-            emit(depth++, rf.name, s);
-        for (size_t k = 1; k < inl.size(); ++k) // inl[0] == enclosing func already emitted
-            emit(depth++, inl[k], s);
-
-        for (size_t d = static_cast<size_t>(depth); d < open.size(); ++d)
-            open[d] = -1;
-    }
+    // The flat and flame bands, as peekaboo-headless's get_profile builds them.
+    core::FunctionBands bands =
+        core::BuildFunctionBands(m_cpuSpans, *m_debugSymbols, m_debugInline, m_toLink);
+    m_flatFrames = std::move(bands.flat);
+    m_callFrames = std::move(bands.flame);
+    m_callMaxDepth = bands.maxDepth;
 }
 
 std::vector<adm::core::CallFrame> DebuggerFrameScrubberView::GetCallStackAt(uint32_t lRef)
 {
     EnsureBands();
-    std::vector<adm::core::CallFrame> stack;
-    for (const auto& f : m_callFrames)
-        if (lRef >= f.startLRef && lRef < f.endLRef)
-            stack.push_back(f);
-    std::sort(stack.begin(), stack.end(),
-              [](const core::CallFrame& a, const core::CallFrame& b) { return a.depth < b.depth; });
-    return stack;
+    return core::CallStackAt(m_callFrames, lRef);
 }
 
 void DebuggerFrameScrubberView::DrawIdleRow(const TimelineCtx& c)
@@ -490,15 +402,14 @@ void DebuggerFrameScrubberView::DrawFunctionRow(const TimelineCtx& c)
         ImGui::TextUnformatted(f.name.empty() ? "<unresolved>" : f.name.c_str());
 
         // Precise source line for the instruction directly under the cursor.
-        if (m_debugLines && m_debugLines->IsLoaded() && !m_segments.empty() &&
-            c.slotToPixel > 0.0f) {
+        if (m_debugLines && m_debugLines->IsLoaded() && m_toLink && c.slotToPixel > 0.0f) {
             uint32_t lRef =
                 static_cast<uint32_t>(m_scrollL + (mouse.x - c.canvasPos.x) / c.slotToPixel);
             int span = FindCpuSpan(lRef);
-            const uint32_t base = m_segments.front().base;
-            if (span >= 0 && m_cpuSpans[static_cast<size_t>(span)].pc >= base) {
-                if (auto src = m_debugLines->ResolveLine(m_cpuSpans[static_cast<size_t>(span)].pc -
-                                                         base)) {
+            const auto link =
+                span >= 0 ? m_toLink(m_cpuSpans[static_cast<size_t>(span)].pc) : std::nullopt;
+            if (link) {
+                if (auto src = m_debugLines->ResolveLine(*link)) {
                     size_t slash = src->file.find_last_of("/\\");
                     std::string sname =
                         (slash == std::string::npos) ? src->file : src->file.substr(slash + 1);
@@ -2292,6 +2203,8 @@ void DebuggerFrameScrubberView::DrawTimeline()
         if (ImGui::Combo("##bandmode", &m_bandMode, kBandModes, IM_ARRAYSIZE(kBandModes)))
             m_bandsDirty = true;
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        DrawProfileExportButton();
         ImGui::EndDisabled();
     }
 
@@ -2306,6 +2219,47 @@ void DebuggerFrameScrubberView::DrawTimeline()
         {c.canvasPos.x + c.canvasWidth - kComboW, c.canvasPos.y + c.totalH + 2.0f});
     ImGui::SetNextItemWidth(kComboW);
     ImGui::Combo("##tickunit", &m_tickUnit, kUnitLabels, IM_ARRAYSIZE(kUnitLabels));
+}
+
+void DebuggerFrameScrubberView::DrawProfileExportButton()
+{
+    // The flame bands' call frames, for speedscope or Chrome's trace viewer.
+    const bool have = m_cpuTraceSeen && !GetFlameFrames().empty();
+    ImGui::BeginDisabled(!have);
+    if (ImGui::Button(ICON_FA_FILE_EXPORT "##ProfileExport"))
+        ImGui::OpenPopup("##ProfileExportMenu");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", m_exportNote.empty() ? "Export the frame's call stacks"
+                                                     : m_exportNote.c_str());
+    if (!ImGui::BeginPopup("##ProfileExportMenu"))
+        return;
+    const char* kind = nullptr;
+    if (ImGui::MenuItem("Speedscope..."))
+        kind = "speedscope";
+    if (ImGui::MenuItem("Chrome Trace..."))
+        kind = "chrome";
+    ImGui::EndPopup();
+    if (!kind)
+        return;
+
+    const bool chrome = std::strcmp(kind, "chrome") == 0;
+    nfdchar_t* outPath = nullptr;
+    nfdfilteritem_t filters[1] = {{chrome ? "Chrome trace" : "Speedscope profile", "json"}};
+    if (core::NfdSaveDialog(&outPath, filters, 1, nullptr,
+                            chrome ? "frame.trace.json" : "frame.speedscope.json") != NFD_OKAY ||
+        !outPath)
+        return;
+    const std::string path(outPath);
+    NFD_FreePath(outPath);
+    const auto& frames = GetFlameFrames();
+    const std::string body = chrome
+                                 ? adm::core::profile_export::ChromeTrace(frames, "Peekaboo frame")
+                                 : adm::core::profile_export::Speedscope(frames, "Peekaboo frame");
+    std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
+    out << body;
+    m_exportNote = out ? fmt::format("Wrote {} calls to {}", frames.size(), path)
+                       : fmt::format("Could not write {}", path);
 }
 
 void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitRecord& rec, int index,
@@ -2506,12 +2460,12 @@ void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitReco
     // Common blit presets
     ImGui::Text("Common");
     ImGui::SameLine(kLabelCol);
-    for (int ci = 0; ci < static_cast<int>(std::size(kBlitOpPresets)); ++ci) {
+    for (int ci = 0; ci < static_cast<int>(std::size(core::kBlitOpPresets)); ++ci) {
         if (ci > 0)
             ImGui::SameLine(0, 8);
-        bool match = (raw.bltcon0 == kBlitOpPresets[ci].bltcon0) &&
-                     (raw.bltcon1 == kBlitOpPresets[ci].bltcon1);
-        DrawFlag(kBlitOpPresets[ci].name, match);
+        bool match = (raw.bltcon0 == core::kBlitOpPresets[ci].bltcon0) &&
+                     (raw.bltcon1 == core::kBlitOpPresets[ci].bltcon1);
+        DrawFlag(core::kBlitOpPresets[ci].name, match);
     }
 
     ImGui::Unindent(bandIndent);

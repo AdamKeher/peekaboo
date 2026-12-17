@@ -39,13 +39,21 @@ struct WatchCondition
     // Host-side: a break caused by an access to one of these addresses resumes at once
     // (TRAIN IGNORE - "not that one, keep looking").
     std::vector<uint32_t> ignoreAddrs;
+    // Only accesses made by the instruction at this address fire (UAE memwatch's own "PC"
+    // flag, compared with the access's instruction PC). CPU accesses only: a Copper or DMA
+    // access never matches.
+    bool pcEnabled = false;
+    uint32_t pc = 0;
 
     // Needs adm_memwatch_set_ext: anything beyond what the "w" command can carry.
     [[nodiscard]] bool NeedsCoreExt() const
     {
         return oldEnabled || accessSize != 0 || addrMaskEnabled || valueMask != 0xFFFFFFFFu;
     }
-    [[nodiscard]] bool Any() const { return changedOnly || NeedsCoreExt() || !ignoreAddrs.empty(); }
+    [[nodiscard]] bool Any() const
+    {
+        return changedOnly || NeedsCoreExt() || !ignoreAddrs.empty() || pcEnabled;
+    }
     [[nodiscard]] bool Ignores(uint32_t addr) const
     {
         return std::find(ignoreAddrs.begin(), ignoreAddrs.end(), addr) != ignoreAddrs.end();
@@ -135,6 +143,8 @@ inline std::string DescribeWatchCondition(const WatchCondition& c, bool valueEna
         add(".l");
     if (c.addrMaskEnabled)
         add("amask=" + hex(c.addrMask));
+    if (c.pcEnabled)
+        add("pc=" + hex(c.pc));
     if (!c.ignoreAddrs.empty())
         add("ignoring " + std::to_string(c.ignoreAddrs.size()));
     return s;

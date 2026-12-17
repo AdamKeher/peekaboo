@@ -15,12 +15,19 @@
 #include "Assembler.h"
 #include "AudioLogSnapshot.h"
 #include "BlitLogSnapshot.h"
+#include "Cd32Fmv.h"
+#include "CdTrace.h"
 #include "CheckpointProfile.h"
+#include "ChipChecks.h"
+#include "CopperStepReport.h"
 #include "CpuExtState.h"
+#include "CpuWaits.h"
 #include "Disassembler.h"
 #include "DiskLogSnapshot.h"
 #include "DisplayMasks.h"
+#include "EmulatorStateOps.h"
 #include "ExecIntrospect.h"
+#include "FaultInjection.h"
 #include "FrameHistory.h"
 #include "FrameTiming.h"
 #include "HostMountService.h"
@@ -29,18 +36,23 @@
 #include "LibraryCallAnnotator.h"
 #include "MachineConfig.h"
 #include "PaulaStateSnapshot.h"
+#include "PcmciaTypes.h"
 #include "ProfileSnapshot.h"
 #include "ProgramSymbols.h"
 #include "RegLogSnapshot.h"
 #include "RipHost.h"
 #include "ScenarioRequest.h"
 #include "SegListResolver.h"
+#include "SmcReport.h"
 #include "SourceDebugHooks.h"
+#include "TimeTravel.h"
 #include "WatchpointTypes.h"
+#include "WaveformTypes.h"
 #include "WhdloadLaunch.h"
 
 namespace adm::core {
 
+class Catches;
 class ExocetSession;
 class MemoryAnnotations;
 class MemoryLocks;
@@ -71,6 +83,47 @@ struct ArHost
     std::function<void()> resume; // arm trace + un-pause
     std::function<bool()> stepInto;
     std::function<bool()> stepOver;
+    // CPU step out (core 1.119.0) and run-out-of-ROM; asynchronous like a step over of a call.
+    // Empty on success, else why not.
+    std::function<std::string()> stepOut;
+    std::function<std::string()> stepOutOfRom;
+    // Copper single-step (core 1.112.0): runs to the Copper's next instruction. null -> none.
+    std::function<bool()> stepCopper;
+    std::function<CopperStepReport()> lastCopperStep;
+    // CPU wait attribution (core 1.113.0). null -> unavailable.
+    std::function<bool(bool on)> setCpuWaits; // false: the core has no CPU wait support
+    std::function<bool()> cpuWaitsOn;
+    std::function<bool()> cpuWaitsCycleExact;
+    std::function<std::optional<CpuWaitReport>(bool live, size_t maxPcs)> getCpuWaits;
+    // Chipset checks (core 1.114.0). setChipChecks false: the core has no support.
+    std::function<bool(bool on)> setChipChecks;
+    std::function<bool()> chipChecksOn;
+    std::function<std::optional<chipcheck::Report>()> getChipChecks;
+    std::function<void()> clearChipChecks;
+    // Self-modifying code detector (core 1.115.0). setSmc false: the core has no support.
+    std::function<bool(bool on)> setSmc;
+    std::function<std::optional<smc::Report>()> getSmc;
+    std::function<void()> clearSmc;
+    // Fault injection (FAULT; core/FaultInjection.h). The setters replace that kind's rules;
+    // false with `error` filled when the core has none or a rule is out of range.
+    std::function<FaultStatus()> faultStatus;
+    std::function<bool(const std::vector<BusFaultRule>&, std::string& error)> setBusFaults;
+    std::function<bool(const std::vector<DiskFaultRule>&, uint64_t seed, std::string& error)>
+        setDiskFaults;
+    // The CD command trace (CDTRACE; core/CdTrace.h). nullopt: the core has none (1.132.0).
+    std::function<std::optional<std::vector<CdTraceRecord>>()> cdTrace;
+    std::function<void()> clearCdTrace;
+    std::function<double()> colourClockHz; // PAL or NTSC, for the trace's times
+    // VCD waveform export (WAVE; core/WaveformCapture.h). Start false: `error` says why.
+    std::function<bool(const WaveformOptions&, std::string& error)> waveformStart;
+    std::function<WaveformStatus()> waveformStop;
+    std::function<WaveformStatus()> waveformStatus;
+    // The PCMCIA slot (PCMCIA; core/PcmciaTypes.h, core 1.135.0). Insert and eject false:
+    // `error` says why.
+    std::function<PcmciaStatus()> pcmciaStatus;
+    std::function<bool(PcmciaCardKind, const std::string& path, bool readOnly, std::string& error)>
+        pcmciaInsert;
+    std::function<bool(std::string& error)> pcmciaEject;
     std::function<bool(ArCpuState&)> getCpuState;
     // Stack pointers, control, MMU and FPU registers (core 1.102.0). Optional.
     std::function<bool(CpuExtendedState&)> getCpuExtState;
@@ -108,9 +161,13 @@ struct ArHost
     std::function<void()> resetCheckpoints;
     // STEP / NEXT / FINISH, PRINT, LOCALS and BS by name or file:line. Null: unavailable.
     const SourceDebugHooks* source = nullptr;
+    // RSTEP / RRUN / WRITER: reverse execution (core 1.117.0). null -> unavailable.
+    const ReverseHooks* reverse = nullptr;
+    // CATCHALERT / CATCHTASK: the event catches (Catches.h). Unset or null -> unavailable.
+    std::function<Catches*()> catches;
     // FT: frame timing with wait accounting (DebuggerView's). Null: unavailable.
     const FrameTimingHooks* frameTiming = nullptr;
-    // TRAIN IGNORE / CLEAR: see BreakpointsView::IgnoreLastWatchHit.
+    // TRAIN IGNORE / CLEAR: see BreakpointModel::IgnoreLastWatchHit.
     std::function<std::optional<uint32_t>(int slot)> ignoreLastWatchHit;
     std::function<bool(int slot)> clearWatchIgnores;
 
@@ -164,6 +221,10 @@ struct ArHost
     std::function<bool(uint64_t targetFrame, bool turbo)> runUntilFrame;
     // Reset the running emulator session (RESET command).
     std::function<void()> resetEmulator;
+    // Press the freezer cartridge's button (FREEZE command), resuming a paused machine so the
+    // cartridge can take it. False with the reason in `message`; on success `message` names the
+    // cartridge.
+    std::function<bool(std::string& message)> freezeCartridge;
 
     // Returns names/paths of all currently open documents (DOCS command, no arg).
     std::function<std::vector<std::string>()> getOpenDocuments;
@@ -174,9 +235,11 @@ struct ArHost
     std::function<void(int idx)> closeDocumentByIndex;
 
     // Directory-backed hard-drive configuration. Mutations are pending until APPLY.
-    std::function<std::array<HostDirectoryMount, 2>()> getConfiguredHostMounts;
-    std::function<std::array<HostDirectoryMount, 2>()> getEffectiveHostMounts;
+    std::function<HostMountList()> getConfiguredHostMounts;
+    std::function<HostMountList()> getEffectiveHostMounts;
+    // Adds the drive when the list has no mount.device, otherwise replaces it.
     std::function<bool(const HostDirectoryMount&, std::string&)> setHostMount;
+    std::function<bool(HostMountDevice, std::string&)> removeHostMount;
     std::function<bool(std::string&)> applyHostMounts;
     std::function<bool(HostMountDevice)> openHostMount;
     std::function<bool(HostMountDevice)> refreshHostMount;
@@ -286,6 +349,18 @@ struct ArHost
     };
     std::function<SoundCardInfo()> getSoundCard;
     std::function<void(const std::string& board)> setSoundCard;
+    // The CD32 FMV module (FMV, core/Cd32Fmv.h): the setting - kept in the preferences, applied
+    // at a CD32's next power-on - the ROM it would load now, and where the running machine has
+    // the module's ROM (nullopt: not in it).
+    struct Cd32FmvInfo
+    {
+        Cd32FmvSettings settings;
+        Cd32FmvRomLookup lookup;
+        std::string modelId;
+        std::optional<uint32_t> romAddress;
+    };
+    std::function<Cd32FmvInfo()> getCd32Fmv;
+    std::function<void(const Cd32FmvSettings&)> setCd32Fmv;
 
     // Break-on-bootblock-entry (FB). All null -> "FB unavailable" (old core).
     std::function<void(bool on)> armBootblockBreak;
@@ -339,8 +414,9 @@ struct ArHost
     std::function<uint64_t()> getFrameCount;
 
     // STATE command — whole-machine snapshots, the same store the save_state/load_state MCP
-    // tools use. Save/load go through EmulatorStateOps so both front ends apply identical
-    // core-build and mounted-document checks. All null -> the command reports unavailable.
+    // tools use. Save/load are the machine's (core::WireMachineHostHooks fills them, as it does
+    // McpHost's), so both front ends apply identical core-build and mounted-document checks and
+    // run the same restore sequence. All null -> the command reports unavailable.
     struct StateEntry
     {
         std::string name;
@@ -349,11 +425,10 @@ struct ArHost
         bool persisted = false;
         std::string created;
     };
-    // Returns an error string (empty on success); `outWarning` reports a partial success,
-    // such as a persisted snapshot that could only be kept in memory.
-    std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-        saveState;
-    std::function<std::string(const std::string& name)> loadState;
+    // The result's `warning` reports a partial success, such as a persisted snapshot that
+    // could only be kept in memory.
+    std::function<StateOpResult(const std::string& name, bool persist)> saveState;
+    std::function<StateOpResult(const std::string& name)> loadState;
     std::function<bool(const std::string& name)> deleteState; // false if there was no such one
     std::function<std::vector<StateEntry>()> listStates;
 
@@ -396,6 +471,33 @@ struct ArHost
     // the same JSON the MCP line_coverage tool does. null -> the command reports unavailable.
     std::function<nlohmann::json(const std::string& file, uint32_t line, uint64_t frame)>
         lineCoverage;
+    // COV LCOV / PROFILE EXPORT / TRACE SAVE: the MCP export_profile tool. kind is lcov,
+    // speedscope, chrome, trace or trace-jsonl. null -> the commands report it unavailable.
+    std::function<nlohmann::json(const std::string& kind, const std::string& path, uint64_t frame)>
+        exportProfile;
+
+    // SWAP: the disk swapper - the disks each floppy drive steps through for a multi-disk
+    // program - and putting an image straight into DF0-DF3. Shared because the application
+    // fills it in after the console is built. null, or a hook missing -> unavailable.
+    struct FloppyHooks
+    {
+        struct Drive
+        {
+            bool enabled = false;
+            std::string inDrive; // the image the drive holds, "" when empty
+            std::vector<std::string> disks;
+            int current = -1; // the list's disk last inserted
+        };
+        std::function<std::vector<Drive>()> drives; // DF0-DF3
+        std::function<bool(int drive, const std::vector<std::string>& paths, bool append,
+                           std::string& error)>
+            setList;
+        std::function<void(int drive)> clearList;
+        std::function<bool(int drive, int index, std::string& error)> swapTo;
+        std::function<bool(int drive, const std::string& path, std::string& error)> insert;
+        std::function<void(int drive)> eject;
+    };
+    std::shared_ptr<FloppyHooks> floppy;
     // Whether the session trace ring is retaining instructions, and a way to turn it on. COV
     // needs it, and making the user discover that separately is a poor trade.
     std::function<bool()> isTraceHistory;
@@ -690,6 +792,7 @@ private:
     void CmdStart(const std::string& args);                      // START
     void CmdStop(const std::string& args);                       // STOP
     void CmdStep(const std::string& args, bool over);            // ST/TR
+    void CmdStepOut(bool rom);                                   // OUT/OUTROM
     void CmdTraceUntil(const std::string& args);                 // TA
     void CmdBreakSet(const std::string& args);                   // BS
     void CmdBreakDelete(const std::string& args);                // BD
@@ -730,6 +833,13 @@ private:
     void CmdExceptionBreak(const std::string& args);             // EB
     void CmdBeamBreak(const std::string& args);                  // BL
     void CmdCopperBreak(const std::string& args);                // BC
+    void CmdCopperStep(const std::string& args);                 // CSTEP
+    void CmdCpuWait(const std::string& args);                    // CPUWAIT
+    void CmdChipCheck(const std::string& args);                  // CHIPCHECK
+    void CmdSmc(const std::string& args);                        // SMC
+    void CmdFault(const std::string& args);                      // FAULT
+    void CmdCdTrace(const std::string& args);                    // CDTRACE
+    void CmdPcmcia(const std::string& args);                     // PCMCIA
     void CmdProtect(const std::string& args);                    // PR/PROTECT
     void CmdTrainerStart(const std::string& args);               // TS
     void CmdTrainerContinue(const std::string& args);            // T
@@ -744,6 +854,7 @@ private:
     void CmdLoad(const std::string& args);                       // LOAD
     void CmdList(const std::string& args);                       // LIST
     void CmdReset(const std::string& args);                      // RESET
+    void CmdFreeze(const std::string& args);                     // FREEZE
     void CmdTurbo(const std::string& args);                      // TURBO/WARP
     void CmdStepFrame(const std::string& args);                  // SF
     void CmdState(const std::string& args);                      // STATE
@@ -755,12 +866,14 @@ private:
     void CmdModel(const std::string& args);                      // MODEL
     void CmdWhdload(const std::string& args);                    // WHD
     void CmdCd(const std::string& args);                         // CD
+    void CmdSwap(const std::string& args);                       // SWAP
     void CmdMachine(const std::string& args);                    // MACHINE
     void CmdSerial(const std::string& args);                     // SERIAL
     void CmdParallel(const std::string& args);                   // PARALLEL
     void CmdMidi(const std::string& args);                       // MIDI
     void CmdNetwork(const std::string& args);                    // NETWORK
     void CmdSoundCard(const std::string& args);                  // SOUNDCARD
+    void CmdCd32Fmv(const std::string& args);                    // FMV
     void CmdCloseDoc(const std::string& args);                   // CLOSE
     void CmdHelp(const std::string& args);                       // HELP/?
     void CmdKeys(const std::string& args);                       // KEYS
@@ -770,33 +883,41 @@ private:
     void CmdHistory(const std::string& args);                    // HISTORY
     void CmdRewind(const std::string& args);                     // REWIND
     void CmdGoto(const std::string& args);                       // GOTO
-    void CmdFrameDiff(const std::string& args);                  // DIFF
-    void CmdLoop(const std::string& args);                       // LOOP
-    void CmdReadTrack(const std::string& args);                  // RT
-    void CmdReadSectors(const std::string& args);                // RS
-    void CmdReadBytes(const std::string& args);                  // RB
-    void CmdWriteTrack(const std::string& args);                 // WT
-    void CmdWriteSectors(const std::string& args);               // WDS
-    void CmdWriteBytes(const std::string& args);                 // WDB
-    void CmdBootCheck(const std::string& args);                  // BOOTCHK
-    void CmdDataCheck(const std::string& args);                  // DATACHK
-    void CmdBamCheck(const std::string& args);                   // BAMCHK
-    void CmdCalc(const std::string& args);                       // ?
-    void CmdCrc(const std::string& args, bool crc32);            // CRC16/CRC32
-    void CmdCia(const std::string& args);                        // W
-    void CmdPalette(const std::string& args);                    // PALETTE
-    void CmdStack(const std::string& args);                      // STACK
-    void CmdCall(const std::string& args);                       // CALL
-    void CmdProfile(const std::string& args);                    // PROFILE/PROF
-    void CmdCallStack(const std::string& args);                  // CALLSTACK/CS
-    void CmdBlitLog(const std::string& args);                    // BLIT/BLITLOG
-    void CmdRegLog(const std::string& args);                     // REGLOG/REGS
-    void CmdAudioStats(const std::string& args);                 // AUDIO
-    void CmdAudioRecord(const std::string& args);                // AUDREC
-    void CmdScenario(const std::string& args);                   // SCEN
-    void CmdPaulaState(const std::string& args);                 // PAULA
-    void CmdDiskLog(const std::string& args);                    // DSKLOG
-    void CmdFloppyBridge(const std::string& args);               // LIVE
+    void CmdReverseStep(const std::string& args);                // RSTEP
+    void CmdCatchAlert(const std::string& args);                 // CATCHALERT [OFF]
+    void CmdCatchTask(const std::string& args);                  // CATCHTASK [name|OFF [id]]
+    void CmdGuru(const std::string& args);                       // GURU [code]
+    void CmdReverseRun(const std::string& args);                 // RRUN
+    void CmdWriter(const std::string& args);                     // WRITER
+    void ReportReversePosition();
+    void CmdFrameDiff(const std::string& args);       // DIFF
+    void CmdLoop(const std::string& args);            // LOOP
+    void CmdReadTrack(const std::string& args);       // RT
+    void CmdReadSectors(const std::string& args);     // RS
+    void CmdReadBytes(const std::string& args);       // RB
+    void CmdWriteTrack(const std::string& args);      // WT
+    void CmdWriteSectors(const std::string& args);    // WDS
+    void CmdWriteBytes(const std::string& args);      // WDB
+    void CmdBootCheck(const std::string& args);       // BOOTCHK
+    void CmdDataCheck(const std::string& args);       // DATACHK
+    void CmdBamCheck(const std::string& args);        // BAMCHK
+    void CmdCalc(const std::string& args);            // ?
+    void CmdCrc(const std::string& args, bool crc32); // CRC16/CRC32
+    void CmdCia(const std::string& args);             // W
+    void CmdPalette(const std::string& args);         // PALETTE
+    void CmdStack(const std::string& args);           // STACK
+    void CmdCall(const std::string& args);            // CALL
+    void CmdProfile(const std::string& args);         // PROFILE/PROF
+    void CmdCallStack(const std::string& args);       // CALLSTACK/CS
+    void CmdBlitLog(const std::string& args);         // BLIT/BLITLOG
+    void CmdRegLog(const std::string& args);          // REGLOG/REGS
+    void CmdAudioStats(const std::string& args);      // AUDIO
+    void CmdAudioRecord(const std::string& args);     // AUDREC
+    void CmdWaveform(const std::string& args);        // WAVE
+    void CmdScenario(const std::string& args);        // SCEN
+    void CmdPaulaState(const std::string& args);      // PAULA
+    void CmdDiskLog(const std::string& args);         // DSKLOG
+    void CmdFloppyBridge(const std::string& args);    // LIVE
     // DIR, XFD and RIP: the active disk's files with their packers, xfd-native and prowiz
     // (ArCommandRipTools.cpp)
     void CmdDir(const std::string& args);
@@ -807,6 +928,8 @@ private:
     bool PostRipJob(bool needsProwiz, std::function<void(RipToolRunner&)> work,
                     std::function<void()> done);
     void EmitRipFindings();
+    // COV LCOV / PROFILE EXPORT / TRACE SAVE: one export_profile call, and its report
+    void RunExport(const std::string& kind, const std::string& path, uint64_t frame);
     // EXO/EXOCET: the Exocet sync tracker (ArCommandExocet.cpp)
     void CmdExocet(const std::string& args);
     void EmitExocetJson(const nlohmann::json& r);
@@ -914,13 +1037,26 @@ private:
     mutable bool m_libAnnotatorLoaded = false;
     std::string LibraryCallSuffix(const std::string& mnemonic) const;
 
-    // Disk constants (Amiga DD: 80 cyl × 2 sides × 11 sectors)
+    // Disk geometry: 80 cylinders × 2 sides, 11 sectors a track on a DD disk and 22 on an
+    // HD one. Which it is comes from the disk in DF0 (InsertedDiskGeometry).
     static constexpr int kDiskSectorBytes = 512;
-    static constexpr int kDiskTrackSectors = 11;
-    static constexpr int kDiskTrackBytes = kDiskTrackSectors * kDiskSectorBytes; // 5632
     static constexpr int kDiskNumTracks = 160;
-    static constexpr int kDiskNumSectors = kDiskNumTracks * kDiskTrackSectors; // 1760
-    static constexpr uint32_t kDiskTotalBytes = (uint32_t)kDiskNumSectors * kDiskSectorBytes;
+    static constexpr int kDiskMaxTrackSectors = 22;
+    static constexpr int kDiskMaxTrackBytes = kDiskMaxTrackSectors * kDiskSectorBytes; // 11264
+    struct DiskGeometry
+    {
+        int trackSectors = 11;
+        int TrackBytes() const { return trackSectors * kDiskSectorBytes; }
+        int NumSectors() const { return kDiskNumTracks * trackSectors; }
+        uint32_t TotalBytes() const
+        {
+            return static_cast<uint32_t>(NumSectors()) * static_cast<uint32_t>(kDiskSectorBytes);
+        }
+    };
+    // DF0's geometry, from what a track read of the inserted disk returns: the core hands
+    // back as many sectors as the image has a track (num_secs). A DD disk when there is no
+    // disk, or nothing to ask.
+    DiskGeometry InsertedDiskGeometry() const;
 
     Mode m_mode = Mode::None;
     uint32_t m_curAddr = 0;            // current position for M/N/E/C/A modes
@@ -931,6 +1067,7 @@ private:
     int m_binBytesPerLine = 2;             // Y/YY/YYY bytes per line (YS sets this)
     uint32_t m_scrollEnd = 0xFFFFFFFF;     // MQ/NQ stop address
     std::optional<uint32_t> m_tempTraceBp; // TA temp breakpoint, removed on break
+    uint64_t m_copperStepSeqSeen = 0;      // last Copper step the break banner reported
 
     uint32_t m_diskBufAddr = 0; // address of last auto-allocated disk buffer (T/S refs)
 

@@ -2,6 +2,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
+#include <cmath>
 #include "../../core/AmigaCustom.h"
 #include "../../core/AmigaEmulator.h"
 #include "../../core/AmigaScreenMap.h"
@@ -1011,6 +1012,22 @@ void DebuggerDisplayView::DrawRasterSection()
                               "the whole screen. These are per line, so a Copper-driven change "
                               "shows up as a stepped edge instead.");
 
+        ImGui::TableSetColumnIndex(1);
+        ImGui::Checkbox("CPU Waits##rcpuwait", &m_raster.showCpuWaits);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Mark every colour clock the CPU spent waiting for the chip bus, "
+                              "in the colour of the channel that held it. Turn the DMA channels "
+                              "off to see only the stalls. Needs a cycle-exact CPU and core "
+                              "1.113.0.");
+
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::Checkbox("Checkpoints##rckpt", &m_raster.showCheckpoints);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Draw a line where each checkpoint ($FC0020) was written, named, "
+                              "with how many scanlines its phase takes; a shaded band where "
+                              "the line it is written on moves from loop to loop.");
+
         ImGui::EndTable();
     }
 
@@ -1158,14 +1175,13 @@ void DebuggerDisplayView::DrawOverlays(ImDrawList* dl, ImVec2 screenMin, ImVec2 
     float vScale = smap.vScale;
     float loresTexWidth = smap.loresTexW;
     float scanTexHeight = smap.scanTexH;
-    int hbase = smap.hbase;
     int vbase = smap.vbase;
 
     float loresToScreen = (screenMax.x - screenMin.x) / loresTexWidth;
     float scanToScreen = (screenMax.y - screenMin.y) / scanTexHeight;
 
     auto amigaToScreen = [&](int hpix, int vscan) -> ImVec2 {
-        return {screenMin.x + static_cast<float>(hpix - hbase) * loresToScreen,
+        return {screenMin.x + (static_cast<float>(hpix) - smap.HOrigin()) * loresToScreen,
                 screenMin.y + static_cast<float>(vscan - vbase) * scanToScreen};
     };
 
@@ -1209,7 +1225,7 @@ void DebuggerDisplayView::DrawOverlays(ImDrawList* dl, ImVec2 screenMin, ImVec2 
     const float kLoupeW = 20.0f * 16.0f;
 
     auto amigaCoordFromScreen = [&](const ImVec2& p, int& hpix, int& vscan) {
-        hpix = hbase + static_cast<int>((p.x - screenMin.x) / loresToScreen);
+        hpix = static_cast<int>(std::floor(smap.HOrigin() + (p.x - screenMin.x) / loresToScreen));
         vscan = vbase + static_cast<int>((p.y - screenMin.y) / scanToScreen);
     };
 
@@ -1340,9 +1356,9 @@ void DebuggerDisplayView::DrawOverlays(ImDrawList* dl, ImVec2 screenMin, ImVec2 
         ImGui::Text("Denise H:%d V:%d", mhpix, mvscan);
         if (pxPerLores > 1) {
             // Same origin as Denise H, expressed in the pixels the program is drawing.
-            int mhpixNative =
-                hbase * pxPerLores + static_cast<int>((mouse.x - screenMin.x) / loresToScreen *
-                                                      static_cast<float>(pxPerLores));
+            int mhpixNative = static_cast<int>(
+                std::floor((smap.HOrigin() + (mouse.x - screenMin.x) / loresToScreen) *
+                           static_cast<float>(pxPerLores)));
             ImGui::Text("%s H:%d", core::ResolutionName(res), mhpixNative);
         }
         ImGui::Text("Agnus Line:%d CCK:%d", mBeam.line, mBeam.cck);

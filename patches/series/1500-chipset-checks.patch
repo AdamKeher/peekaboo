@@ -1,0 +1,374 @@
+custom.c, debug.c, cia.c, libretro-core.c: chipset checks
+
+UAE's access validator (debug_check_reg, debug_invalid_reg, validate_cia) recognises a misused
+register - a mirror address, a register this chipset lacks, a write to a read-only or a read of
+a write-only register, unused bits set, a DMA pointer beyond chip RAM, byte and unaligned
+accesses, an invalid CIA address or a word access to a CIA - but reports it only through write_log, which a libretro core
+cannot surface. While the host has it on, each finding lands in a table instead: one entry per
+(kind, register, instruction, CPU or Copper, direction), counted, with the frames it was first
+and last seen; 256 entries, then a dropped count. Only accesses made inside m68k_go are noted,
+so the host's own register reads never appear. write_log keeps its job under UAE's own "wl"
+toggle. Cost while off: the validator's existing global test, now two globals.
+
+Exports (patches/link.T): adm_set_chipcheck, adm_get_chipcheck_state, adm_get_chipcheck,
+adm_clear_chipcheck.
+
+--- a/sources/src/custom.c
++++ b/sources/src/custom.c
+@@ -15646,6 +15646,121 @@ addrbank custom_bank = {
+ 	ABFLAG_IO, S_READ, S_WRITE, NULL, 0x1ff, 0xdff000
+ };
+ 
++#ifdef __LIBRETRO__
++/* ADM chipset checks (1500). UAE's access validator (debug_check_reg, debug_invalid_reg,
++ * validate_cia) already knows a misused register when it sees one, but only says so through
++ * write_log, which a libretro core cannot surface. While adm_cc_on is set its findings land here
++ * instead: one entry per (kind, register, instruction, source, direction), counted, with the
++ * frames it was first and last seen. Only accesses made while the emulation runs are noted
++ * (adm_cc_in_run, set around m68k_go), so the host's own register reads never show up.
++ * Kinds (the host names them): 1 mirror address, 2 register absent on this chipset, 3 write to
++ * a read-only register, 4 read of a write-only register, 5 unused bits set, 6 DMA pointer
++ * beyond chip RAM, 7 byte write, 8 byte read, 9 unaligned word access, 10 invalid CIA address,
++ * 11 word access to a CIA. */
++#define ADM_CC_MAX 256
++#define ADM_CC_HASH 512
++typedef struct {
++	uint32_t pc;          /* instruction address: the CPU's, or the Copper MOVE's */
++	uint32_t addr;        /* the address accessed (kind 6: the pointer value) */
++	uint32_t count;
++	uint32_t first_frame; /* vsync_counter */
++	uint32_t last_frame;
++	uint16_t reg;         /* custom register offset, or the CIA address's low 16 bits */
++	uint16_t value;       /* value written (kind 5: the stray bits) */
++	uint8_t kind;
++	uint8_t source;       /* 0 CPU, 1 Copper */
++	uint8_t size;         /* access size in bytes */
++	uint8_t write;
++} adm_cc_entry_t;
++static adm_cc_entry_t adm_cc[ADM_CC_MAX];
++static int16_t adm_cc_index[ADM_CC_HASH];
++static int adm_cc_used;
++static uint32_t adm_cc_dropped;
++int adm_cc_on;
++int adm_cc_in_run;
++
++static void adm_cc_reset(void)
++{
++	adm_cc_used = 0;
++	adm_cc_dropped = 0;
++	memset(adm_cc_index, 0xff, sizeof adm_cc_index);
++}
++
++void adm_cc_note(int kind, uae_u32 reg, uae_u32 addr, uae_u16 value, int size, int write)
++{
++	if (!adm_cc_on || !adm_cc_in_run)
++		return;
++	const int source = copper_access ? 1 : 0;
++	const uint32_t pc = source ? (uint32_t)(cop_state.ip - 4) : (uint32_t)regs.instruction_pc;
++	uint32_t h = ((uint32_t)kind * 0x9E3779B1u) ^ ((reg & 0xffff) * 0x85EBCA6Bu) ^ (pc * 0xC2B2AE35u)
++		^ (uint32_t)(source << 1 | (write ? 1 : 0));
++	h = (h >> 16) & (ADM_CC_HASH - 1);
++	for (int probe = 0; probe < ADM_CC_HASH; probe++, h = (h + 1) & (ADM_CC_HASH - 1)) {
++		const int idx = adm_cc_index[h];
++		if (idx < 0) {
++			if (adm_cc_used >= ADM_CC_MAX) {
++				adm_cc_dropped++;
++				return;
++			}
++			adm_cc_entry_t *e = &adm_cc[adm_cc_used];
++			adm_cc_index[h] = (int16_t)adm_cc_used++;
++			e->pc = pc;
++			e->addr = addr;
++			e->count = 1;
++			e->first_frame = e->last_frame = (uint32_t)vsync_counter;
++			e->reg = (uint16_t)reg;
++			e->value = value;
++			e->kind = (uint8_t)kind;
++			e->source = (uint8_t)source;
++			e->size = (uint8_t)size;
++			e->write = write ? 1 : 0;
++			return;
++		}
++		adm_cc_entry_t *e = &adm_cc[idx];
++		if (e->kind == kind && e->reg == (uint16_t)reg && e->pc == pc && e->source == source
++			&& e->write == (write ? 1 : 0)) {
++			e->count++;
++			e->last_frame = (uint32_t)vsync_counter;
++			e->addr = addr;
++			e->value = value;
++			return;
++		}
++	}
++	adm_cc_dropped++;
++}
++
++void adm_set_chipcheck(int on)
++{
++	if (on && !adm_cc_on && adm_cc_used == 0)
++		adm_cc_reset();
++	adm_cc_on = on ? 1 : 0;
++}
++
++int adm_get_chipcheck_state(void)
++{
++	return adm_cc_on ? 1 : 0;
++}
++
++/* Copies up to max entries, oldest first. Returns the count, or -sizeof(entry) when the host's
++ * idea of an entry differs from ours. */
++int adm_get_chipcheck(void *out, int max, int entry_size, uint32_t *dropped)
++{
++	if (entry_size != (int)sizeof(adm_cc_entry_t))
++		return -(int)sizeof(adm_cc_entry_t);
++	const int n = adm_cc_used < max ? adm_cc_used : max;
++	if (out && n > 0)
++		memcpy(out, adm_cc, (size_t)n * sizeof(adm_cc_entry_t));
++	if (dropped)
++		*dropped = adm_cc_dropped;
++	return n;
++}
++
++void adm_clear_chipcheck(void)
++{
++	adm_cc_reset();
++}
++#endif
++
+ static uae_u32 REGPARAM2 custom_wgeti (uaecptr addr)
+ {
+ 	if (currprefs.cpu_model >= 68020 && !currprefs.cpu_compatible)
+@@ -15674,7 +15789,11 @@ static uae_u32 REGPARAM2 custom_wget_1(int hpos, uaecptr addr, int noput, bool i
+ 	write_log (_T("%d:%d:wget: %04X=%04X pc=%p\n"), current_hpos(), vpos, addr, addr & 0x1fe, m68k_getpc ());
+ #endif
+ #ifdef DEBUGGER
++#ifdef __LIBRETRO__
++	if (memwatch_access_validator || adm_cc_on)
++#else
+ 	if (memwatch_access_validator)
++#endif
+ 		debug_check_reg(addr, 0, 0);
+ #endif
+ 
+@@ -15889,7 +16008,11 @@ static int REGPARAM2 custom_wput_1 (int hpos, uaecptr addr, uae_u32 value, int n
+ #endif
+ #endif
+ #ifdef DEBUGGER
++#ifdef __LIBRETRO__
++	if (memwatch_access_validator || adm_cc_on) {
++#else
+ 	if (memwatch_access_validator) {
++#endif
+ 		debug_check_reg(oaddr, 1, value);
+ 	}
+ #endif
+--- a/sources/src/debug.c
++++ b/sources/src/debug.c
+@@ -3706,15 +3706,30 @@ void restore_debug_memwatch_finish (void)
+ 	}
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM chipset checks (1500): the validator's findings go to adm_cc_note() (custom.c) while the
++ * host has them on; write_log keeps its old job only under UAE's own "wl" toggle. */
++extern int adm_cc_on;
++extern void adm_cc_note(int kind, uae_u32 reg, uae_u32 addr, uae_u16 value, int size, int write);
++#define ADM_CC(k, r, a, v, s, w) adm_cc_note((k), (r), (a), (v), (s), (w))
++#define ADM_VLOG if (memwatch_access_validator) write_log
++#define ADM_VALIDATING (memwatch_access_validator || adm_cc_on)
++#else
++#define ADM_CC(k, r, a, v, s, w) do { } while (0)
++#define ADM_VLOG write_log
++#define ADM_VALIDATING (memwatch_access_validator)
++#endif
++
+ void debug_check_reg(uae_u32 addr, int write, uae_u16 v)
+ {
+-	if (!memwatch_access_validator)
++	if (!ADM_VALIDATING)
+ 		return;
+ 	int reg = addr & 0x1ff;
+ 	const struct customData *cd = &custd[reg >> 1];
+ 
+ 	if (((addr & 0xfe00) != 0xf000 && (addr & 0xffff0000) != 0) || ((addr & 0xffff0000) != 0 && (addr & 0xffff0000) != 0x00df0000) || (addr & 0x0600)) {
+-		write_log(_T("Mirror custom register %08x (%s) %s access. PC=%08x\n"), addr, cd->name, write ? _T("write") : _T("read"), M68K_GETPC);
++		ADM_CC(1, reg, addr, v, 2, write);
++		ADM_VLOG(_T("Mirror custom register %08x (%s) %s access. PC=%08x\n"), addr, cd->name, write ? _T("write") : _T("read"), M68K_GETPC);
+ 	}
+ 
+ 	int spc = cd->special;
+@@ -3725,7 +3740,8 @@ void debug_check_reg(uae_u32 addr, int write, uae_u16 v)
+ 	if ((spc & CD_ECS_AGNUS) && !(currprefs.chipset_mask & CSMASK_ECS_AGNUS))
+ 		spc |= CD_NONE;
+ 	if (spc & CD_NONE) {
+-		write_log(_T("Non-existing custom register %04x (%s) %s access. PC=%08x\n"), reg, cd->name, write ? _T("write") : _T("read"), M68K_GETPC);
++		ADM_CC(2, reg, addr, v, 2, write);
++		ADM_VLOG(_T("Non-existing custom register %04x (%s) %s access. PC=%08x\n"), reg, cd->name, write ? _T("write") : _T("read"), M68K_GETPC);
+ 		return;
+ 	}
+ 
+@@ -3735,10 +3751,12 @@ void debug_check_reg(uae_u32 addr, int write, uae_u16 v)
+ 	}
+ 
+ 	if (write & !(spc & CD_WO)) {
+-		write_log(_T("Write access to read-only custom register %04x (%s). PC=%08x\n"), reg, cd->name, M68K_GETPC);
++		ADM_CC(3, reg, addr, v, 2, 1);
++		ADM_VLOG(_T("Write access to read-only custom register %04x (%s). PC=%08x\n"), reg, cd->name, M68K_GETPC);
+ 		return;
+ 	} else if (!write && (spc & CD_WO)) {
+-		write_log(_T("Read access from write-only custom register %04x (%s). PC=%08x\n"), reg, cd->name, M68K_GETPC);
++		ADM_CC(4, reg, addr, 0, 2, 0);
++		ADM_VLOG(_T("Read access from write-only custom register %04x (%s). PC=%08x\n"), reg, cd->name, M68K_GETPC);
+ 		return;
+ 	}
+ 
+@@ -3746,7 +3764,8 @@ void debug_check_reg(uae_u32 addr, int write, uae_u16 v)
+ 		int idx = (currprefs.chipset_mask & CSMASK_AGA) ? 2 : (currprefs.chipset_mask & CSMASK_ECS_AGNUS) ? 1 : 0;
+ 		uae_u16 mask = cd->mask[idx];
+ 		if (v & ~mask) {
+-			write_log(_T("Unuset bits set %04x when writing custom register %04x (%s) PC=%08x\n"), v & ~mask, reg, cd->name, M68K_GETPC);
++			ADM_CC(5, reg, addr, v & ~mask, 2, 1);
++			ADM_VLOG(_T("Unuset bits set %04x when writing custom register %04x (%s) PC=%08x\n"), v & ~mask, reg, cd->name, M68K_GETPC);
+ 		}
+ 	}
+ 
+@@ -3756,16 +3775,19 @@ void debug_check_reg(uae_u32 addr, int write, uae_u16 v)
+ 			if (addr >= currprefs.z3chipmem.start_address && addr < currprefs.z3chipmem.start_address + currprefs.z3chipmem.size)
+ 				return;
+ 		}
+-		if(addr >= currprefs.chipmem.size)
+-			write_log(_T("DMA pointer %04x (%s) set to invalid value %08x %s=%08x\n"), reg, cd->name, addr,
++		if(addr >= currprefs.chipmem.size) {
++			ADM_CC(6, reg, addr, v, 2, write);
++			ADM_VLOG(_T("DMA pointer %04x (%s) set to invalid value %08x %s=%08x\n"), reg, cd->name, addr,
+ 				custom_storage[reg >> 1].pc & 1 ? _T("COP") : _T("PC"), custom_storage[reg >> 1].pc);
++		}
+ 	}
+ }
+ 
+ void debug_invalid_reg(int reg, int size, uae_u16 v)
+ {
+-	if (!memwatch_access_validator)
++	if (!ADM_VALIDATING)
+ 		return;
++	const int full = reg;
+ 	reg &= 0x1ff;
+ 	if (size == 1) {
+ 		if (reg == 2) // DMACONR low byte
+@@ -3775,13 +3797,17 @@ void debug_invalid_reg(int reg, int size, uae_u16 v)
+ 	}
+ 	const struct customData *cd = &custd[reg >> 1];
+ 	if (size == -2 && (reg & 1)) {
+-		write_log(_T("Unaligned word write to register %04x (%s) val %04x PC=%08x\n"), reg, cd->name, v, M68K_GETPC);
++		ADM_CC(9, reg, full, v, 2, 1);
++		ADM_VLOG(_T("Unaligned word write to register %04x (%s) val %04x PC=%08x\n"), reg, cd->name, v, M68K_GETPC);
+ 	} else if (size == -1) {
+-		write_log(_T("Byte write to register %04x (%s) val %02x PC=%08x\n"), reg, cd->name, v & 0xff, M68K_GETPC);
++		ADM_CC(7, reg, full, v & 0xff, 1, 1);
++		ADM_VLOG(_T("Byte write to register %04x (%s) val %02x PC=%08x\n"), reg, cd->name, v & 0xff, M68K_GETPC);
+ 	} else if (size == 2 && (reg & 1)) {
+-		write_log(_T("Unaligned word read from register %04x (%s) PC=%08x\n"), reg, cd->name, M68K_GETPC);
++		ADM_CC(9, reg, full, 0, 2, 0);
++		ADM_VLOG(_T("Unaligned word read from register %04x (%s) PC=%08x\n"), reg, cd->name, M68K_GETPC);
+ 	} else if (size == 1) {
+-		write_log(_T("Byte read from register %04x (%s) PC=%08x\n"), reg, cd->name, M68K_GETPC);
++		ADM_CC(8, reg, full, 0, 1, 0);
++		ADM_VLOG(_T("Byte read from register %04x (%s) PC=%08x\n"), reg, cd->name, M68K_GETPC);
+ 	}
+ }
+ 
+--- a/sources/src/cia.c
++++ b/sources/src/cia.c
+@@ -2367,6 +2367,15 @@ static void cia_wait_post(int cianummask, uaecptr addr, uae_u32 value, bool rw)
+ #endif
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM chipset checks (1500): an invalid CIA address is finding kind 10 (see custom.c). */
++extern int adm_cc_on;
++extern void adm_cc_note(int kind, uae_u32 reg, uae_u32 addr, uae_u16 value, int size, int write);
++#define ADM_CIA_VALIDATING (memwatch_access_validator || adm_cc_on)
++#else
++#define ADM_CIA_VALIDATING (memwatch_access_validator)
++#endif
++
+ static void validate_cia(uaecptr addr, int write, uae_u8 val)
+ {
+ 	bool err = false;
+@@ -2382,6 +2391,11 @@ static void validate_cia(uaecptr addr, int write, uae_u8 val)
+ 	if (mask == 0xd000 && (addr & 1) != 0)
+ 		err = true;
+ 	if (err) {
++#ifdef __LIBRETRO__
++		adm_cc_note(10, addr & 0xffff, addr, val, 1, write);
++		if (!memwatch_access_validator)
++			return;
++#endif
+ 		if (write) {
+ 			write_log(_T("Invalid CIA write %08x = %02x PC=%08x\n"), addr, val, M68K_GETPC);
+ 		} else {
+@@ -2450,7 +2464,7 @@ static uae_u32 REGPARAM2 cia_bget(uaecptr addr)
+ 		return dummy_get(addr, 1, false, 0);
+ 
+ #ifdef DEBUGGER
+-	if (memwatch_access_validator) {
++	if (ADM_CIA_VALIDATING) {
+ 		validate_cia(addr, 0, 0);
+ 	}
+ #endif
+@@ -2514,6 +2528,9 @@ static uae_u32 REGPARAM2 cia_wget(uaecptr addr)
+ 		return dummy_get_safe(addr, 2, false, 0);
+ 
+ #ifdef DEBUGGER
++#ifdef __LIBRETRO__
++	adm_cc_note(11, addr & 0xffff, addr, 0, 2, 0);
++#endif
+ 	if (memwatch_access_validator) {
+ 		write_log(_T("CIA word read %08x PC=%08x\n"), addr, M68K_GETPC);
+ 	}
+@@ -2615,7 +2632,7 @@ static void REGPARAM2 cia_bput(uaecptr addr, uae_u32 value)
+ 		return;
+ 
+ #ifdef DEBUGGER
+-	if (memwatch_access_validator) {
++	if (ADM_CIA_VALIDATING) {
+ 		validate_cia(addr, 1, value);
+ 	}
+ #endif
+@@ -2658,6 +2675,9 @@ static void REGPARAM2 cia_wput(uaecptr addr, uae_u32 v)
+ 		return;
+ 
+ #ifdef DEBUGGER
++#ifdef __LIBRETRO__
++	adm_cc_note(11, addr & 0xffff, addr, v & 0xffff, 2, 1);
++#endif
+ 	if (memwatch_access_validator) {
+ 		write_log(_T("CIA word write %08x = %04x PC=%08x\n"), addr, v & 0xffff, M68K_GETPC);
+ 	}
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -9341,6 +9341,7 @@ static void adm_serial_service(void)
+    adm_hostio_poll();
+ }
+ 
++extern int adm_cc_in_run; /* ADM chipset checks (1500), custom.c */
+ void retro_run(void)
+ {
+    static uint8_t old_frame = 0;
+@@ -9363,12 +9364,17 @@ void retro_run(void)
+       libretro_do_restart(sizeof(uae_argv)/sizeof(*uae_argv), uae_argv);
+       /* Re-run emulation first pass */
+       libretro_runloop_active = false;
++      adm_cc_in_run = 1;
+       restart_pending = m68k_go(1, 0);
++      adm_cc_in_run = 0;
+    }
+ 
+    /* Resume emulation for 1 frame (may_quit, resume) */
+    libretro_runloop_active = true;
++   /* ADM chipset checks (1500): accesses outside m68k_go are the host's, never noted. */
++   adm_cc_in_run = 1;
+    restart_pending = m68k_go(1, 1);
++   adm_cc_in_run = 0;
+    retro_now += 1000000 / retro_refresh;
+ 
+    /* Handle statusbar text, audio filter type & video geometry + resolution */

@@ -1,4 +1,5 @@
 #include "Application.h"
+#include "EmulatorMemoryAccess.h"
 
 #include "UaeSavestate.h"
 
@@ -8,7 +9,6 @@
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #endif
-#include <nfd.h>
 #include <algorithm>
 #include <chrono>
 #include <fstream>
@@ -16,6 +16,7 @@
 #include <random>
 #include <span>
 #include <tuple>
+#include "FileDialogs.h"
 
 // Font Awesome & ImGui
 #include <imgui_internal.h>
@@ -28,10 +29,12 @@
 #include "CapsImageLoader.h"
 #include "Constants.h"
 #include "DmsConverter.h"
-#include "EmulatorStateOps.h"
 #include "ExtAdfConverter.h"
 #include "HexUtil.h"
 #include "IpfConverter.h"
+#include "ProfileExport.h"
+#include "ProgramDebugHooks.h"
+#include "ProgramSymbols.h"
 #include "TosecManager.h"
 #include "ZipUtils.h"
 
@@ -46,7 +49,6 @@
 #include "../ui/views/AdvancedFindView.h"
 #include "../ui/views/AudioPlayer.h"
 #include "../ui/views/BitmapView.h"
-#include "../ui/views/BlitOpPresets.h"
 #include "../ui/views/BlitterMintermView.h"
 #include "../ui/views/BlitterView.h"
 #include "../ui/views/BlockEditorView.h"
@@ -61,7 +63,6 @@
 #include "../ui/views/DiskIoView.h"
 #include "../ui/views/DmaStatsView.h"
 #include "../ui/views/DmsView.h"
-#include "../ui/views/EmulatorHostHooks.h"
 #include "../ui/views/EmulatorView.h"
 #include "../ui/views/FileListView.h"
 #include "../ui/views/FileViewer.h"
@@ -146,7 +147,7 @@ void Application::SetupGdbServer()
     // Let the Breakpoints window name the source line a PC breakpoint sits on. Resolved on
     // demand rather than stored with the entry: the same program reloaded lands at a different
     // base, and a remembered file:line would then be confidently wrong.
-    if (auto* bps = BreakpointsViewPtr()) {
+    if (auto* bps = m_debuggerView->GetBreakpointsView()) {
         bps->SetSourceResolver([this](uint32_t addr, std::string& outFile, uint32_t& outLine) {
             const core::DebugLines* lines = GetActiveDebugInfo().lines;
             if (!lines || !lines->IsLoaded())
@@ -210,7 +211,7 @@ void Application::SetupGdbServer()
 
     ops.readMem = [emu](uint32_t addr, uint8_t* out, size_t len, std::vector<bool>* valid) {
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        core::BuildEmulatorMemoryAccess(mem, emu);
         // ArMemoryAccess flags unmapped bytes rather than filling them, which is exactly what
         // lets an 'm' packet answer E01 instead of handing GDB invented zeroes.
         return mem.Read(addr, out, len, valid);
@@ -218,70 +219,47 @@ void Application::SetupGdbServer()
 
     ops.writeMem = [emu](uint32_t addr, const uint8_t* data, size_t len, std::string& err) {
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        core::BuildEmulatorMemoryAccess(mem, emu);
         return mem.Write(addr, data, len, err);
     };
 
     // --- reverse execution ------------------------------------------------------------
-    ops.canReverse = []() {
-        // DISABLED, deliberately. The plumbing below is complete and unit-tested, but
-        // end-to-end reverse execution does not yet reproduce history: `reverse-stepi` from a
-        // jsr lands on the jsr's target -- one instruction forward -- and the machine comes
-        // back with the uaelib gate unmapped, so the restore is not putting it where the trace
-        // says it was.
-        //
-        // The divergence check that should have caught this is silently inert: after a frame
-        // restore the trace lookup for that frame returns "unknown", which disables the check
-        // rather than failing it. Both need fixing together, and the check has to be the thing
-        // that is fixed first, because until it works every other result here is unverifiable.
-        //
-        // Advertising ReverseStep+ meanwhile would put live buttons in VS Code that silently
-        // return the wrong machine state, which is precisely the failure mode this project
-        // exists to remove. Flip this back on only once a reverse step is shown to land on the
-        // instruction the trace recorded.
-        return false;
+    ops.canReverse = [this]() {
+        // Rebuilt on the core's instruction count (patch 1530): a landing is the position the
+        // core stops at, checked against the PC ring, so a reverse step that does not land where
+        // the machine was fails instead of returning the wrong machine state. Advertised only
+        // where it can work - any CPU on core 1.129.0 or later, a 68000/68010 before that;
+        // whether there is history to go back into is reported per packet.
+        return m_debugSession.ReverseSupported();
     };
     ops.reverseStep = [this](std::string& outError) {
-        if (!m_debugSession.PrepareTimeTravel(outError))
-            return false;
-        return m_debugSession.StepBack(outError);
+        return m_debugSession.ReverseStep(1, outError);
     };
     ops.reverseContinue = [this](std::string& outError) {
-        if (!m_debugSession.PrepareTimeTravel(outError))
-            return false;
-        std::vector<uint32_t> addresses;
-        if (auto* bps = BreakpointsViewPtr()) {
-            for (const auto& entry : bps->GetEntries()) {
-                if (entry.type != "PC" || !entry.enabled)
-                    continue;
-                if (auto addr = core::ParseHexAddress(entry.address))
-                    addresses.push_back(*addr);
-            }
-        }
-        return m_debugSession.ReverseContinue(addresses, outError);
+        return m_debugSession.ReverseContinue(outError);
     };
 
     // --- breakpoints ------------------------------------------------------------------
-    // Routed through BreakpointsView rather than straight to UAE, so a breakpoint GDB sets also
-    // appears in Peekaboo's Breakpoints window and can be removed from either side without the
+    // Routed through the breakpoint model rather than straight to UAE, so a breakpoint GDB sets
+    // also appears in Peekaboo's Breakpoints window and can be removed from either side without the
     // two views disagreeing.
     ops.addBreakpoint = [this](uint32_t addr) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         if (!bps)
             return false;
         const bool added = bps->AddBreakpointAt(addr, "PC");
         // Tag it either way: gdb re-inserts on every resume, and the second insert finds the
         // entry already there. Losing the tag then would make a GDB breakpoint look like one
         // the user set by hand.
-        bps->SetBreakpointOrigin(addr, ui::BreakpointsView::kOriginGdb);
+        bps->SetBreakpointOrigin(addr, core::BreakpointModel::kOriginGdb);
         return added;
     };
     ops.removeBreakpoint = [this](uint32_t addr) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         return bps && bps->RemoveEntryAt(addr, "PC");
     };
     ops.addWatchpoint = [this](const core::WatchpointSpec& spec, std::string& outError) {
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         if (!bps) {
             outError = "no breakpoints view";
             return -1;
@@ -289,7 +267,7 @@ void Application::SetupGdbServer()
         return bps->AddWatchpoint(spec, outError);
     };
     ops.removeWatchpoint = [this](int slot) {
-        return BreakpointsViewPtr() && BreakpointsViewPtr()->RemoveWatchpointSlot(slot);
+        return Breakpoints() && Breakpoints()->RemoveWatchpointSlot(slot);
     };
 
     // --- execution --------------------------------------------------------------------
@@ -488,6 +466,261 @@ void Application::SetupGdbServer()
     }
 }
 
+void Application::SetupDapServer()
+{
+    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    const SourceDebugHooks hooks = MakeSourceDebugHooks();
+
+    core::DapTargetOps ops;
+    // Observes the paused flag like GdbServer, never owns it (the two-masters rule).
+    ops.isRunning = [this] { return m_emulatorView && m_emulatorView->IsRunning(); };
+    ops.isHalted = [this] { return m_emulatorView && m_emulatorView->IsPaused(); };
+    ops.cpuName = [emu]() -> std::string {
+        core::CpuExtendedState ext;
+        if (emu && emu->HasCpuExtState() && emu->GetCpuExtState(ext))
+            return std::to_string(ext.cpuModel);
+        return "68000";
+    };
+
+    // --- machine state ------------------------------------------------------------------
+    ops.readRegs = [emu](core::GdbRegs& out) {
+        AmigaEmulator::CpuState st{};
+        if (!emu || !emu->GetCpuState(st))
+            return false;
+        for (int i = 0; i < 8; ++i) {
+            out.d[i] = st.d[i];
+            out.a[i] = st.a[i];
+        }
+        out.pc = st.pc;
+        out.sr = st.sr;
+        return true;
+    };
+    ops.writeReg = [emu](int idx, uint32_t value) {
+        if (!emu || !emu->HasDebugCommand())
+            return false;
+        // GDB numbering, through UAE's console like the GDB server's register writes.
+        static const char* const kNames[] = {"d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "a0",
+                                             "a1", "a2", "a3", "a4", "a5", "a6", "a7", "sr", "pc"};
+        if (idx < 0 || idx > 17)
+            return false;
+        std::string out;
+        return emu->ExecuteDebugCommand(fmt::format("r {} {:x}", kNames[idx], value), out);
+    };
+    ops.readMem = [emu](uint32_t addr, uint8_t* out, size_t len, std::vector<bool>* valid) {
+        core::ArMemoryAccess mem;
+        core::BuildEmulatorMemoryAccess(mem, emu);
+        return mem.Read(addr, out, len, valid);
+    };
+    ops.writeMem = [emu](uint32_t addr, const uint8_t* data, size_t len, std::string& err) {
+        core::ArMemoryAccess mem;
+        core::BuildEmulatorMemoryAccess(mem, emu);
+        return mem.Write(addr, data, len, err);
+    };
+    ops.vectorBase = [emu]() -> uint32_t {
+        // VBR is movec[10] (UAE's m2cregs[] order); a 68000 has none and its table is at 0.
+        constexpr int kVbr = 10;
+        core::CpuExtendedState ext;
+        if (emu && emu->HasCpuExtState() && emu->GetCpuExtState(ext) &&
+            (ext.movecValid & (1u << kVbr)) != 0)
+            return ext.movec[kVbr];
+        return 0;
+    };
+
+    // --- breakpoints ------------------------------------------------------------------
+    // Through BreakpointsView like GDB's, so a DAP breakpoint shows in the Breakpoints window
+    // (tagged DAP) and one set there is never taken out from under the user.
+    ops.addBreakpoint = [this](uint32_t addr, const core::DapBreakCondition& c, std::string& err) {
+        auto* bps = Breakpoints();
+        if (!bps) {
+            err = "the Breakpoints window is unavailable";
+            return core::DapBreakAdd::Failed;
+        }
+        for (const auto& info : bps->ListPcBreakpoints())
+            if (info.addr == addr)
+                return core::DapBreakAdd::AlreadyThere;
+        const bool plain = !c.enabled && c.ignoreCount == 0;
+        const bool added = plain ? bps->AddBreakpointAt(addr, "PC")
+                                 : bps->AddSmartBreakpointAt(addr, c.enabled, c.operand, c.oper,
+                                                             c.value, c.mask, c.ignoreCount, false);
+        if (!added) {
+            err = fmt::format("no breakpoint could be set at ${:08X} (all slots in use?)", addr);
+            return core::DapBreakAdd::Failed;
+        }
+        bps->SetBreakpointOrigin(addr, core::BreakpointModel::kOriginDap);
+        return core::DapBreakAdd::Added;
+    };
+    ops.removeBreakpoint = [this](uint32_t addr) {
+        auto* bps = Breakpoints();
+        return bps && bps->RemoveEntryAt(addr, "PC");
+    };
+    ops.isPcBreakpoint = [this](uint32_t addr) {
+        auto* bps = Breakpoints();
+        if (!bps)
+            return false;
+        for (const auto& info : bps->ListPcBreakpoints())
+            if (info.addr == addr && info.enabled)
+                return true;
+        return false;
+    };
+    // The console's EB mask: DAP changes only the bits it set itself.
+    ops.exceptionMask = [this]() -> uint64_t {
+        auto* bps = Breakpoints();
+        return bps ? bps->GetExceptionMask() : 0;
+    };
+    ops.setExceptionMask = [this](uint64_t mask) {
+        if (auto* bps = Breakpoints())
+            bps->SetExceptionMask(mask);
+    };
+
+    // --- source level -----------------------------------------------------------------
+    // The line tables behind these are whichever the session has: DWARF, hunk LINE or stabs,
+    // all served through the source-debug context, the same readers the MCP tools use.
+    ops.resolveLocation = hooks.resolveLocation;
+    ops.lineAt = [this](uint32_t pc) -> std::optional<core::DapSourcePos> {
+        const SourceDebugContext& ctx = m_debuggerView->GetSourceDebugContext();
+        if (!ctx.lines)
+            return std::nullopt;
+        const auto link = ctx.ToLink(pc);
+        if (!link)
+            return std::nullopt;
+        const auto row = ctx.lines->RowAt(*link);
+        if (!row)
+            return std::nullopt;
+        return core::DapSourcePos{row->file, row->line};
+    };
+    ops.callStack = [this](std::vector<core::DapFrame>& out, std::string& why) {
+        // Once a stop (the handler caches the frames): the symbol table refreshes at most once
+        // a second otherwise, and the entry stop comes before the first refresh after the load.
+        m_debuggerView->GetProgramSymbols(true);
+        core::UnwindResult result;
+        std::string region;
+        if (!m_debuggerView->ComputeLiveCallStack(result, region)) {
+            why = "the machine is not stopped";
+            return false;
+        }
+        for (const auto& f : result.frames)
+            out.push_back({f.pc, f.sp, f.name, f.file, f.line, f.inlined});
+        if (out.empty()) {
+            why = "the unwinder found no frames";
+            return false;
+        }
+        return true;
+    };
+    ops.locals = hooks.locals;
+    ops.evaluate = hooks.evaluate;
+    ops.disassemble = [emu](uint32_t addr, core::DapInstruction& out) {
+        char mnemo[128] = {}, hex[64] = {};
+        uint32_t next = 0;
+        if (!emu || !emu->Disassemble(addr, mnemo, sizeof(mnemo), hex, sizeof(hex), next))
+            return false;
+        out.text = mnemo;
+        out.bytes = hex;
+        out.next = next;
+        return true;
+    };
+    ops.symbolAt = [this](uint32_t addr, std::string& name, uint32_t& offset) {
+        // Code labels only. Each section of a vasm ELF starts at link address 0, and until the
+        // section map covers a symbol it is placed by link address alone: at the entry stop
+        // the chip section's ptv_mailbox sat at _start's address and named the frame.
+        constexpr uint32_t kMaxDistance = 0x10000;
+        const core::ProgramSymbol* best = nullptr;
+        for (const auto& sym : m_debuggerView->GetProgramSymbols()) {
+            if (!sym.address || *sym.address > addr || sym.kind == core::ProgramSymbol::Kind::Data)
+                continue;
+            const uint32_t d = addr - *sym.address;
+            if (d > kMaxDistance || (sym.size != 0 && d >= sym.size))
+                continue; // too far, or past the end of a sized function
+            if (!best || *sym.address > *best->address)
+                best = &sym;
+        }
+        if (!best)
+            return false;
+        name = best->name;
+        offset = addr - *best->address;
+        return true;
+    };
+    ops.consoleCommand = [this](const std::string& command) -> std::string {
+        auto* console = m_debuggerView->GetConsoleView();
+        return console ? console->RunCommandCapture(command) : "the console is unavailable\n";
+    };
+    ops.outputLinesAfter = [emu](uint64_t after, std::vector<std::string>& out) -> uint64_t {
+        if (!emu)
+            return 0;
+        std::vector<std::pair<uint64_t, std::string>> lines;
+        const uint64_t newest = emu->GetSerialLinesAfter(after, lines);
+        for (auto& [seq, text] : lines)
+            out.push_back(std::move(text));
+        return newest;
+    };
+
+    // --- execution --------------------------------------------------------------------
+    ops.cont = [this, emu]() {
+        // ArmDebugTrace first, as for GDB: the instruction under a breakpoint must execute
+        // rather than re-trigger it.
+        if (emu && emu->HasArmDebug())
+            emu->ArmDebugTrace();
+        if (m_emulatorView && m_emulatorView->IsPaused())
+            m_emulatorView->TogglePause();
+    };
+    ops.interrupt = [this]() {
+        if (m_emulatorView && m_emulatorView->IsRunning() && !m_emulatorView->IsPaused())
+            m_emulatorView->TogglePause();
+    };
+    ops.stepInstruction = [this]() {
+        if (m_emulatorView)
+            m_emulatorView->StepInstruction();
+    };
+    ops.stepOverInstruction = [this]() { return m_emulatorView && m_emulatorView->StepOver(); };
+    ops.stepOutInstruction = [this]() -> std::string {
+        return m_emulatorView ? m_emulatorView->StepOut() : "the emulator is not running";
+    };
+    ops.sourceStep = [this](core::SourceStepKind kind, std::string& err) {
+        return BeginSourceStep(kind, err);
+    };
+    ops.stepActive = hooks.stepActive;
+    ops.hasLineInfo = [this]() {
+        SyncSourceDebugContext();
+        return HasSourceLines();
+    };
+    ops.canReverse = [this]() { return m_debugSession.ReverseSupported(); };
+    ops.reverseStep = [this](std::string& err) { return m_debugSession.ReverseStep(1, err); };
+    ops.reverseContinue = [this](std::string& err) { return m_debugSession.ReverseContinue(err); };
+
+    // --- launch -----------------------------------------------------------------------
+    // The same path as POST /api/run, always with stop-on-entry: the handler re-resolves its
+    // breakpoints at the entry point (the program is not in memory before) and runs on itself
+    // when the client did not ask to stop there.
+    ops.launch = [this](const std::string& program, bool focus, std::string& err) {
+        PeekabooRunRequest request;
+        request.program = program;
+        request.focus = focus;
+        request.stopOnEntry = true;
+        request.generation = m_httpServer.NextRunGeneration();
+        return RunCompiledProgram(request, err);
+    };
+    ops.fileExists = [](const std::string& path) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(std::filesystem::u8path(path), ec) && !ec;
+    };
+
+    m_dapServer.SetTargetOps(std::move(ops));
+    m_debugSession.SetEntryListener([this](bool ok, uint32_t pc, const std::string& why) {
+        m_dapServer.NotifyEntry(ok, pc, why);
+    });
+
+    const auto& prefs = m_userPrefs.Get();
+    const auto& launch = GetLaunchOptions();
+    if (prefs.dapEnabled || launch.dapPort) {
+        if (!m_dapServer.Start(launch.dapPort.value_or(prefs.dapPort)))
+            Logger::Warn("DapServer: could not start - {}", m_dapServer.LastError());
+    }
+}
+
+core::ReverseHooks Application::MakeReverseHooks()
+{
+    return core::MakeReverseHooks(&m_debugSession.Reverse());
+}
+
 void Application::SetupMcpServer()
 {
     auto* view = m_emulatorView.get();
@@ -501,8 +734,8 @@ void Application::SetupMcpServer()
     host.annotations = m_debuggerView->GetAnnotations();
 
     // Execution control + breakpoint/watchpoint hooks are shared verbatim with the AR
-    // console host (see EmulatorHostHooks.h); MCP-specific hooks follow.
-    ui::WireEmulatorHostHooks(host, view, m_debuggerView->GetBreakpointsView());
+    // console host and with peekaboo-headless (core/Machine.h); MCP-specific hooks follow.
+    core::WireMachineHostHooks(host, m_machine.get());
 
     host.stepFrame = [view]() {
         if (view)
@@ -515,64 +748,21 @@ void Application::SetupMcpServer()
 
     // Full watchpoint API (range / read / execute / log mode), shared with the console and
     // with peekaboo-headless.
-    core::WireWatchpointHostHooks(host, m_debuggerView->GetBreakpointsView());
+    core::WireWatchpointHostHooks(host, Breakpoints());
     host.getWatchpointLog = [this](int slot, int limit, bool clear) {
-        auto* bps = m_debuggerView->GetBreakpointsView();
+        auto* bps = Breakpoints();
         return bps ? bps->GetWatchpointLog(slot, limit, clear) : std::vector<core::WatchpointHit>{};
     };
     host.programSymbols = [this]() { return m_debuggerView->GetProgramSymbols(true); };
-    host.frameTiming = [this](const nlohmann::json& args, std::string& error) -> nlohmann::json {
-        ServiceGuestDebug();
-        ServiceFrameTiming();
-        const core::FrameTimingHooks& ft = m_debuggerView->GetFrameTimingHooks();
-        if (args.contains("mode")) {
-            const auto mode = args["mode"].is_string()
-                                  ? core::ParseFrameTimingMode(args["mode"].get<std::string>())
-                                  : std::nullopt;
-            if (!mode) {
-                error = "mode must be on, start or off";
-                return {};
-            }
-            if (!ft.setMode(*mode)) {
-                error = "this core has no frame timing (it needs 1.111.0)";
-                return {};
-            }
-        }
-        const int recent = std::clamp(args.value("recent", 0), 0, 64);
-        nlohmann::json out =
-            core::FrameTimingToJson(*ft.log(), ft.sites(), ft.phaseName, ft.where, recent);
-        out["mode"] = core::FrameTimingModeName(ft.mode());
-        out["capturing"] = ft.capturing();
-        if (args.value("reset", false)) {
-            ft.reset();
-            out["reset"] = true;
-        }
-        return out;
-    };
-    host.checkpoints = [this](bool reset) {
-        ServiceGuestDebug(); // the events of the frames since the UI last ran
-        core::CheckpointProfile& profile = m_debuggerView->GetCheckpointProfile();
-        nlohmann::json out = core::CheckpointProfileToJson(profile);
-        if (reset) {
-            profile.Reset();
-            out["reset"] = true;
-        }
-        return out;
-    };
-    host.guestDebug = [this](const nlohmann::json& args, std::string& error) {
-        return GuestDebugReport(args, error);
-    };
+    // get_frame_timing, get_checkpoints and guest_debug, as peekaboo-headless wires them.
+    core::WireGuestDebugHostHooks(host, &m_guestDebug);
     host.source = MakeSourceDebugHooks();
+    host.reverse = MakeReverseHooks();
 
-    host.states = &m_stateStore;
-    host.activeDocumentPath = [this]() -> std::string {
-        auto* doc = GetActiveDocument();
-        return doc ? doc->currentFilePath : std::string{};
-    };
-    host.refreshBreakpoints = [this]() {
-        if (auto* bps = m_debuggerView->GetBreakpointsView())
-            bps->MarkNeedsRefresh();
-    };
+    // save_state / load_state / import_state came with WireMachineHostHooks; this is the store
+    // they fill.
+    host.states = &m_machine->States();
+    host.activeDocumentPath = [this]() { return ActiveDocumentPath(); };
 
     host.execConsole = [this](const std::string& cmd) -> std::string {
         if (auto* console = m_debuggerView->GetConsoleView())
@@ -592,7 +782,9 @@ void Application::SetupMcpServer()
         return m_debuggerView->GetProfileSnapshot(q);
     };
 
-    host.getBlitLog = [this](int limit) { return m_logSnapshots.MakeBlitLogSnapshot(limit); };
+    // getBlitLog, blitProfiler, getRegLog, getDiskLog, getAudioStats, audioRecord - the same
+    // wiring peekaboo-headless uses.
+    core::WireLogHostHooks(host, m_machineLogs.get());
 
     host.getCrassProfile = [this]() -> core::CrassProfileStats {
         auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
@@ -619,42 +811,9 @@ void Application::SetupMcpServer()
         return emu ? emu->GetExocetMemory() : core::ExocetMemoryState{};
     };
 
-    host.getFrameHistory = [this]() { return m_timeline.Stats(); };
-    host.getFrameHistoryPosition = [this]() { return m_timeline.Position(); };
-    host.frameHistorySeek = [this](uint64_t frame) { return SeekToRecordedFrame(frame); };
-    host.frameHistoryRewind = [this](uint64_t count) { return RewindFrames(count); };
-    host.frameHistoryLoop = [this](uint64_t a, uint64_t b) { return SetFrameLoop(a, b); };
-    host.frameHistoryClear = [this]() { ClearFrameTimeline(); };
-    host.frameHistoryPlay = [this](bool playing) { SetTimelinePlaying(playing); };
-    host.frameHistoryStep = [this](int delta) { return StepTimeline(delta); };
-    host.frameHistoryPlayMode = [this](int mode) {
-        SetTimelinePlayMode(static_cast<TimelinePlayMode>(mode));
-    };
-    host.frameHistoryPlaySpeed = [this](double speed) { SetTimelineSpeed(speed); };
-    host.frameHistoryPlayback = [this]() {
-        const TimelinePlayback tp = GetTimelinePlayback();
-        core::McpHost::FrameHistoryPlayback pb;
-        pb.playing = tp.playing;
-        pb.mode = static_cast<int>(tp.mode);
-        pb.speed = tp.speed;
-        pb.looping = tp.looping;
-        pb.loopStart = tp.loopStart;
-        pb.loopEnd = tp.loopEnd;
-        return pb;
-    };
-    host.frameHistoryDiff = [this](uint64_t a, uint64_t b, std::vector<core::FrameDiffRun>& out,
-                                   size_t maxRuns, bool& truncated) {
-        return DiffRecordedFrames(a, b, out, maxRuns, truncated);
-    };
-    host.getRegLog = [this](int limit) { return m_logSnapshots.MakeRegLogSnapshot(limit); };
-    host.getAudioStats = [this] { return MakeAudioLogSnapshot(); };
+    // The frame-history transport, wired as peekaboo-headless wires it.
+    core::WireFrameHistoryHostHooks(host, &m_timeline);
     host.getPaulaState = [this] { return m_debuggerView->BuildPaulaSnapshot(); };
-    host.audioRecord = [this](const core::AudioRecordRequest& r) {
-        return ApplyAudioRecordRequest(r);
-    };
-    host.getDiskLog = [this](const core::DiskLogQuery& q) {
-        return m_logSnapshots.MakeDiskLogSnapshot(q);
-    };
     host.armDiskBreak = [this](int access, int cyl, int side, int sector, uint32_t addrLo,
                                uint32_t addrHi) {
         return ArmDiskBreak(access, cyl, side, sector, addrLo, addrHi);
@@ -692,7 +851,8 @@ void Application::SetupMcpServer()
     host.memorySnapshots = &m_memorySnapshots;
     host.cpuTraceHistory = &m_cpuTraceHistory;
     host.libraryTracer = &m_libraryTracer;
-    host.dosBreakpoints = &m_dosBreakpoints;
+    host.dosBreakpoints = &m_machine->DosBreaks();
+    host.catches = &m_machine->Catches();
 
     // LVO names come from the generated table the disassembly annotator already
     // uses; the argument metadata is a hand-maintained companion. Both are
@@ -723,6 +883,10 @@ void Application::SetupMcpServer()
     // A session value lives in the emulator's own layer above the user's settings, so a model
     // change or a Preferences apply (both rewrite the user layer) cannot drop it; persist writes
     // the user layer and the saved preferences, as the dialog does.
+    host.setInputConfig = [this](const core::InputConfig& cfg, bool persist) {
+        if (m_emulatorView)
+            m_emulatorView->SetInputConfig(cfg, persist);
+    };
     host.setCoreOption = [this](const std::string& key, const std::string& value,
                                 bool persist) -> nlohmann::json {
         auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
@@ -755,208 +919,21 @@ void Application::SetupMcpServer()
                     "machine's shape (CPU, memory, chipset, Kickstart) on the next start or reset";
         return r;
     };
-    host.attachSymbols = [this](const std::string& elf,
-                                const std::map<std::string, uint32_t>& given) -> nlohmann::json {
-        auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-        std::vector<core::MemorySpan> memory;
-        if (emu && emu->IsGameLoaded())
-            for (const auto& r : emu->GetMemoryRegions())
-                if (r.hostPtr && r.writable)
-                    memory.push_back({r.amigaAddr, r.hostPtr, r.size});
-        std::vector<core::CompiledProgram::AttachedSection> sections;
-        std::string error;
-        if (!m_compiledProgram.AttachSymbols(elf, given, memory, sections, error))
-            return {{"error", error}};
-        nlohmann::json list = nlohmann::json::array();
-        int placed = 0;
-        for (const auto& s : sections) {
-            nlohmann::json j{{"name", s.name},
-                             {"linkAddr", fmt::format("${:08X}", s.linkAddr)},
-                             {"size", s.size},
-                             {"how", s.how}};
-            if (s.placed) {
-                j["runtimeBase"] = fmt::format("${:08X}", s.runtimeBase);
-                ++placed;
-            }
-            list.push_back(std::move(j));
-        }
-        const auto info = GetActiveDebugInfo();
-        nlohmann::json r{{"ok", placed > 0},
-                         {"elf", elf},
-                         {"functions", info.symbols ? info.symbols->FunctionCount() : 0},
-                         {"lineTable", info.lines != nullptr},
-                         {"callFrames", info.frames != nullptr},
-                         {"placed", placed},
-                         {"sections", list}};
-        if (placed == 0)
-            r["hint"] = "no section was placed: pass text (and data/bss) addresses, or run the "
-                        "program first so its bytes are in memory";
-        return r;
-    };
-    host.resolveSymbol = [this](uint32_t linkAddr, std::string& name, uint32_t& base,
-                                uint32_t& size) {
-        const core::DebugSymbols* syms = GetActiveDebugInfo().symbols;
-        if (!syms)
-            return false;
-        const auto* fn = syms->ResolvePc(linkAddr);
-        if (!fn)
-            return false;
-        name = fn->name;
-        base = fn->address;
-        size = fn->size;
-        return true;
-    };
-    // Where a source line's code actually is. Reported with both link-time and relocated
-    // addresses: the first is what the DWARF says, the second is where the running program has
-    // it, and a caller auditing a breakpoint needs the second.
-    host.resolveSourceLine = [this](const std::string& file, uint32_t line,
-                                    bool stmtOnly) -> nlohmann::json {
-        const core::DebugLines* lines = GetActiveDebugInfo().lines;
-        if (!lines || !lines->IsLoaded())
-            return nlohmann::json{{"error", "no debug line table is loaded"}};
-
-        if (!m_compiledProgram.HunkMap().IsRelocated()) {
-            std::string ignored;
-            m_compiledProgram.RelocateHunkMap(ignored);
-        }
-        const core::LineLookup lookup = lines->ResolveLineToAddresses(file, line, stmtOnly);
-        const char* status = "none";
-        switch (lookup.status) {
-            case core::LineLookupStatus::Exact:
-                status = "exact";
-                break;
-            case core::LineLookupStatus::MovedForward:
-                status = "moved";
-                break;
-            case core::LineLookupStatus::NoCode:
-                status = "none";
-                break;
-            case core::LineLookupStatus::FileUnknown:
-                status = "file_unknown";
-                break;
-            case core::LineLookupStatus::FileNotCovered:
-                status = "file_not_covered";
-                break;
-        }
-
-        nlohmann::json sites = nlohmann::json::array();
-        for (const core::LineSite& site : lookup.sites) {
-            nlohmann::json entry{{"lo", fmt::format("{:08X}", site.lo)},
-                                 {"hi", fmt::format("{:08X}", site.hi)},
-                                 {"line", site.line},
-                                 {"isStmt", site.isStmt}};
-            if (auto runtimeLo = m_compiledProgram.HunkMap().ToRuntime(site.lo))
-                entry["runtimeLo"] = fmt::format("{:08X}", *runtimeLo);
-            if (auto runtimeHi = m_compiledProgram.HunkMap().ToRuntime(site.hi - 1))
-                entry["runtimeHi"] = fmt::format("{:08X}", *runtimeHi + 1);
-            // Name the function, and the inline chain when the line was inlined -- that chain
-            // is exactly the context GDB's "contains no code" message leaves out.
-            if (const core::DebugSymbols* syms = GetActiveDebugInfo().symbols) {
-                if (const auto* fn = syms->ResolvePc(site.lo))
-                    entry["function"] = fn->name;
-            }
-            if (const core::DebugInline* inl = GetActiveDebugInfo().inlines) {
-                const auto chain = inl->ResolveInlineStack(site.lo);
-                if (chain.size() > 1)
-                    entry["inlineStack"] = chain;
-            }
-            sites.push_back(std::move(entry));
-        }
-
-        nlohmann::json out{{"status", status},
-                           {"requestedLine", lookup.requestedLine},
-                           {"resolvedLine", lookup.resolvedLine},
-                           {"sites", std::move(sites)},
-                           {"relocated", m_compiledProgram.HunkMap().IsRelocated()}};
-        if (!lookup.nearbyLines.empty())
-            out["nearbyLines"] = lookup.nearbyLines;
-        return out;
-    };
-
-    host.lineCoverage = [this](const std::string& file, uint32_t line,
-                               uint64_t frame) -> nlohmann::json {
-        // Relocate on demand. Coverage is meaningless without runtime addresses, and requiring
-        // the caller to have run `monitor sections` first would make it fail for no reason a
-        // user could see. Failure is fine and reported downstream as "not relocated".
-        if (!m_compiledProgram.HunkMap().IsRelocated()) {
-            std::string ignored;
-            m_compiledProgram.RelocateHunkMap(ignored);
-        }
-        const auto info = GetActiveDebugInfo();
-        core::LineCoverage::Inputs in;
-        in.lines = info.lines;
-        in.inlines = info.inlines;
-        in.hunkMap = &m_compiledProgram.HunkMap();
-        in.history = &m_cpuTraceHistory;
-
-        const core::LineCoverageResult r = core::LineCoverage::Query(in, file, line, frame);
-
-        const char* status = "none";
-        switch (r.status) {
-            case core::LineLookupStatus::Exact:
-                status = "exact";
-                break;
-            case core::LineLookupStatus::MovedForward:
-                status = "moved";
-                break;
-            case core::LineLookupStatus::NoCode:
-                status = "none";
-                break;
-            case core::LineLookupStatus::FileUnknown:
-                status = "file_unknown";
-                break;
-            case core::LineLookupStatus::FileNotCovered:
-                status = "file_not_covered";
-                break;
-        }
-
-        nlohmann::json sites = nlohmann::json::array();
-        for (const core::CoveredSite& site : r.sites) {
-            nlohmann::json entry{{"lo", fmt::format("{:08X}", site.lo)},
-                                 {"hi", fmt::format("{:08X}", site.hi)},
-                                 {"isStmt", site.isStmt},
-                                 {"hits", site.hits}};
-            if (site.runtimeLo)
-                entry["runtimeLo"] = fmt::format("{:08X}", site.runtimeLo);
-            if (site.runtimeHi)
-                entry["runtimeHi"] = fmt::format("{:08X}", site.runtimeHi);
-            if (!site.inlineStack.empty())
-                entry["inlineStack"] = site.inlineStack;
-            if (site.haveSample) {
-                entry["firstSeq"] = site.firstSeq;
-                entry["lastSeq"] = site.lastSeq;
-                entry["firstFrame"] = site.firstFrame;
-                entry["firstLRef"] = site.firstLRef;
-                nlohmann::json regs;
-                for (int i = 0; i < 8; ++i) {
-                    regs[fmt::format("d{}", i)] = fmt::format("{:08X}", site.d[i]);
-                    regs[fmt::format("a{}", i)] = fmt::format("{:08X}", site.a[i]);
-                }
-                regs["sr"] = fmt::format("{:04X}", site.sr);
-                entry["registersAtFirstHit"] = std::move(regs);
-            }
-            sites.push_back(std::move(entry));
-        }
-
-        nlohmann::json out{{"available", r.available},         {"status", status},
-                           {"requestedLine", r.requestedLine}, {"resolvedLine", r.resolvedLine},
-                           {"relocated", r.relocated},         {"totalHits", r.totalHits},
-                           {"executedSites", r.executedSites}, {"siteCount", r.sites.size()},
-                           {"sites", std::move(sites)}};
-        if (!r.hint.empty())
-            out["hint"] = r.hint;
-        return out;
-    };
-
-    host.debugSymbolsInfo = [this]() {
-        core::DebugSymbolsInfo info;
-        if (const core::DebugSymbols* syms = GetActiveDebugInfo().symbols) {
-            info.loaded = true;
-            info.path = syms->SourcePath();
-            info.functionCount = syms->FunctionCount();
-        }
-        return info;
-    };
+    // attach_symbols, resolve_symbol, resolve_source_line, load_binary's hunk debug info, the
+    // profile export's line sources, line_coverage and debug_symbols_info, as peekaboo-headless
+    // wires them.
+    {
+        core::ProgramDebugSources sources;
+        sources.program = &m_compiledProgram;
+        sources.debugInfo = [this]() { return GetActiveDebugInfo(); };
+        sources.emulator = emulator;
+        sources.history = &m_cpuTraceHistory;
+        sources.placedContext = [this]() {
+            return m_debuggerView ? m_debuggerView->GetSourceDebugContext()
+                                  : core::SourceDebugContext{};
+        };
+        core::WireProgramDebugHostHooks(host, std::move(sources));
+    }
     host.customRegName = [this](uint32_t offset) -> std::string {
         auto* console = m_debuggerView ? m_debuggerView->GetConsoleView() : nullptr;
         return console ? console->CustomRegisterName(offset) : std::string{};

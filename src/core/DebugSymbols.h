@@ -81,6 +81,10 @@ public:
     /// Clear all loaded symbols.
     void Clear();
 
+    /// Labels from somewhere other than an ELF (a hunk executable's HUNK_SYMBOL), replacing what
+    /// was loaded. Like an assembler's ELF they are labels, not functions.
+    void LoadLabels(std::vector<ElfSymbol> labels);
+
     [[nodiscard]] bool IsLoaded() const { return !m_functions.empty() || !m_all.empty(); }
     [[nodiscard]] size_t FunctionCount() const { return m_functions.size(); }
 

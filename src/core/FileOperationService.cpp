@@ -3,8 +3,8 @@
 #include "Logger.h"
 
 #include <fmt/core.h>
-#include <nfd.h>
 #include <fstream>
+#include "FileDialogs.h"
 
 namespace adm {
 namespace core {
@@ -17,7 +17,7 @@ void LogNfdTail(nfdresult_t result, const char* action)
     if (result == NFD_CANCEL)
         Logger::Info("{} cancelled.", action);
     else
-        Logger::Error("NFD Error: {}", NFD_GetError());
+        Logger::Error("NFD Error: {}", core::NfdError());
 }
 
 // Runs an "open file" dialog and, on success, invokes fn(path) then frees the path.
@@ -25,7 +25,7 @@ void LogNfdTail(nfdresult_t result, const char* action)
 void WithOpenDialog(const char* action, const std::function<void(const char*)>& fn)
 {
     nfdchar_t* path = nullptr;
-    nfdresult_t result = NFD_OpenDialog(&path, nullptr, 0, nullptr);
+    nfdresult_t result = core::NfdOpenDialog(&path, nullptr, 0, nullptr);
     if (result == NFD_OKAY) {
         fn(path);
         NFD_FreePath(path);
@@ -39,7 +39,7 @@ void WithSaveDialog(const char* action, const char* defaultName,
                     const std::function<void(const char*)>& fn)
 {
     nfdchar_t* path = nullptr;
-    nfdresult_t result = NFD_SaveDialog(&path, nullptr, 0, nullptr, defaultName);
+    nfdresult_t result = core::NfdSaveDialog(&path, nullptr, 0, nullptr, defaultName);
     if (result == NFD_OKAY) {
         fn(path);
         NFD_FreePath(path);
@@ -52,7 +52,7 @@ void WithSaveDialog(const char* action, const char* defaultName,
 void WithPickFolder(const char* action, const std::function<void(const char*)>& fn)
 {
     nfdchar_t* path = nullptr;
-    nfdresult_t result = NFD_PickFolder(&path, nullptr);
+    nfdresult_t result = core::NfdPickFolder(&path, nullptr);
     if (result == NFD_OKAY) {
         fn(path);
         NFD_FreePath(path);
@@ -68,7 +68,7 @@ FileOperationService::FileOperationService(AdfHandler& handler) : m_handler(hand
 void FileOperationService::ImportFiles(uint32_t destSector)
 {
     const nfdpathset_t* pathSet;
-    nfdresult_t result = NFD_OpenDialogMultiple(&pathSet, nullptr, 0, nullptr);
+    nfdresult_t result = core::NfdOpenDialogMultiple(&pathSet, nullptr, 0, nullptr);
 
     if (result == NFD_OKAY) {
         nfdpathsetsize_t count;

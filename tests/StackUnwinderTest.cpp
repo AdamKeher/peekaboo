@@ -288,12 +288,31 @@ TEST_F(StackUnwinderTest, ReportsMissingDebugInfoRatherThanGuessing)
     FakeStack stack(0x70000, 0x81000);
     UnwindInputs in = MakeInputs(stack, kLoadBase + kDisableCache, 0x80000);
     in.frames = nullptr;
+    in.symbols = nullptr;
 
     const UnwindResult r = StackUnwinder::Unwind(in);
     EXPECT_TRUE(r.Empty());
     EXPECT_EQ(r.stop, UnwindStop::NoDebugInfo);
     EXPECT_EQ(adm::core::DescribeUnwindStop(r, ""),
               "no debug info: load a program with a sibling .elf");
+}
+
+TEST_F(StackUnwinderTest, WithoutCfiTheSymbolsStillNameTheTopFrame)
+{
+    // An assembled program: symbols, no .debug_frame. Its callers are out of reach, but the
+    // function the PC is in is not.
+    FakeStack stack(0x70000, 0x81000);
+    const uint32_t pc = kLoadBase + kDisableCache + 10;
+    UnwindInputs in = MakeInputs(stack, pc, 0x80000);
+    in.frames = nullptr;
+
+    const UnwindResult r = StackUnwinder::Unwind(in);
+    ASSERT_EQ(r.frames.size(), 1u);
+    EXPECT_EQ(r.frames[0].name, "system_disable_cache");
+    EXPECT_EQ(r.frames[0].pc, pc);
+    EXPECT_EQ(r.frames[0].sp, 0x80000u);
+    EXPECT_EQ(r.stop, UnwindStop::NoCfi);
+    EXPECT_EQ(r.stopPc, pc);
 }
 
 TEST_F(StackUnwinderTest, AdjustsTheLookupAddressForCallerFrames)

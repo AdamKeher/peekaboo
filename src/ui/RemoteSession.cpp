@@ -41,4 +41,29 @@ void ReleaseCursorClip()
 #endif
 }
 
+bool ExternalDragOverWindow(GLFWwindow* window, double& x, double& y)
+{
+#ifdef _WIN32
+    HWND hwnd = window ? glfwGetWin32Window(window) : nullptr;
+    // The drag source keeps the foreground while it drags.
+    if (!hwnd || GetForegroundWindow() == hwnd)
+        return false;
+    const int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (!(GetAsyncKeyState(button) & 0x8000))
+        return false;
+    POINT pt;
+    if (!GetCursorPos(&pt) || GetAncestor(WindowFromPoint(pt), GA_ROOT) != hwnd)
+        return false;
+    ScreenToClient(hwnd, &pt);
+    x = pt.x;
+    y = pt.y;
+    return true;
+#else
+    (void)window;
+    (void)x;
+    (void)y;
+    return false;
+#endif
+}
+
 } // namespace adm::ui

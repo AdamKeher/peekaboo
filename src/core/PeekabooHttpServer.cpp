@@ -267,6 +267,12 @@ std::optional<PeekabooLoadEvent> PeekabooHttpServer::PopPendingLoad()
     return std::exchange(m_pending, std::nullopt);
 }
 
+uint64_t PeekabooHttpServer::NextRunGeneration()
+{
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return ++m_runGeneration;
+}
+
 std::optional<PeekabooRunRequest> PeekabooHttpServer::PopPendingRun()
 {
     std::lock_guard<std::mutex> lk(m_mutex);

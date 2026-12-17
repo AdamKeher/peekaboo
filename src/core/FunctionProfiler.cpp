@@ -10,16 +10,28 @@ namespace adm::core {
 void FunctionProfiler::Update(const std::vector<InstructionStats>& perPc,
                               const std::vector<AmigaSegment>& segments, const DebugSymbols& syms)
 {
-    m_sorted.clear();
-    m_resolvedCycles = 0;
-    m_unresolvedCycles = 0;
-
     // The code hunk is segment 0; runtime PCs in it de-relocate to link-time
     // addresses by subtracting its base. Without a segment list (no running
     // process) or symbols, nothing can be attributed.
     const bool haveCode = !segments.empty();
     const uint32_t base = haveCode ? segments.front().base : 0;
     const uint32_t codeEnd = haveCode ? base + segments.front().size : 0;
+    UpdatePlaced(
+        perPc,
+        [haveCode, base, codeEnd](uint32_t pc) -> std::optional<uint32_t> {
+            if (haveCode && pc >= base && pc < codeEnd)
+                return pc - base;
+            return std::nullopt;
+        },
+        syms);
+}
+
+void FunctionProfiler::UpdatePlaced(const std::vector<InstructionStats>& perPc,
+                                    const ProgramPcToLink& toLink, const DebugSymbols& syms)
+{
+    m_sorted.clear();
+    m_resolvedCycles = 0;
+    m_unresolvedCycles = 0;
 
     // Member map: Update runs every frame, and rebuilding the table from scratch reallocated
     // the whole bucket array each time. clear() keeps the buckets.
@@ -28,9 +40,8 @@ void FunctionProfiler::Update(const std::vector<InstructionStats>& perPc,
 
     for (const InstructionStats& s : perPc) {
         const FunctionSymbol* fn = nullptr;
-        if (haveCode && s.pc >= base && s.pc < codeEnd) {
-            fn = syms.ResolvePc(s.pc - base);
-        }
+        if (const auto link = toLink ? toLink(s.pc) : std::nullopt)
+            fn = syms.ResolvePc(*link);
         if (!fn) {
             m_unresolvedCycles += s.totalCycles;
             continue;

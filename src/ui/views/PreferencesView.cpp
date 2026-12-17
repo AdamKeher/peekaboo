@@ -1,11 +1,11 @@
 #include "PreferencesView.h"
 
 #include <imgui.h>
-#include <nfd.h>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <random>
+#include "../../core/FileDialogs.h"
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/EmulatorOptions.h"
@@ -135,6 +135,46 @@ bool PreferencesView::Checkbox(const char* label, const std::string& key)
     return false;
 }
 
+std::string PreferencesView::Current(const std::string& key) const
+{
+    if (auto it = m_vars.find(key); it != m_vars.end())
+        return it->second;
+    return OptionDefault(key);
+}
+
+bool PreferencesView::PositionOffset(const char* label, const std::string& key, int lowest,
+                                     int highest)
+{
+    const std::string current = Current(key);
+    bool automatic = (current == "auto");
+    int offset = 0;
+    if (!automatic) {
+        try {
+            offset = std::clamp(std::stoi(current), lowest, highest);
+        } catch (...) {
+            offset = 0;
+        }
+    }
+
+    bool changed = false;
+    ImGui::PushID(key.c_str());
+    if (ImGui::Checkbox("Automatic", &automatic)) {
+        m_vars[key] = automatic ? "auto" : std::to_string(offset);
+        changed = true;
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(automatic);
+    ImGui::SetNextItemWidth(Em(200));
+    if (ImGui::SliderInt(label, &offset, lowest, highest, offset > 0 ? "+%d" : "%d",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        m_vars[key] = std::to_string(offset);
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    return changed;
+}
+
 // ---------------------------------------------------------------------------
 // Public interface
 // ---------------------------------------------------------------------------
@@ -150,6 +190,13 @@ void PreferencesView::OpenAppearance()
 {
     Open();
     m_selectAppearanceTab = true;
+    ImGui::SetWindowFocus("Emulator Preferences");
+}
+
+void PreferencesView::OpenInput()
+{
+    Open();
+    m_selectInputTab = true;
     ImGui::SetWindowFocus("Emulator Preferences");
 }
 
@@ -242,6 +289,15 @@ void PreferencesView::Draw()
                 DrawPortsTab();
                 ImGui::EndTabItem();
             }
+            const ImGuiTabItemFlags inputFlags =
+                m_selectInputTab ? ImGuiTabItemFlags_SetSelected : 0;
+            m_selectInputTab = false;
+            if (ImGui::BeginTabItem("Input", nullptr, inputFlags)) {
+                DrawInputTab();
+                ImGui::EndTabItem();
+            } else {
+                m_inputCapture.clear();
+            }
             if (ImGui::BeginTabItem("Hard Drives")) {
                 if (m_emulatorView)
                     m_emulatorView->DrawHardDriveEditor(true);
@@ -294,6 +350,7 @@ void PreferencesView::ScanKickstartRoms()
     // load EmulatorView::RunHardfile does, and it builds no machine: LoadCore only resolves the
     // exports.
     m_scannedRoms.clear();
+    m_fmvLookupKey.clear();
     if (m_emulator && !m_emulator->IsCoreLoaded())
         m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
     m_romScanSupported = m_emulator && core::KickstartRoms::Available(*m_emulator);
@@ -337,8 +394,8 @@ void PreferencesView::DrawRipToolsSettings()
         ImGui::PushID(id);
         if (ImGui::Button("Browse...")) {
             nfdchar_t* outPath = nullptr;
-            const nfdresult_t result = folder ? NFD_PickFolder(&outPath, nullptr)
-                                              : NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+            const nfdresult_t result = folder ? core::NfdPickFolder(&outPath, nullptr)
+                                              : core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
             ImGui::GetIO().ClearInputKeys();
             if (result == NFD_OKAY) {
                 value = outPath;
@@ -422,8 +479,11 @@ void PreferencesView::LoadSettings()
 
     ScanKickstartRoms();
 
-    if (m_emulator)
+    if (m_emulator) {
         m_emulatorVars = m_emulator->GetUserVariables();
+        m_fmvSeen = m_emulator->GetCd32Fmv();
+        m_fmvDraft = m_fmvSeen;
+    }
     m_needsLoad = false;
 }
 
@@ -431,6 +491,12 @@ void PreferencesView::SyncExternalChanges()
 {
     if (!m_emulator)
         return;
+
+    // The FMV module is not a core variable; the console's FMV can change it under the dialog.
+    if (m_emulator->GetCd32Fmv() != m_fmvSeen) {
+        m_fmvSeen = m_emulator->GetCd32Fmv();
+        m_fmvDraft = m_fmvSeen;
+    }
 
     // Only keys somebody else moved since the last look, and only ones this dialog owns: the
     // user's own unapplied edits stay put, and puae_model stays out of the working copy so Apply
@@ -442,7 +508,11 @@ void PreferencesView::SyncExternalChanges()
                key == "puae_kickstart_ext";
     };
 
+    // Called every frame the dialog is open; nearly always nothing has moved, and then the map
+    // compare is all it costs - no option lookups, no copy (APP-13).
     const auto& live = m_emulator->GetUserVariables();
+    if (live == m_emulatorVars)
+        return;
     for (const auto& [key, value] : live) {
         if (!owned(key))
             continue;
@@ -497,6 +567,13 @@ void PreferencesView::ApplySettings()
         // Update system directory so PuAE can find ROMs by filename too
         if (!m_kickstartRomDir.empty())
             m_emulator->SetSystemDirectory(m_kickstartRomDir);
+
+        // The emulator and the preferences both, through the view that owns both.
+        if (m_emulatorView)
+            m_emulatorView->SetCd32Fmv(m_fmvDraft);
+        else
+            m_emulator->SetCd32Fmv(m_fmvDraft);
+        m_fmvSeen = m_fmvDraft;
     }
     if (m_userPrefs) {
         m_userPrefs->SetEmulatorSettings(m_vars);
@@ -508,6 +585,11 @@ void PreferencesView::ResetToDefaults()
 {
     if (m_emulator)
         m_emulator->ClearAllUserVariables();
+    if (m_emulatorView)
+        m_emulatorView->SetCd32Fmv({});
+    else if (m_emulator)
+        m_emulator->SetCd32Fmv({});
+    m_fmvDraft = m_fmvSeen = {};
 
     if (m_userPrefs) {
         m_userPrefs->SetEmulatorSettings({});
@@ -551,6 +633,19 @@ void PreferencesView::DrawGeneralTab()
                "vscode-amiga-debug (debug_register_bitmap/palette). Enables live capture in the "
                "'Bartman Bitmaps' debugger window. Re-run your program (Instant Run / reset) after "
                "toggling for it to take effect. Leaves the UAE boot rom mapped while enabled.");
+
+    bool clipboard = m_userPrefs->Get().clipboardSharing;
+    ImGui::BeginDisabled(m_emulator && !m_emulator->HasClipboardSharing());
+    if (ImGui::Checkbox("Share the clipboard with the Amiga", &clipboard)) {
+        m_userPrefs->SetClipboardSharing(clipboard);
+        if (m_emulator)
+            m_emulator->SetClipboardSharing(clipboard);
+    }
+    ImGui::EndDisabled();
+    HelpMarker("Text copied on the Amiga appears on this computer's clipboard, and text copied "
+               "here appears on the Amiga's (clipboard.device unit 0). Needs Kickstart 2.0 or "
+               "later and starts once the Amiga has booted to DOS. Takes effect from the next "
+               "machine start. Leaves the UAE boot rom mapped while enabled.");
 
     const char* launchLabels[] = {"Automatic (fast with ADF fallback)", "Host directory (fast)",
                                   "Bootable ADF (compatible)"};
@@ -681,6 +776,37 @@ void PreferencesView::DrawGeneralTab()
 
     if (gdbChanged)
         m_userPrefs->SetGdbSettings(gdbEnabled, gdbPort);
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("DAP Server (VS Code, no gdb needed)");
+    ImGui::Spacing();
+
+    bool dapEnabled = p.dapEnabled;
+    int dapPort = p.dapPort;
+    bool dapChanged = false;
+
+    if (ImGui::Checkbox("Enable DAP server", &dapEnabled))
+        dapChanged = true;
+    HelpMarker("Serves the Debug Adapter Protocol, so VS Code debugs the running program "
+               "directly: point any debug configuration's \"debugServer\" at this port. "
+               "Breakpoints, stepping, the call stack, registers, locals, memory and disassembly "
+               "come from Peekaboo's own debugger. Listens on 127.0.0.1 only, but grants full "
+               "read/write access to emulated memory, which is why it is off by default. Restart "
+               "Peekaboo to apply changes.");
+
+    ImGui::SetNextItemWidth(Em(120));
+    if (ImGui::InputInt("Port##dap", &dapPort)) {
+        if (dapPort < 1024)
+            dapPort = 1024;
+        if (dapPort > 65535)
+            dapPort = 65535;
+        dapChanged = true;
+    }
+    HelpMarker("Default 2347, next to the GDB server's 2346. Not 4711, the port Copperline's "
+               "documentation uses for its own DAP server.");
+
+    if (dapChanged)
+        m_userPrefs->SetDapSettings(dapEnabled, dapPort);
 }
 
 // ---------------------------------------------------------------------------
@@ -959,7 +1085,7 @@ void PreferencesView::DrawSystemFilesTab()
     ImGui::SameLine();
     if (ImGui::Button("Browse...##romdir", ImVec2(btnW, 0))) {
         nfdchar_t* outPath = nullptr;
-        nfdresult_t result = NFD_PickFolder(
+        nfdresult_t result = core::NfdPickFolder(
             &outPath, m_kickstartRomDir.empty() ? nullptr : m_kickstartRomDir.c_str());
         ImGui::GetIO().ClearInputKeys();
         if (result == NFD_OKAY) {
@@ -1016,23 +1142,29 @@ void PreferencesView::DrawSystemFilesTab()
             // A slot holds a full path once it has been picked here, so compare on that.
             const bool isKickstart = (ksVal == path);
             const bool isExtended = (extVal == path);
+            const bool isFmv = !m_fmvDraft.rom.empty() && m_fmvDraft.rom == rom.path;
 
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::PushID(i);
             // One selectable spanning the row: clicking anywhere in it assigns the ROM to the
             // slot it belongs in, which is the only sensible thing a double-click could mean.
-            if (ImGui::Selectable("##rompick", isKickstart || isExtended,
+            if (ImGui::Selectable("##rompick", isKickstart || isExtended || isFmv,
                                   ImGuiSelectableFlags_SpanAllColumns |
                                       ImGuiSelectableFlags_AllowOverlap)) {
-                if (rom.IsExtended())
+                if (rom.IsCd32Fmv())
+                    m_fmvDraft.rom = rom.path;
+                else if (rom.IsExtended())
                     extVal = path;
                 else
                     ksVal = path;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s\n%s\nClick to use as the %s.", rom.DisplayName().c_str(),
-                                  path.c_str(), rom.IsExtended() ? "extended ROM" : "Kickstart");
+                                  path.c_str(),
+                                  rom.IsCd32Fmv()    ? "CD32 FMV module's ROM (Floppy tab)"
+                                  : rom.IsExtended() ? "extended ROM"
+                                                     : "Kickstart");
             }
             ImGui::SameLine(0.0f, 0.0f);
             ImGui::TextUnformatted(rom.DisplayName().c_str());
@@ -1043,6 +1175,9 @@ void PreferencesView::DrawSystemFilesTab()
             } else if (isExtended) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(extended)");
+            } else if (isFmv) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(FMV)");
             }
 
             ImGui::TableNextColumn();
@@ -1103,7 +1238,7 @@ void PreferencesView::DrawSystemFilesTab()
     const auto browseForRom = [this](std::string& slot) {
         nfdchar_t* outPath = nullptr;
         nfdfilteritem_t filter[] = {{"Kickstart ROM", "rom,bin,A500,A600,A1200,A4000,CD32,ext"}};
-        const nfdresult_t result = NFD_OpenDialog(
+        const nfdresult_t result = core::NfdOpenDialog(
             &outPath, filter, 1, m_kickstartRomDir.empty() ? nullptr : m_kickstartRomDir.c_str());
         ImGui::GetIO().ClearInputKeys();
         if (result == NFD_OKAY) {
@@ -1126,8 +1261,8 @@ void PreferencesView::DrawSystemFilesTab()
                 ImGui::Separator();
             for (int i = 0; i < static_cast<int>(m_scannedRoms.size()); ++i) {
                 const auto& rom = m_scannedRoms[i];
-                if (rom.IsExtended())
-                    continue; // an extended ROM is not a Kickstart; it belongs in the slot below
+                if (rom.IsExtended() || rom.IsCd32Fmv())
+                    continue; // not a Kickstart; it belongs in its own slot
                 ImGui::PushID(i);
                 const std::string path = rom.path.string();
                 if (ImGui::Selectable(rom.DisplayName().c_str(), ksVal == path))
@@ -1345,6 +1480,49 @@ void PreferencesView::DrawCpuChipsetTab()
     }
     ImGui::EndDisabled();
 
+    ImGui::SeparatorText("Freezer Cartridge");
+
+    // Mapped at power-on, so like the chipset it needs Apply and a restart.
+    ImGui::BeginDisabled(!m_emulator || !m_emulator->HasCartridgeOption());
+    Combo("Cartridge##cart", "puae_cartridge");
+    HelpMarker("A freezer cartridge. Emulator > Freeze Cartridge (Alt+F12, or FREEZE in the\n"
+               "console) presses its button: the program stops and the cartridge's monitor takes\n"
+               "over.\n"
+               "HRTMon and Action Replay 5 are built in. An Action Replay 1/2/3, AR1200 or\n"
+               "Super IV needs its ROM image. Takes effect after Apply and an emulator restart.");
+    ResetMarker();
+    {
+        const auto modeIt = m_vars.find("puae_cartridge");
+        const bool fromFile = modeIt != m_vars.end() && modeIt->second == "file";
+        // "none" is the core's word for no image; the field shows it empty.
+        const auto fileIt = m_vars.find("puae_cartridge_file");
+        const std::string file = fileIt == m_vars.end() ? "none" : fileIt->second;
+        ImGui::BeginDisabled(!fromFile);
+        const float browseW =
+            ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browseW -
+                                ImGui::GetStyle().ItemSpacing.x);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s", file == "none" ? "" : file.c_str());
+        if (ImGui::InputTextWithHint("##cartfile", "cartridge ROM image", buf, sizeof(buf)))
+            m_vars["puae_cartridge_file"] = buf[0] ? buf : "none";
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...##cartfile")) {
+            nfdchar_t* outPath = nullptr;
+            nfdfilteritem_t filter[] = {{"Cartridge ROM", "rom,bin"}};
+            const nfdresult_t result = core::NfdOpenDialog(
+                &outPath, filter, 1,
+                m_kickstartRomDir.empty() ? nullptr : m_kickstartRomDir.c_str());
+            ImGui::GetIO().ClearInputKeys();
+            if (result == NFD_OKAY) {
+                m_vars["puae_cartridge_file"] = outPath;
+                NFD_FreePath(outPath);
+            }
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::EndDisabled();
+
     ImGui::Spacing();
     ImGui::TextDisabled("Cycle-exact settings improve accuracy but increase CPU usage.");
 }
@@ -1417,20 +1595,55 @@ void PreferencesView::DrawVideoTab()
     HelpMarker("Pixel aspect ratio for display.\n"
                "'Auto' uses the correct ratio for the video standard (recommended).");
 
+    ImGui::SeparatorText("Display Geometry");
+
+    Combo("Crop##crop", "puae_crop");
+    HelpMarker("How much of the overscan border to show. Off shows the whole frame the chipset\n"
+               "draws. The sizes are lores pixels, PAL; under NTSC the first three are 240\n"
+               "lines high. Automatic fits the display window the program opened.\n"
+               "Overlays and screenshots follow the cropped picture.");
+
+    const std::string crop = Current("puae_crop");
+    ImGui::BeginDisabled(crop == "disabled");
+    Combo("Crop Mode##cropmode", "puae_crop_mode");
+    HelpMarker("Which edges the crop takes. Horizontal + Vertical removes the border on all\n"
+               "four sides; Horizontal or Vertical alone keep the other axis whole. The ratios\n"
+               "widen the crop to fill that screen shape.");
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(crop != "auto");
+    Checkbox("Gradual Automatic Crop##cropdelay", "puae_crop_delay");
+    HelpMarker("On: the automatic crop waits for a new display window to settle before it\n"
+               "follows it. Off: it follows every change at once.");
+    ImGui::EndDisabled();
+
+    PositionOffset("Horizontal Position##hpos", "puae_horizontal_pos", -40, 40);
+    HelpMarker("Automatic keeps the picture centred. Otherwise lores pixels from the core's\n"
+               "default border: positive moves the picture right, negative left.");
+
+    PositionOffset("Vertical Position##vpos", "puae_vertical_pos", -20, 70);
+    HelpMarker("Automatic centres a cropped picture. Otherwise lines from the core's default\n"
+               "border: positive moves the picture up, negative down.");
+
     ImGui::SeparatorText("Graphics Card (RTG)");
 
     Combo("RTG Memory##gfxcard", "puae_gfxcard_size");
-    HelpMarker("Picasso96 (uaegfx) board memory \xe2\x80\x94 high-colour Workbench screen modes,\n"
+    HelpMarker("Graphics card memory \xe2\x80\x94 high-colour Workbench screen modes,\n"
                "up to 1280x1024 at 8, 16, 24 or 32 bits.\n"
+               "A hardware board takes no more than the real one had (a Picasso II, 2 MB).\n"
                "The board only does anything once Picasso96 is installed in the guest;\n"
                "without it AmigaOS never opens an RTG screen and the board sits idle.\n"
                "The A4040 RTG configuration comes with one fitted.");
     ResetMarker();
 
     Combo("RTG Board Type##gfxcardtype", "puae_gfxcard_type");
-    HelpMarker("Zorro III needs a 32-bit address space (68020+), and is the only way past 8 MB.\n"
+    HelpMarker("uaegfx is UAE's own card: the fastest, driven by Picasso96's uaegfx.card.\n"
+               "The others emulate a real board's chips and need that board's driver.\n"
+               "Zorro III needs a 32-bit address space (68020+), and is the only way past 8 MB.\n"
                "Zorro II is capped at 8 MB and shares the $200000-$A00000 window with Z2 Fast\n"
-               "RAM \xe2\x80\x94 on a preset that fills it, a Zorro II board has nowhere to go.");
+               "RAM \xe2\x80\x94 on a preset that fills it, a Zorro II board has nowhere to go.\n"
+               "Save states, rewind and reverse stepping do not keep a hardware board's\n"
+               "registers.");
     ResetMarker();
 
     ImGui::SeparatorText("Performance");
@@ -1671,7 +1884,7 @@ void PreferencesView::DrawPortsTab()
     ImGui::SameLine();
     if (ImGui::Button("Browse...##parbrowse", ImVec2(browseWidth, 0))) {
         nfdchar_t* outPath = nullptr;
-        nfdresult_t result = NFD_SaveDialog(&outPath, nullptr, 0, nullptr, "printer.prn");
+        nfdresult_t result = core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, "printer.prn");
         ImGui::GetIO().ClearInputKeys();
         if (result == NFD_OKAY) {
             m_parallelDraft = outPath;
@@ -1783,6 +1996,123 @@ void PreferencesView::DrawFloppyTab()
     Checkbox("Shared NVRAM##cdnvram", "puae_shared_nvram");
     HelpMarker("Off: each disc keeps its own CD32/CDTV save memory. On: every disc shares one.\n"
                "Takes effect at the next power-on.");
+
+    DrawCd32FmvSettings();
+}
+
+// ---------------------------------------------------------------------------
+// The CD32 FMV module, at the end of the Floppy tab's CD drive settings
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string Utf8Path(const std::filesystem::path& path)
+{
+    const auto value = path.u8string();
+    return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
+} // namespace
+
+const core::Cd32FmvRomLookup& PreferencesView::Cd32FmvLookup()
+{
+    const std::string key = Utf8Path(m_fmvDraft.rom) + "|" + m_kickstartRomDir;
+    if (key == m_fmvLookupKey)
+        return m_fmvLookup;
+    m_fmvLookupKey = key;
+    core::RomIdentifier identify;
+    if (m_emulator && core::KickstartRoms::Available(*m_emulator)) {
+        identify = [this](const std::filesystem::path& file, const std::filesystem::path& keyDir) {
+            return core::KickstartRoms::Identify(*m_emulator, file, keyDir);
+        };
+    }
+    m_fmvLookup =
+        core::FindCd32FmvRom(m_fmvDraft.rom, std::filesystem::path(m_kickstartRomDir), identify);
+    return m_fmvLookup;
+}
+
+void PreferencesView::DrawCd32FmvSettings()
+{
+    ImGui::SeparatorText("CD32 FMV Module");
+
+    ImGui::Checkbox("Full Motion Video Module##fmv", &m_fmvDraft.enabled);
+    HelpMarker("Commodore's MPEG decoder for the CD32's expansion port: it plays Video CDs and\n"
+               "the CD32's FMV titles. Only a CD32 takes it; other machines ignore this.\n"
+               "It needs its own ROM, which Amiga Forever has (amiga-crt-310-cd32-fmv.rom).\n"
+               "Takes effect after Apply, at the CD32's next power-on.");
+    ResetMarker();
+
+    // The ROM slot, the same shape as the System Files tab's Kickstart and extended ROM slots.
+    // Automatic finds the ROM in the ROM folder by its contents, whatever it is called.
+    ImGui::BeginDisabled(!m_fmvDraft.enabled);
+    if (!m_romScanRan)
+        ScanKickstartRoms();
+    const float buttonW = Em(80);
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const char* romLabel = "FMV ROM";
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - buttonW * 2.0f - spacing * 3.0f -
+                            ImGui::CalcTextSize(romLabel).x);
+    {
+        const auto& lookup = Cd32FmvLookup();
+        std::string current = "Automatic";
+        if (!m_fmvDraft.rom.empty())
+            current = lookup.rom ? lookup.rom->DisplayName() : Utf8Path(m_fmvDraft.rom.filename());
+        if (ImGui::BeginCombo("##fmvrom", current.c_str())) {
+            if (ImGui::Selectable("Automatic", m_fmvDraft.rom.empty()))
+                m_fmvDraft.rom.clear();
+            bool first = true;
+            for (int i = 0; i < static_cast<int>(m_scannedRoms.size()); ++i) {
+                const auto& rom = m_scannedRoms[i];
+                if (!rom.IsCd32Fmv())
+                    continue;
+                if (first)
+                    ImGui::Separator();
+                first = false;
+                ImGui::PushID(2000 + i);
+                const std::string label =
+                    rom.DisplayName() + "  (" + Utf8Path(rom.path.filename()) + ")";
+                if (ImGui::Selectable(label.c_str(), m_fmvDraft.rom == rom.path))
+                    m_fmvDraft.rom = rom.path;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Browse...##fmvrom", ImVec2(buttonW, 0))) {
+        nfdchar_t* outPath = nullptr;
+        nfdfilteritem_t filter[] = {{"CD32 FMV ROM", "rom,bin"}};
+        const nfdresult_t result = core::NfdOpenDialog(
+            &outPath, filter, 1, m_kickstartRomDir.empty() ? nullptr : m_kickstartRomDir.c_str());
+        ImGui::GetIO().ClearInputKeys();
+        if (result == NFD_OKAY) {
+            m_fmvDraft.rom = std::filesystem::u8path(outPath);
+            NFD_FreePath(outPath);
+        }
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(m_fmvDraft.rom.empty());
+    if (ImGui::Button("Automatic##fmvauto", ImVec2(buttonW, 0)))
+        m_fmvDraft.rom.clear();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextUnformatted(romLabel);
+    HelpMarker("Automatic: the first file in the ROM folder (System Files) that is the FMV ROM,\n"
+               "whatever it is called. Browse picks any file; it is checked by its contents.\n"
+               "System Files > Find system files copies it in from Amiga Forever.");
+
+    // What the slot resolves to, now: the ROM the CD32 will get, or why it will get none.
+    const auto& lookup = Cd32FmvLookup();
+    if (lookup.rom) {
+        ImGui::TextDisabled("%s, %s", lookup.rom->VersionLabel().c_str(),
+                            lookup.rom->DetailLine().c_str());
+        ImGui::SetItemTooltip("%s", Utf8Path(lookup.rom->path).c_str());
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+        ImGui::TextWrapped("No module: %s.", lookup.problem.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndDisabled();
 }
 
 } // namespace adm::ui

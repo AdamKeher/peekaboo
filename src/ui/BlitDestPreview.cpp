@@ -57,21 +57,31 @@ void BlitDestPreview::BeginFrame()
     }
 }
 
-const BlitDestPreview::Entry* BlitDestPreview::Acquire(const adm::core::BlitRecord& rec)
+const std::vector<adm::AmigaEmulator::BlitWord>*
+BlitDestPreview::DestWords(const adm::core::BlitRecord& rec)
 {
-    if (!HasData(rec))
+    if (rec.destWords && !rec.destWords->empty())
+        return rec.destWords.get();
+    return rec.Channel(3);
+}
+
+const BlitDestPreview::Entry*
+BlitDestPreview::Acquire(const adm::core::BlitRecord& rec, char channel,
+                         const std::vector<adm::AmigaEmulator::BlitWord>* words)
+{
+    if (!words || words->empty())
         return nullptr;
 
-    // The captured word buffer is allocated fresh per blit per frame, so its address is a
-    // sufficient (and free) identity for the cache.
-    const void* key = static_cast<const void*>(rec.destWords.get());
+    // Every word buffer is allocated fresh per blit per frame (or recycled only once nothing
+    // holds it), so its address is a sufficient - and free - identity for the cache.
+    const void* key = static_cast<const void*>(words);
     if (auto it = m_cache.find(key); it != m_cache.end()) {
         it->second.lastUsedFrame = m_frame;
         return &it->second;
     }
 
     const adm::core::BlitDestImage img =
-        adm::core::BuildBlitDestImage(rec, rec.destWords->data(), rec.destWords->size());
+        adm::core::BuildBlitChannelImage(rec, channel, words->data(), words->size());
     if (!img.valid)
         return nullptr;
 
@@ -99,7 +109,6 @@ const BlitDestPreview::Entry* BlitDestPreview::Acquire(const adm::core::BlitReco
     entry.height = img.height;
     entry.baseAddr = img.baseAddr;
     entry.rowStride = img.rowStride;
-    entry.truncated = rec.destTruncated;
     entry.lastUsedFrame = m_frame;
 
     return &m_cache.emplace(key, entry).first->second;
@@ -120,7 +129,9 @@ static ImVec2 FitSize(int w, int h, float maxW, float maxH)
 
 bool BlitDestPreview::Thumbnail(const adm::core::BlitRecord& rec, float maxW, float maxH)
 {
-    const Entry* entry = Acquire(rec);
+    const Entry* entry = Acquire(rec, 'D', DestWords(rec));
+    for (int c = 0; !entry && c < 3; ++c)
+        entry = Acquire(rec, static_cast<char>('A' + c), rec.Channel(c));
     if (!entry)
         return false;
 
@@ -129,16 +140,8 @@ bool BlitDestPreview::Thumbnail(const adm::core::BlitRecord& rec, float maxW, fl
     return true;
 }
 
-void BlitDestPreview::Detail(const adm::core::BlitRecord& rec, float maxW, float maxH)
+void BlitDestPreview::DrawChecked(const Entry& entry, const ImVec2& size)
 {
-    const Entry* entry = Acquire(rec);
-    if (!entry) {
-        ImGui::TextDisabled("No destination data captured for this blit.");
-        return;
-    }
-
-    const ImVec2 size = FitSize(entry->width, entry->height, maxW, maxH);
-
     // A checkerboard behind the image so transparent "never written" pixels are visibly a
     // hole rather than whatever happens to be behind the tooltip.
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -154,13 +157,52 @@ void BlitDestPreview::Detail(const adm::core::BlitRecord& rec, float maxW, float
     }
     dl->PopClipRect();
 
-    ImageNearest(entry->texId, size);
+    ImageNearest(entry.texId, size);
+}
 
-    ImGui::Text("%dx%d px  from $%06X  stride %u bytes  (%zu words)", entry->width, entry->height,
-                entry->baseAddr, entry->rowStride, rec.destWords->size());
-    if (entry->truncated)
-        ImGui::TextColored({1.0f, 0.75f, 0.2f, 1.0f}, "Capture truncated — showing the start "
-                                                      "of the blit only.");
+void BlitDestPreview::Detail(const adm::core::BlitRecord& rec, float maxW, float maxH)
+{
+    const auto* dest = DestWords(rec);
+    if (const Entry* entry = Acquire(rec, 'D', dest)) {
+        DrawChecked(*entry, FitSize(entry->width, entry->height, maxW, maxH));
+        const bool fromRing = dest == rec.destWords.get();
+        ImGui::Text("D  %dx%d px  from $%06X  stride %u bytes  (%zu words%s)", entry->width,
+                    entry->height, entry->baseAddr, entry->rowStride, dest->size(),
+                    fromRing ? "" : ", DMA record");
+        if (fromRing && rec.destTruncated)
+            ImGui::TextColored({1.0f, 0.75f, 0.2f, 1.0f}, "Capture truncated - showing the start "
+                                                          "of the blit only.");
+    } else if (!rec.HasChannelWords()) {
+        ImGui::TextDisabled("No destination data captured for this blit.");
+        return;
+    }
+
+    // The sources, read back from the DMA record: what A, B and C fetched, each laid out with
+    // its own modulo. Side by side under the destination, each in a third of its width.
+    const uint32_t ptrs[3] = {rec.raw.bltapt, rec.raw.bltbpt, rec.raw.bltcpt};
+    bool any = false;
+    const float cellW = std::max(96.0f, (maxW - 2.0f * ImGui::GetStyle().ItemSpacing.x) / 3.0f);
+    const float cellH = std::max(64.0f, maxH * 0.5f);
+    for (int c = 0; c < 3; ++c) {
+        const auto* words = rec.Channel(c);
+        const Entry* entry = Acquire(rec, static_cast<char>('A' + c), words);
+        if (!entry)
+            continue;
+        if (!any) {
+            ImGui::Separator();
+            ImGui::TextDisabled("Sources (DMA record)");
+        } else {
+            ImGui::SameLine(0.0f, 2.0f * ImGui::GetStyle().ItemSpacing.x);
+        }
+        any = true;
+        ImGui::BeginGroup();
+        ImGui::Text("%c  $%06X", 'A' + c, ptrs[c]);
+        ImGui::TextDisabled("mod %d, %zu words",
+                            adm::core::BlitChannelModulo(rec, static_cast<char>('A' + c)),
+                            words->size());
+        DrawChecked(*entry, FitSize(entry->width, entry->height, cellW, cellH));
+        ImGui::EndGroup();
+    }
 }
 
 } // namespace adm::ui

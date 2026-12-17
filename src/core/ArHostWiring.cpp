@@ -13,6 +13,7 @@
 #include "AmigaEmulator.h"
 #include "BreakpointModel.h"
 #include "Constants.h"
+#include "EmulatorStateStore.h"
 #include "UaeAssembler.h"
 
 namespace adm::core {
@@ -22,6 +23,157 @@ void WireArEmulatorHooks(ArHost& host, std::function<adm::AmigaEmulator*()> emul
     host.supportsProtections = [emulator]() {
         auto* emu = emulator();
         return emu && emu->SupportsProtections();
+    };
+
+    // CPU wait attribution. Before a core is loaded the setting is kept and applied at load.
+    host.setCpuWaits = [emulator](bool on) {
+        auto* emu = emulator();
+        if (!emu || (emu->IsCoreLoaded() && !emu->HasCpuWaits()))
+            return false;
+        emu->SetCpuWaitCapture(on);
+        return true;
+    };
+    host.cpuWaitsOn = [emulator]() {
+        auto* emu = emulator();
+        return emu && emu->IsCpuWaitCapture();
+    };
+    host.cpuWaitsCycleExact = [emulator]() {
+        auto* emu = emulator();
+        return !emu || !emu->IsCoreLoaded() || emu->IsCpuWaitCycleExact();
+    };
+    host.getCpuWaits = [emulator](bool live, size_t maxPcs) -> std::optional<CpuWaitReport> {
+        auto* emu = emulator();
+        if (!emu)
+            return std::nullopt;
+        return emu->GetCpuWaits(live, maxPcs);
+    };
+
+    // Chipset checks: the same keep-and-apply-at-load arrangement.
+    host.setChipChecks = [emulator](bool on) {
+        auto* emu = emulator();
+        if (!emu || (emu->IsCoreLoaded() && !emu->HasChipChecks()))
+            return false;
+        emu->SetChipChecks(on);
+        return true;
+    };
+    host.chipChecksOn = [emulator]() {
+        auto* emu = emulator();
+        return emu && emu->IsChipChecks();
+    };
+    host.getChipChecks = [emulator]() -> std::optional<chipcheck::Report> {
+        auto* emu = emulator();
+        chipcheck::Report r;
+        if (!emu || !emu->GetChipChecks(r))
+            return std::nullopt;
+        return r;
+    };
+    host.clearChipChecks = [emulator]() {
+        if (auto* emu = emulator())
+            emu->ClearChipChecks();
+    };
+
+    // Self-modifying code detector: the same keep-and-apply-at-load arrangement.
+    host.setSmc = [emulator](bool on) {
+        auto* emu = emulator();
+        if (!emu || (emu->IsCoreLoaded() && !emu->HasSmc()))
+            return false;
+        emu->SetSmc(on);
+        return true;
+    };
+    host.getSmc = [emulator]() -> std::optional<smc::Report> {
+        auto* emu = emulator();
+        smc::Report r;
+        if (!emu || !emu->GetSmc(r))
+            return std::nullopt;
+        return r;
+    };
+    host.clearSmc = [emulator]() {
+        if (auto* emu = emulator())
+            emu->ClearSmc();
+    };
+
+    // Fault injection.
+    host.faultStatus = [emulator]() {
+        auto* emu = emulator();
+        return emu ? emu->GetFaultStatus() : FaultStatus{};
+    };
+    host.setBusFaults = [emulator](const std::vector<BusFaultRule>& rules, std::string& error) {
+        auto* emu = emulator();
+        if (!emu) {
+            error = "no emulator";
+            return false;
+        }
+        return emu->SetBusFaults(rules, error);
+    };
+    host.setDiskFaults = [emulator](const std::vector<DiskFaultRule>& rules, uint64_t seed,
+                                    std::string& error) {
+        auto* emu = emulator();
+        if (!emu) {
+            error = "no emulator";
+            return false;
+        }
+        return emu->SetDiskFaults(rules, seed, error);
+    };
+
+    // The CD command trace.
+    host.cdTrace = [emulator]() -> std::optional<std::vector<CdTraceRecord>> {
+        auto* emu = emulator();
+        if (!emu || !emu->HasCdTrace())
+            return std::nullopt;
+        return emu->GetCdTrace();
+    };
+    host.clearCdTrace = [emulator]() {
+        if (auto* emu = emulator())
+            emu->ClearCdTrace();
+    };
+    host.colourClockHz = [emulator]() {
+        auto* emu = emulator();
+        return emu ? emu->ColourClockHz() : kCckHzPal;
+    };
+
+    // The PCMCIA slot.
+    host.pcmciaStatus = [emulator]() {
+        auto* emu = emulator();
+        return emu ? emu->GetPcmciaStatus() : PcmciaStatus{};
+    };
+    host.pcmciaInsert = [emulator](PcmciaCardKind kind, const std::string& path, bool readOnly,
+                                   std::string& error) {
+        auto* emu = emulator();
+        if (!emu) {
+            error = "no emulator";
+            return false;
+        }
+        return emu->InsertPcmciaCard(
+            kind,
+            std::filesystem::path(
+                std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size())),
+            readOnly, error);
+    };
+    host.pcmciaEject = [emulator](std::string& error) {
+        auto* emu = emulator();
+        if (!emu) {
+            error = "no emulator";
+            return false;
+        }
+        return emu->EjectPcmciaCard(error);
+    };
+
+    // VCD waveform export.
+    host.waveformStart = [emulator](const WaveformOptions& o, std::string& error) {
+        auto* emu = emulator();
+        if (!emu) {
+            error = "no emulator";
+            return false;
+        }
+        return emu->StartWaveform(o, error);
+    };
+    host.waveformStop = [emulator]() {
+        auto* emu = emulator();
+        return emu ? emu->StopWaveform() : WaveformStatus{};
+    };
+    host.waveformStatus = [emulator]() {
+        auto* emu = emulator();
+        return emu ? emu->GetWaveformStatus() : WaveformStatus{};
     };
 
     host.getCpuState = [emulator](ArCpuState& out) {
@@ -248,6 +400,19 @@ void WireArBreakpointHooks(ArHost& host, BreakpointModel* bps,
     host.toggleCopperBreakpoint = [bps](uint32_t addr) {
         if (bps)
             bps->ToggleCopperBreakpointAt(addr);
+    };
+}
+
+void WireArStateStoreHooks(ArHost& host, EmulatorStateStore* states)
+{
+    if (!states)
+        return;
+    host.deleteState = [states](const std::string& name) { return states->Remove(name); };
+    host.listStates = [states]() {
+        std::vector<ArHost::StateEntry> out;
+        for (const auto& s : states->List())
+            out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
+        return out;
     };
 }
 

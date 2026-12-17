@@ -14,12 +14,16 @@ namespace adm::ui {
 class EmulatorView;
 
 // The Breakpoints window: the table, the Add popup, the exception / beam / disk / KPrintF
-// sections and the last-hit row, drawn over core::BreakpointModel, which keeps the breakpoints
-// themselves (and is all that peekaboo-headless has of this window).
-class BreakpointsView : public core::BreakpointModel
+// sections and the last-hit row, drawn over the machine's core::BreakpointModel, which keeps the
+// breakpoints themselves (and is all that peekaboo-headless has of this window).
+class BreakpointsView
 {
 public:
-    explicit BreakpointsView(EmulatorView* emulatorView);
+    explicit BreakpointsView(EmulatorView& emulatorView);
+    ~BreakpointsView();
+
+    // The breakpoints this window draws: the machine's.
+    core::BreakpointModel& Model() { return m_model; }
 
     void Draw();
     void Restore(bool open);
@@ -39,21 +43,11 @@ public:
         std::function<bool(uint32_t address, std::string& outFile, uint32_t& outLine)>;
     void SetSourceResolver(SourceResolver resolver) { m_sourceResolver = std::move(resolver); }
 
-protected:
-    // The table's selection follows the entries.
-    void OnEntriesCleared() override { m_selectedRow = -1; }
-    void OnEntryRemoved() override
-    {
-        if (m_selectedRow >= static_cast<int>(m_entries.size()))
-            m_selectedRow = static_cast<int>(m_entries.size()) - 1;
-    }
-    void OnEntriesRefreshed() override
-    {
-        if (m_selectedRow >= static_cast<int>(m_entries.size()))
-            m_selectedRow = -1;
-    }
-
 private:
+    // The table's selection follows the entries.
+    void OnEntriesChanged(core::BreakpointModel::EntriesChange change);
+
+    core::BreakpointModel& m_model;
     const AddressActionContext* m_addrCtx = nullptr;
 
     void DrawBreakpointList();          // toolbar + the breakpoint/watchpoint table
@@ -62,7 +56,7 @@ private:
     void DrawExceptionAndBeamSection(); // CPU-exception checkboxes + raster (beam) break controls
     void DrawKprintfSection();          // break-on-KPrintF-text rules
 
-    EmulatorView* m_emulatorView = nullptr;
+    EmulatorView& m_emulatorView;
 
     bool m_open = false;
     bool m_requestFocus = false;
@@ -117,6 +111,12 @@ private:
     char m_addValueMask[16] = {};
     bool m_addAddrMaskEnabled = false;
     char m_addAddrMask[16] = {};
+    // Only the instruction at this address fires the watchpoint (UAE memwatch's PC flag).
+    bool m_addPcEnabled = false;
+    char m_addPc[16] = {};
+    // A PC breakpoint condition on memory rather than a register (core 1.119.0).
+    char m_addCondMemAddr[16] = {};
+    int m_addCondMemSize = 1; // 0=byte, 1=word, 2=long
 };
 
 } // namespace adm::ui

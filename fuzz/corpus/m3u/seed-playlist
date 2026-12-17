@@ -1,0 +1,9 @@
+﻿#EXTM3U
+# comment
+disk1.adf|Disk One
+../other/disk2.adz
+C:\games\disk3.dms
+
+   spaced name.ipf   
+#EXTINF:0,x
+final.adf

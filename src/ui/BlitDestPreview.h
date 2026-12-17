@@ -18,7 +18,7 @@ namespace adm::ui {
 // bits and never-written pixels get three fixed colours instead, which keeps the modulo gap and
 // any rows the blit skipped visible rather than silently reading as background.
 //
-// Textures are cached by the identity of the captured word buffer, so a row redrawn every frame
+// Textures are cached by the identity of each captured word buffer, so a row redrawn every frame
 // with unchanged data uploads nothing. Entries not touched for a few draws are released, which
 // bounds the cache to roughly the number of rows on screen.
 class BlitDestPreview
@@ -32,19 +32,25 @@ public:
     // Call once per frame, before any Thumbnail()/Tooltip() call, so unused entries age out.
     void BeginFrame();
 
-    // Draws a thumbnail scaled to fit within maxW x maxH, preserving aspect. Returns false
-    // (drawing nothing) when the blit has no captured data.
+    // Draws a thumbnail scaled to fit within maxW x maxH, preserving aspect: the destination,
+    // or with no D words the first source channel recorded. Returns false (drawing nothing)
+    // when the blit has no data at all.
     bool Thumbnail(const adm::core::BlitRecord& rec, float maxW, float maxH);
 
-    // Draws the full bitmap plus a line of geometry, sized to fit within maxW x maxH.
-    // Intended for use inside a tooltip or a detail panel.
+    // Draws the full destination bitmap plus a line of geometry, then - when the DMA record
+    // carried them - the A, B and C source bitmaps side by side under it. The destination is
+    // sized to fit within maxW x maxH. Intended for use inside a tooltip or a detail panel.
     void Detail(const adm::core::BlitRecord& rec, float maxW, float maxH);
 
-    // True when this blit has destination words to show.
+    // True when this blit has destination or source words to show.
     static bool HasData(const adm::core::BlitRecord& rec)
     {
-        return rec.destWords && !rec.destWords->empty();
+        return (rec.destWords && !rec.destWords->empty()) || rec.HasChannelWords();
     }
+
+    // The D words to draw: the core's capture ring when it has them, else the DMA record's.
+    static const std::vector<adm::AmigaEmulator::BlitWord>*
+    DestWords(const adm::core::BlitRecord& rec);
 
 private:
     struct Entry
@@ -53,12 +59,15 @@ private:
         int width = 0, height = 0;
         uint32_t baseAddr = 0;
         uint32_t rowStride = 0;
-        bool truncated = false;
         uint64_t lastUsedFrame = 0;
     };
 
-    // Builds (or returns the cached) texture for this blit's destination data.
-    const Entry* Acquire(const adm::core::BlitRecord& rec);
+    // Builds (or returns the cached) texture for one channel's words ('A'..'D').
+    const Entry* Acquire(const adm::core::BlitRecord& rec, char channel,
+                         const std::vector<adm::AmigaEmulator::BlitWord>* words);
+
+    // Draws an entry over a checkerboard, so never-written pixels read as a hole.
+    static void DrawChecked(const Entry& entry, const ImVec2& size);
 
     std::unordered_map<const void*, Entry> m_cache;
     std::vector<uint8_t> m_rgbaScratch;

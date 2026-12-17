@@ -159,7 +159,7 @@ EmulatorLaunchProfile WhdloadLaunch::BuildProfile(const WhdloadSource& source,
     profile.minimalBootRom = false;
     profile.bootIntent = EmulatorBootIntent::Directory;
 
-    auto& game = profile.mounts[0];
+    auto& game = EnsureHostMount(profile.mounts, HostMountDevice::DH0);
     game = HostDirectoryMount{};
     game.device = HostMountDevice::DH0;
     game.enabled = true;
@@ -174,12 +174,13 @@ EmulatorLaunchProfile WhdloadLaunch::BuildProfile(const WhdloadSource& source,
     game.source = HostMountSource::TransientWhdload;
 
     // Whatever else is attached must not boot ahead of WHDLoad:.
-    auto& other = profile.mounts[1];
-    if (other.enabled) {
+    for (auto& other : profile.mounts) {
+        if (other.device == HostMountDevice::DH0 || !other.enabled)
+            continue;
         other.bootPriority = -128;
         other.source = HostMountSource::TransientWhdload;
-        if (!other.IsHardfile() && other.volumeLabel == game.volumeLabel)
-            other.volumeLabel += "_DH1";
+        if (!other.IsHardfile() && other.volumeLabel == source.volumeLabel)
+            other.volumeLabel += std::string("_") + HostMountDeviceName(other.device);
     }
 
     profile.volumesBefore = {{"WHDLoad", "WHDLoad", whdloadDirectory, false, 0}};

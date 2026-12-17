@@ -497,6 +497,112 @@ TEST(FrameHistory, SerializeRoundTripsTheWholeTimeline)
     }
 }
 
+// The sticks and the pen ride with each frame through Serialize, as the joypad does: a
+// timeline restored from a .peek session replays them.
+TEST(FrameHistory, SerializeRoundTripsTheSticksAndThePen)
+{
+    FrameHistory h = MakeHistory(4);
+    auto blob = MakeBlob(2048, 60);
+    std::vector<FrameInput> inputs;
+    for (uint64_t f = 0; f < 12; ++f) {
+        Churn(blob, static_cast<uint32_t>(600 + f), 4);
+        FrameInput in = MakeInput(static_cast<uint16_t>(f));
+        if (f % 2 == 0)
+            in.analog[f % 4 < 2 ? 0 : 1][f % 4] = static_cast<int16_t>(-30000 + 5000 * f);
+        if (f % 3 != 0)
+            in.pen = FrameInput::Pen{f / 12.0, 1.0 - f / 12.0, f != 5, f % 2 == 1};
+        inputs.push_back(in);
+        ASSERT_TRUE(h.Record(f, blob, in));
+    }
+    const std::vector<uint8_t> stream = h.Serialize();
+    FrameHistory restored = MakeHistory(4);
+    ASSERT_TRUE(restored.Deserialize(stream.data(), stream.size(), 2048));
+    for (uint64_t f = 0; f < 12; ++f) {
+        FrameInput in;
+        ASSERT_TRUE(restored.GetInput(f, in));
+        EXPECT_TRUE(in == inputs[f]) << "frame " << f;
+    }
+}
+
+// A version 1 stream - what every .peek session saved before the sticks and pen were recorded
+// - still loads, every frame's input as it was, and frames recorded on top of it are written
+// as the current version.
+TEST(FrameHistory, DeserializeReadsAVersion1Timeline)
+{
+    FrameHistory h = MakeHistory(5);
+    auto blob = MakeBlob(4096, 61);
+    std::vector<std::vector<uint8_t>> blobs;
+    for (uint64_t f = 30; f < 42; ++f) {
+        Churn(blob, static_cast<uint32_t>(610 + f), 6);
+        blobs.push_back(blob);
+        ASSERT_TRUE(h.Record(f, blob, MakeInput(static_cast<uint16_t>(f * 3))));
+    }
+    const std::vector<uint8_t> v2 = h.Serialize();
+
+    // Version 1 is version 2 without each record's trailing port-device flags byte (zero here:
+    // nothing analog was recorded). Walk the stream and drop it, to get the bytes the version 1
+    // writer produced.
+    auto get = [&v2](size_t at, int bytes) {
+        uint64_t v = 0;
+        for (int i = 0; i < bytes; ++i)
+            v |= uint64_t(v2[at + i]) << (8 * i);
+        return v;
+    };
+    ASSERT_EQ(get(4, 4), FrameHistory::kSerialVersion);
+    std::vector<uint8_t> v1(v2.begin(), v2.begin() + 28);
+    v1[4] = 1;
+    const uint64_t count = get(20, 8);
+    size_t at = 28;
+    for (uint64_t i = 0; i < count; ++i) {
+        const size_t start = at;
+        at += 8 + 1;
+        at += 8 + get(at, 8); // payload
+        at += 9;              // joypads, mouse, buttons
+        at += 4 + 2 * get(at, 4);
+        at += 4 + 3 * get(at, 4);
+        v1.insert(v1.end(), v2.begin() + start, v2.begin() + at);
+        ASSERT_EQ(v2[at], 0) << "entry " << i;
+        ++at; // the flags byte
+    }
+    ASSERT_EQ(at, v2.size());
+    ASSERT_EQ(v1.size() + count, v2.size());
+
+    FrameHistory restored = MakeHistory(5);
+    ASSERT_TRUE(restored.Deserialize(v1.data(), v1.size(), 4096));
+    EXPECT_EQ(restored.FrameCount(), 12u);
+    for (uint64_t f = 30; f < 42; ++f) {
+        SCOPED_TRACE(f);
+        EXPECT_EQ(restored.Reconstruct(f), blobs[f - 30]);
+        FrameInput in;
+        ASSERT_TRUE(restored.GetInput(f, in));
+        EXPECT_TRUE(in == MakeInput(static_cast<uint16_t>(f * 3)));
+    }
+
+    // Recording carries on, and what is saved now is the current version, pen and all.
+    Churn(blob, 6200, 6);
+    FrameInput withPen;
+    withPen.pen = FrameInput::Pen{0.1, 0.9, true, true};
+    ASSERT_TRUE(restored.Record(42, blob, withPen));
+    const std::vector<uint8_t> resaved = restored.Serialize();
+    EXPECT_EQ(resaved[4], FrameHistory::kSerialVersion);
+    FrameHistory again = MakeHistory(5);
+    ASSERT_TRUE(again.Deserialize(resaved.data(), resaved.size(), 4096));
+    FrameInput back;
+    ASSERT_TRUE(again.GetInput(42, back));
+    EXPECT_TRUE(back == withPen);
+
+    // Read as version 2, the version 1 records are a byte short: refused, not misread.
+    std::vector<uint8_t> mislabelled = v1;
+    mislabelled[4] = 2;
+    EXPECT_FALSE(restored.Deserialize(mislabelled.data(), mislabelled.size(), 4096));
+    // A version from the future is refused before anything is parsed.
+    std::vector<uint8_t> future = v2;
+    future[4] = static_cast<uint8_t>(FrameHistory::kSerialVersion + 1);
+    EXPECT_FALSE(restored.Deserialize(future.data(), future.size(), 4096));
+    future[4] = 0;
+    EXPECT_FALSE(restored.Deserialize(future.data(), future.size(), 4096));
+}
+
 TEST(FrameHistory, RecordingResumesOnTopOfARestoredTimeline)
 {
     FrameHistory h = MakeHistory(10);

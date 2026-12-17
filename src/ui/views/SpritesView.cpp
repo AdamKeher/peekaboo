@@ -1764,13 +1764,13 @@ void SpritesView::DrawOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax
     float loresToScreen = (screenMax.x - screenMin.x) / smap.loresTexW;
     float scanToScreen = (screenMax.y - screenMin.y) / smap.scanTexH;
 
-    // hbase / vbase: the Amiga hardware coordinate that maps to the top-left corner of the
+    // hOrigin / vbase: the Amiga hardware coordinate that maps to the top-left corner of the
     // displayed texture.
-    int hbase = smap.hbase;
+    const float hOrigin = smap.HOrigin();
     int vbase = smap.vbase;
 
     auto amigaToScreen = [&](int hpix, int vscan) -> ImVec2 {
-        return {screenMin.x + static_cast<float>(hpix - hbase) * loresToScreen,
+        return {screenMin.x + (static_cast<float>(hpix) - hOrigin) * loresToScreen,
                 screenMin.y + static_cast<float>(vscan - vbase) * scanToScreen};
     };
 
@@ -1797,9 +1797,11 @@ void SpritesView::DrawOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax
             if (inst.vstop <= inst.vstart)
                 continue;
 
-            // Sprite is 16 lores pixels wide; hstart is in lores pixel columns
-            ImVec2 topLeft = amigaToScreen(inst.hstart, inst.vstart);
-            ImVec2 botRight = amigaToScreen(inst.hstart + 16, inst.vstop);
+            // Sprite is 16 lores pixels wide; hstart is in lores pixel columns, and a sprite
+            // draws one to the right of the bitplane pixel the map places it on
+            const int left = inst.hstart + core::kSpriteHLead;
+            ImVec2 topLeft = amigaToScreen(left, inst.vstart);
+            ImVec2 botRight = amigaToScreen(left + 16, inst.vstop);
 
             // Clip check
             if (botRight.x < screenMin.x || topLeft.x > screenMax.x || botRight.y < screenMin.y ||

@@ -19,6 +19,9 @@ struct RasterSettings
     bool showCopperWanted = true;
     bool showBlanking = true;
     bool showGeometryEvents = true;
+    bool showCpuWaits = false; // where the CPU waited for the bus (core 1.113.0)
+    // The scanline each checkpoint ($FC0020) was written on, named, with its phase's length.
+    bool showCheckpoints = false;
     // Bit per DMARECORD_*; bit 0 (idle) unused. Zero = draw no DMA at all, which is the
     // default: a slot lands on nearly every colour clock and buries the picture underneath.
     uint16_t channelMask = 0;

@@ -1,3 +1,4 @@
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 #include <chrono>
 #include <vector>
@@ -991,6 +992,91 @@ TEST_F(ArInterpreterFixture, TrainerFindReportsNoSubs)
 {
     m_interp->ExecuteLine("TF 44972");
     EXPECT_NE(AllOutput().find("No decrement instructions found."), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// CSTEP (Copper single-step)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class ArCopperStepFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.isRunning = [this]() { return m_running; };
+        host.isPaused = [this]() { return m_paused; };
+        host.stepCopper = [this]() {
+            ++m_steps;
+            return true;
+        };
+        host.lastCopperStep = [this]() { return m_report; };
+        host.disasmCopperIns = [](uint16_t w1, uint16_t w2) {
+            return w1 == 0x0180 ? fmt::format("MOVE COLOR00 = ${:04X}", w2) : std::string("WAIT");
+        };
+        host.getCpuState = [](ArCpuState& st) {
+            st = {};
+            return true;
+        };
+        host.disassembleOne = [](uint32_t addr, Disassembler::Line& out) {
+            out.address = addr;
+            out.nextAddress = addr + 2;
+            out.mnemonic = "NOP";
+            out.hex = "4E71";
+            return true;
+        };
+    }
+
+    bool m_running = true;
+    bool m_paused = true;
+    int m_steps = 0;
+    adm::core::CopperStepReport m_report;
+};
+
+} // namespace
+
+TEST_F(ArCopperStepFixture, StartsAStepWhenPaused)
+{
+    m_interp->ExecuteLine("CSTEP");
+    EXPECT_EQ(m_steps, 1);
+    EXPECT_EQ(AllOutput().find("Error"), std::string::npos);
+}
+
+TEST_F(ArCopperStepFixture, RefusesWhileRunning)
+{
+    m_paused = false;
+    m_interp->ExecuteLine("CSTEP");
+    EXPECT_EQ(m_steps, 0);
+    EXPECT_NE(AllOutput().find("pause the emulator first"), std::string::npos);
+}
+
+TEST_F(ArCopperStepFixture, BannerReportsEachStepOnce)
+{
+    m_report = {1, false, 0xB88C, 0x0180, 0x0FFF, 43, 8};
+    m_interp->OnDebugBreak();
+    EXPECT_NE(AllOutput().find("*** COPPER STEP $0000B88C: 0180 0FFF  MOVE COLOR00 = $0FFF  "
+                               "(line $02B, cck $08) ***"),
+              std::string::npos);
+
+    // The same report again (another kind of break, no new step): no second banner.
+    m_output.clear();
+    m_interp->OnDebugBreak();
+    EXPECT_EQ(AllOutput().find("COPPER STEP"), std::string::npos);
+}
+
+TEST_F(ArCopperStepFixture, BannerSaysWhenTheStepGaveUp)
+{
+    m_report.seq = 1;
+    m_report.gaveUp = true;
+    m_interp->OnDebugBreak();
+    EXPECT_NE(AllOutput().find("the Copper executed nothing in 3 frames"), std::string::npos);
+}
+
+TEST_F(ArInterpreterFixture, CopperStepUnavailableWithoutTheCoreExport)
+{
+    m_interp->ExecuteLine("CSTEP");
+    EXPECT_NE(AllOutput().find("needs core 1.112.0"), std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -2083,16 +2169,17 @@ class ArHardDriveFixture : public ArInterpreterFixture
 protected:
     void ConfigureHost(ArHost& host) override
     {
-        m_configured[0].device = adm::core::HostMountDevice::DH0;
-        m_configured[0].volumeLabel = "DH0";
-        m_configured[1].device = adm::core::HostMountDevice::DH1;
-        m_configured[1].volumeLabel = "DH1";
+        m_configured = {adm::core::DefaultHostMount(adm::core::HostMountDevice::DH0),
+                        adm::core::DefaultHostMount(adm::core::HostMountDevice::DH1)};
         m_effective = m_configured;
         host.getConfiguredHostMounts = [this]() { return m_configured; };
         host.getEffectiveHostMounts = [this]() { return m_effective; };
         host.setHostMount = [this](const adm::core::HostDirectoryMount& mount, std::string&) {
-            m_configured[static_cast<size_t>(mount.device)] = mount;
+            adm::core::EnsureHostMount(m_configured, mount.device) = mount;
             return true;
+        };
+        host.removeHostMount = [this](adm::core::HostMountDevice device, std::string&) {
+            return adm::core::RemoveHostMount(m_configured, device);
         };
         host.applyHostMounts = [this](std::string&) {
             m_effective = m_configured;
@@ -2173,6 +2260,26 @@ protected:
         host.getNetwork = [this]() { return m_network; };
         host.getSoundCard = [this]() { return m_soundCard; };
         host.setSoundCard = [this](const std::string& board) { m_soundCard.board = board; };
+        host.getCd32Fmv = [this]() {
+            ArHost::Cd32FmvInfo info;
+            info.settings = m_fmv;
+            info.modelId = m_fmvModel;
+            info.romAddress = m_fmvRomAddress;
+            if (m_fmvRomFound) {
+                adm::core::RomIdentity rom;
+                rom.identified = true;
+                rom.name = "CD32 Full Motion Video Cartridge ROM";
+                rom.romVersion = 40;
+                rom.romRevision = 30;
+                rom.type = adm::core::kRomTypeCd32Cart;
+                rom.path = "roms/amiga-crt-310-cd32-fmv.rom";
+                info.lookup.rom = rom;
+            } else {
+                info.lookup.problem = "no CD32 FMV ROM in roms";
+            }
+            return info;
+        };
+        host.setCd32Fmv = [this](const adm::core::Cd32FmvSettings& settings) { m_fmv = settings; };
         host.setNetworkSetting = [this](const std::string& key, const std::string& value) {
             if (key == "puae_bsdsocket")
                 m_network.bsdsocket = value == "enabled";
@@ -2194,13 +2301,17 @@ protected:
     ArHost::MidiInfo m_midi;
     ArHost::NetworkInfo m_network;
     ArHost::SoundCardInfo m_soundCard;
+    adm::core::Cd32FmvSettings m_fmv;
+    std::string m_fmvModel = "CD32";
+    std::optional<uint32_t> m_fmvRomAddress;
+    bool m_fmvRomFound = false;
     std::string m_whdloadLaunched;
     ArHost::CdStatus m_cd;
     adm::core::WhdloadSettings m_whdloadSettings;
 
     adm::core::HardDriveControllerRoms m_roms;
-    std::array<adm::core::HostDirectoryMount, 2> m_configured;
-    std::array<adm::core::HostDirectoryMount, 2> m_effective;
+    adm::core::HostMountList m_configured;
+    adm::core::HostMountList m_effective;
     bool m_applied = false;
     bool m_started = false;
     std::optional<adm::core::HostMountDevice> m_opened;
@@ -2246,12 +2357,38 @@ TEST_F(ArHardDriveFixture, SetUnmountOpenRefreshAndListingUseSharedCallbacks)
 
 TEST_F(ArHardDriveFixture, RejectsInvalidSlotPriorityAndOptions)
 {
-    m_interp->ExecuteLine("HD MOUNT DH2 path");
-    EXPECT_NE(AllOutput().find("device must be DH0 or DH1"), std::string::npos);
+    m_interp->ExecuteLine("HD MOUNT DH16 path");
+    EXPECT_NE(AllOutput().find("device must be one of DH0-DH15"), std::string::npos);
     m_interp->ExecuteLine("HD SET DH0 PRI -129");
     EXPECT_NE(AllOutput().find("-128 through 127"), std::string::npos);
     m_interp->ExecuteLine("HD SET DH0 MAGIC");
     EXPECT_NE(AllOutput().find("expected RO"), std::string::npos);
+}
+
+TEST_F(ArHardDriveFixture, MountAddsADriveAndRemoveTakesItOut)
+{
+    m_interp->ExecuteLine("HD MOUNT DH5 C:/Games RO LABEL Games");
+    const auto* added = adm::core::FindHostMount(m_configured, adm::core::HostMountDevice{5});
+    ASSERT_NE(added, nullptr);
+    EXPECT_TRUE(added->enabled);
+    EXPECT_EQ(added->volumeLabel, "Games");
+    ASSERT_EQ(m_configured.size(), 3u);
+    EXPECT_EQ(m_configured.back().device, adm::core::HostMountDevice{5}); // in device order
+
+    m_interp->ExecuteLine("HD");
+    EXPECT_NE(AllOutput().find("DH5"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("'Games'"), std::string::npos) << AllOutput();
+
+    // SET and UNMOUNT change a drive there is; they do not invent one.
+    m_interp->ExecuteLine("HD SET DH9 RO");
+    EXPECT_NE(AllOutput().find("there is no DH9"), std::string::npos) << AllOutput();
+    EXPECT_EQ(m_configured.size(), 3u);
+
+    m_interp->ExecuteLine("HD REMOVE DH5");
+    EXPECT_EQ(adm::core::FindHostMount(m_configured, adm::core::HostMountDevice{5}), nullptr);
+    EXPECT_NE(AllOutput().find("DH5 removed"), std::string::npos) << AllOutput();
+    m_interp->ExecuteLine("HD REMOVE DH5");
+    EXPECT_NE(AllOutput().find("there is no DH5"), std::string::npos) << AllOutput();
 }
 
 TEST_F(ArHardDriveFixture, MountsHardfilesWithControllerUnitAndGeometry)
@@ -2597,6 +2734,47 @@ TEST_F(ArHardDriveFixture, SoundCardPicksTheBoardForTheNextPowerOn)
     EXPECT_NE(AllOutput().find("Usage: SOUNDCARD"), std::string::npos);
 }
 
+TEST_F(ArHardDriveFixture, Cd32FmvSwitchesTheModuleForTheNextPowerOn)
+{
+    m_interp->ExecuteLine("FMV");
+    EXPECT_NE(AllOutput().find("Module:  off"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("! no CD32 FMV ROM in roms"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("not in the machine"), std::string::npos) << AllOutput();
+
+    // On without a ROM: it is set, and the console says the CD32 will start without it.
+    m_interp->ExecuteLine("FMV on");
+    EXPECT_TRUE(m_fmv.enabled);
+    EXPECT_NE(AllOutput().find("next power-on"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("  ! no CD32 FMV ROM"), std::string::npos) << AllOutput();
+
+    m_fmvRomFound = true;
+    m_interp->ExecuteLine("FMV ROM \"C:/roms/fmv.rom\"");
+    EXPECT_EQ(m_fmv.rom, std::filesystem::u8path("C:/roms/fmv.rom"));
+    EXPECT_NE(AllOutput().find("CD32 FMV ROM: CD32 Full Motion Video Cartridge ROM"),
+              std::string::npos)
+        << AllOutput();
+    m_interp->ExecuteLine("FMV ROM auto");
+    EXPECT_TRUE(m_fmv.rom.empty());
+
+    m_fmvRomAddress = 0x200000u;
+    m_interp->ExecuteLine("FMV");
+    EXPECT_NE(AllOutput().find("Module:  on"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("automatic"), std::string::npos) << AllOutput();
+    EXPECT_NE(AllOutput().find("its ROM at $200000"), std::string::npos) << AllOutput();
+
+    m_interp->ExecuteLine("FMV APPLY");
+    EXPECT_TRUE(m_machineRestarted);
+    m_interp->ExecuteLine("FMV OFF");
+    EXPECT_FALSE(m_fmv.enabled);
+    m_interp->ExecuteLine("FMV MAYBE");
+    EXPECT_NE(AllOutput().find("Usage: FMV"), std::string::npos);
+
+    // Another machine is told it takes no module.
+    m_fmvModel = "A1200";
+    m_interp->ExecuteLine("FMV");
+    EXPECT_NE(AllOutput().find("A1200 takes no FMV module"), std::string::npos) << AllOutput();
+}
+
 TEST_F(ArHardDriveFixture, NetworkSetsTheA2065AndUaenetDevice)
 {
     m_network.supported = true;
@@ -2635,16 +2813,21 @@ protected:
     void ConfigureHost(ArHost& host) override
     {
         host.getFrameCount = [this]() { return m_frame; };
-        host.saveState = [this](const std::string& name, bool persist,
-                                std::string& outWarning) -> std::string {
+        host.saveState = [this](const std::string& name, bool persist) {
             m_savedName = name;
             m_savedPersist = persist;
-            outWarning = m_saveWarning;
-            return m_saveError;
+            adm::core::StateOpResult r;
+            r.ok = m_saveError.empty();
+            r.error = m_saveError;
+            r.warning = m_saveWarning;
+            return r;
         };
-        host.loadState = [this](const std::string& name) -> std::string {
+        host.loadState = [this](const std::string& name) {
             m_loadedName = name;
-            return m_loadError;
+            adm::core::StateOpResult r;
+            r.ok = m_loadError.empty();
+            r.error = m_loadError;
+            return r;
         };
         host.deleteState = [this](const std::string& name) {
             m_deletedName = name;
@@ -3639,6 +3822,79 @@ TEST_F(ArFrameTimingFixture, SetsTheModeAndSummarises)
     EXPECT_TRUE(m_log.Empty());
     m_interp->ExecuteLine("FT SIDEWAYS");
     EXPECT_NE(AllOutput().find("Usage: FT"), std::string::npos) << AllOutput();
+}
+
+// The disk commands take their geometry from the disk in DF0: a track read hands back as
+// many sectors as the image has a track, so an HD disk's 3520 sectors are all reachable.
+class ArDiskGeometryFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.readDiskTrack = [this](int, int track, uint8_t* buf, int len) {
+            const int trackBytes = m_trackSectors * 512;
+            const int n = std::min(len, trackBytes);
+            std::memcpy(buf, m_image.data() + static_cast<size_t>(track) * trackBytes,
+                        static_cast<size_t>(n));
+            return n;
+        };
+        host.writeDiskBytes = [this](int, uint32_t offset, const uint8_t* data, uint32_t len) {
+            if (offset + len > m_image.size())
+                return false;
+            std::memcpy(m_image.data() + offset, data, len);
+            return true;
+        };
+    }
+
+    // Every sector starts with its own number, big-endian.
+    void MakeImage(int trackSectors)
+    {
+        m_trackSectors = trackSectors;
+        m_image.assign(static_cast<size_t>(160) * trackSectors * 512, 0);
+        for (size_t s = 0; s < m_image.size() / 512; ++s) {
+            m_image[s * 512] = static_cast<uint8_t>(s >> 8);
+            m_image[s * 512 + 1] = static_cast<uint8_t>(s);
+        }
+    }
+
+    int m_trackSectors = 11;
+    std::vector<uint8_t> m_image;
+};
+
+TEST_F(ArDiskGeometryFixture, HdDiskReadsAndWritesItsLastSector)
+{
+    MakeImage(22);
+    m_interp->ExecuteLine("RS !3519 1 2000");
+    EXPECT_EQ(m_ram[0x1000], 3519 >> 8) << AllOutput();
+    EXPECT_EQ(m_ram[0x1001], 3519 & 0xFF) << AllOutput();
+
+    // Track 159 of an HD disk is sectors 3498-3519.
+    m_interp->ExecuteLine("RT !159 1 4000");
+    EXPECT_EQ(m_ram[0x3000], 3498 >> 8) << AllOutput();
+    EXPECT_EQ(m_ram[0x3001], 3498 & 0xFF) << AllOutput();
+
+    m_ram[0x1000] = 0xAB;
+    m_interp->ExecuteLine("WDS !3519 1 2000");
+    EXPECT_EQ(m_image[3519u * 512], 0xAB) << AllOutput();
+
+    m_output.clear();
+    m_interp->ExecuteLine("RS !3520 1 2000");
+    EXPECT_NE(AllOutput().find("0-!3519"), std::string::npos) << AllOutput();
+}
+
+TEST_F(ArDiskGeometryFixture, DdDiskStopsAtSector1759)
+{
+    MakeImage(11);
+    m_interp->ExecuteLine("RS !1759 1 2000");
+    EXPECT_EQ(m_ram[0x1000], 1759 >> 8) << AllOutput();
+    EXPECT_EQ(m_ram[0x1001], 1759 & 0xFF) << AllOutput();
+
+    m_output.clear();
+    m_interp->ExecuteLine("RS !1760 1 2000");
+    EXPECT_NE(AllOutput().find("0-!1759"), std::string::npos) << AllOutput();
+    m_output.clear();
+    m_interp->ExecuteLine("RB !901120 1 2000");
+    EXPECT_NE(AllOutput().find("0-!901119"), std::string::npos) << AllOutput();
 }
 
 } // namespace

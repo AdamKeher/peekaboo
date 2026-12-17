@@ -1,15 +1,19 @@
 #include "AmigaEmulator.h"
+
 #include "AdfWrapper.h"
 #include "ArMemoryAccess.h"
 #include "AviRecorder.h"
 #include "CdMedia.h"
+#include "Constants.h"
 #include "EmulatorOptions.h"
 #include "ExecIntrospect.h"
 #include "FfmpegRecorder.h"
 #include "HostExecutableLauncher.h"
 #include "KickstartRoms.h"
+#include "Latin1Text.h"
 #include "Logger.h"
 #include "UaeSavestate.h"
+#include "WaveformCapture.h"
 
 #include <miniaudio.h>
 
@@ -95,6 +99,9 @@ void RemoveTempDiskImage(std::string& path)
 #define RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE     58
 #define RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK              12
 #define RETRO_ENVIRONMENT_SET_CONTROLLER_INFO                35
+#define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO                 32
+#define RETRO_ENVIRONMENT_SET_GEOMETRY                       37
+#define RETRO_DEVICE_NONE                                    0
 #define RETRO_DEVICE_JOYPAD                                  1
 #define RETRO_DEVICE_MOUSE                                   2
 #define RETRO_DEVICE_KEYBOARD                                3
@@ -615,6 +622,10 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
         // Port 1 stays unregistered until set_joystick asks for the Amiga's port 0,
         // so the emulated mouse keeps that port by default.
         m_joypadPortActive[1] = false;
+        m_hostClaimedPort1 = false;
+        m_padHeldKeys.clear();
+        m_registeredPortDevice[0] = m_registeredPortDevice[1] = 0;
+        ApplyPortDevices(true);
     }
 
     SetModel(m_currentModel);
@@ -692,6 +703,36 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     m_adm_get_reg_write_events = (adm_get_reg_write_events_t)loadSym("adm_get_reg_write_events");
     m_adm_clear_reg_write_events =
         (adm_clear_reg_write_events_t)loadSym("adm_clear_reg_write_events");
+    m_adm_get_reg_writes_since = (adm_get_since_t)loadSym("adm_get_reg_writes_since"); // 1.123
+    m_adm_get_irq_events_since = (adm_get_since_t)loadSym("adm_get_irq_events_since"); // 1.123
+    m_adm_freeze_cartridge = (adm_int_void_t)loadSym("adm_freeze_cartridge");          // 1.124
+    m_adm_get_cartridge = (adm_int_void_t)loadSym("adm_get_cartridge");                // 1.124
+    m_adm_set_rtc_fixed = (adm_set_rtc_fixed_t)loadSym("adm_set_rtc_fixed");           // 1.125
+    m_adm_clipboard_set_sharing =
+        (adm_clipboard_set_sharing_t)loadSym("adm_clipboard_set_sharing"); // 1.126
+    m_adm_clipboard_get_status = (adm_int_void_t)loadSym("adm_clipboard_get_status");
+    m_adm_clipboard_set_host_text =
+        (adm_clipboard_set_host_text_t)loadSym("adm_clipboard_set_host_text");
+    m_adm_clipboard_get_guest_text =
+        (adm_clipboard_get_guest_text_t)loadSym("adm_clipboard_get_guest_text");
+    m_adm_clipboard_get_delivered =
+        (adm_clipboard_get_delivered_t)loadSym("adm_clipboard_get_delivered");
+    m_adm_clipboard_set_host_iff =
+        (adm_clipboard_set_host_iff_t)loadSym("adm_clipboard_set_host_iff"); // 1.134
+    m_adm_clipboard_get_guest_kind =
+        (adm_clipboard_get_guest_kind_t)loadSym("adm_clipboard_get_guest_kind");
+    m_adm_clipboard_get_guest_iff =
+        (adm_clipboard_get_guest_iff_t)loadSym("adm_clipboard_get_guest_iff");
+    m_adm_pcmcia_insert = (adm_pcmcia_insert_t)loadSym("adm_pcmcia_insert"); // 1.135
+    m_adm_pcmcia_eject = (adm_int_void_t)loadSym("adm_pcmcia_eject");
+    m_adm_pcmcia_get_state = (adm_pcmcia_get_state_t)loadSym("adm_pcmcia_get_state");
+    // 1.139
+    m_adm_peek_custom_word = (adm_peek_custom_word_t)loadSym("adm_peek_custom_word");
+    m_adm_set_drive_type = (adm_set_drive_type_t)loadSym("adm_set_drive_type"); // 1.126
+    m_adm_get_drive_type = (adm_get_drive_type_t)loadSym("adm_get_drive_type"); // 1.126
+    // Read by the boot ROM decision at the next machine start, so before any machine starts.
+    if (m_adm_clipboard_set_sharing)
+        m_adm_clipboard_set_sharing(m_clipboardSharing ? 1 : 0);
 
     // Resolve CPU trace API
     m_adm_set_cpu_trace_enabled = (adm_set_cpu_trace_enabled_t)loadSym("adm_set_cpu_trace_enabled");
@@ -715,6 +756,22 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     m_adm_get_debug_resource_generation =
         (adm_get_debug_resource_generation_t)loadSym("adm_get_debug_resource_generation");
     m_adm_clear_debug_resources = (adm_clear_debug_resources_t)loadSym("adm_clear_debug_resources");
+    m_adm_get_debug_draw = (adm_get_debug_draw_t)loadSym("adm_get_debug_draw");
+    m_adm_clear_debug_draw = (adm_clear_debug_draw_t)loadSym("adm_clear_debug_draw");
+    m_adm_rev_supported = (adm_rev_supported_t)loadSym("adm_rev_supported");
+    m_adm_rev_set_ring = (adm_rev_set_ring_t)loadSym("adm_rev_set_ring");
+    m_adm_rev_get_icount = (adm_rev_get_icount_t)loadSym("adm_rev_get_icount");
+    m_adm_rev_set_icount = (adm_rev_set_icount_t)loadSym("adm_rev_set_icount");
+    m_adm_rev_ring_pc = (adm_rev_ring_pc_t)loadSym("adm_rev_ring_pc");
+    m_adm_rev_ring_find = (adm_rev_ring_find_t)loadSym("adm_rev_ring_find");
+    m_adm_rev_arm_stop = (adm_rev_arm_stop_t)loadSym("adm_rev_arm_stop");
+    m_adm_rev_cancel_stop = (adm_rev_cancel_stop_t)loadSym("adm_rev_cancel_stop");
+    m_adm_rev_get_status = (adm_rev_get_status_t)loadSym("adm_rev_get_status");
+    m_adm_rev_set_quiet = (adm_rev_set_quiet_t)loadSym("adm_rev_set_quiet");
+    m_adm_rev_frame_start_icount =
+        (adm_rev_frame_start_icount_t)loadSym("adm_rev_frame_start_icount");
+    m_adm_rev_set_wlog = (adm_rev_set_wlog_t)loadSym("adm_rev_set_wlog");
+    m_adm_rev_get_wlog = (adm_rev_get_wlog_t)loadSym("adm_rev_get_wlog");
     m_adm_set_force_boot_rom = (adm_set_force_boot_rom_t)loadSym("adm_set_force_boot_rom");
     m_adm_get_debug_gate_info = (adm_get_debug_gate_info_t)loadSym("adm_get_debug_gate_info");
 
@@ -776,6 +833,27 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
         (adm_get_frame_timing_sites_t)loadSym("adm_get_frame_timing_sites");
     if (m_adm_set_frame_timing && m_frameTimingMode != core::FrameTimingMode::Off)
         m_adm_set_frame_timing(static_cast<int>(m_frameTimingMode));
+    m_adm_copper_step_arm = (adm_copper_step_arm_t)loadSym("adm_copper_step_arm");
+    m_adm_copper_release = (adm_copper_release_t)loadSym("adm_copper_release");
+    m_adm_get_copper_hold = (adm_get_copper_hold_t)loadSym("adm_get_copper_hold");
+    m_adm_get_copper_step_hit = (adm_get_copper_step_hit_t)loadSym("adm_get_copper_step_hit");
+    m_adm_set_cpu_wait = (adm_set_cpu_wait_t)loadSym("adm_set_cpu_wait");
+    m_adm_get_cpu_wait_state = (adm_get_cpu_wait_state_t)loadSym("adm_get_cpu_wait_state");
+    m_adm_get_cpu_wait_frame = (adm_get_cpu_wait_frame_t)loadSym("adm_get_cpu_wait_frame");
+    if (m_adm_set_cpu_wait && m_cpuWaitCapture)
+        m_adm_set_cpu_wait(1);
+    m_adm_set_chipcheck = (adm_set_chipcheck_t)loadSym("adm_set_chipcheck");
+    m_adm_get_chipcheck_state = (adm_get_chipcheck_state_t)loadSym("adm_get_chipcheck_state");
+    m_adm_get_chipcheck = (adm_get_chipcheck_t)loadSym("adm_get_chipcheck");
+    m_adm_clear_chipcheck = (adm_clear_chipcheck_t)loadSym("adm_clear_chipcheck");
+    if (m_adm_set_chipcheck && m_chipChecks)
+        m_adm_set_chipcheck(1);
+    m_adm_set_smc = (adm_set_smc_t)loadSym("adm_set_smc");
+    m_adm_get_smc_state = (adm_get_smc_state_t)loadSym("adm_get_smc_state");
+    m_adm_get_smc = (adm_get_smc_t)loadSym("adm_get_smc");
+    m_adm_clear_smc = (adm_clear_smc_t)loadSym("adm_clear_smc");
+    if (m_adm_set_smc && m_smc)
+        m_adm_set_smc(1);
     m_adm_set_index_capture = (adm_set_index_capture_t)loadSym("adm_set_index_capture");
     m_adm_get_index_capture = (adm_get_index_capture_t)loadSym("adm_get_index_capture");
     m_adm_get_index_frame = (adm_get_index_frame_t)loadSym("adm_get_index_frame");
@@ -851,6 +929,30 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     m_adm_protect_clear = (adm_protect_clear_t)loadSym("adm_protect_clear");
     m_adm_protect_count = (int*)loadSym("adm_protect_count");
 
+    // Fault injection (core 1.131.2); LoadCore arms the rules again once the core is loaded.
+    m_adm_fault_bus_set = (adm_fault_bus_set_t)loadSym("adm_fault_bus_set");
+    m_adm_fault_bus_get = (adm_fault_bus_get_t)loadSym("adm_fault_bus_get");
+    m_adm_fault_bus_last = (adm_fault_bus_last_t)loadSym("adm_fault_bus_last");
+    m_adm_fault_disk_set = (adm_fault_disk_set_t)loadSym("adm_fault_disk_set");
+    m_adm_fault_disk_get = (adm_fault_disk_get_t)loadSym("adm_fault_disk_get");
+    if (!m_adm_fault_bus_get || !m_adm_fault_bus_last || !m_adm_fault_disk_set ||
+        !m_adm_fault_disk_get)
+        m_adm_fault_bus_set = nullptr; // all or nothing: HasFaultInjection() reads this one
+
+    // The CD command trace and the bus error ring (core 1.132.0).
+    m_adm_cdtrace_get = (adm_cdtrace_get_t)loadSym("adm_cdtrace_get");
+    m_adm_cdtrace_clear = (adm_cdtrace_clear_t)loadSym("adm_cdtrace_clear");
+    if (!m_adm_cdtrace_clear)
+        m_adm_cdtrace_get = nullptr; // HasCdTrace() reads this one
+    m_adm_get_bus_events_since = (adm_get_since_t)loadSym("adm_get_bus_events_since");
+
+    // The CPU test mode (core 1.133.0).
+    m_adm_cputest_begin = (adm_cputest_begin_t)loadSym("adm_cputest_begin");
+    m_adm_cputest_run = (adm_cputest_run_t)loadSym("adm_cputest_run");
+    m_adm_cputest_end = (adm_cputest_end_t)loadSym("adm_cputest_end");
+    if (!m_adm_cputest_begin || !m_adm_cputest_end)
+        m_adm_cputest_run = nullptr; // HasCpuTestMode() reads this one
+
     // Re-assert the Bartman force-boot-rom flag on every core load so the uaelib debug gate
     // is present from the next machine boot when the user has enabled the feature.
     if (m_adm_set_force_boot_rom)
@@ -873,6 +975,7 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
     core::Logger::Info("Emulator: PuAE ADM version: {}", m_coreVersionString);
 
     m_coreLoaded = true;
+    ArmFaults(); // the fault rules outlive a core reload
     {
         // The exports are resolved: off-thread callers (ExtractArchive) may enter the DLL again.
         std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
@@ -884,6 +987,9 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
 void AmigaEmulator::UnloadCore()
 {
     ActiveInstanceScope _g(this);
+    if (m_cpuTestOn && m_adm_cputest_end) // the machine's memory map back before anything else
+        m_adm_cputest_end();
+    m_cpuTestOn = false;
 
     // A background archive extraction (the CD Drive window's worker) is inside this DLL;
     // FreeLibrary() under it would take that thread down with the mapping. Wait it out here
@@ -903,6 +1009,9 @@ void AmigaEmulator::UnloadCore()
     // A film cannot outlive the machine it was recording: close it here so the file is left
     // complete (headers patched, index written) rather than as a truncated stub.
     EndVideoCapture({});
+    // Nor a waveform.
+    if (IsWaveformActive())
+        StopWaveform();
 
     // Preserve a final KPrintF fragment even when it did not end with a newline.
     if (m_coreLoaded) {
@@ -950,6 +1059,18 @@ void AmigaEmulator::UnloadCore()
         m_adm_protect_set = nullptr;
         m_adm_protect_clear = nullptr;
         m_adm_protect_count = nullptr;
+        m_adm_fault_bus_set = nullptr;
+        m_adm_fault_bus_get = nullptr;
+        m_adm_fault_bus_last = nullptr;
+        m_adm_fault_disk_set = nullptr;
+        m_adm_fault_disk_get = nullptr;
+        m_adm_cdtrace_get = nullptr;
+        m_adm_cdtrace_clear = nullptr;
+        m_adm_get_bus_events_since = nullptr;
+        m_adm_cputest_begin = nullptr;
+        m_adm_cputest_run = nullptr;
+        m_adm_cputest_end = nullptr;
+        m_cpuTestOn = false;
         m_adm_get_cpu_state = nullptr;
         m_adm_get_cpu_ext_state = nullptr;
         m_adm_debug_command = nullptr;
@@ -1007,6 +1128,32 @@ void AmigaEmulator::UnloadCore()
         m_copperExecOverflow = false;
         m_adm_get_reg_write_events = nullptr;
         m_adm_clear_reg_write_events = nullptr;
+        m_adm_get_reg_writes_since = nullptr;
+        m_adm_get_irq_events_since = nullptr;
+        m_adm_freeze_cartridge = nullptr;
+        m_adm_get_cartridge = nullptr;
+        m_adm_set_rtc_fixed = nullptr;
+        m_adm_clipboard_set_sharing = nullptr;
+        m_adm_clipboard_get_status = nullptr;
+        m_adm_clipboard_set_host_text = nullptr;
+        m_adm_clipboard_get_guest_text = nullptr;
+        m_adm_clipboard_get_delivered = nullptr;
+        m_adm_clipboard_set_host_iff = nullptr;
+        m_adm_clipboard_get_guest_kind = nullptr;
+        m_adm_clipboard_get_guest_iff = nullptr;
+        m_adm_pcmcia_insert = nullptr;
+        m_adm_pcmcia_eject = nullptr;
+        m_adm_pcmcia_get_state = nullptr;
+        m_adm_peek_custom_word = nullptr;
+        m_adm_set_drive_type = nullptr;
+        m_adm_get_drive_type = nullptr;
+        m_tapIrq = m_tapRegs = false;
+        m_tappedIrq.clear();
+        m_tappedRegs.clear();
+        m_tapCd = m_tapBus = false;
+        m_tappedCd.clear();
+        m_tappedBus.clear();
+        m_tapCdTaken.clear();
         m_regWriteEvents.clear();
         m_regWriteEvents.shrink_to_fit();
         m_regWriteEventCount = 0;
@@ -1069,6 +1216,21 @@ void AmigaEmulator::UnloadCore()
         m_adm_get_frame_timing_state = nullptr;
         m_adm_drain_frame_timing = nullptr;
         m_adm_get_frame_timing_sites = nullptr;
+        m_adm_copper_step_arm = nullptr;
+        m_adm_copper_release = nullptr;
+        m_adm_get_copper_hold = nullptr;
+        m_adm_get_copper_step_hit = nullptr;
+        m_adm_set_cpu_wait = nullptr;
+        m_adm_get_cpu_wait_state = nullptr;
+        m_adm_get_cpu_wait_frame = nullptr;
+        m_adm_set_chipcheck = nullptr;
+        m_adm_get_chipcheck_state = nullptr;
+        m_adm_get_chipcheck = nullptr;
+        m_adm_clear_chipcheck = nullptr;
+        m_adm_set_smc = nullptr;
+        m_adm_get_smc_state = nullptr;
+        m_adm_get_smc = nullptr;
+        m_adm_clear_smc = nullptr;
         m_adm_set_index_capture = nullptr;
         m_adm_get_index_capture = nullptr;
         m_adm_get_index_frame = nullptr;
@@ -1108,6 +1270,21 @@ void AmigaEmulator::UnloadCore()
         m_adm_get_debug_resources = nullptr;
         m_adm_get_debug_resource_generation = nullptr;
         m_adm_clear_debug_resources = nullptr;
+        m_adm_get_debug_draw = nullptr;
+        m_adm_clear_debug_draw = nullptr;
+        m_adm_rev_supported = nullptr;
+        m_adm_rev_set_ring = nullptr;
+        m_adm_rev_get_icount = nullptr;
+        m_adm_rev_set_icount = nullptr;
+        m_adm_rev_ring_pc = nullptr;
+        m_adm_rev_ring_find = nullptr;
+        m_adm_rev_arm_stop = nullptr;
+        m_adm_rev_cancel_stop = nullptr;
+        m_adm_rev_get_status = nullptr;
+        m_adm_rev_set_quiet = nullptr;
+        m_adm_rev_frame_start_icount = nullptr;
+        m_adm_rev_set_wlog = nullptr;
+        m_adm_rev_get_wlog = nullptr;
         m_adm_set_force_boot_rom = nullptr;
         m_adm_get_debug_gate_info = nullptr;
         m_diskWriteEventCount = 0;
@@ -1193,6 +1370,10 @@ bool AmigaEmulator::ReinitCore()
         m_retro_set_controller_port_device(0, device);
         m_joypadPortActive[0] = true;
         m_joypadPortActive[1] = false; // re-registered on demand by set_joystick
+        m_hostClaimedPort1 = false;
+        m_padHeldKeys.clear();
+        m_registeredPortDevice[0] = m_registeredPortDevice[1] = 0;
+        ApplyPortDevices(true);
     }
 
     SetModel(m_currentModel);
@@ -1505,6 +1686,9 @@ void AmigaEmulator::FlushSerialLogLine()
                                  "KPrintF breakpoint hit: \"" + m_kprintfHit.text + "\"");
     }
 
+    m_serialLines.emplace_back(++m_serialLineSeq, m_serialLogLine);
+    while (m_serialLines.size() > 256)
+        m_serialLines.pop_front();
     m_serialLogLine.clear();
 }
 
@@ -1929,6 +2113,231 @@ void AmigaEmulator::ReapplyCoreDebugState() const
     // The channel mask is core state too, back to all four on a fresh core.
     if (m_forceSilent && m_adm_set_audio_channel_mask)
         m_adm_set_audio_channel_mask(0);
+    // A fixed clock restarts from its time with each machine, before Kickstart reads it.
+    if (m_adm_set_rtc_fixed)
+        m_adm_set_rtc_fixed(static_cast<long long>(m_fixedRtc));
+}
+
+bool AmigaEmulator::SetFixedRtc(int64_t seconds)
+{
+    m_fixedRtc = seconds < 0 ? 0 : seconds;
+    if (!m_adm_set_rtc_fixed)
+        return !m_coreLoaded; // applied when a core that can is loaded
+    m_adm_set_rtc_fixed(static_cast<long long>(m_fixedRtc));
+    return true;
+}
+
+void AmigaEmulator::SetClipboardSharing(bool on)
+{
+    m_clipboardSharing = on;
+    if (m_adm_clipboard_set_sharing)
+        m_adm_clipboard_set_sharing(on ? 1 : 0);
+}
+
+AmigaEmulator::ClipboardStatus AmigaEmulator::GetClipboardStatus() const
+{
+    ClipboardStatus s;
+    s.sharing = m_clipboardSharing;
+    if (m_adm_clipboard_get_status) {
+        const int bits = m_adm_clipboard_get_status();
+        s.amigaReady = (bits & 2) != 0;
+        s.hostTextWaiting = (bits & 4) != 0;
+    }
+    if (m_adm_clipboard_get_guest_text) {
+        unsigned int seq = 0;
+        m_adm_clipboard_get_guest_text(nullptr, 0, &seq);
+        s.amigaWrites = seq;
+    }
+    if (m_adm_clipboard_get_delivered)
+        s.delivered = m_adm_clipboard_get_delivered();
+    if (m_adm_clipboard_get_guest_kind)
+        s.amigaPicture = m_adm_clipboard_get_guest_kind(nullptr) == 2;
+    return s;
+}
+
+bool AmigaEmulator::PutAmigaClipboardText(const std::string& utf8)
+{
+    if (!m_adm_clipboard_set_host_text)
+        return false;
+    return m_adm_clipboard_set_host_text(core::Utf8ToLatin1(utf8).c_str()) != 0;
+}
+
+bool AmigaEmulator::GetAmigaClipboardText(std::string& utf8, uint32_t* writes) const
+{
+    if (writes)
+        *writes = 0;
+    if (!m_adm_clipboard_get_guest_text)
+        return false;
+    unsigned int seq = 0;
+    const int len = m_adm_clipboard_get_guest_text(nullptr, 0, &seq);
+    if (writes)
+        *writes = seq;
+    if (len < 0)
+        return false;
+    std::string latin1(static_cast<size_t>(len) + 1, '\0');
+    m_adm_clipboard_get_guest_text(latin1.data(), len + 1, nullptr);
+    latin1.resize(static_cast<size_t>(len));
+    utf8 = core::Latin1ToUtf8(latin1);
+    return true;
+}
+
+namespace {
+
+std::string PcmciaPathUtf8(const std::filesystem::path& path)
+{
+    const auto value = path.u8string();
+    return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
+} // namespace
+
+AmigaEmulator::PcmciaStatus AmigaEmulator::GetPcmciaStatus() const
+{
+    PcmciaStatus s;
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_pcmcia_get_state)
+        return s;
+    int kind = 0, readOnly = 0, pending = 0, flags = 0;
+    char path[1024] = {};
+    const int slot = m_adm_pcmcia_get_state(&kind, &readOnly, &pending, &flags, path, sizeof(path));
+    s.hasSlot = slot >= 0;
+    s.kind = slot > 0 && kind >= 1 && kind <= 3 ? static_cast<PcmciaCardKind>(kind)
+                                                : PcmciaCardKind::None;
+    s.readOnly = slot > 0 && readOnly != 0;
+    s.insertPending = pending == 1;
+    s.ejectPending = pending == 2;
+    s.lastInsertFailed = (flags & 1) != 0;
+    s.memoryHidden = slot > 0 && (flags & 2) != 0;
+    if (path[0])
+        s.image = std::filesystem::path(
+            std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
+    return s;
+}
+
+bool AmigaEmulator::InsertPcmciaCard(PcmciaCardKind kind, const std::filesystem::path& image,
+                                     bool readOnly, std::string& error)
+{
+    if (!m_adm_pcmcia_insert) {
+        error = "this core cannot change PCMCIA cards (needs core 1.135.0)";
+        return false;
+    }
+    if (!m_coreLoaded || !m_gameLoaded) {
+        error = "no machine is running";
+        return false;
+    }
+    if (kind != PcmciaCardKind::Sram && kind != PcmciaCardKind::CompactFlash) {
+        error = "a card is SRAM or CompactFlash";
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(image, ec)) {
+        error = "no such file: " + PcmciaPathUtf8(image);
+        return false;
+    }
+    const auto size = std::filesystem::file_size(image, ec);
+    if (ec || size == 0) {
+        error = "the image is empty: " + PcmciaPathUtf8(image);
+        return false;
+    }
+    if (kind == PcmciaCardKind::Sram && size > (4u << 20) + (256u << 10)) {
+        error = "an SRAM card holds at most 4 MB (and 256 KB of attribute memory)";
+        return false;
+    }
+    const std::string path = PcmciaPathUtf8(image);
+    const int rc = m_adm_pcmcia_insert(static_cast<int>(kind), path.c_str(), readOnly ? 1 : 0);
+    if (rc == -1) {
+        error = "this machine has no PCMCIA slot (the A600 and A1200 have one)";
+        return false;
+    }
+    if (rc != 0) {
+        error = "the core refused the card (path too long?)";
+        return false;
+    }
+    core::Logger::Info("Emulator: PCMCIA: {} card '{}' going in{}", PcmciaCardKindName(kind), path,
+                       readOnly ? " (read-only)" : "");
+    return true;
+}
+
+bool AmigaEmulator::EjectPcmciaCard(std::string& error)
+{
+    if (!m_adm_pcmcia_eject) {
+        error = "this core cannot change PCMCIA cards (needs core 1.135.0)";
+        return false;
+    }
+    if (!m_coreLoaded || !m_gameLoaded) {
+        error = "no machine is running";
+        return false;
+    }
+    if (m_adm_pcmcia_eject() != 0) {
+        error = "this machine has no PCMCIA slot (the A600 and A1200 have one)";
+        return false;
+    }
+    core::Logger::Info("Emulator: PCMCIA: card coming out");
+    return true;
+}
+
+bool AmigaEmulator::CreateBlankSramCard(const std::filesystem::path& image, size_t bytes,
+                                        std::string& error)
+{
+    if (bytes == 0 || bytes > (4u << 20)) {
+        error = "an SRAM card is 1 byte to 4 MB";
+        return false;
+    }
+    std::ofstream out(image, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        error = "cannot write " + PcmciaPathUtf8(image);
+        return false;
+    }
+    const std::vector<char> zeros(bytes, 0);
+    out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    if (!out) {
+        error = "cannot write " + PcmciaPathUtf8(image);
+        return false;
+    }
+    return true;
+}
+
+int AmigaEmulator::PutAmigaClipboardIff(const std::vector<uint8_t>& form)
+{
+    if (!m_adm_clipboard_set_host_iff || form.size() > 10000000)
+        return -1;
+    return m_adm_clipboard_set_host_iff(form.data(), static_cast<int>(form.size()));
+}
+
+int AmigaEmulator::PutAmigaClipboardPicture(const uint8_t* rgb, int width, int height)
+{
+    if (!m_adm_clipboard_set_host_iff)
+        return -1;
+    const auto form = core::EncodeIlbm(rgb, width, height);
+    return form.empty() ? -1 : PutAmigaClipboardIff(form);
+}
+
+bool AmigaEmulator::GetAmigaClipboardIff(std::vector<uint8_t>& form, uint32_t* writes) const
+{
+    if (writes)
+        *writes = 0;
+    if (!m_adm_clipboard_get_guest_iff || !m_adm_clipboard_get_guest_kind)
+        return false;
+    unsigned int seq = 0;
+    m_adm_clipboard_get_guest_kind(&seq);
+    if (writes)
+        *writes = seq;
+    const int len = m_adm_clipboard_get_guest_iff(nullptr, 0);
+    if (len < 0)
+        return false;
+    form.resize(static_cast<size_t>(len));
+    m_adm_clipboard_get_guest_iff(form.data(), len);
+    return true;
+}
+
+bool AmigaEmulator::GetAmigaClipboardPicture(core::IlbmImage& picture, std::string& error,
+                                             uint32_t* writes) const
+{
+    std::vector<uint8_t> form;
+    if (!GetAmigaClipboardIff(form, writes)) {
+        error = "the Amiga's clipboard holds no picture";
+        return false;
+    }
+    return core::DecodeIlbm(form.data(), form.size(), picture, error);
 }
 
 void AmigaEmulator::SetCpuTraceEnabled(bool enabled)
@@ -2004,6 +2413,120 @@ void AmigaEmulator::ArmDebugDmaForCapture()
     m_captureArmedDebugDma = true;
 }
 
+bool AmigaEmulator::StartWaveform(const core::WaveformOptions& options, std::string& error)
+{
+    if (m_waveform && m_waveform->Active()) {
+        error = "a waveform capture is already running, to " + m_waveform->Options().path +
+                "; stop it first";
+        return false;
+    }
+    if (!m_coreLoaded || !IsGameLoaded()) {
+        error = "no machine is running";
+        return false;
+    }
+    if (!HasDmaDebug()) {
+        error = "this core does not record DMA slots";
+        return false;
+    }
+    core::WaveformOptions o = options;
+    o.ntsc = GetTargetFps() > 55.0;
+    o.cycleExact = IsCpuWaitCycleExact();
+    o.producer = fmt::format("Peekaboo {} (core {})", core::constants::AppVersion,
+                             GetCoreVersion().empty() ? "?" : GetCoreVersion());
+    auto capture = std::make_unique<core::WaveformCapture>();
+    if (!capture->Start(o, error))
+        return false;
+    m_waveform = std::move(capture);
+    // The record and the trace, from the next frame on. Each is turned back off at the end only
+    // if this turned it on.
+    m_waveArmedDebugDma = false;
+    if (GetDebugDma() == 0) {
+        SetDebugDma(1);
+        m_waveArmedDebugDma = true;
+    }
+    m_waveArmedCpuTrace = false;
+    if (!IsCpuTraceEnabled()) {
+        SetCpuTraceEnabled(true);
+        m_waveArmedCpuTrace = true;
+    }
+    core::Logger::Info("Waveform: armed, {} -> {}", core::DescribeWaveformOptions(o), o.path);
+    return true;
+}
+
+void AmigaEmulator::ReleaseWaveformTaps()
+{
+    if (m_waveArmedDebugDma && m_coreLoaded && HasDmaDebug())
+        SetDebugDma(0);
+    m_waveArmedDebugDma = false;
+    if (m_waveArmedCpuTrace && m_coreLoaded)
+        SetCpuTraceEnabled(false);
+    m_waveArmedCpuTrace = false;
+}
+
+core::WaveformStatus AmigaEmulator::StopWaveform()
+{
+    if (!m_waveform)
+        return {};
+    const bool wasActive = m_waveform->Active();
+    core::WaveformStatus s = m_waveform->Stop();
+    if (wasActive) {
+        ReleaseWaveformTaps();
+        core::Logger::Info("Waveform: stopped, {} frames, {} colour clocks, {} bytes -> {}",
+                           s.framesWritten, s.clocks, s.bytes, s.path);
+    }
+    return s;
+}
+
+core::WaveformStatus AmigaEmulator::GetWaveformStatus() const
+{
+    return m_waveform ? m_waveform->Status() : core::WaveformStatus{};
+}
+
+bool AmigaEmulator::IsWaveformActive() const { return m_waveform && m_waveform->Active(); }
+
+void AmigaEmulator::PumpWaveform()
+{
+    if (!m_waveform || !m_waveform->Active())
+        return;
+    core::WaveformFrame f;
+    f.frame = m_totalFrameCount;
+    f.whole = IsDmaRecordWholeFrame();
+    DmaSlotRecord* recs = nullptr;
+    int hc = 0, vc = 0;
+    if (GetDmaRecord(&recs, hc, vc) && recs) {
+        f.records = recs;
+        f.hposCount = hc;
+        f.vposCount = vc;
+    }
+    f.haveCycles = m_prevFrameStartCycle != 0 && m_frameStartCycle != 0;
+    f.startCycle = m_prevFrameStartCycle;
+    f.endCycle = m_frameStartCycle;
+    f.trace = m_cpuTrace;
+    f.traceCount = m_cpuTraceCount;
+    f.traceOverflow = m_cpuTraceOverflow;
+    f.writes = m_regWriteEvents.empty() ? nullptr : m_regWriteEvents.data();
+    f.writeCount = m_regWriteEvents.empty() ? 0 : m_regWriteEventCount;
+    m_waveform->OnFrame(f);
+
+    if (!m_waveform->Active()) {
+        ReleaseWaveformTaps();
+        const auto s = m_waveform->Status();
+        core::Logger::Info("Waveform: done, {} frames, {} colour clocks, {} bytes -> {}",
+                           s.framesWritten, s.clocks, s.bytes, s.path);
+        return;
+    }
+    // Another consumer dropping the record (a window closing, turbo) costs the next frame, which
+    // the capture writes as a gap; it is back on for the one after.
+    if (GetDebugDma() == 0) {
+        SetDebugDma(1);
+        m_waveArmedDebugDma = true;
+    }
+    if (!IsCpuTraceEnabled()) {
+        SetCpuTraceEnabled(true);
+        m_waveArmedCpuTrace = true;
+    }
+}
+
 int AmigaEmulator::ReadDiskTrack(int drive, int track, uint8_t* buf, int buflen) const
 {
     if (!m_adm_read_disk_track)
@@ -2019,16 +2542,24 @@ bool AmigaEmulator::WriteDiskBytes(int drive, uint32_t diskByteOffset, const uin
     if (drive < 0 || drive > 3)
         return false;
 
-    constexpr int kTrackSize = 11 * 512; // 5632
+    // A track read hands back as many sectors as the image has a track - 11 on a DD disk,
+    // 22 on an HD one - so track 0 says which this is. Rebuilding an HD disk at DD size
+    // would cut it in half.
+    constexpr int kMaxTrackSize = 22 * 512;
     constexpr int kNumTracks = 160;
-    constexpr uint32_t kDiskTotal = (uint32_t)kNumTracks * kTrackSize;
+    std::vector<uint8_t> probe(kMaxTrackSize);
+    const int trackSize =
+        m_adm_read_disk_track(drive, 0, probe.data(), kMaxTrackSize) >= kMaxTrackSize
+            ? kMaxTrackSize
+            : 11 * 512;
+    const uint32_t diskTotal = static_cast<uint32_t>(kNumTracks) * trackSize;
 
-    if (diskByteOffset + numBytes > kDiskTotal)
+    if (diskByteOffset + numBytes > diskTotal)
         return false;
 
-    std::vector<uint8_t> adf(kDiskTotal, 0);
+    std::vector<uint8_t> adf(diskTotal, 0);
     for (int t = 0; t < kNumTracks; t++)
-        m_adm_read_disk_track(drive, t, adf.data() + t * kTrackSize, kTrackSize);
+        m_adm_read_disk_track(drive, t, adf.data() + t * trackSize, trackSize);
 
     memcpy(adf.data() + diskByteOffset, data, numBytes);
     return InsertDisk(drive, adf);
@@ -2158,7 +2689,8 @@ bool IsMachineDerivedVariable(const std::string& key)
 // would only be misleading - ResolveCoreVariable() never gets that far.
 bool IsCoreVariableOverridden(const std::string& key)
 {
-    return IsMachineDerivedVariable(key) || !core::EmulatorOptionDefault(key).empty();
+    return IsMachineDerivedVariable(key) || !core::EmulatorOptionDefault(key).empty() ||
+           !core::AnalogMouseCoreValue(core::AnalogMouseConfig{}, key).empty();
 }
 
 // Split the core's newline-separated list export into a vector, dropping the
@@ -2309,32 +2841,38 @@ bool AmigaEmulator::GetCustomRegisters(core::Custom& outCustom) const
         }
     }
 
-    {
-        auto* bank = reinterpret_cast<UAEAddrBank*>(m_customBankPtr);
-        if (bank->wget) {
-            typedef uint32_t (*uae_wget_t)(uint32_t);
-            uae_wget_t uae_wget = reinterpret_cast<uae_wget_t>(bank->wget);
-
-            // Only read registers that are explicitly safe (no side effects on read)
-            // and where the read value (hardware state) is more useful than the written value.
-            auto safe_read = [&](uint32_t offset) {
-                buffer[offset / 2] = static_cast<uint16_t>(uae_wget(0xDFF000 + offset));
-            };
-
-            safe_read(0x002); // DMACONR
-            safe_read(0x004); // VPOSR
-            safe_read(0x006); // VHPOSR
-            safe_read(0x00A); // JOY0DAT
-            safe_read(0x00C); // JOY1DAT
-            safe_read(0x010); // ADKCONR
-            safe_read(0x012); // POT0DAT
-            safe_read(0x014); // POT1DAT
-            safe_read(0x016); // POTGOR
-            safe_read(0x01C); // INTENAR
-            safe_read(0x01E); // INTREQR
-            safe_read(0x07C); // DENISEID
-            safe_read(0x1DA); // HHPOSR
+    // The registers only hardware writes, where the read value is the one worth showing. Core
+    // 1.139.0 peeks them without side effects. The bank's wget is the CPU's own read: on OCS it
+    // takes DENISEID and HHPOSR for write-only registers and writes the chip bus into them, which
+    // the register log showed as CPU writes every time the debugger looked. An older core keeps
+    // that read for the registers every chipset has, and leaves those two at what was written.
+    static constexpr uint32_t kReadable[] = {
+        0x002, // DMACONR
+        0x004, // VPOSR
+        0x006, // VHPOSR
+        0x00A, // JOY0DAT
+        0x00C, // JOY1DAT
+        0x010, // ADKCONR
+        0x012, // POT0DAT
+        0x014, // POT1DAT
+        0x016, // POTGOR
+        0x01C, // INTENAR
+        0x01E, // INTREQR
+        0x07C, // DENISEID (ECS Denise and AGA)
+        0x1DA, // HHPOSR (ECS Agnus)
+    };
+    if (m_adm_peek_custom_word) {
+        for (uint32_t offset : kReadable) {
+            uint16_t v = 0;
+            if (m_adm_peek_custom_word(offset, &v))
+                buffer[offset / 2] = v;
         }
+    } else if (auto* bank = reinterpret_cast<UAEAddrBank*>(m_customBankPtr); bank && bank->wget) {
+        typedef uint32_t (*uae_wget_t)(uint32_t);
+        uae_wget_t uae_wget = reinterpret_cast<uae_wget_t>(bank->wget);
+        for (uint32_t offset : kReadable)
+            if (offset != 0x07C && offset != 0x1DA)
+                buffer[offset / 2] = static_cast<uint16_t>(uae_wget(0xDFF000 + offset));
     }
 
     std::memcpy(&outCustom, buffer, sizeof(core::Custom));
@@ -2569,6 +3107,117 @@ bool AmigaEmulator::ConsumeBeamHit() const
     return m_adm_get_beam_hit() != 0;
 }
 
+void AmigaEmulator::ArmCopperStep(bool on) const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_copper_step_arm)
+        return;
+    m_adm_copper_step_arm(on ? 1 : 0);
+}
+
+bool AmigaEmulator::IsCopperHeld() const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_copper_hold)
+        return false;
+    return m_adm_get_copper_hold() != 0;
+}
+
+void AmigaEmulator::SetCpuWaitCapture(bool on)
+{
+    m_cpuWaitCapture = on;
+    if (m_coreLoaded && m_adm_set_cpu_wait)
+        m_adm_set_cpu_wait(on ? 1 : 0);
+}
+
+bool AmigaEmulator::IsCpuWaitCycleExact() const
+{
+    return m_coreLoaded && m_adm_get_cpu_wait_state && (m_adm_get_cpu_wait_state() & 4) != 0;
+}
+
+std::optional<core::CpuWaitReport> AmigaEmulator::GetCpuWaits(bool live, size_t maxPcs) const
+{
+    if (!m_coreLoaded || !m_adm_get_cpu_wait_frame)
+        return std::nullopt;
+    // 83 KB: on the heap, not the stack (see the AmigaEmulator stack-size note).
+    auto raw = std::make_unique<core::cpuwait::RawFrame>();
+    const int n = m_adm_get_cpu_wait_frame(live ? 1 : 0, raw.get(),
+                                           static_cast<int>(sizeof(core::cpuwait::RawFrame)));
+    if (n != static_cast<int>(sizeof(core::cpuwait::RawFrame)))
+        return std::nullopt; // nothing yet, or a core built with another layout (n < 0)
+    core::CpuWaitReport report;
+    if (!core::SummarizeCpuWaits(*raw, maxPcs, report))
+        return std::nullopt;
+    return report;
+}
+
+void AmigaEmulator::SetChipChecks(bool on)
+{
+    m_chipChecks = on;
+    if (m_coreLoaded && m_adm_set_chipcheck)
+        m_adm_set_chipcheck(on ? 1 : 0);
+}
+
+bool AmigaEmulator::GetChipChecks(core::chipcheck::Report& out) const
+{
+    out = {};
+    if (!m_coreLoaded || !m_adm_get_chipcheck)
+        return false;
+    out.on = m_adm_get_chipcheck_state && (m_adm_get_chipcheck_state() & 1) != 0;
+    out.entries.resize(core::chipcheck::kMaxEntries);
+    const int n =
+        m_adm_get_chipcheck(out.entries.data(), core::chipcheck::kMaxEntries,
+                            static_cast<int>(sizeof(core::chipcheck::RawEntry)), &out.dropped);
+    if (n < 0) { // a core built with another entry layout
+        out.entries.clear();
+        return false;
+    }
+    out.entries.resize(static_cast<size_t>(n));
+    return true;
+}
+
+void AmigaEmulator::SetSmc(bool on)
+{
+    m_smc = on;
+    if (m_coreLoaded && m_adm_set_smc)
+        m_adm_set_smc(on ? 1 : 0);
+}
+
+bool AmigaEmulator::GetSmc(core::smc::Report& out) const
+{
+    out = {};
+    if (!m_coreLoaded || !m_adm_get_smc)
+        return false;
+    out.on = m_adm_get_smc_state && (m_adm_get_smc_state() & 1) != 0;
+    out.entries.resize(core::smc::kMaxEntries);
+    const int n =
+        m_adm_get_smc(out.entries.data(), core::smc::kMaxEntries,
+                      static_cast<int>(sizeof(core::smc::RawEntry)), &out.dropped, &out.codeWords);
+    if (n < 0) { // a core built with another entry layout
+        out.entries.clear();
+        return false;
+    }
+    out.entries.resize(static_cast<size_t>(n));
+    return true;
+}
+
+void AmigaEmulator::ClearSmc()
+{
+    if (m_coreLoaded && m_adm_clear_smc)
+        m_adm_clear_smc();
+}
+
+void AmigaEmulator::ClearChipChecks()
+{
+    if (m_coreLoaded && m_adm_clear_chipcheck)
+        m_adm_clear_chipcheck();
+}
+
+bool AmigaEmulator::ConsumeCopperStepHit(CopperStepHit& out) const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_copper_step_hit)
+        return false;
+    return m_adm_get_copper_step_hit(&out.ip, &out.ir0, &out.ir1, &out.vpos, &out.hpos) != 0;
+}
+
 bool AmigaEmulator::GetLastMemwatchHit(MemwatchHit& out) const
 {
     if (!m_hasLatchedMemwatch)
@@ -2627,6 +3276,114 @@ bool AmigaEmulator::SetProtections(const std::vector<ProtectEntry>& entries) con
     // through the same call disarms the table (adm_protect_set treats count<=0 as clear).
     m_adm_protect_set(entries.empty() ? nullptr : entries.data(), static_cast<int>(entries.size()));
     return true;
+}
+
+namespace {
+
+// adm_fault_bus_t / adm_fault_disk_t in patches/adm_fault.inc.
+struct AdmBusFault
+{
+    uint32_t start, end, kinds, hits;
+};
+static_assert(sizeof(AdmBusFault) == 16, "AdmBusFault must match adm_fault_bus_t");
+struct AdmDiskFault
+{
+    int32_t drive;
+    uint32_t kind, rate;
+    int32_t cylLo, cylHi, side;
+    uint32_t hits;
+};
+static_assert(sizeof(AdmDiskFault) == 28, "AdmDiskFault must match adm_fault_disk_t");
+
+} // namespace
+
+void AmigaEmulator::ArmFaults()
+{
+    if (!m_adm_fault_bus_set)
+        return;
+    std::string ignored;
+    if (!m_busFaults.empty())
+        SetBusFaults(std::vector<core::BusFaultRule>(m_busFaults), ignored);
+    if (!m_diskFaults.empty())
+        SetDiskFaults(std::vector<core::DiskFaultRule>(m_diskFaults), m_faultSeed, ignored);
+}
+
+bool AmigaEmulator::SetBusFaults(const std::vector<core::BusFaultRule>& rules, std::string& error)
+{
+    if (!m_coreLoaded || !m_adm_fault_bus_set) {
+        error = "the loaded core has no fault injection (PuAE 1.131.2 or later)";
+        return false;
+    }
+    if (rules.size() > core::kMaxBusFaults) {
+        error = fmt::format("at most {} bus fault ranges", core::kMaxBusFaults);
+        return false;
+    }
+    std::vector<AdmBusFault> table;
+    for (const auto& r : rules) {
+        if (r.end <= r.start || !(r.access & core::kFaultAllAccess)) {
+            error = "a bus fault range needs end past start and at least one access";
+            return false;
+        }
+        table.push_back({r.start, r.end, r.access & core::kFaultAllAccess, 0});
+    }
+    m_busFaults = rules;
+    for (auto& r : m_busFaults)
+        r.hits = 0;
+    m_adm_fault_bus_set(table.empty() ? nullptr : table.data(), static_cast<int>(table.size()));
+    return true;
+}
+
+bool AmigaEmulator::SetDiskFaults(const std::vector<core::DiskFaultRule>& rules, uint64_t seed,
+                                  std::string& error)
+{
+    if (!m_coreLoaded || !m_adm_fault_disk_set || !m_adm_fault_bus_set) {
+        error = "the loaded core has no fault injection (PuAE 1.131.2 or later)";
+        return false;
+    }
+    if (rules.size() > core::kMaxDiskFaults) {
+        error = fmt::format("at most {} disk fault rules", core::kMaxDiskFaults);
+        return false;
+    }
+    std::vector<AdmDiskFault> table;
+    for (const auto& r : rules) {
+        if (r.drive > 3 || r.side > 1 || r.ratePpm > core::kFaultRateMax ||
+            (r.cylHi >= 0 && r.cylLo > r.cylHi)) {
+            error = "a disk fault rule is out of range";
+            return false;
+        }
+        table.push_back(
+            {r.drive, static_cast<uint32_t>(r.kind), r.ratePpm, r.cylLo, r.cylHi, r.side, 0});
+    }
+    m_diskFaults = rules;
+    for (auto& r : m_diskFaults)
+        r.hits = 0;
+    m_faultSeed = seed;
+    m_adm_fault_disk_set(table.empty() ? nullptr : table.data(), static_cast<int>(table.size()),
+                         seed);
+    return true;
+}
+
+core::FaultStatus AmigaEmulator::GetFaultStatus() const
+{
+    core::FaultStatus s;
+    s.bus = m_busFaults;
+    s.disk = m_diskFaults;
+    s.seed = m_faultSeed;
+    s.supported = m_coreLoaded && m_adm_fault_bus_set;
+    if (!s.supported)
+        return s;
+    AdmBusFault bus[core::kMaxBusFaults];
+    const int nb = m_adm_fault_bus_get(bus, static_cast<int>(core::kMaxBusFaults));
+    for (int i = 0; i < nb && i < static_cast<int>(s.bus.size()); ++i)
+        s.bus[i].hits = bus[i].hits;
+    AdmDiskFault disk[core::kMaxDiskFaults];
+    const int nd = m_adm_fault_disk_get(disk, static_cast<int>(core::kMaxDiskFaults));
+    for (int i = 0; i < nd && i < static_cast<int>(s.disk.size()); ++i)
+        s.disk[i].hits = disk[i].hits;
+    uint32_t last[4] = {};
+    m_adm_fault_bus_last(last);
+    s.last = {last[0], last[1], last[2], last[3]};
+    return s;
 }
 
 bool AmigaEmulator::ClearProtections() const
@@ -2761,6 +3518,124 @@ void AmigaEmulator::ClearDebugResources() const
 {
     if (m_adm_clear_debug_resources)
         m_adm_clear_debug_resources();
+}
+
+int AmigaEmulator::RefreshDebugDraw(core::bartdraw::Snapshot& s) const
+{
+    if (!m_coreLoaded || !m_adm_get_debug_draw)
+        return -1;
+    constexpr int kSize = static_cast<int>(sizeof(core::bartdraw::RawCmd));
+    uint32_t gen = 0, dropped = 0, calls = 0;
+    if (m_adm_get_debug_draw(nullptr, 0, kSize, &gen, &dropped, &calls) < 0)
+        return -1; // a core built with another entry layout
+    if (gen == s.generation)
+        return 0;
+    s.cmds.resize(core::bartdraw::kMaxCmds);
+    const int n = m_adm_get_debug_draw(s.cmds.data(), core::bartdraw::kMaxCmds, kSize,
+                                       &s.generation, &s.dropped, &s.calls);
+    s.cmds.resize(static_cast<size_t>(std::max(n, 0)));
+    return 1;
+}
+
+void AmigaEmulator::ClearDebugDraw() const
+{
+    if (m_coreLoaded && m_adm_clear_debug_draw)
+        m_adm_clear_debug_draw();
+}
+
+// --- Reverse execution (patch 1530) ----------------------------------------------------------
+
+bool AmigaEmulator::IsReverseSupported() const
+{
+    return m_coreLoaded && m_gameLoaded && HasReverse() && m_adm_rev_supported &&
+           m_adm_rev_supported() != 0;
+}
+
+uint64_t AmigaEmulator::GetReversePosition() const
+{
+    return m_coreLoaded && m_adm_rev_get_icount ? m_adm_rev_get_icount() : 0;
+}
+
+void AmigaEmulator::SetReversePosition(uint64_t pos) const
+{
+    if (m_coreLoaded && m_adm_rev_set_icount)
+        m_adm_rev_set_icount(pos);
+}
+
+bool AmigaEmulator::GetFrameStartPosition(uint64_t& pos) const
+{
+    if (!m_coreLoaded || !m_adm_rev_frame_start_icount || !m_lastRestoreStateFromCapture)
+        return false;
+    uint64_t seq = 0;
+    const uint64_t at = m_adm_rev_frame_start_icount(&seq);
+    // The position belongs to one capture; it describes the state handed out only if that
+    // state was the same capture.
+    if (seq == 0 || seq != m_lastFrameStartStateSeq)
+        return false;
+    pos = at;
+    return true;
+}
+
+void AmigaEmulator::ArmReverseStop(uint64_t pos) const
+{
+    if (m_coreLoaded && m_adm_rev_arm_stop)
+        m_adm_rev_arm_stop(pos);
+}
+
+bool AmigaEmulator::TakeReverseStopHit() const
+{
+    if (!m_coreLoaded || !m_adm_rev_get_status || !m_adm_rev_cancel_stop)
+        return false;
+    const bool hit = m_adm_rev_get_status() == 2;
+    m_adm_rev_cancel_stop();
+    return hit;
+}
+
+bool AmigaEmulator::GetRecordedPc(uint64_t pos, uint32_t& pc) const
+{
+    return m_coreLoaded && m_adm_rev_ring_pc && m_adm_rev_ring_pc(pos, &pc) != 0;
+}
+
+bool AmigaEmulator::FindRecordedPc(uint64_t from, uint64_t lo, const std::vector<uint32_t>& pcs,
+                                   uint64_t& found, uint64_t& covered) const
+{
+    covered = from;
+    if (!m_coreLoaded || !m_adm_rev_ring_find || pcs.empty())
+        return false;
+    uint64_t at = from;
+    const bool hit =
+        m_adm_rev_ring_find(from, lo, pcs.data(), static_cast<int>(pcs.size()), &at) != 0;
+    if (hit)
+        found = at;
+    else
+        covered = at;
+    return hit;
+}
+
+void AmigaEmulator::SetReverseQuiet(bool quiet) const
+{
+    if (m_coreLoaded && m_adm_rev_set_quiet)
+        m_adm_rev_set_quiet(quiet ? 1 : 0);
+}
+
+void AmigaEmulator::SetWriteWatch(uint32_t lo, uint32_t hi) const
+{
+    if (m_coreLoaded && m_adm_rev_set_wlog)
+        m_adm_rev_set_wlog(lo, hi);
+}
+
+std::vector<core::WriteRecord> AmigaEmulator::TakeWrites() const
+{
+    std::vector<core::WriteRecord> out;
+    if (!m_coreLoaded || !m_adm_rev_get_wlog)
+        return out;
+    constexpr int kMax = 4096; // the core keeps the newest 4096
+    out.resize(kMax);
+    uint32_t total = 0;
+    const int n =
+        m_adm_rev_get_wlog(out.data(), kMax, static_cast<int>(sizeof(core::WriteRecord)), &total);
+    out.resize(static_cast<size_t>(std::max(n, 0)));
+    return out;
 }
 
 // --- Crass engine PROFILE block ------------------------------------------------------------
@@ -3185,6 +4060,62 @@ void AmigaEmulator::SetDriveEnabled(int drive, bool enabled)
         m_driveEnabled[drive] = enabled;
 }
 
+void AmigaEmulator::PutDriveEnv() const
+{
+    for (int i = 0; i < 4; i++) {
+        const std::string enabledName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
+        const std::string typeName = "ADM_DRIVE" + std::to_string(i) + "_TYPE";
+        const std::string type = std::to_string(GetEffectiveFloppyDriveType(i));
+#ifdef _WIN32
+        _putenv_s(enabledName.c_str(), m_driveEnabled[i] ? "1" : "0");
+        _putenv_s(typeName.c_str(), type.c_str());
+#else
+        setenv(enabledName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
+        setenv(typeName.c_str(), type.c_str(), 1);
+#endif
+    }
+}
+
+bool AmigaEmulator::IsHdFloppyImage(const std::vector<uint8_t>& data, const std::string& fileExt)
+{
+    return fileExt == "adf" && data.size() >= 80u * 2u * 22u * 512u;
+}
+
+void AmigaEmulator::SetFloppyDriveType(int drive, int type)
+{
+    if (drive < 0 || drive > 3 || type < kFloppyTypeAuto || type > kFloppyType525)
+        return;
+    m_floppyType[drive] = type;
+    ApplyFloppyDriveType(drive);
+}
+
+int AmigaEmulator::GetFloppyDriveType(int drive) const
+{
+    return drive >= 0 && drive <= 3 ? m_floppyType[drive] : kFloppyTypeAuto;
+}
+
+int AmigaEmulator::GetEffectiveFloppyDriveType(int drive) const
+{
+    if (drive < 0 || drive > 3)
+        return kFloppyTypeDD;
+    if (m_floppyType[drive] != kFloppyTypeAuto)
+        return m_floppyType[drive];
+    return m_floppyHdDisk[drive] ? kFloppyTypeHD : kFloppyTypeDD;
+}
+
+int AmigaEmulator::GetMachineFloppyDriveType(int drive) const
+{
+    if (!m_adm_get_drive_type || !m_gameLoaded || drive < 0 || drive > 3)
+        return -1;
+    return m_adm_get_drive_type(drive);
+}
+
+void AmigaEmulator::ApplyFloppyDriveType(int drive) const
+{
+    if (m_adm_set_drive_type && m_gameLoaded && drive >= 0 && drive <= 3)
+        m_adm_set_drive_type(drive, GetEffectiveFloppyDriveType(drive));
+}
+
 float AmigaEmulator::VolumeGain() const
 {
     const float v = static_cast<float>(m_volume.load(std::memory_order_relaxed)) / 100.0f;
@@ -3272,6 +4203,12 @@ AmigaEmulator::VideoResolution AmigaEmulator::GetVideoResolution() const
 
 std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
 {
+    // The light pen's activation nudge (InputStateCallback) is one mouse step, which must move
+    // the pen by exactly core::kPenNudgeLead pixels: the mouse speed stays at 100% while a pen
+    // or gun is plugged in. There is no Amiga mouse to speed up then - the mouse is the pen.
+    if (key == "puae_mouse_speed" && HasLightPen())
+        return "100";
+
     // 0. This session's override (MCP set_core_option) beats even the user's setting.
     if (auto it = m_sessionVariables.find(key); it != m_sessionVariables.end())
         return it->second;
@@ -3301,6 +4238,10 @@ std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
         return "disabled"; // puae_cd32pad_options, puae_retropad_options
     }
 
+    // 2b. The analog stick mouse, from the input configuration.
+    if (std::string v = core::AnalogMouseCoreValue(m_inputConfig.analogMouse, key); !v.empty())
+        return v;
+
     // 3. Peekaboo's own default for the options the Preferences dialog manages. One table, so
     //    the dialog cannot show a default the core was never given.
     if (const auto def = core::EmulatorOptionDefault(key); !def.empty())
@@ -3311,6 +4252,22 @@ std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
         return it->second;
 
     return {};
+}
+
+std::string AmigaEmulator::AnswerCoreVariable(const std::string& key) const
+{
+    // The built-in Action Replay 5 is Peekaboo's choice, not the core's: the core plugs in an
+    // Action Replay from a ROM image file, so that is what it is told, with the shipped image.
+    // A missing image is "none", the core's word for no image, and the machine starts with no
+    // cartridge (FreezeCartridge says why).
+    if ((key == "puae_cartridge" || key == "puae_cartridge_file") &&
+        ResolveCoreVariable("puae_cartridge") == "ar5") {
+        if (key == "puae_cartridge")
+            return "file";
+        const std::string rom = BuiltinCartridgeRomPath();
+        return rom.empty() ? "none" : rom;
+    }
+    return ResolveCoreVariable(key);
 }
 
 void AmigaEmulator::SetUserVariable(const std::string& key, const std::string& value)
@@ -3428,7 +4385,17 @@ bool AmigaEmulator::EnvironmentCallback(unsigned cmd, void* data)
             if (!var || !var->key)
                 return false;
 
-            s_instance->m_variableScratch = s_instance->ResolveCoreVariable(var->key);
+            s_instance->m_variableScratch = s_instance->AnswerCoreVariable(var->key);
+            // No machine yet means retro_load_game is starting one, and the cartridge is mapped
+            // from what it reads now: keep the choice for GetCartridgeName().
+            if (!s_instance->m_gameLoaded && std::strcmp(var->key, "puae_cartridge") == 0) {
+                s_instance->m_cartridgeAtStart = s_instance->ResolveCoreVariable(var->key);
+                if (s_instance->m_cartridgeAtStart == "ar5" && BuiltinCartridgeRomPath().empty()) {
+                    core::Logger::Warn("Freezer cartridge: the built-in Action Replay 5 ROM "
+                                       "(assets/cartridges/action-replay-5.rom) is missing; "
+                                       "starting with no cartridge");
+                }
+            }
             if (s_instance->m_variableScratch.empty())
                 return false;
 
@@ -3494,6 +4461,45 @@ bool AmigaEmulator::EnvironmentCallback(unsigned cmd, void* data)
         }
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
             return true;
+
+        // The core re-announces its picture whenever crop, position, line mode or resolution
+        // change what it hands video_cb(). The frame's size already arrives with every
+        // video_cb(); what would be lost is the shape, and a cropped picture drawn at the whole
+        // frame's aspect is stretched (a 320x240 crop of a 360x287 frame by 6%).
+        //
+        // The core's own aspect_ratio is NOT taken: at load it reported the frame with square
+        // lores pixels (720/574 for PAL), and that is what the window has always drawn, while
+        // every later announcement carries the 26:25 PAL pixel - 4% wider. Adopting it would
+        // change every uncropped PAL picture. So the start-up aspect is scaled by the picture's
+        // shape against the whole frame's: 1 with no crop, whatever the resolution.
+        //
+        // The timing half of SET_SYSTEM_AV_INFO is not taken either: a video-standard change
+        // reloads the machine, which reads the timing again.
+        case RETRO_ENVIRONMENT_SET_GEOMETRY:
+        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+            if (!data)
+                return false;
+            // retro_game_geometry is the first member of retro_system_av_info, so one cast
+            // reads the geometry of either.
+            const auto* info = static_cast<const retro_system_av_info*>(data);
+            const unsigned w = info->geometry.width;
+            const unsigned h = info->geometry.height;
+            const DisplayGeometry frame = s_instance->GetDisplayGeometry();
+            const float full = s_instance->m_fullFrameAspect;
+            if (full > 0.0f && w > 0 && h > 0 && frame.fullW > 0 && frame.fullH > 0) {
+                const float aspect =
+                    full * (static_cast<float>(w) / static_cast<float>(h)) /
+                    (static_cast<float>(frame.fullW) / static_cast<float>(frame.fullH));
+                if (aspect != s_instance->m_aspectRatio) {
+                    core::Logger::Debug("Emulator: picture {}x{} of {}x{}, aspect {:.4f} (was "
+                                        "{:.4f})",
+                                        w, h, frame.fullW, frame.fullH, aspect,
+                                        s_instance->m_aspectRatio);
+                    s_instance->m_aspectRatio = aspect;
+                }
+            }
+            return baseCmd == RETRO_ENVIRONMENT_SET_GEOMETRY;
+        }
 
         case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: {
             if (data)
@@ -3961,9 +4967,11 @@ void AmigaEmulator::InputPollCallback()
 void AmigaEmulator::SetTotalFrameCount(uint64_t frame)
 {
     m_totalFrameCount = frame;
+    m_frameCountedEarly = false;
     // Anything scheduled against an absolute frame number refers to a timeline that no
     // longer applies; releasing it now is better than having it fire at a random point.
     m_pendingKeys.clear();
+    m_scheduledInput.clear();
     m_injectedKeys.clear();
     m_injectedMouseLeft = false;
     m_injectedMouseRight = false;
@@ -3991,6 +4999,28 @@ void AmigaEmulator::SetFrameDigestEnabled(bool enabled)
     m_lastFrameDigest = FrameDigest{};
 }
 
+void AmigaEmulator::SetStableFrameStop(int frames)
+{
+    const bool wasArmed = m_stableStopFrames > 0 || m_stableStopHit || m_stableHavePrev;
+    if (frames > 0) {
+        if (!wasArmed) {
+            m_stableDigestWasOn = m_frameDigestEnabled;
+            SetFrameDigestEnabled(true);
+        }
+        m_stableStopFrames = frames;
+        m_stableRun = 0;
+        m_stableHavePrev = false;
+        m_stableStopHit = false;
+        return;
+    }
+    m_stableStopFrames = 0;
+    m_stableRun = 0;
+    m_stableHavePrev = false;
+    if (wasArmed && !m_stableDigestWasOn)
+        SetFrameDigestEnabled(false);
+    m_stableDigestWasOn = false;
+}
+
 uint64_t AmigaEmulator::ComputeRamDigest() const
 {
     uint64_t hash = core::kFnvOffsetBasis;
@@ -4013,7 +5043,7 @@ void AmigaEmulator::CaptureFrameInput()
     for (int i = 0; i < 16; ++i) {
         if (m_joypadButtons[i] || m_injectedJoyButtons[0][i])
             in.joypad[0] |= static_cast<uint16_t>(1u << i);
-        if (m_injectedJoyButtons[1][i])
+        if (m_injectedJoyButtons[1][i] || m_hostPort1Buttons[i])
             in.joypad[1] |= static_cast<uint16_t>(1u << i);
     }
 
@@ -4040,6 +5070,16 @@ void AmigaEmulator::CaptureFrameInput()
     in.keyEvents.swap(m_pendingKeyEvents);
     m_pendingKeyEvents.clear();
 
+    // The sticks and the pen as InputStateCallback will answer them this frame: the core asks
+    // for every axis of both ports each poll, and for the pen at the end of the frame.
+    for (int port = 0; port < core::FrameInput::kAnalogPorts; ++port)
+        for (int axis = 0; axis < kAnalogAxes; ++axis)
+            in.analog[port][axis] = GetAnalogAxis(port, axis);
+    if (HasLightPen()) {
+        const LightPenState pen = GetLightPen();
+        in.pen = core::FrameInput::Pen{pen.point.u, pen.point.v, pen.point.inside, pen.trigger};
+    }
+
     m_lastFrameInput = std::move(in);
 }
 
@@ -4049,6 +5089,7 @@ void AmigaEmulator::ApplyInputState(const core::FrameInput& in)
         m_joypadButtons[i] = ((in.joypad[0] >> i) & 1) != 0;
         m_injectedJoyButtons[0][i] = false;
         m_injectedJoyButtons[1][i] = ((in.joypad[1] >> i) & 1) != 0;
+        m_hostPort1Buttons[i] = false;
     }
 
     m_mouseDeltaX = in.mouseDeltaX;
@@ -4070,6 +5111,21 @@ void AmigaEmulator::ApplyInputState(const core::FrameInput& in)
         for (const auto& ev : in.keyEvents)
             m_keyboardCallback(ev.down, static_cast<unsigned>(ev.key), 0, 0);
     }
+
+    // The recorded sticks and pen become the host's, with nothing injected over them, as the
+    // joypad does. PollGamepad (which rebuilds the host sticks) does not run on a replayed
+    // frame, and nothing but EmulatorView sets the host pen.
+    for (int port = 0; port < core::FrameInput::kAnalogPorts; ++port) {
+        ClearInjectedAnalog(port);
+        for (int axis = 0; axis < kAnalogAxes; ++axis)
+            m_hostAnalog[port][axis] = in.analog[port][axis];
+    }
+    ReleaseInjectedLightPen();
+    m_hostPen = LightPenState{};
+    if (in.pen) {
+        m_hostPen.point = core::PenPoint{in.pen->u, in.pen->v, in.pen->inside};
+        m_hostPen.trigger = in.pen->trigger;
+    }
 }
 
 void AmigaEmulator::BeginInputReplay()
@@ -4080,10 +5136,21 @@ void AmigaEmulator::BeginInputReplay()
     // machine is handed back to the user.
     CaptureFrameInput();
     m_savedLiveInput = m_lastFrameInput;
+    // Port 1's host buttons are polled afresh every frame; restoring them as injected holds on
+    // the way out would leave them stuck down.
+    m_savedLiveInput.joypad[1] = static_cast<uint16_t>(GetInjectedJoypadMask(1));
     // Only the held-key set is parked. The edges CaptureFrameInput just drained were
     // already delivered to the core when they happened; restoring them on the way out
     // would fire every keypress a second time.
     m_savedLiveInput.keyEvents.clear();
+    // Injected sticks and pen are parked as they are, injected, so they still hold (and still
+    // release) after the replay; the host pen too, which only EmulatorView would put back.
+    for (int port = 0; port < core::FrameInput::kAnalogPorts; ++port)
+        for (int axis = 0; axis < kAnalogAxes; ++axis)
+            m_savedInjectedAnalog[port][axis] = m_injectedAnalog[port][axis];
+    m_savedInjectedPenPoint = m_injectedPenPoint;
+    m_savedInjectedPenTrigger = m_injectedPenTrigger;
+    m_savedHostPen = m_hostPen;
     m_replayActive = true;
     m_replayFramePending = false;
 }
@@ -4097,6 +5164,12 @@ void AmigaEmulator::EndInputReplay()
     ApplyInputState(m_savedLiveInput);
     m_savedLiveInput = core::FrameInput{};
     m_pendingKeyEvents.clear();
+    for (int port = 0; port < core::FrameInput::kAnalogPorts; ++port)
+        for (int axis = 0; axis < kAnalogAxes; ++axis)
+            m_injectedAnalog[port][axis] = m_savedInjectedAnalog[port][axis];
+    m_injectedPenPoint = m_savedInjectedPenPoint;
+    m_injectedPenTrigger = m_savedInjectedPenTrigger;
+    m_hostPen = m_savedHostPen;
 }
 
 void AmigaEmulator::SetReplayInput(const core::FrameInput& input)
@@ -4105,17 +5178,71 @@ void AmigaEmulator::SetReplayInput(const core::FrameInput& input)
     m_replayFramePending = true;
 }
 
-int16_t AmigaEmulator::InputStateCallback(unsigned port, unsigned device, unsigned /*index*/,
+int16_t AmigaEmulator::InputStateCallback(unsigned port, unsigned device, unsigned index,
                                           unsigned id)
 {
     if (!s_instance)
         return 0;
 
+    // Analog sticks, both ports: PuAE reads them every poll, for the analog joystick device and
+    // the analog stick mouse. Libretro port 0 is the Amiga's port 1.
+    if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG && port < 2) {
+        if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y)
+            return 0;
+        const int amigaPort = port == 0 ? 1 : 0;
+        // With an analog joystick in either port PuAE turns every left stick into pot input
+        // (and a deflected one switches that port's mouse off), so a port without one gets none.
+        if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT &&
+            s_instance->m_inputConfig.portDevices[amigaPort] != core::PortDevice::Analog &&
+            s_instance->m_inputConfig.portDevices[1 - amigaPort] == core::PortDevice::Analog)
+            return 0;
+        return s_instance->GetAnalogAxis(amigaPort, static_cast<int>(index * 2 + id));
+    }
+
+    // The light pen / lightgun on the Amiga's port 1. PuAE asks for its position at the end of
+    // each frame (retro_lightpen_update); see core/PortDeviceInput.h for the mapping.
+    if (port == 0 && s_instance->HasLightPen()) {
+        const LightPenState pen = s_instance->GetLightPen();
+        if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) {
+            switch (id) {
+                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X:
+                    return core::LightgunAxisForPen(
+                        pen.point.u, static_cast<int>(s_instance->m_width), core::kPenNudgeLead);
+                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y:
+                    return core::LightgunAxisForPen(pen.point.v,
+                                                    static_cast<int>(s_instance->m_height));
+                case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER:
+                    return pen.trigger ? 1 : 0;
+                default: // IS_OFFSCREEN included: the core would put the pen mid-screen
+                    return 0;
+            }
+        }
+        // The core takes the pen's trigger from this port's mouse button, and only switches
+        // the pen on when it sees this port's mouse move - and every input reconfiguration or
+        // reset switches it off again. So the mouse moves one step right every poll (the
+        // position answered above is short by what that step moves the pen), and host mouse
+        // motion is dropped: the pen's position is absolute.
+        if (device == RETRO_DEVICE_MOUSE) {
+            switch (id) {
+                case RETRO_DEVICE_ID_MOUSE_X:
+                    s_instance->m_mouseDeltaX = 0;
+                    s_instance->m_mouseDeltaY = 0;
+                    return 1;
+                case RETRO_DEVICE_ID_MOUSE_LEFT:
+                    return pen.trigger ? 1 : 0;
+                default:
+                    return 0;
+            }
+        }
+    }
+
     // Libretro port 1 carries a second joypad only (mouse/keyboard stay on port 0).
     // PuAE maps it to the Amiga's port 0 - the mouse port - see AmigaEmulator.h.
     if (port == 1) {
         if (device == RETRO_DEVICE_JOYPAD && id < 16)
-            return s_instance->m_injectedJoyButtons[1][id] ? 1 : 0;
+            return (s_instance->m_injectedJoyButtons[1][id] || s_instance->m_hostPort1Buttons[id])
+                       ? 1
+                       : 0;
         return 0;
     }
 
@@ -4165,6 +5292,8 @@ bool AmigaEmulator::StartEmpty()
 
     if (!m_coreLoaded)
         return false;
+    for (bool& hd : m_floppyHdDisk)
+        hd = false;
 
     if (m_gameLoaded) {
         m_retro_unload_game();
@@ -4172,31 +5301,26 @@ bool AmigaEmulator::StartEmpty()
     }
 
     m_totalFrameCount = 0;
+    m_frameCountedEarly = false;
     ++m_sessionId; // frame numbering just rebased; see GetSessionId()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
     // Pass drive enabled state to PuAE patch via environment variables
-    for (int i = 0; i < 4; i++) {
-        std::string envName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
-#ifdef _WIN32
-        _putenv_s(envName.c_str(), m_driveEnabled[i] ? "1" : "0");
-#else
-        setenv(envName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
-#endif
-    }
+    PutDriveEnv();
 
     if (m_retro_load_game(nullptr)) {
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
         ReapplyCoreDebugState();
+        ApplyPortDevices(true);
 
         struct retro_system_av_info av_info;
         m_retro_get_system_av_info(&av_info);
         m_maxWidth = av_info.geometry.max_width;
         m_maxHeight = av_info.geometry.max_height;
         if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = av_info.geometry.aspect_ratio;
+            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
         if (av_info.timing.fps > 0.0)
             m_targetFps = av_info.timing.fps;
         if (av_info.timing.sample_rate > 0.0)
@@ -4218,6 +5342,7 @@ bool AmigaEmulator::StartEmpty()
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
         m_frameStartsSinceRestore = 0;
+        m_restoreAnchorPending = false;
 
         // Flush stale ring buffer data from previous session
         if (m_adm_clear_bplpt_events)
@@ -4253,6 +5378,8 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
 
     if (!m_coreLoaded)
         return false;
+    for (bool& hd : m_floppyHdDisk)
+        hd = false;
 
     if (!std::filesystem::exists(configPath)) {
         core::Logger::Warn("Emulator: UAE config not found: {}", configPath);
@@ -4265,19 +5392,13 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
     }
 
     m_totalFrameCount = 0;
+    m_frameCountedEarly = false;
     ++m_sessionId; // frame numbering just rebased; see GetSessionId()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
     // Pass drive enabled state to PuAE patch via environment variables
-    for (int i = 0; i < 4; i++) {
-        std::string envName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
-#ifdef _WIN32
-        _putenv_s(envName.c_str(), m_driveEnabled[i] ? "1" : "0");
-#else
-        setenv(envName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
-#endif
-    }
+    PutDriveEnv();
 
     // Pass the .uae file directly to the core — PuAE natively parses UAE config files
     struct retro_game_info info = {};
@@ -4286,7 +5407,9 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
     if (m_retro_load_game(&info)) {
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
+        m_uaeConfigHasCdDrive = false; // StartHostMountProfile sets it after this returns
         ReapplyCoreDebugState();
+        ApplyPortDevices(true);
         m_uaeConfigPath = configPath;
 
         struct retro_system_av_info av_info;
@@ -4294,7 +5417,7 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         m_maxWidth = av_info.geometry.max_width;
         m_maxHeight = av_info.geometry.max_height;
         if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = av_info.geometry.aspect_ratio;
+            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
         if (av_info.timing.fps > 0.0)
             m_targetFps = av_info.timing.fps;
         if (av_info.timing.sample_rate > 0.0)
@@ -4316,6 +5439,7 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
         m_frameStartsSinceRestore = 0;
+        m_restoreAnchorPending = false;
 
         if (m_adm_clear_bplpt_events)
             m_adm_clear_bplpt_events();
@@ -4341,6 +5465,8 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         // the new program now owns. LoadADF has always cleared it; this path had not.
         if (m_adm_clear_debug_resources)
             m_adm_clear_debug_resources();
+        if (m_adm_clear_debug_draw)
+            m_adm_clear_debug_draw();
 
         InitAudio();
 
@@ -4429,6 +5555,10 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
 
     if (!m_coreLoaded)
         return false;
+    // DF0 boots this disk; the other drives are filled after the load, through InsertDisk.
+    for (bool& hd : m_floppyHdDisk)
+        hd = false;
+    m_floppyHdDisk[0] = IsHdFloppyImage(adfData, fileExt);
 
     // For raw IPF images, point the core's CAPS plugin loader at our bundled
     // capsimg (it searches the system dir for "capsimg.so", but we ship
@@ -4485,6 +5615,7 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
     info.size = 0;
 
     m_totalFrameCount = 0;
+    m_frameCountedEarly = false;
     ++m_sessionId; // frame numbering just rebased; see GetSessionId()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
@@ -4492,14 +5623,7 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
     m_driveActiveLatch = false;
 
     // Pass drive enabled state to PuAE patch via environment variables
-    for (int i = 0; i < 4; i++) {
-        std::string envName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
-#ifdef _WIN32
-        _putenv_s(envName.c_str(), m_driveEnabled[i] ? "1" : "0");
-#else
-        setenv(envName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
-#endif
-    }
+    PutDriveEnv();
 
     // Bartman debug support: (re)assert force-boot-rom before the machine boots so the uaelib
     // gate ($F0FF60) is installed when rtarea is set up during load.
@@ -4510,13 +5634,14 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
         ReapplyCoreDebugState();
+        ApplyPortDevices(true);
 
         struct retro_system_av_info av_info;
         m_retro_get_system_av_info(&av_info);
         m_maxWidth = av_info.geometry.max_width;
         m_maxHeight = av_info.geometry.max_height;
         if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = av_info.geometry.aspect_ratio;
+            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
         if (av_info.timing.fps > 0.0)
             m_targetFps = av_info.timing.fps;
         if (av_info.timing.sample_rate > 0.0)
@@ -4538,6 +5663,7 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
         if (m_adm_set_state_capture)
             m_adm_set_state_capture(0);
         m_frameStartsSinceRestore = 0;
+        m_restoreAnchorPending = false;
 
         // Flush stale ring buffer data from previous session
         if (m_adm_clear_bplpt_events)
@@ -4560,6 +5686,8 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
             m_adm_clear_cpu_trace();
         if (m_adm_clear_debug_resources)
             m_adm_clear_debug_resources();
+        if (m_adm_clear_debug_draw)
+            m_adm_clear_debug_draw();
 
         InitAudio();
 
@@ -4717,6 +5845,22 @@ bool AmigaEmulator::StartHostMountProfile(const core::EmulatorLaunchProfile& pro
     auto launchProfile = profile;
     if (launchProfile.modelId.empty())
         launchProfile.modelId = GetAmigaModelInfo(m_currentModel).id;
+    // The CD32 FMV module goes in here because every CD32 boots through this function
+    // (NeedsGeneratedConfig), whoever built the profile. The setting decides, also for a profile
+    // copied from the last launch's effective one (RecoverRestoredHostMount).
+    launchProfile.cd32FmvRom.clear();
+    if (m_cd32Fmv.enabled && core::TakesCd32Fmv(launchProfile.modelId)) {
+        const auto lookup = FindCd32FmvRom();
+        if (lookup.rom) {
+            launchProfile.cd32FmvRom = lookup.rom->path;
+            const auto rom = lookup.rom->path.generic_u8string();
+            core::Logger::Info("CD32 FMV: the module is in, ROM '{}' ({})",
+                               std::string(reinterpret_cast<const char*>(rom.data()), rom.size()),
+                               lookup.rom->DisplayName());
+        } else {
+            core::Logger::Warn("CD32 FMV: {}; the CD32 starts without the module", lookup.problem);
+        }
+    }
     if (!m_hostMountService.PrepareLaunch(launchProfile, m_hostLaunchWorkspacePath, configPath,
                                           outError, &effectiveProfile))
         return false;
@@ -4742,6 +5886,7 @@ bool AmigaEmulator::StartHostMountProfile(const core::EmulatorLaunchProfile& pro
                          core::MachineRoms::IsCdMachine(effectiveProfile.modelId.empty()
                                                             ? GetAmigaModelInfo(m_currentModel).id
                                                             : effectiveProfile.modelId);
+    m_uaeConfigHasCdDrive = m_cdDriveInMachine;
     if (!m_adm_get_active_filesystem_units && !m_reportedAggregateHdFallback) {
         core::Logger::Warn("Host mounts: this PuAE core cannot confirm active filesystem units; "
                            "using generated-config state and aggregate HD activity");
@@ -4968,6 +6113,8 @@ void AmigaEmulator::HarvestAudioTrace(bool doFilter, uint32_t winLo, uint32_t wi
 
 bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool harvestFrame)
 {
+    if (m_cpuTestOn)
+        return false; // the CPU test mode has the memory map: no frame may run
     ActiveInstanceScope _g(this);
     ++m_totalRunCount;
 
@@ -4999,11 +6146,22 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     if (!dmaRecording)
         m_dmaFrameArmedFromStart = false;
 
+    // A finished Copper step holds the Copper only while the machine stands still. This is the
+    // one place the core runs, so releasing here covers every path: a resume, a step, a
+    // frame-history replay or scrub.
+    if (m_adm_copper_release)
+        m_adm_copper_release();
+
     auto frameStart = std::chrono::steady_clock::now();
     m_acceptVideoRefresh = presentFrame;
+    const uint64_t frameIndex = m_totalFrameCount;
     m_retro_run();
     m_acceptVideoRefresh = true;
     auto frameEnd = std::chrono::steady_clock::now();
+    if (m_tapIrq || m_tapRegs)
+        PumpEventTaps(frameIndex);
+    if (m_tapCd || m_tapBus)
+        PumpCdBusTaps(frameIndex);
 
     // A bounded one-shot returns directly from the CPU dispatch loop at an arbitrary
     // point in the chipset frame. adm_redraw_frame() swaps PUAE's live drawing buffers
@@ -5016,6 +6174,9 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         boundedOneShotStop = status == OneShotBreakpointStatus::Hit ||
                              status == OneShotBreakpointStatus::BudgetExpired;
     }
+    // A reverse-execution stop (patch 1530) returns from the same place, before an instruction.
+    if (!boundedOneShotStop && m_adm_rev_get_status && m_adm_rev_get_status() == 2)
+        boundedOneShotStop = true;
 
     DrainSerialOutput();
     PollHostMountActivity();
@@ -5052,6 +6213,15 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         // Core too old to report the beam. Keep the original test rather than guess.
         frameBoundaryCrossed = (m_prevFrameStartCycle != m_frameStartCycle);
     }
+    // A restored machine that has not crossed a frame start of its own: the core's anchor
+    // (not in a save state) still names the timeline that was left. Its frame began where the
+    // restore put it.
+    if (m_restoreAnchorPending) {
+        if (frameBoundaryCrossed)
+            m_restoreAnchorPending = false;
+        else
+            m_frameStartCycle = m_restoreAnchor;
+    }
 
     // Frame length in colour clocks, straight from the core's vpos=0 anchor. A PAL frame is
     // 312 lines x 227 CCK = 70,824 (71,051 for a long frame). This is the ground truth for
@@ -5078,8 +6248,18 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     if (frameBoundaryCrossed)
         UpdateDemoPerformance(m_prevFrameStartCycle, m_frameStartCycle);
 
-    if (countFrame || frameBoundaryCrossed)
+    // Each frame is counted once. A run that a breakpoint stops partway through a frame counts
+    // it at the stop, so the stop reports the frame it is in, and the boundary that later ends
+    // that frame does not count it again: it used to, and a stop advanced the count by 2 while
+    // the program saw one frame.
+    if (frameBoundaryCrossed) {
+        if (!m_frameCountedEarly)
+            m_totalFrameCount++;
+        m_frameCountedEarly = false;
+    } else if (countFrame && !m_frameCountedEarly) {
         m_totalFrameCount++;
+        m_frameCountedEarly = true;
+    }
 
     if (frameBoundaryCrossed)
         ++m_frameStartsSinceRestore;
@@ -5104,6 +6284,22 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         m_lastFrameDigest.audioSamples = m_audioDigestPending.Frames();
         m_videoDigestPending = 0;
         m_audioDigestPending.Reset();
+
+        // The stable-picture stop: a frame that delivered no picture neither extends nor
+        // breaks the run.
+        if (m_stableStopFrames > 0 && m_lastFrameDigest.video != 0) {
+            if (m_stableHavePrev && m_lastFrameDigest.video == m_stablePrev)
+                ++m_stableRun;
+            else
+                m_stableRun = 1;
+            m_stablePrev = m_lastFrameDigest.video;
+            m_stableHavePrev = true;
+            if (m_stableRun >= m_stableStopFrames) {
+                m_stableStopFrames = 0;
+                m_stableStopHit = true;
+                m_hostBreakPending = true;
+            }
+        }
     }
 
     if (m_injectedMouseLeft && m_totalFrameCount >= m_injectedMouseLeftReleaseFrame) {
@@ -5114,6 +6310,8 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         m_injectedMouseRight = false;
         m_injectedMouseRightReleaseFrame = 0;
     }
+    // After the releases, so a click starting on the frame another one ends is not cut short.
+    ApplyDueScheduledInput();
     ClearExpiredInjectedKeys();
 
     if (countFrame) {
@@ -5139,7 +6337,10 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     // every frame of a composed film: its composer draws each frame from that frame's own logs
     // (the Exocet video's palette strip, sprites and blitter fill), the catch-up ones included.
     const bool composingFilm = m_videoCompose && IsVideoRecording();
-    if (!harvestFrame && frameBoundaryCrossed && !composingFilm) {
+    // A waveform capture takes every frame's CPU trace and register log, as harvest-every-frame
+    // does.
+    const bool harvestAll = m_harvestEveryFrame || IsWaveformActive();
+    if (!harvestFrame && frameBoundaryCrossed && !composingFilm && !harvestAll) {
         HarvestDiskEventsAndState();
         // This return skips the block that recomputes m_partialFrame, so clear it here: a
         // boundary was crossed, which is the definition of a whole frame. Left stale from
@@ -5153,8 +6354,10 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         // An intermediate catch-up frame is still a whole frame, and the frame-history
         // recorder has to see it: this is the only moment its machine state can be
         // serialized before the next retro_run() overwrites it.
-        if (m_onFrameComplete)
+        if (m_onFrameComplete && !m_frameCallbacksMuted)
             m_onFrameComplete(m_totalFrameCount);
+        if (m_frameObserver && !m_frameCallbacksMuted)
+            m_frameObserver(m_totalFrameCount);
         WriteCapturedFrame();
         return true;
     }
@@ -5194,7 +6397,7 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     // is suppressing it (see SetDebugHarvestSuppressed): none of it is meaningful while the
     // machine is running flat out, so fetching/filtering it every host frame is cost paid for
     // nobody to look at.
-    if (m_debugHarvestSuppressed) {
+    if (m_debugHarvestSuppressed && !harvestAll) {
         m_bplptEventCount = 0;
         m_sprptEventCount = 0;
         m_blitEventCount = 0;
@@ -5395,8 +6598,16 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
     // Whole frames only. A mid-frame breakpoint stop is not a state anything can seek to;
     // the RunForStep() that carries the frame to its boundary fires this instead.
-    if (m_onFrameComplete && (countFrame || frameBoundaryCrossed) && !m_partialFrame)
+    const bool frameCallbacks =
+        (countFrame || frameBoundaryCrossed) && !m_partialFrame && !m_frameCallbacksMuted;
+    // The waveform capture takes the record of the frame that just ended. Every frame that
+    // crossed a boundary, a muted one aside (profile_state's side runs; the gap shows).
+    if (frameBoundaryCrossed && !m_frameCallbacksMuted)
+        PumpWaveform();
+    if (m_onFrameComplete && frameCallbacks)
         m_onFrameComplete(m_totalFrameCount);
+    if (m_frameObserver && frameCallbacks)
+        m_frameObserver(m_totalFrameCount);
 
     // Whole frames only here too: a partial frame is the previous picture with a band of the
     // new one over it, which would show up in the film as a tear. After the frame hook, so a
@@ -5718,9 +6929,47 @@ bool AmigaEmulator::LoadState(const std::vector<uint8_t>& data) const
     // shadow can be rebuilt straight away.
     RebuildCustomStorage(data);
     m_frameStartsSinceRestore = 0;
+    m_frameCountedEarly = false;
     m_dmaRecordWholeFrame = 0;
     m_dmaFrameArmedFromStart = false;
+
+    // The restore rewound the cycle counter, so the frame the machine runs next stamps its
+    // events with cycles the timeline it left has already used. The core's event rings are
+    // filtered by cycle window, not cleared per frame: left alone, the harvest takes the old
+    // timeline's copies of the frame along with the re-run's (goto_frame logged a frame three
+    // times over). Empty them, and start the next window where the restored machine stands -
+    // the anchor from before the restore lies after it on a step back, and that window was
+    // empty (rewind logged nothing).
+    ClearCoreEventRings();
+    uint32_t restoredAt = 0;
+    if (m_adm_get_beampos) {
+        int vp = 0, hp = 0;
+        m_adm_get_beampos(&restoredAt, &vp, &hp);
+        // A frame-start state is on line 0, a few clocks in: the frame began hpos clocks before
+        // it, where the vsync anchor is stamped. Measured from there, the re-run frame is a
+        // whole frame long (the blitter log's bus share divides by it).
+        if (vp == 0 && hp > 0 && static_cast<uint32_t>(hp) <= restoredAt)
+            restoredAt -= static_cast<uint32_t>(hp);
+    }
+    m_frameStartCycle = m_prevFrameStartCycle = restoredAt;
+    m_restoreAnchor = restoredAt;
+    m_restoreAnchorPending = m_adm_get_beampos != nullptr;
     return true;
+}
+
+void AmigaEmulator::ClearCoreEventRings() const
+{
+    // The rings RunOneRetroFrame filters to a frame's cycle window. The CPU trace is read by
+    // frame (adm_get_cpu_trace_frame) and the disk and interrupt logs by position, so they stay.
+    for (auto clear : {m_adm_clear_bplpt_events, m_adm_clear_sprpt_events, m_adm_clear_blit_events,
+                       m_adm_clear_idle_events, m_adm_clear_copper_events,
+                       m_adm_clear_reg_write_events, m_adm_clear_audio_trace}) {
+        if (clear)
+            clear();
+    }
+    // The register tap reads that ring by position, which the clear put back to 0.
+    if (m_adm_clear_reg_write_events)
+        m_tapRegPos = 0;
 }
 
 void AmigaEmulator::SetStateCaptureEnabled(bool enable)
@@ -5732,6 +6981,10 @@ void AmigaEmulator::SetStateCaptureEnabled(bool enable)
     ActiveInstanceScope _g(this);
     m_adm_set_state_capture(enable ? 1 : 0);
     m_stateCaptureArmed = enable;
+    // The reverse-execution PC ring goes with it: a position is only restorable while
+    // frame-start states are being taken, and the ring verifies every landing.
+    if (m_adm_rev_set_ring)
+        m_adm_rev_set_ring(enable ? 1 : 0);
     // Disarming drops whatever the core was holding, so the next reader must not be able to
     // mistake the stale sequence for a fresh capture.
     if (!enable)
@@ -5750,13 +7003,16 @@ bool AmigaEmulator::SaveStateForRestoreInto(std::vector<uint8_t>& out)
             out.resize(need); // no-op once the buffer has the size: the core overwrites it all
             if (m_adm_get_frame_start_state(out.data(), out.size(), &seq) == need) {
                 m_lastFrameStartStateSeq = seq;
+                m_lastRestoreStateFromCapture = true;
                 return true;
             }
         }
     }
     // Anything less usual - capture unarmed, nothing captured yet - goes the long way, which
     // also does that path's bookkeeping.
-    out = SaveStateForRestore();
+    bool fromCapture = false;
+    out = SaveStateForRestore(&fromCapture);
+    m_lastRestoreStateFromCapture = fromCapture;
     return !out.empty();
 }
 
@@ -6155,9 +7411,13 @@ bool AmigaEmulator::Reset()
     // release, so the combination must span more than one frame. keyboard_reset_seq only runs
     // away past five seconds of holding (which would escalate to a hard reset), so a short
     // hold is exactly the soft, keyboard-initiated reset uae_reset(0, 1) we want.
+    // A chord, not a key with modifiers: all three go down on the same frame (UAE does not mind
+    // their order), so the CPU is held in reset from the next frame. As PressKey's modifiers,
+    // Right Amiga came a frame after the other two, and with a breakpoint firing in that frame
+    // of normal running the machine never rebooted (APcBreakpointSurvivesAWarmReset).
     constexpr uint32_t kResetHoldFrames = 3;
-    PressKey(static_cast<int>(RetroKey::RSuper), kResetHoldFrames,
-             {static_cast<int>(RetroKey::LCtrl), static_cast<int>(RetroKey::LSuper)});
+    for (const RetroKey key : {RetroKey::LCtrl, RetroKey::LSuper, RetroKey::RSuper})
+        PressKey(static_cast<int>(key), kResetHoldFrames);
 
     core::Logger::Info("Emulator: Warm reset (Ctrl+Amiga+Amiga) — drive media left in place");
     return true;
@@ -6179,19 +7439,13 @@ void AmigaEmulator::HardReset()
     }
 
     m_totalFrameCount = 0;
+    m_frameCountedEarly = false;
     ++m_sessionId; // frame numbering just rebased; see GetSessionId()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
     // Re-pass drive enabled state
-    for (int i = 0; i < 4; i++) {
-        std::string envName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
-#ifdef _WIN32
-        _putenv_s(envName.c_str(), m_driveEnabled[i] ? "1" : "0");
-#else
-        setenv(envName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
-#endif
-    }
+    PutDriveEnv();
 
     struct retro_game_info info = {};
     bool loaded = false;
@@ -6208,15 +7462,17 @@ void AmigaEmulator::HardReset()
 
     if (loaded) {
         m_gameLoaded = true;
-        m_cdDriveInMachine = IsCdMachine();
+        // the same config as before the reset: a CD drive it gave a non-CD model stays
+        m_cdDriveInMachine = IsCdMachine() || (!m_uaeConfigPath.empty() && m_uaeConfigHasCdDrive);
         ReapplyCoreDebugState();
+        ApplyPortDevices(true);
 
         struct retro_system_av_info av_info;
         m_retro_get_system_av_info(&av_info);
         m_maxWidth = av_info.geometry.max_width;
         m_maxHeight = av_info.geometry.max_height;
         if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = av_info.geometry.aspect_ratio;
+            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
         if (av_info.timing.fps > 0.0)
             m_targetFps = av_info.timing.fps;
         if (av_info.timing.sample_rate > 0.0)
@@ -6332,6 +7588,10 @@ bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& 
         addImage(nullptr);
     }
 
+    // The drive's type goes in with the disk: an Automatic drive turns HD for an HD image.
+    m_floppyHdDisk[driveIndex] = IsHdFloppyImage(adfData, fileExt);
+    ApplyFloppyDriveType(static_cast<int>(driveIndex));
+
     setIndex(driveIndex);
     setEject(true);
 
@@ -6428,6 +7688,7 @@ void AmigaEmulator::EjectDisk(unsigned driveIndex)
 {
     if (!m_coreLoaded || !m_gameLoaded || driveIndex > 3)
         return;
+    m_floppyHdDisk[driveIndex] = false;
 
     auto setEject = m_diskControlExt.set_eject_state ? m_diskControlExt.set_eject_state
                                                      : m_diskControl.set_eject_state;
@@ -6707,8 +7968,381 @@ void AmigaEmulator::ClearInjectedMouseButtons()
     // session boundary (core unload, game load, reset) that also resets m_totalFrameCount,
     // which would otherwise leave key holds with release frames far in the future.
     ClearInjectedKeys();
-    for (int p = 0; p < kJoypadPorts; ++p)
+    for (int p = 0; p < kJoypadPorts; ++p) {
         ClearInjectedJoypad(p);
+        ClearInjectedAnalog(p);
+    }
+    ReleaseInjectedLightPen();
+    m_scheduledInput.clear();
+}
+
+void AmigaEmulator::ScheduleInput(const ScheduledInput& in)
+{
+    if (in.frame <= m_totalFrameCount) {
+        ApplyScheduledInput(in);
+        return;
+    }
+    // Stable insert: two inputs for one frame apply in the order they were scheduled.
+    const auto at =
+        std::upper_bound(m_scheduledInput.begin(), m_scheduledInput.end(), in.frame,
+                         [](uint64_t frame, const ScheduledInput& s) { return frame < s.frame; });
+    m_scheduledInput.insert(at, in);
+}
+
+void AmigaEmulator::ApplyScheduledInput(const ScheduledInput& in)
+{
+    switch (in.kind) {
+        case ScheduledInput::Kind::MouseClick:
+            ClickMouseButton(in.button, in.durationFrames);
+            break;
+        case ScheduledInput::Kind::Joypad:
+            if (in.releaseAll)
+                ClearInjectedJoypad(in.port);
+            for (int id = 0; id < 16; ++id) {
+                if (in.changeMask & (1u << id))
+                    SetInjectedJoypadButton(in.port, id, (in.downMask & (1u << id)) != 0);
+            }
+            break;
+        case ScheduledInput::Kind::LightPen:
+            if (in.releaseAll)
+                ReleaseInjectedLightPen();
+            SetInjectedLightPen(in.penPoint, in.penTrigger);
+            break;
+        case ScheduledInput::Kind::Analog:
+            if (in.releaseAll)
+                ClearInjectedAnalog(in.port);
+            for (int axis = 0; axis < kAnalogAxes; ++axis)
+                if (in.analog[axis])
+                    SetInjectedAnalogAxis(in.port, axis, *in.analog[axis]);
+            break;
+    }
+}
+
+void AmigaEmulator::ApplyDueScheduledInput()
+{
+    // A replayed frame carries its recorded input; a scheduled one waits for live frames.
+    if (m_replayActive)
+        return;
+    size_t due = 0;
+    while (due < m_scheduledInput.size() && m_scheduledInput[due].frame <= m_totalFrameCount)
+        ++due;
+    if (due == 0)
+        return;
+    const std::vector<ScheduledInput> now(m_scheduledInput.begin(), m_scheduledInput.begin() + due);
+    m_scheduledInput.erase(m_scheduledInput.begin(), m_scheduledInput.begin() + due);
+    for (const auto& in : now)
+        ApplyScheduledInput(in);
+}
+
+int AmigaEmulator::GetCartridgeKind() const
+{
+    if (!m_gameLoaded || !m_adm_get_cartridge)
+        return 0;
+    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
+    return m_adm_get_cartridge();
+}
+
+const char* AmigaEmulator::CartridgeName(int kind)
+{
+    switch (kind) {
+        case 1:
+            return "Action Replay 1";
+        case 2:
+            return "Action Replay 2";
+        case 3:
+            return "Action Replay 3";
+        case 4:
+            return "HRTMon";
+        case 5:
+            return "Action Replay 1200";
+        case 6:
+            return "Super IV";
+        default:
+            return "none";
+    }
+}
+
+std::string AmigaEmulator::GetCartridgeName() const
+{
+    const int kind = GetCartridgeKind();
+    if (kind == 3 && m_cartridgeAtStart == "ar5")
+        return "Action Replay 5";
+    return CartridgeName(kind);
+}
+
+/*static*/ std::string AmigaEmulator::BuiltinCartridgeRomPath()
+{
+    // The working directory is the program's own; a test or a build-tree run finds the source
+    // tree's copy, as CreateBootableADF finds assets/run.adf. Absolute, as the core opens it.
+    for (const char* assets : {"assets", "../assets", "../../assets"}) {
+        std::error_code ec;
+        const auto path = std::filesystem::absolute(
+            std::filesystem::path(assets) / "cartridges" / "action-replay-5.rom", ec);
+        if (!ec && std::filesystem::is_regular_file(path, ec))
+            return path.lexically_normal().string();
+    }
+    return {};
+}
+
+bool AmigaEmulator::FreezeCartridge(std::string* why)
+{
+    const auto fail = [why](const char* reason) {
+        if (why)
+            *why = reason;
+        return false;
+    };
+    if (!m_gameLoaded)
+        return fail("no machine is running");
+    if (!m_adm_freeze_cartridge)
+        return fail("this core has no freezer cartridge support (needs core 1.124.0)");
+    if (GetCartridgeKind() == 0 && m_cartridgeAtStart == "ar5")
+        return fail("the built-in Action Replay 5 ROM is missing "
+                    "(assets/cartridges/action-replay-5.rom next to Peekaboo)");
+    if (GetCartridgeKind() == 0)
+        return fail("no cartridge is plugged in (Preferences > Freezer Cartridge, then restart)");
+    ActiveInstanceScope _g(this);
+    if (!m_adm_freeze_cartridge())
+        return fail("the cartridge is already active");
+    return true;
+}
+
+core::Cd32FmvRomLookup AmigaEmulator::FindCd32FmvRom() const
+{
+    core::RomIdentifier identify;
+    if (core::KickstartRoms::Available(*this)) {
+        identify = [this](const std::filesystem::path& file, const std::filesystem::path& keyDir) {
+            return core::KickstartRoms::Identify(*this, file, keyDir);
+        };
+    }
+    return core::FindCd32FmvRom(m_cd32Fmv.rom, std::filesystem::path(m_systemDir), identify);
+}
+
+std::optional<uint32_t> AmigaEmulator::GetCd32FmvRomAddress() const
+{
+    std::string memoryMap;
+    if (!ExecuteDebugCommand("dm", memoryMap))
+        return std::nullopt;
+    return core::FindCd32FmvRomBank(memoryMap);
+}
+
+void AmigaEmulator::SetEventTaps(bool interrupts, bool registers)
+{
+    if (!HasEventTaps())
+        interrupts = registers = false;
+    // A tap turned on starts at the present: read nothing, keep the position.
+    if (interrupts && !m_tapIrq)
+        m_adm_get_irq_events_since(0, nullptr, 0, &m_tapIrqPos, nullptr);
+    if (registers && !m_tapRegs)
+        m_adm_get_reg_writes_since(0, nullptr, 0, &m_tapRegPos, nullptr);
+    m_tapIrq = interrupts;
+    m_tapRegs = registers;
+    if (!interrupts) {
+        m_tappedIrq.clear();
+        m_tapIrqLost = 0;
+    }
+    if (!registers) {
+        m_tappedRegs.clear();
+        m_tapRegLost = 0;
+    }
+}
+
+void AmigaEmulator::PumpEventTaps(uint64_t frame)
+{
+    // Up to a whole ring per read; what does not fit the host buffer is counted as lost.
+    if (m_tapIrq && m_adm_get_irq_events_since) {
+        constexpr int kMax = 4096;
+        m_tapScratch.resize(kMax * sizeof(IrqEvent));
+        uint32_t lost = 0;
+        const int n =
+            m_adm_get_irq_events_since(m_tapIrqPos, m_tapScratch.data(), kMax, &m_tapIrqPos, &lost);
+        m_tapIrqLost += lost;
+        const auto* ev = reinterpret_cast<const IrqEvent*>(m_tapScratch.data());
+        for (int i = 0; i < n; ++i) {
+            if (m_tappedIrq.size() >= kMaxTapped) {
+                m_tapIrqLost += static_cast<uint64_t>(n - i);
+                break;
+            }
+            m_tappedIrq.push_back({frame, ev[i]});
+        }
+    }
+    if (m_tapRegs && m_adm_get_reg_writes_since) {
+        m_tapScratch.resize(kMaxRegWriteEvents * sizeof(RegWriteEvent));
+        uint32_t lost = 0;
+        const int n = m_adm_get_reg_writes_since(m_tapRegPos, m_tapScratch.data(),
+                                                 kMaxRegWriteEvents, &m_tapRegPos, &lost);
+        m_tapRegLost += lost;
+        const auto* ev = reinterpret_cast<const RegWriteEvent*>(m_tapScratch.data());
+        for (int i = 0; i < n; ++i) {
+            if (m_tappedRegs.size() >= kMaxTapped) {
+                m_tapRegLost += static_cast<uint64_t>(n - i);
+                break;
+            }
+            m_tappedRegs.push_back({frame, ev[i]});
+        }
+    }
+}
+
+void AmigaEmulator::DrainEventTaps(std::vector<TappedIrq>& irqs,
+                                   std::vector<TappedRegWrite>& writes, uint64_t& lostIrqs,
+                                   uint64_t& lostWrites)
+{
+    irqs.insert(irqs.end(), m_tappedIrq.begin(), m_tappedIrq.end());
+    writes.insert(writes.end(), m_tappedRegs.begin(), m_tappedRegs.end());
+    m_tappedIrq.clear();
+    m_tappedRegs.clear();
+    lostIrqs += m_tapIrqLost;
+    lostWrites += m_tapRegLost;
+    m_tapIrqLost = m_tapRegLost = 0;
+}
+
+int AmigaEmulator::BeginCpuTest()
+{
+    if (!m_coreLoaded || !m_gameLoaded || !HasCpuTestMode())
+        return -1;
+    if (m_cpuTestOn)
+        return 1;
+    ActiveInstanceScope _g(this);
+    const int r = m_adm_cputest_begin();
+    m_cpuTestOn = r == 1;
+    return r;
+}
+
+bool AmigaEmulator::RunCpuTest(core::CpuTestState& state,
+                               const std::vector<std::pair<uint32_t, uint8_t>>& ramIn,
+                               const std::vector<uint32_t>& readAddrs,
+                               std::vector<uint8_t>& readOut)
+{
+    if (!m_cpuTestOn || !m_adm_cputest_run)
+        return false;
+    m_cpuTestRam.resize(ramIn.size() * 2);
+    for (size_t i = 0; i < ramIn.size(); ++i) {
+        m_cpuTestRam[2 * i] = ramIn[i].first;
+        m_cpuTestRam[2 * i + 1] = ramIn[i].second;
+    }
+    readOut.assign(readAddrs.size(), 0);
+    ActiveInstanceScope _g(this);
+    return m_adm_cputest_run(&state, m_cpuTestRam.data(), static_cast<int>(ramIn.size()),
+                             readAddrs.data(), readOut.data(),
+                             static_cast<int>(readAddrs.size())) == 0;
+}
+
+void AmigaEmulator::EndCpuTest()
+{
+    if (!m_cpuTestOn)
+        return;
+    ActiveInstanceScope _g(this);
+    if (m_adm_cputest_end)
+        m_adm_cputest_end();
+    m_cpuTestOn = false;
+}
+
+std::vector<core::CdTraceRecord> AmigaEmulator::GetCdTrace() const
+{
+    std::vector<core::CdTraceRecord> out;
+    if (!m_coreLoaded || !m_adm_cdtrace_get)
+        return out;
+    out.resize(64);
+    const int n = m_adm_cdtrace_get(out.data(), static_cast<int>(out.size()));
+    out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+    return out;
+}
+
+void AmigaEmulator::ClearCdTrace()
+{
+    if (m_coreLoaded && m_adm_cdtrace_clear)
+        m_adm_cdtrace_clear();
+}
+
+double AmigaEmulator::ColourClockHz() const
+{
+    return GetTargetFps() > 55.0 ? core::kCckHzNtsc : core::kCckHzPal;
+}
+
+void AmigaEmulator::SetCdBusTaps(bool cd, bool bus)
+{
+    if (!HasCdTrace())
+        cd = false;
+    if (!HasBusEvents())
+        bus = false;
+    // A tap turned on starts at the present.
+    if (cd && !m_tapCd) {
+        const auto now = GetCdTrace();
+        m_tapCdFloor = now.empty() ? 0 : now.back().seq;
+        m_tapCdTaken.clear();
+    }
+    if (bus && !m_tapBus)
+        m_adm_get_bus_events_since(0, nullptr, 0, &m_tapBusPos, nullptr);
+    m_tapCd = cd;
+    m_tapBus = bus;
+    if (!cd)
+        m_tappedCd.clear();
+    if (!bus) {
+        m_tappedBus.clear();
+        m_tapBusLost = 0;
+    }
+}
+
+void AmigaEmulator::PumpCdBusTaps(uint64_t frame)
+{
+    if (m_tapCd && m_adm_cdtrace_get) {
+        const auto recs = GetCdTrace();
+        uint32_t newestCommand = 0;
+        for (const auto& r : recs)
+            if (!(r.flags & core::kCdTraceUnsolicited))
+                newestCommand = r.seq;
+        const uint32_t newest = recs.empty() ? 0 : recs.back().seq;
+        for (const auto& r : recs) {
+            if (r.seq <= m_tapCdFloor || m_tapCdTaken.count(r.seq))
+                continue;
+            bool done = r.t[core::kCdReplied].Set();
+            if (done && (r.flags & core::kCdTraceDataRead) && !r.t[core::kCdFirstUnit].Set())
+                done = newestCommand > r.seq; // a read waits for its first sector
+            if (!done && newest - r.seq < 48)
+                continue; // still in the ring for a while yet
+            m_tapCdTaken.insert(r.seq);
+            if (m_tappedCd.size() < kMaxTapped)
+                m_tappedCd.push_back({frame, r});
+        }
+        // Seqs that can no longer come back from the core.
+        while (!m_tapCdTaken.empty() && newest - *m_tapCdTaken.begin() >= 64)
+            m_tapCdTaken.erase(m_tapCdTaken.begin());
+    }
+    if (m_tapBus && m_adm_get_bus_events_since) {
+        constexpr int kMax = 256; // the core's ring
+        m_tapScratch.resize(kMax * sizeof(core::BusEventRecord));
+        uint32_t lost = 0;
+        const int n =
+            m_adm_get_bus_events_since(m_tapBusPos, m_tapScratch.data(), kMax, &m_tapBusPos, &lost);
+        m_tapBusLost += lost;
+        const auto* ev = reinterpret_cast<const core::BusEventRecord*>(m_tapScratch.data());
+        for (int i = 0; i < n; ++i) {
+            if (m_tappedBus.size() >= kMaxTapped) {
+                m_tapBusLost += static_cast<uint64_t>(n - i);
+                break;
+            }
+            m_tappedBus.push_back({frame, ev[i]});
+        }
+    }
+}
+
+void AmigaEmulator::DrainCdBusTaps(std::vector<TappedCd>& cd, std::vector<TappedBus>& bus,
+                                   uint64_t& lostBus)
+{
+    cd.insert(cd.end(), m_tappedCd.begin(), m_tappedCd.end());
+    bus.insert(bus.end(), m_tappedBus.begin(), m_tappedBus.end());
+    m_tappedCd.clear();
+    m_tappedBus.clear();
+    lostBus += m_tapBusLost;
+    m_tapBusLost = 0;
+}
+
+std::vector<AmigaEmulator::PendingKeyInfo> AmigaEmulator::GetPendingKeys() const
+{
+    std::vector<PendingKeyInfo> out;
+    out.reserve(m_pendingKeys.size());
+    for (const auto& pk : m_pendingKeys)
+        out.push_back({pk.code, pk.pressFrame, pk.durationFrames});
+    return out;
 }
 
 AmigaEmulator::KeyPress AmigaEmulator::PressKey(int retroKeyCode, uint32_t durationFrames,
@@ -6749,25 +8383,29 @@ AmigaEmulator::KeyPress AmigaEmulator::PressKeyAt(int retroKeyCode, uint64_t pre
     if (queued)
         start = busyUntil + 1;
 
-    const uint64_t releaseFrame = start + hold;
+    // Modifiers go down a frame ahead of the key and come up with it. The core turns one
+    // frame's key events into Amiga key codes in RetroKey order, and every modifier's code is
+    // above every character's: pressed on the same frame, Shift+A reached the Amiga as A
+    // then Shift, and typed "a". Coming up together is harmless - the key's code is lower,
+    // so it goes up first.
+    const uint64_t keyStart = modifiers.empty() ? start : start + 1;
+    const uint64_t releaseFrame = keyStart + hold;
 
-    // Modifiers go down first (and come up last) so a program sampling the keyboard
-    // mid-hold never sees the base key without its Shift/Ctrl/Amiga qualifier.
-    auto schedule = [&](int code) {
-        if (start <= m_totalFrameCount) {
+    auto schedule = [&](int code, uint64_t at) {
+        if (at <= m_totalFrameCount) {
             auto& frame = m_injectedKeys[code];
             frame = std::max(frame, releaseFrame);
             if (m_keyboardCallback)
                 m_keyboardCallback(true, static_cast<unsigned>(code), 0, 0);
         } else {
-            m_pendingKeys.push_back({code, start, hold});
+            m_pendingKeys.push_back({code, at, static_cast<uint32_t>(releaseFrame - at)});
         }
     };
 
     for (int mod : modifiers)
-        schedule(mod);
-    schedule(retroKeyCode);
-    return KeyPress{start, releaseFrame, queued};
+        schedule(mod, start);
+    schedule(retroKeyCode, keyStart);
+    return KeyPress{keyStart, releaseFrame, queued};
 }
 
 bool AmigaEmulator::IsInjectedKeyHeld(int retroKeyCode) const
@@ -6852,6 +8490,12 @@ bool AmigaEmulator::EnsureJoypadPortDevice(int port)
         return true;
     if (!m_coreLoaded || !m_retro_set_controller_port_device)
         return false;
+    // A configured analog joystick or light pen keeps the port; it takes the joypad buttons
+    // as its own fire buttons.
+    if (PortDeviceRegistration(port) != 0) {
+        m_joypadPortActive[port] = true;
+        return true;
+    }
 
     // Port 0 mirrors SetControllerType()'s device selection (a CD32 pad is still a
     // joypad as far as injection is concerned); port 1 is always a plain joystick,
@@ -6904,7 +8548,8 @@ void AmigaEmulator::SetControllerType(ControllerType type)
     // Signal PuAE to re-read core options (puae_joyport will return the new type)
     m_variablesUpdated = true;
 
-    if (m_coreLoaded && m_retro_set_controller_port_device) {
+    // A configured analog joystick or light pen in the joystick port stays there.
+    if (m_coreLoaded && m_retro_set_controller_port_device && PortDeviceRegistration(0) == 0) {
         unsigned device;
         if (type == ControllerType::CD32Controller) {
             // Use the device ID captured from SET_CONTROLLER_INFO if available,
@@ -6935,97 +8580,285 @@ void AmigaEmulator::SetKeyboardJoyButton(int retroId, bool down)
     }
 }
 
+void AmigaEmulator::SetInputConfig(const core::InputConfig& cfg)
+{
+    const bool optionsChanged = !(cfg.analogMouse == m_inputConfig.analogMouse) ||
+                                core::IsLightDevice(cfg.portDevices[1]) != HasLightPen();
+    m_inputConfig = cfg;
+    ++m_inputConfigGeneration;
+    // The analog stick mouse and a light pen's mouse speed are core options, answered from here
+    // by ResolveCoreVariable.
+    if (optionsChanged)
+        m_variablesUpdated = true;
+    ApplyPortDevices(false);
+    if (!HasLightPen())
+        ReleaseInjectedLightPen();
+    // A source moved off the mouse port: if PollGamepad took the port for it and nothing is
+    // routed there any more, the mouse gets it back now rather than at the next restart.
+    bool anyOnPort0 = m_inputConfig.keyboardJoystick.routing.amigaPort == 0 ||
+                      m_inputConfig.defaultPad.routing.amigaPort == 0;
+    for (const auto& [name, pad] : m_inputConfig.pads)
+        anyOnPort0 = anyOnPort0 || pad.routing.amigaPort == 0;
+    if (!anyOnPort0) {
+        std::memset(m_hostPort1Buttons, 0, sizeof(m_hostPort1Buttons));
+        if (m_hostClaimedPort1 && GetInjectedJoypadMask(1) == 0 && m_coreLoaded &&
+            m_retro_set_controller_port_device && PortDeviceRegistration(1) == 0) {
+            core::Logger::Info("Emulator: Releasing libretro port 1 back to the mouse");
+            m_retro_set_controller_port_device(1, RETRO_DEVICE_NONE);
+            m_joypadPortActive[1] = false;
+        }
+        m_hostClaimedPort1 = false;
+    }
+}
+
+uint32_t AmigaEmulator::GetHostJoypadMask(int amigaPort) const
+{
+    if (amigaPort != 0 && amigaPort != 1)
+        return 0;
+    const bool* buttons = amigaPort == 1 ? m_joypadButtons : m_hostPort1Buttons;
+    uint32_t mask = 0;
+    for (int i = 0; i < 16; ++i)
+        if (buttons[i])
+            mask |= 1u << i;
+    return mask;
+}
+
+core::PortDevice AmigaEmulator::GetPortDevice(int amigaPort) const
+{
+    return amigaPort == 0 || amigaPort == 1 ? m_inputConfig.portDevices[amigaPort]
+                                            : core::PortDevice::Default;
+}
+
+unsigned AmigaEmulator::PortDeviceRegistration(int libretroPort) const
+{
+    if (libretroPort != 0 && libretroPort != 1)
+        return 0;
+    switch (GetPortDevice(libretroPort == 0 ? 1 : 0)) {
+        case core::PortDevice::Analog:
+            return RETRO_DEVICE_PUAE_ANALOG;
+        case core::PortDevice::LightPen:
+            return RETRO_DEVICE_PUAE_LIGHTPEN;
+        case core::PortDevice::LightGun:
+            return RETRO_DEVICE_PUAE_LIGHTGUN;
+        case core::PortDevice::Default:
+            break;
+    }
+    return 0;
+}
+
+void AmigaEmulator::ApplyPortDevices(bool force)
+{
+    if (!m_retro_set_controller_port_device || (!m_coreLoaded && !force))
+        return;
+    for (int lp = 0; lp < kJoypadPorts; ++lp) {
+        const unsigned want = PortDeviceRegistration(lp);
+        if (want != 0) {
+            if (force || m_registeredPortDevice[lp] != want) {
+                core::Logger::Info("Emulator: libretro port {} (Amiga port {}) is a {}", lp,
+                                   lp == 0 ? 1 : 0,
+                                   core::PortDeviceName(GetPortDevice(lp == 0 ? 1 : 0)));
+                m_retro_set_controller_port_device(static_cast<unsigned>(lp), want);
+                m_joypadPortActive[lp] = true;
+            }
+        } else if (m_registeredPortDevice[lp] != 0) {
+            // Back to what the joystick handling gives the port: the joystick or CD32 pad in
+            // the joystick port, the mouse (nothing on libretro port 1) in the mouse port.
+            // An injected joystick (set_joystick) in the mouse port keeps it.
+            unsigned device =
+                GetInjectedJoypadMask(1) != 0 ? RETRO_DEVICE_JOYPAD : RETRO_DEVICE_NONE;
+            if (lp == 0)
+                device = m_controllerType == ControllerType::CD32Controller
+                             ? (m_cd32DeviceId != 0 ? m_cd32DeviceId
+                                                    : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0))
+                             : RETRO_DEVICE_JOYPAD;
+            core::Logger::Info("Emulator: libretro port {} back to device {}", lp, device);
+            m_retro_set_controller_port_device(static_cast<unsigned>(lp), device);
+            m_joypadPortActive[lp] = device != RETRO_DEVICE_NONE;
+            if (lp == 1)
+                m_hostClaimedPort1 = false;
+        }
+        m_registeredPortDevice[lp] = want;
+    }
+}
+
+void AmigaEmulator::SetHostLightPen(const core::PenPoint& point, bool trigger)
+{
+    m_hostPen.point = point;
+    m_hostPen.trigger = trigger;
+}
+
+void AmigaEmulator::SetInjectedLightPen(const std::optional<core::PenPoint>& point,
+                                        std::optional<bool> trigger)
+{
+    if (point)
+        m_injectedPenPoint = point;
+    if (trigger)
+        m_injectedPenTrigger = trigger;
+}
+
+void AmigaEmulator::ReleaseInjectedLightPen()
+{
+    m_injectedPenPoint.reset();
+    m_injectedPenTrigger.reset();
+}
+
+AmigaEmulator::LightPenState AmigaEmulator::GetLightPen() const
+{
+    LightPenState pen = m_hostPen;
+    if (m_injectedPenPoint)
+        pen.point = *m_injectedPenPoint;
+    if (m_injectedPenTrigger)
+        pen.trigger = *m_injectedPenTrigger;
+    return pen;
+}
+
+void AmigaEmulator::SetInjectedAnalogAxis(int amigaPort, int axis, int16_t value)
+{
+    if ((amigaPort == 0 || amigaPort == 1) && axis >= 0 && axis < kAnalogAxes)
+        m_injectedAnalog[amigaPort][axis] = value;
+}
+
+void AmigaEmulator::ClearInjectedAnalog(int amigaPort)
+{
+    if (amigaPort == 0 || amigaPort == 1)
+        for (auto& axis : m_injectedAnalog[amigaPort])
+            axis.reset();
+}
+
+int16_t AmigaEmulator::GetAnalogAxis(int amigaPort, int axis) const
+{
+    if ((amigaPort != 0 && amigaPort != 1) || axis < 0 || axis >= kAnalogAxes)
+        return 0;
+    if (const auto& injected = m_injectedAnalog[amigaPort][axis])
+        return *injected;
+    return m_hostAnalog[amigaPort][axis];
+}
+
+bool AmigaEmulator::IsAnalogAxisInjected(int amigaPort, int axis) const
+{
+    return (amigaPort == 0 || amigaPort == 1) && axis >= 0 && axis < kAnalogAxes &&
+           m_injectedAnalog[amigaPort][axis].has_value();
+}
+
+#ifndef ADM_NO_GL
+// core::PadInputs() names GLFW's standard gamepad layout by number.
+static_assert(GLFW_GAMEPAD_BUTTON_A == 0 && GLFW_GAMEPAD_BUTTON_Y == 3 &&
+              GLFW_GAMEPAD_BUTTON_BACK == 6 && GLFW_GAMEPAD_BUTTON_GUIDE == 8 &&
+              GLFW_GAMEPAD_BUTTON_RIGHT_THUMB == 10 && GLFW_GAMEPAD_BUTTON_DPAD_UP == 11 &&
+              GLFW_GAMEPAD_BUTTON_DPAD_RIGHT == 12 && GLFW_GAMEPAD_BUTTON_DPAD_DOWN == 13 &&
+              GLFW_GAMEPAD_BUTTON_DPAD_LEFT == 14);
+static_assert(GLFW_GAMEPAD_AXIS_LEFT_X == 0 && GLFW_GAMEPAD_AXIS_LEFT_Y == 1 &&
+              GLFW_GAMEPAD_AXIS_RIGHT_X == 2 && GLFW_GAMEPAD_AXIS_RIGHT_Y == 3 &&
+              GLFW_GAMEPAD_AXIS_LEFT_TRIGGER == 4 && GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER == 5);
+#endif
+
 void AmigaEmulator::PollGamepad()
 {
     if (!s_instance || !m_retro_set_controller_port_device)
         return;
 
-    // Clear all buttons first
-    std::memset(m_joypadButtons, 0, sizeof(m_joypadButtons));
+    // Host joystick state per Amiga port, rebuilt from scratch every poll: [0] is the mouse
+    // port (libretro port 1), [1] the joystick port (libretro port 0).
+    bool port[2][16] = {};
+    bool wantPort0 = false;
+    const uint64_t frame = m_totalFrameCount;
 
-    // Keyboard joystick: merge in the keyboard-driven button state. Done up
-    // front so a connected physical pad can still contribute below.
+    auto route = [&](bool held[16], const core::JoystickRouting& routing) {
+        if (routing.amigaPort != 0 && routing.amigaPort != 1)
+            return;
+        core::ApplyAutofire(held, routing, frame);
+        for (int i = 0; i < 16; ++i)
+            port[routing.amigaPort][i] = port[routing.amigaPort][i] || held[i];
+        if (routing.amigaPort == 0)
+            wantPort0 = true;
+    };
+
+    // Keyboard joystick: the view sets m_kbJoyButtons from the configured keys.
     if (m_keyboardJoystickEnabled) {
-        for (int i = 0; i < 16; ++i) {
-            if (m_kbJoyButtons[i])
-                m_joypadButtons[i] = true;
-        }
+        bool held[16];
+        std::copy(std::begin(m_kbJoyButtons), std::end(m_kbJoyButtons), held);
+        route(held, m_inputConfig.keyboardJoystick.routing);
     }
 
+    std::unordered_set<int> padKeys;
+    // Each port's sticks: the most deflected of the controllers routed there, axis by axis.
+    int16_t analog[2][kAnalogAxes] = {};
 #ifndef ADM_NO_GL
+    const auto& padInputs = core::PadInputs();
     for (int joyId : m_connectedJoystickIds) {
         GLFWgamepadstate gpState;
-        if (glfwGetGamepadState(joyId, &gpState)) {
-            // Check for activity to handle type switching
-            bool active = false;
-            for (int b = 0; b <= GLFW_GAMEPAD_BUTTON_LAST; b++) {
-                if (gpState.buttons[b] == GLFW_PRESS) {
-                    active = true;
-                    break;
-                }
+        if (!glfwGetGamepadState(joyId, &gpState))
+            continue;
+        const char* rawName = glfwGetJoystickName(joyId);
+        const std::string controllerName = rawName ? rawName : "";
+        const core::PadConfig& pad = m_inputConfig.PadFor(controllerName);
+        if (pad.routing.amigaPort == 0 || pad.routing.amigaPort == 1) {
+            for (int axis = 0; axis < kAnalogAxes; ++axis) {
+                const int16_t v = core::AnalogAxisFromUnit(gpState.axes[axis]);
+                int16_t& slot = analog[pad.routing.amigaPort][axis];
+                if (std::abs(v) > std::abs(slot))
+                    slot = v;
             }
-            if (!active) {
-                for (int a = 0; a <= GLFW_GAMEPAD_AXIS_LAST; a++) {
-                    if (std::abs(gpState.axes[a]) > 0.5f) {
-                        active = true;
-                        break;
-                    }
-                }
-            }
-
-            if (active) {
-                const char* name = glfwGetJoystickName(joyId);
-                if (name) {
-                    std::string controllerName = name;
-
-                    ControllerType preferredType = ControllerType::StandardJoystick;
-                    auto it = m_controllerConfigs.find(controllerName);
-                    if (it != m_controllerConfigs.end()) {
-                        preferredType = it->second;
-                    }
-
-                    if (m_controllerType != preferredType) {
-                        core::Logger::Info(
-                            "Emulator: Input active from '{}'. Switching to {}", controllerName,
-                            (preferredType == ControllerType::CD32Controller) ? "CD32"
-                                                                              : "Joystick");
-                        SetControllerType(preferredType);
-                    }
-                }
-            }
-
-            auto mapButton = [&](int retroId, int glfwId) {
-                if (gpState.buttons[glfwId] == GLFW_PRESS)
-                    m_joypadButtons[retroId] = true;
-            };
-
-            mapButton(RETRO_DEVICE_ID_JOYPAD_UP, GLFW_GAMEPAD_BUTTON_DPAD_UP);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_DOWN, GLFW_GAMEPAD_BUTTON_DPAD_DOWN);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_LEFT, GLFW_GAMEPAD_BUTTON_DPAD_LEFT);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_RIGHT, GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
-
-            if (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X] < -0.5f)
-                m_joypadButtons[RETRO_DEVICE_ID_JOYPAD_LEFT] = true;
-            if (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X] > 0.5f)
-                m_joypadButtons[RETRO_DEVICE_ID_JOYPAD_RIGHT] = true;
-            if (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y] < -0.5f)
-                m_joypadButtons[RETRO_DEVICE_ID_JOYPAD_UP] = true;
-            if (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y] > 0.5f)
-                m_joypadButtons[RETRO_DEVICE_ID_JOYPAD_DOWN] = true;
-
-            mapButton(RETRO_DEVICE_ID_JOYPAD_B, GLFW_GAMEPAD_BUTTON_A);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_A, GLFW_GAMEPAD_BUTTON_B);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_Y, GLFW_GAMEPAD_BUTTON_X);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_X, GLFW_GAMEPAD_BUTTON_Y);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_L, GLFW_GAMEPAD_BUTTON_LEFT_BUMPER);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_R, GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_L2, GLFW_GAMEPAD_BUTTON_LEFT_THUMB);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_R2, GLFW_GAMEPAD_BUTTON_RIGHT_THUMB);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_SELECT, GLFW_GAMEPAD_BUTTON_BACK);
-            mapButton(RETRO_DEVICE_ID_JOYPAD_START, GLFW_GAMEPAD_BUTTON_START);
         }
+
+        bool held[16] = {};
+        bool active = false;
+        for (const auto& input : padInputs) {
+            const bool pressed = input.axis
+                                     ? gpState.axes[input.index] * static_cast<float>(input.sign) >
+                                           core::kPadAxisThreshold
+                                     : gpState.buttons[input.index] == GLFW_PRESS;
+            if (!pressed)
+                continue;
+            active = true;
+            auto it = pad.bindings.find(input.name);
+            if (it == pad.bindings.end())
+                continue;
+            const core::InputTarget& target = it->second;
+            if (target.kind == core::InputTarget::Kind::Joypad && target.code >= 0 &&
+                target.code < 16)
+                held[target.code] = true;
+            else if (target.kind == core::InputTarget::Kind::Key)
+                padKeys.insert(target.code);
+        }
+
+        // The CD32 pad / joystick choice is the joystick port's: a controller in use there
+        // switches the port to the device type chosen for it.
+        if (active && pad.routing.amigaPort == 1 && !controllerName.empty()) {
+            ControllerType preferredType = ControllerType::StandardJoystick;
+            auto it = m_controllerConfigs.find(controllerName);
+            if (it != m_controllerConfigs.end())
+                preferredType = it->second;
+            if (m_controllerType != preferredType) {
+                core::Logger::Info(
+                    "Emulator: Input active from '{}'. Switching to {}", controllerName,
+                    (preferredType == ControllerType::CD32Controller) ? "CD32" : "Joystick");
+                SetControllerType(preferredType);
+            }
+        }
+        route(held, pad.routing);
     }
 #endif
+
+    std::copy(std::begin(port[1]), std::end(port[1]), m_joypadButtons);
+    std::copy(std::begin(port[0]), std::end(port[0]), m_hostPort1Buttons);
+    std::memcpy(m_hostAnalog, analog, sizeof(m_hostAnalog));
+    // The mouse port only becomes a joystick port when something routed there is used, so
+    // configuring it alone does not take the mouse away from a machine that needs it.
+    if (wantPort0 && GetHostJoypadMask(0) != 0 && !m_joypadPortActive[1]) {
+        if (EnsureJoypadPortDevice(1))
+            m_hostClaimedPort1 = true;
+    }
+
+    // Controller inputs bound to Amiga keys: one press when the first binding goes down, one
+    // release when the last comes up.
+    for (int code : padKeys)
+        if (!m_padHeldKeys.count(code))
+            SendKeyEvent(true, static_cast<RetroKey>(code));
+    for (int code : m_padHeldKeys)
+        if (!padKeys.count(code))
+            SendKeyEvent(false, static_cast<RetroKey>(code));
+    m_padHeldKeys.swap(padKeys);
 }
 
 std::vector<AmigaEmulator::ConnectedController> AmigaEmulator::GetConnectedControllers() const

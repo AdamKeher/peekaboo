@@ -92,6 +92,10 @@ public:
      */
     bool IsOpen() const { return m_isOpen; }
 
+    /// Whether a file viewer had the keyboard this frame or the last. MainLayout then leaves the
+    /// viewer's own keys to it: Ctrl+S saves the file, not the disk image; Ctrl+W closes it.
+    static bool IsAnyFocused();
+
 private:
     // Hex View state
     ImGuiHexEditorState m_hexState;
@@ -120,6 +124,12 @@ private:
     std::vector<uint8_t> m_rawData;
 
     bool IsBinary(const std::vector<uint8_t>& data);
+    // File > Save (Ctrl+S): writes the text back into the disk image. True when it was written;
+    // the editor's undo history is cleared, so the window is no longer marked unsaved.
+    bool CanSave() const;
+    bool Save();
+    // File > Close (Ctrl+W): asks first when there are unsaved changes.
+    void RequestClose();
 };
 
 } // namespace ui

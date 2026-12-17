@@ -205,13 +205,14 @@ SystemFileScan ScanForSystemFiles(const fs::path& root, const RomIdentifier& ide
         } else if (size >= 128u * 1024u && size <= 2u * 1024u * 1024u + kCloantoHeader &&
                    identify) {
             // Disk images and archives of that size are not ROMs; everything else is asked about.
-            static const std::set<std::string> kNotRoms = {".zip", ".lha", ".lzx", ".dms", ".ipf",
-                                                           ".adz", ".exe", ".dll", ".gz",  ".7z"};
+            static const std::set<std::string> kNotRoms = {".zip", ".lha", ".lzx", ".dms",
+                                                           ".ipf", ".adz", ".exe", ".dll",
+                                                           ".gz",  ".7z",  ".fdi", ".scp"};
             if (kNotRoms.count(ext))
                 continue;
             auto identity = identify(path, path.parent_path());
             if (identity && identity->identified &&
-                (identity->IsKickstart() || identity->IsExtended()))
+                (identity->IsKickstart() || identity->IsExtended() || identity->IsCd32Fmv()))
                 AddRom(scan.roms, *identity);
         }
     }
@@ -249,6 +250,8 @@ std::string CanonicalRomName(const RomIdentity& rom)
     const auto fits = [&rom](const char* machine) {
         return rom.model.find(machine) != std::string::npos;
     };
+    if (rom.IsCd32Fmv())
+        return kCd32FmvRomName;
     const bool kickCd32 = (rom.type & (kRomTypeKickCd32 | kRomTypeCd32)) != 0;
     const bool extCd32 = (rom.type & kRomTypeExtCd32) != 0;
     // A combined 1 MB CD32 image is neither half, and no preset loads it.

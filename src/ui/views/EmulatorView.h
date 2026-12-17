@@ -22,6 +22,7 @@
 #include "../../core/DiskSearcher.h"
 #include "../../core/GifRecorder.h"
 #include "../../core/HardfileInspector.h"
+#include "../../core/Machine.h"
 #include "../../core/MachineRunControl.h"
 #include "../../core/RasterFrameMap.h"
 #include "../../core/WhdloadLaunch.h"
@@ -40,10 +41,12 @@ namespace adm::ui {
 
 class EmulatorFilter;
 
-class EmulatorView
+class EmulatorView : private core::MachineListener
 {
 public:
-    EmulatorView();
+    // The window onto `machine`, which outlives it. The machine is the application's
+    // (core::Machine): this view draws it, feeds it input and keeps its drive slots.
+    explicit EmulatorView(core::Machine& machine);
     ~EmulatorView();
 
     void Draw();
@@ -69,6 +72,8 @@ public:
 
     // Window management
     void Open() { m_isOpen = true; }
+    // A line shown on the picture for a moment, e.g. which disk the swapper just inserted.
+    void FlashMessage(std::string text, double seconds = 2.5);
     void Restore()
     {
         m_isOpen = true;
@@ -86,8 +91,9 @@ public:
     bool IsStepOverRun() const { return m_run.IsStepOverRun(); }
     bool IsTurbo() const { return m_run.IsTurbo(); }
     // The machine's run state and every operation on it, shared with peekaboo-headless. The
-    // console's and MCP's execution hooks are wired straight to it (EmulatorHostHooks.h).
+    // console's and MCP's execution hooks are wired straight to it (core::WireMachineHostHooks).
     core::MachineRunControl& GetRunControl() { return m_run; }
+    core::Machine& GetMachine() { return m_machine; }
     // True while any slot is backed by live FloppyBridge hardware. Turbo is refused
     // in that state: the bridge has to be serviced in real time to stay in step with
     // the platter's actual rotation, so running the CPU 10x desyncs the drive.
@@ -103,6 +109,7 @@ public:
     void StepFrame();
     void EndFrame();
     void StepInstruction();
+    bool StepInstructionOrWake() { return m_run.StepInstructionOrWake(); }
     // Free-run until the emulated frame counter reaches targetFrame, then auto-pause
     // (and fire the debug-break notification, like a breakpoint stop). When turbo is
     // true, warp mode is enabled for the run and restored when the target is reached.
@@ -115,6 +122,9 @@ public:
     // being run to its return address — the caller should report state on the next
     // debug break). Returns false if it completed synchronously as a single step.
     bool StepOver();
+    // CPU step out / run out of ROM (MachineRunControl::StepOut). Empty on success, else why not.
+    std::string StepOut();
+    std::string StepOutOfRom();
     // A debugger-driven run that ends at a trace the caller has just set (a source step running
     // over a call or to a return): resumes like Play but counts as a step-over run, and
     // PauseForStep stops it again without reporting a break. Both no-ops without a machine.
@@ -134,6 +144,9 @@ public:
 
     // Keyboard joystick: cursor keys + A/S act as a Standard Joystick
     void SetKeyboardJoystickEnabled(bool enabled);
+    // Input configuration (core/InputConfig.h): applied to the emulator at once and, with
+    // `persist`, saved to the preferences.
+    void SetInputConfig(const core::InputConfig& cfg, bool persist = true);
     bool IsKeyboardJoystickEnabled() const { return m_keyboardJoystickEnabled; }
 
     // Model configuration
@@ -181,10 +194,12 @@ public:
     bool RenameCustomConfiguration(const std::string& configPath, const std::string& newName,
                                    std::string& outError);
 
-    void SetConfiguredHostMounts(const std::array<core::HostDirectoryMount, 2>& mounts,
-                                 bool persist = true);
-    const std::array<core::HostDirectoryMount, 2>& GetConfiguredHostMounts() const;
+    void SetConfiguredHostMounts(const core::HostMountList& mounts, bool persist = true);
+    const core::HostMountList& GetConfiguredHostMounts() const;
     void SetHardDriveControllerRoms(const core::HardDriveControllerRoms& roms, bool persist = true);
+    // The CD32 FMV module (core/Cd32Fmv.h): handed to the emulator for the next CD32 power-on,
+    // and kept in the preferences unless `persist` is false.
+    void SetCd32Fmv(const core::Cd32FmvSettings& settings, bool persist = true);
     bool ApplyHostMountsAndRestart(std::string& outError);
     bool StartHostMountProfile(const core::EmulatorLaunchProfile& profile, std::string& outError);
     // Boots a WHDLoad archive, game directory, .slave or .info from Peekaboo's generated config:
@@ -205,7 +220,16 @@ public:
     std::string GetCopyToGuestUnavailableReason() const;
     void DrawWhdloadSettingsMenu();
     void DrawCdDriveMenu();
+    void DrawPcmciaMenu();
+    void PickPcmciaCard(AmigaEmulator::PcmciaCardKind kind);
+    void CreateAndInsertSramCard(size_t bytes);
     void DrawCdActivity();
+    void DrawFlashMessage(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax);
+    // The picture's two drop zones while files are dragged over it (see RenderEmulatorImage).
+    void DrawDropZones(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax, float resetTop,
+                       bool overReset);
+    // The share of the picture's height, along its bottom, that inserts and resets.
+    static constexpr float kInsertAndResetBand = 0.25f;
     // The CD Drive window: which disc CD0 holds, what the machine has, insert/eject/recents.
     void DrawCdDriveWindow();
     core::WhdloadSettings GetWhdloadSettings() const;
@@ -243,14 +267,15 @@ public:
     bool* GetHardDriveEditorOpenPtr() { return &m_hardDriveEditorOpen; }
     void OpenCdDriveWindow() { m_cdDriveWindowOpen = true; }
     bool* GetCdDriveWindowOpenPtr() { return &m_cdDriveWindowOpen; }
-    void PickHostDirectory(int deviceIndex);
-    void MountHostDirectory(int deviceIndex, const std::string& path);
-    // Point DH0/DH1 at a hardfile image and open the Hard Drives window on that slot. The change is
-    // pending until Apply and Restart, like every other mount change.
-    void PickHardfile(int deviceIndex);
-    void MountHardfile(int deviceIndex, const std::string& path);
+    // `device` is a DH number. One the list does not have yet is added.
+    void PickHostDirectory(int device);
+    void MountHostDirectory(int device, const std::string& path);
+    // Point a hard drive at a hardfile image and open the Hard Drives window on that slot. The
+    // change is pending until Apply and Restart, like every other mount change.
+    void PickHardfile(int device);
+    void MountHardfile(int device, const std::string& path);
     void DrawHardDriveEditor(bool embedded = false);
-    void DrawHardfilePartitionTable(int slot, const core::HostDirectoryMount& mount);
+    void DrawHardfilePartitionTable(const core::HostDirectoryMount& mount);
     // Also takes the saved volume up
     void SetUserPreferences(core::UserPreferences* prefs);
     void SetOnOpenHostDirectory(std::function<void(const core::HostDirectoryMount&)> callback)
@@ -311,6 +336,8 @@ public:
     bool PowerOn();
     void EjectDrive(int drive);
     void SetDriveEnabled(int drive, bool enabled);
+    // Automatic, DD, HD or 5.25" (AmigaEmulator::kFloppyType*); saved with the preferences.
+    void SetFloppyDriveType(int drive, int type);
     // Attach or detach a live FloppyBridge drive. Both the emulator and this view's
     // drive model have to move together, so every caller goes through here rather
     // than poking AmigaEmulator directly - the console LIVE command and the Live
@@ -491,7 +518,7 @@ public:
     // Force the paused state to a specific value (used when restoring a session).
     void SetPausedState(bool paused) { m_run.SetPaused(paused); }
 
-    adm::AmigaEmulator* GetEmulator() const { return m_emulator.get(); }
+    adm::AmigaEmulator* GetEmulator() const { return m_emulator; }
 
     void RequestRedraw() const
     {
@@ -510,19 +537,35 @@ private:
     bool WriteCustomConfiguration(const std::string& name, bool allowOverwrite,
                                   std::string& outError);
 
-    std::unique_ptr<adm::AmigaEmulator> m_emulator;
-    // After m_emulator, which it is given.
-    core::MachineRunControl m_run{m_emulator.get()};
+    core::Machine& m_machine;
+    // The machine's emulator and run control, by the names this file has always used. Never
+    // null: the checks against it predate the machine being someone else's.
+    adm::AmigaEmulator* const m_emulator;
+    core::MachineRunControl& m_run;
+    // What this window does about the machine (core::MachineListener): the mouse is let go when
+    // it pauses, and a GIF being recorded takes every frame that ran. Registered first of all
+    // the machine's listeners, by the constructor; taken off again with the window.
+    void OnPaused() override { ReleaseMouse(); }
+    void OnAdvanced() override { CaptureGifFrameIfRecording(); }
+    core::Subscription m_machineListening;
+    // Turbo is refused while a live drive needs servicing in real time.
+    core::Subscription m_turboGuard;
+    // A state saved with a live drive attached says what it does not capture.
+    core::Subscription m_saveStateCaveat;
     GLFWwindow* m_window = nullptr;
     void DrawEmulatorContent();
     void DrawFullscreenOverlay();
     void DrawFullscreenExitButton();
     void StepEmulator();
+    bool PrepareBoot();
+    bool BootMachine(core::BootRequest& request);
     void RenderEmulatorImage();
     void DrawToolbar();
     void DrawDriveMenu();
     void DrawDiskActivity();
     void DrawHardDriveActivity();
+    // The status bar's hard-drive lamps, for laying the bar out before they are drawn.
+    float HardDriveActivityWidth(float gap, float radius) const;
     void DrawPowerLed();
     void PersistNormalizedHostMounts();
     void DrawPerfOverlay(ImDrawList* dl, ImVec2 imgMin, ImVec2 imgMax);
@@ -606,6 +649,11 @@ private:
     bool m_runWhenHidden = true;
     bool m_mouseCaptured = false;
     bool m_suppressCaptureClick = false;
+    // Where the picture was drawn this frame, for the light pen / lightgun the host pointer is
+    // while one is plugged in, and the pen's last point over it.
+    ImVec2 m_pictureMin{};
+    ImVec2 m_pictureMax{};
+    core::PenPoint m_hostPenPoint;
     // Captured under Remote Desktop: the cursor is hidden and clipped to the window rather than
     // disabled, and motion is the difference between successive cursor positions. The counts
     // are logged on release.
@@ -623,6 +671,13 @@ private:
     static constexpr size_t kRetroKeyStates = 512;
     std::array<bool, kRetroKeyStates> m_prevKeys{};
     bool m_keysActive = false;
+    // Host key -> Amiga key, the fixed table with the input configuration's remaps applied,
+    // and the keyboard joystick's key for each joypad id (ImGuiKey_None if unbound). Rebuilt
+    // when the emulator's input configuration generation moves.
+    std::vector<std::pair<int, int>> m_hostKeyTable; // {ImGuiKey, RetroKey}
+    std::array<int, 16> m_kbJoyHostKeys{};           // joypad id -> ImGuiKey
+    uint64_t m_hostKeyTableGeneration = UINT64_MAX;
+    void RebuildHostKeyTable();
 
     // Drive state (DF0:-DF3:)
     DriveState m_drives[4];
@@ -631,6 +686,8 @@ private:
     bool m_cdDriveWindowOpen = false;
     // Which DH chip the Hard Drives window is showing. In memory only: the old
     // hardDriveGroupsOpen preference described collapsing headers that no longer exist.
+    // DH numbers: the drive the Hard Drives window shows, and the one waiting on the read-write
+    // warning (-1 for none).
     int m_selectedHardDrive = 0;
     int m_rwWarningMount = -1;
     std::string m_hostMountUiError;
@@ -646,6 +703,9 @@ private:
     // CD0: the disc the user chose and a background archive extraction.
     std::filesystem::path m_cdSource;
     std::string m_cdError;
+    // The PCMCIA slot: whether the next card goes in write-protected, and the last error.
+    bool m_pcmciaWriteProtect = false;
+    std::string m_pcmciaError;
     struct CdExtractionJob
     {
         std::thread worker;
@@ -660,6 +720,15 @@ private:
     };
     std::unique_ptr<CdExtractionJob> m_cdExtraction;
     void PollCdExtraction();
+    // Clipboard sharing's host half: the Amiga's newest clip onto the host clipboard, and a
+    // changed host clipboard onto the Amiga's. A few times a second, while a machine runs.
+    void SyncClipboard();
+    int m_clipboardPollFrame = 0;
+    bool m_clipboardMachineSeen = false;
+    bool m_clipboardHostDirty = false; // the host clipboard changed and is not on the Amiga yet
+    uint32_t m_clipboardAmigaWrites = 0;
+    std::string m_clipboardLastText;     // what both sides last agreed on
+    uint64_t m_clipboardLastPicture = 0; // the same for pictures: a hash of the pixels
     void ApplyCdImage(const std::filesystem::path& source, const std::filesystem::path& image);
     // What the Hard Drives window last read out of each slot's hardfile, keyed by path, time and
     // size so the RDB is parsed again only when the file changes.
@@ -671,7 +740,7 @@ private:
         std::optional<core::HardfileInfo> info;
         std::string error;
     };
-    std::array<HardfileInspection, 2> m_hardfileInspection;
+    std::array<HardfileInspection, core::kMaxHostMounts> m_hardfileInspection; // by DH number
     // GetModelUnavailableReason() answers from this rather than from the ROM directory each
     // time: the Emulator > Model menu asks for every preset on every frame it is open, and a
     // CD32 answer is several file stats. Refilled when the ROM directory changes and every
@@ -697,25 +766,20 @@ private:
     // Invoked after the image with (drawList, rasterMin, rasterMax, imgMin, imgMax). Only fires
     // while raster-frame mode is on and the map is valid.
     std::function<void(ImDrawList*, ImVec2, ImVec2, ImVec2, ImVec2)> m_onDrawRasterOverlay;
-    // Called when the emulator is reset or a new game is loaded
-    std::function<void()> m_onEmulatorReset;
-
     // Called to start the emulator (mount the active document and power on) when GIF capture is
     // requested while nothing is running. Wired by Application to RunAdf().
     std::function<void()> m_onStartEmulator;
-    // Fired immediately before the machine is about to run under its own steam - resume,
-    // any step, run-until. See SetOnBeforeMachineRuns().
-    std::function<void()> m_onBeforeMachineRuns;
-    void NotifyMachineWillRun()
-    {
-        if (m_onBeforeMachineRuns)
-            m_onBeforeMachineRuns();
-    }
 
     // Returns the list of open documents for the drive "Images" submenu
     std::function<std::vector<ui::DiskDocumentInfo>()> m_getDocumentInfos;
     // Called when the user picks a document to mount from the drive menu
     std::function<void(int drive, uint32_t docId)> m_onMountDocument;
+    // Files dropped on a DFn readout, or floppy images dropped on the picture (DF0).
+    std::function<void(int drive, std::vector<std::string> paths)> m_onDropOnDrive;
+    // Floppy images dropped on the picture's insert-and-reset band: into DF0, then a reset.
+    std::function<void(std::vector<std::string> paths)> m_onDropAndReset;
+    std::string m_flashText;
+    double m_flashUntil = 0.0;
     std::function<void(int drive, bool writeProtected)> m_onSetWriteProtect;
     // Optional predicate: when set and returns true, left-click won't capture the mouse
     std::function<bool()> m_mouseCaptureBlocker;
@@ -760,8 +824,6 @@ public:
         m_onDrawRasterOverlay = std::move(cb);
     }
 
-    void SetOnEmulatorReset(std::function<void()> cb) { m_onEmulatorReset = std::move(cb); }
-
     void SetOnStartEmulator(std::function<void()> cb) { m_onStartEmulator = std::move(cb); }
 
     // The Exocet video, the capture window's option: why it
@@ -776,24 +838,10 @@ public:
         m_setUpExocetVideo = std::move(setUp);
     }
 
-    // Fired just before anything makes the machine run: resume, step frame/instruction/over,
-    // end-frame, run-until, and SetPausedState(false). The frame-history transport uses it
-    // to take the machine off timeline playback, which otherwise carries on replaying
-    // recorded frames into a machine that is running live underneath it. Every route in
-    // (toolbar, hotkey, console, MCP) comes through here, which is the point of having it
-    // rather than a call at each call site.
-    void SetOnBeforeMachineRuns(std::function<void()> cb) { m_onBeforeMachineRuns = std::move(cb); }
-
-    // Called when a CPU breakpoint fires and the emulator auto-pauses.
-    void SetOnDebugBreak(std::function<void()> cb) { m_run.onDebugBreak = std::move(cb); }
     // Whether the stop the last debug-break callback reported was a break the core raised (a
     // breakpoint, watchpoint, exception...) rather than a run-until-frame target being reached.
     // A hit is only counted against a breakpoint - and a one-shot only removed - for the former.
     bool LastStopWasBreak() const { return m_run.LastStopWasBreak(); }
-    // Consulted when a debug break fires, before the emulator pauses. Returning true means
-    // the break was handled without stopping (a log-mode watchpoint recorded its hit), so
-    // execution continues. Returning false pauses as usual.
-    void SetDebugBreakFilter(std::function<bool()> cb) { m_run.debugBreakFilter = std::move(cb); }
 
     void SetGetDocumentInfos(std::function<std::vector<ui::DiskDocumentInfo>()> cb)
     {
@@ -802,6 +850,14 @@ public:
     void SetOnMountDocument(std::function<void(int, uint32_t)> cb)
     {
         m_onMountDocument = std::move(cb);
+    }
+    void SetOnDropOnDrive(std::function<void(int drive, std::vector<std::string> paths)> cb)
+    {
+        m_onDropOnDrive = std::move(cb);
+    }
+    void SetOnDropAndReset(std::function<void(std::vector<std::string> paths)> cb)
+    {
+        m_onDropAndReset = std::move(cb);
     }
     void SetOnSetWriteProtect(std::function<void(int, bool)> cb)
     {

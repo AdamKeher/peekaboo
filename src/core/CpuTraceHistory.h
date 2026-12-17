@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "AmigaEmulator.h"
@@ -126,9 +128,26 @@ public:
     bool Dropped() const { return m_dropped; }
     uint64_t OldestSeq() const { return m_records.empty() ? 0 : m_records.front().seq; }
     uint64_t NewestSeq() const { return m_records.empty() ? 0 : m_records.back().seq; }
+    uint64_t NewestFrame() const { return m_records.empty() ? 0 : m_records.back().frame; }
     int FrameCount() const;
 
     CpuTraceSnapshot Query(const CpuTraceQuery& q) const;
+
+    // Every kept record, oldest first.
+    void ForEach(const std::function<void(const CpuTraceRecord&)>& fn) const
+    {
+        for (const auto& r : m_records)
+            fn(r);
+    }
+    // Instructions executed per PC, over every kept frame (frame 0) or one.
+    std::unordered_map<uint32_t, uint64_t> PcHits(uint64_t frame = 0) const
+    {
+        std::unordered_map<uint32_t, uint64_t> hits;
+        for (const auto& r : m_records)
+            if (frame == 0 || r.frame == frame)
+                ++hits[r.pc];
+        return hits;
+    }
 
     // Parses "d0".."d7"/"a0".."a7"/"pc"/"sr" into a value getter. Returns false
     // for an unknown name.

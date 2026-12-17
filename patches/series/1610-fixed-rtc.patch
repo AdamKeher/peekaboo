@@ -1,0 +1,119 @@
+Fixed battery-backed clock (adm_set_rtc_fixed / adm_get_rtc_fixed).
+
+Every RTC read (the MSM6242 and Ricoh chips in rtc.c, the CIA-side register read in cia.c)
+goes through uae_rtc_now(). With a fixed time set it is that time plus the emulated seconds
+since (vsyncs / vblank_hz), converted with gmtime so the host time zone cannot move it;
+otherwise the host clock as upstream. For headless runs that must read the same date.
+
+--- a/sources/src/rtc.c
++++ b/sources/src/rtc.c
+@@ -11,16 +11,41 @@
+ 
+ #include "rtc.h"
+ 
++#ifdef __LIBRETRO__
++/* Peekaboo: a fixed clock for repeatable runs (adm_set_rtc_fixed). The time is the Amiga's
++   wall clock in seconds since 1970, read as UTC so the host's time zone cannot move it, and
++   it advances with emulated time (vsyncs), never the host's. 0 = the host's clock. */
++time_t adm_rtc_fixed_base = 0;
++uae_u32 adm_rtc_fixed_vsync = 0;
++extern uae_u32 vsync_counter;
++extern float vblank_hz;
++#endif
++
++/* What the battery-backed clock reads now. */
++struct tm *uae_rtc_now(void)
++{
++	time_t t;
++#ifdef __LIBRETRO__
++	if (adm_rtc_fixed_base) {
++		float hz = vblank_hz > 1.0f ? vblank_hz : 50.0f;
++		if (vsync_counter < adm_rtc_fixed_vsync)
++			adm_rtc_fixed_vsync = vsync_counter; /* the machine started again */
++		t = adm_rtc_fixed_base + (time_t)((vsync_counter - adm_rtc_fixed_vsync) / hz);
++		return gmtime (&t);
++	}
++#endif
++	t = time (0);
++	t += currprefs.cs_rtc_adjust;
++	return localtime (&t);
++}
++
+ uae_u8 get_clock_msm(struct rtc_msm_data *data, int addr, struct tm *ct)
+ {
+ 	uae_u8 v = 0;
+ 	int year;
+ 
+-	if (!ct) {
+-		time_t t = time (0);
+-		t += currprefs.cs_rtc_adjust;
+-		ct = localtime (&t);
+-	}
++	if (!ct)
++		ct = uae_rtc_now ();
+ 	year = ct->tm_year;
+ 	if (data->yearmode && year >= 100)
+ 		year -= 100;
+@@ -96,11 +121,8 @@ uae_u8 get_clock_ricoh(struct rtc_ricoh_data *data, int addr, struct tm *ct)
+ #endif
+ 		return v;
+ 	}
+-	if (!ct) {
+-		time_t t = time (0);
+-		t += currprefs.cs_rtc_adjust;
+-		ct = localtime (&t);
+-	}
++	if (!ct)
++		ct = uae_rtc_now ();
+ 	switch (addr)
+ 	{
+ 		case 0x0: v = ct->tm_sec % 10; break;
+--- a/sources/src/cia.c
++++ b/sources/src/cia.c
+@@ -2748,6 +2748,8 @@ static uae_u8 getclockreg(int addr, struct tm *ct)
+ 	return v;
+ }
+ 
++extern struct tm *uae_rtc_now(void);
++
+ static void write_battclock(void)
+ {
+ 	if (!currprefs.rtcfile[0] || currprefs.cs_rtc == 0)
+@@ -2865,9 +2867,7 @@ static uae_u32 REGPARAM2 clock_bget(uaecptr addr)
+ 	if ((addr & 3) == 2 || (addr & 3) == 0 || currprefs.cs_rtc == 0) {
+ 		return dummy_get_safe(addr, 1, false, v);
+ 	}
+-	time_t t = time(0);
+-	t += currprefs.cs_rtc_adjust;
+-	ct = localtime(&t);
++	ct = uae_rtc_now();
+ 	addr >>= 2;
+ 	return getclockreg(addr, ct);
+ }
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -10999,6 +10999,24 @@ RETRO_API int adm_get_cartridge(void)
+ #endif
+ }
+ 
++/* The battery-backed clock fixed at `seconds` since 1970 (the Amiga's wall time, UTC), moving
++   on with emulated time from now; 0 gives it the host's clock back. For runs that must read
++   the same date every time. */
++RETRO_API void adm_set_rtc_fixed(long long seconds)
++{
++   extern time_t adm_rtc_fixed_base;
++   extern uae_u32 adm_rtc_fixed_vsync;
++   extern uae_u32 vsync_counter;
++   adm_rtc_fixed_base = (time_t)seconds;
++   adm_rtc_fixed_vsync = vsync_counter;
++}
++
++RETRO_API long long adm_get_rtc_fixed(void)
++{
++   extern time_t adm_rtc_fixed_base;
++   return (long long)adm_rtc_fixed_base;
++}
++
+ RETRO_API int adm_get_irq_events_since(uint32_t since, void* buf, int maxCount,
+                                        uint32_t* pos_out, uint32_t* lost) {
+     return adm_ring_copy_since(adm_irq_events, ADM_MAX_IRQ_EVENTS, adm_irq_pos,

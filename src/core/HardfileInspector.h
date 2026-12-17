@@ -25,7 +25,9 @@ struct RdbPartition
     uint32_t highCylinder = 0;
     int32_t bootPriority = 0;
     uint32_t dosType = 0;
-    uint64_t firstBlock = 0; // in RDB (512-byte) blocks from the start of the image
+    // In 512-byte blocks from the start of the image, whatever sizeBlock is; both stay 0 when
+    // the geometry overflows (a warning says so).
+    uint64_t firstBlock = 0;
     uint64_t blockCount = 0;
 };
 

@@ -67,6 +67,25 @@
       }
     },
     {
+      "name": "fuzz",
+      "displayName": "Fuzz (Linux, clang)",
+      "description": "libFuzzer builds of the file-reader fuzz targets only: no app, no vcpkg (fuzz/README.md)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "condition": {
+        "type": "notEquals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Fuzz",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "PEEKABOO_FUZZ": "ON"
+      }
+    },
+    {
       "name": "debug-mingw",
       "inherits": "mingw",
       "displayName": "Debug (MinGW)",
@@ -107,6 +126,10 @@
     {
       "name": "headless",
       "configurePreset": "headless"
+    },
+    {
+      "name": "fuzz",
+      "configurePreset": "fuzz"
     },
     {
       "name": "debug-mingw",

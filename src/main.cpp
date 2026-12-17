@@ -6,8 +6,8 @@
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
-#include <nfd.h>
 #include <stb_image.h>
+#include "core/FileDialogs.h"
 
 #include "core/GuestDebug.h"
 #include "core/LaunchOptions.h"
@@ -61,6 +61,7 @@ void set_macos_dock_icon(const char* imagePath)
 #include "core/AmigaEmulator.h"
 #include "core/Application.h"
 #include "core/Constants.h"
+#include "ui/FileDrop.h"
 #include "ui/MainLayout.h"
 #include "ui/TableLayout.h"
 #include "ui/views/BitmapView.h"
@@ -259,7 +260,7 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help" || arg == "/?") {
-            fmt::print("Usage: peekaboo.exe [options] [filename]\n\n");
+            fmt::print("Usage: peekaboo.exe [options] [file ...]\n\n");
             fmt::print("Options:\n");
             fmt::print("  -ADF=\"path\"    Load an ADF file. Can be specified multiple times.\n");
             fmt::print("  --run          Immediately run the loaded disk in the emulator.\n");
@@ -289,6 +290,7 @@ int main(int argc, char** argv)
             fmt::print("  --mcp-port N      MCP tool server port (default: the prefs' mcpPort).\n");
             fmt::print("  --mcp-token T     MCP token (default: the prefs' mcpToken).\n");
             fmt::print("  --gdb-port N      GDB server port (default: the prefs' gdbPort).\n");
+            fmt::print("  --dap-port N      DAP server port (default: the prefs' dapPort).\n");
             fmt::print("  --silent          No sound at all: host mute and Paula's channel mask\n"
                        "                    held off from the first frame.\n");
             fmt::print("  --model ID        Select a machine preset (e.g. A500) before running.\n");
@@ -319,6 +321,8 @@ int main(int argc, char** argv)
                 intArg(argv[++i], launch.mcpPort);
             } else if (arg == "--gdb-port" && hasValue) {
                 intArg(argv[++i], launch.gdbPort);
+            } else if (arg == "--dap-port" && hasValue) {
+                intArg(argv[++i], launch.dapPort);
             } else if (arg == "--mcp-token" && hasValue) {
                 launch.mcpToken = argv[++i];
             } else if (arg == "--model" && hasValue) {
@@ -549,11 +553,10 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    // Initialize Native File Dialog
-    if (NFD_Init() != NFD_OKAY) {
-        adm::core::Logger::Error("Startup: Failed to initialize NFD");
-        return 1;
-    }
+    // Native file dialogs. Not fatal: without a D-Bus session bus on Linux the app runs with
+    // every dialog answering an error, and drag and drop, MCP and the console still open files.
+    if (!adm::core::NfdInit())
+        adm::core::Logger::Warn("Startup: no file dialogs - {}", adm::core::NfdError());
 
     // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
@@ -587,6 +590,15 @@ int main(int argc, char** argv)
     // Setup Platform/Renderer backends
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version);
+
+    // Files dragged in from the file manager go to whatever is under the cursor on the next frame
+    // (ui/FileDrop.h). The ImGui backend installs no drop callback, so there is none to chain.
+    glfwSetDropCallback(window, [](GLFWwindow*, int count, const char** paths) {
+        std::vector<std::string> dropped;
+        for (int i = 0; i < count; ++i)
+            dropped.emplace_back(paths[i]);
+        adm::ui::file_drop::Post(dropped);
+    });
 
     // Initialize Application UI
     app.Initialize(io, window, ui_scale);
@@ -668,11 +680,12 @@ int main(int argc, char** argv)
         } else if (arg == "--exit-after-record") {
             exitAfterRecord = true;
         } else if (arg == "--profile" || arg == "--http-port" || arg == "--mcp-port" ||
-                   arg == "--gdb-port" || arg == "--mcp-token" || arg == "--model" ||
-                   arg == "--debug-arg" || arg == "--frame-timing") {
+                   arg == "--gdb-port" || arg == "--dap-port" || arg == "--mcp-token" ||
+                   arg == "--model" || arg == "--debug-arg" || arg == "--frame-timing") {
             ++i; // read before Application was made
-        } else if (i == 1 && arg.rfind("-", 0) != 0) {
-            // Legacy/Drag-and-drop: First argument is a file if not a flag
+        } else if (arg.rfind("-", 0) != 0) {
+            // A bare argument is a file to load (drag and drop, a file association), wherever
+            // it comes: every option that takes a value has consumed it above.
             filesToLoad.push_back(arg);
         }
     }
@@ -720,12 +733,14 @@ int main(int argc, char** argv)
         for (int device = 0; device < 2; ++device) {
             if (commandLineHostDirectories[device].empty())
                 continue;
-            mounts[device].enabled = true;
-            mounts[device].hostDirectory =
-                std::filesystem::absolute(commandLineHostDirectories[device]);
-            mounts[device].volumeLabel = device == 0 ? "DH0" : "DH1";
-            mounts[device].readOnly = commandLineHostReadOnly[device];
-            mounts[device].bootPriority = device == 0 ? 0 : -128;
+            auto& mount =
+                adm::core::EnsureHostMount(mounts, static_cast<adm::core::HostMountDevice>(device));
+            mount.enabled = true;
+            mount.backingType = adm::core::HostMountBackingType::Directory;
+            mount.hostDirectory = std::filesystem::absolute(commandLineHostDirectories[device]);
+            mount.volumeLabel = adm::core::HostMountDeviceName(mount.device);
+            mount.readOnly = commandLineHostReadOnly[device];
+            mount.bootPriority = device == 0 ? 0 : -128;
             hasCommandLineHostMount = true;
         }
         if (hasCommandLineHostMount)
@@ -1016,6 +1031,13 @@ int main(int argc, char** argv)
                         emulator->MountHostDirectory(device, directory);
                 }
             };
+            if (auto* emulator = app.GetEmulatorView()) {
+                const auto& mounts = emulator->GetConfiguredHostMounts();
+                for (const auto& mount : mounts)
+                    ctx.hardDriveDevices.push_back(static_cast<int>(mount.device));
+                if (const auto next = adm::core::NextFreeHostMountDevice(mounts))
+                    ctx.nextHardDriveDevice = static_cast<int>(*next);
+            }
             ctx.recentFiles = app.GetRecentFiles();
             ctx.recentDirectories = app.GetRecentDirectories();
             ctx.availableFonts = app.GetAvailableFonts();
@@ -1044,12 +1066,16 @@ int main(int argc, char** argv)
             ctx.canRun = true;
             // New disk
             ctx.diskTemplates = app.GetDiskTemplates();
-            ctx.onNewDisk = [&](const std::string& name) { app.OnNewDiskRequested(name); };
+            ctx.diskTemplatesHd = app.GetDiskTemplatesHd();
+            ctx.onNewDisk = [&](const std::string& name, bool hd) {
+                app.OnNewDiskRequested(name, hd);
+            };
             ctx.bootBlockNames = app.GetBootBlockNames();
             ctx.onNewDiskAdvanced = [&](const std::string& templateName, const std::string& label,
                                         bool bootable, const std::string& bootBlockName,
-                                        bool emptyStartup) {
-                app.OnNewDiskAdvanced(templateName, label, bootable, bootBlockName, emptyStartup);
+                                        bool emptyStartup, bool hd) {
+                app.OnNewDiskAdvanced(templateName, label, bootable, bootBlockName, emptyStartup,
+                                      hd);
             };
             // Disk menu. Only the enable state is asked every frame: the dialog's seed (the
             // current label and filesystem) reads the volume's root block, so it is fetched on
@@ -1112,6 +1138,11 @@ int main(int argc, char** argv)
             ctx.hasSourceLines = app.HasSourceLines();
             ctx.onStepFrame = [&]() { app.StepFrameEmulator(); };
             ctx.onStepFrameBack = [&]() { app.StepFrameBackEmulator(); };
+            ctx.onSaveStateSlot = [&](int slot) { app.SaveStateSlot(slot); };
+            ctx.onLoadStateSlot = [&](int slot) { app.LoadStateSlot(slot); };
+            ctx.usedStateSlots = app.UsedStateSlots();
+            ctx.onFreezeCartridge = [&]() { app.FreezeCartridge(); };
+            ctx.cartridgePlugged = app.IsCartridgePlugged();
             ctx.frameHistory = app.GetFrameHistoryMenuState();
             ctx.onFrameHistoryClear = [&]() { app.ClearFrameTimeline(); };
             ctx.onFrameHistoryChanged = [&](bool enabled, int budgetMB, bool persist, bool thumbs,
@@ -1209,6 +1240,7 @@ int main(int argc, char** argv)
             ctx.onShowPreferences = [&]() { app.ShowPreferences(); };
             ctx.onTextSize = [&](int direction) { app.StepUiScale(direction); };
             ctx.onShowAppearance = [&]() { app.ShowAppearancePreferences(); };
+            ctx.onShowInputPreferences = [&]() { app.ShowInputPreferences(); };
             ctx.onShowSetupWizard = [&]() { app.ShowSetupWizard(); };
             // View menu
             ctx.workspaces = wsState;
@@ -1533,6 +1565,8 @@ int main(int argc, char** argv)
                 rp.showCopperWanted = rs.showCopperWanted;
                 rp.showBlanking = rs.showBlanking;
                 rp.showGeometryEvents = rs.showGeometryEvents;
+                rp.showCpuWaits = rs.showCpuWaits;
+                rp.showCheckpoints = rs.showCheckpoints;
                 rp.channelMask = static_cast<int>(rs.channelMask);
                 rp.opacity = rs.opacity;
                 app.GetUserPrefs().SetRasterPrefs(rp);
@@ -1604,7 +1638,7 @@ int main(int argc, char** argv)
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
 
-    NFD_Quit();
+    adm::core::NfdQuit();
 
     glfwDestroyWindow(window);
     glfwTerminate();

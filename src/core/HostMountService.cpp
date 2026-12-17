@@ -1,5 +1,6 @@
 #include "HostMountService.h"
 
+#include "Cd32Fmv.h"
 #include "CdMedia.h"
 #include "HardfileInspector.h"
 #include "Logger.h"
@@ -10,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <system_error>
 
@@ -208,7 +210,97 @@ bool ModelIs(const std::string& modelId, std::initializer_list<const char*> ids)
 
 const char* HostMountDeviceName(HostMountDevice device)
 {
-    return device == HostMountDevice::DH0 ? "DH0" : "DH1";
+    static constexpr const char* kNames[kMaxHostMounts] = {
+        "DH0", "DH1", "DH2",  "DH3",  "DH4",  "DH5",  "DH6",  "DH7",
+        "DH8", "DH9", "DH10", "DH11", "DH12", "DH13", "DH14", "DH15"};
+    const size_t index = static_cast<size_t>(device);
+    return index < kMaxHostMounts ? kNames[index] : "DH?";
+}
+
+std::optional<HostMountDevice> ParseHostMountDevice(const std::string& text)
+{
+    std::string upper = Trim(text);
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    if (!upper.empty() && upper.back() == ':')
+        upper.pop_back();
+    if (upper.size() < 3 || upper.size() > 4 || !upper.starts_with("DH"))
+        return std::nullopt;
+    size_t number = 0;
+    for (size_t i = 2; i < upper.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(upper[i])))
+            return std::nullopt;
+        number = number * 10 + static_cast<size_t>(upper[i] - '0');
+    }
+    // "DH01" is not a name AmigaDOS would print.
+    if (upper.size() == 4 && upper[2] == '0')
+        return std::nullopt;
+    if (number >= kMaxHostMounts)
+        return std::nullopt;
+    return static_cast<HostMountDevice>(number);
+}
+
+HostDirectoryMount DefaultHostMount(HostMountDevice device)
+{
+    HostDirectoryMount mount;
+    mount.device = device;
+    mount.volumeLabel = HostMountDeviceName(device);
+    return mount;
+}
+
+const HostDirectoryMount* FindHostMount(const HostMountList& mounts, HostMountDevice device)
+{
+    const auto found = std::find_if(mounts.begin(), mounts.end(),
+                                    [&](const auto& mount) { return mount.device == device; });
+    return found == mounts.end() ? nullptr : &*found;
+}
+
+HostDirectoryMount* FindHostMount(HostMountList& mounts, HostMountDevice device)
+{
+    const auto found = std::find_if(mounts.begin(), mounts.end(),
+                                    [&](const auto& mount) { return mount.device == device; });
+    return found == mounts.end() ? nullptr : &*found;
+}
+
+HostDirectoryMount& EnsureHostMount(HostMountList& mounts, HostMountDevice device)
+{
+    if (auto* existing = FindHostMount(mounts, device))
+        return *existing;
+    const auto position = std::find_if(mounts.begin(), mounts.end(),
+                                       [&](const auto& mount) { return mount.device > device; });
+    return *mounts.insert(position, DefaultHostMount(device));
+}
+
+bool RemoveHostMount(HostMountList& mounts, HostMountDevice device)
+{
+    const auto before = mounts.size();
+    std::erase_if(mounts, [&](const auto& mount) { return mount.device == device; });
+    return mounts.size() != before;
+}
+
+std::optional<HostMountDevice> NextFreeHostMountDevice(const HostMountList& mounts)
+{
+    for (size_t index = 0; index < kMaxHostMounts; ++index) {
+        const auto device = static_cast<HostMountDevice>(index);
+        if (!FindHostMount(mounts, device))
+            return device;
+    }
+    return std::nullopt;
+}
+
+void NormalizeHostMounts(HostMountList& mounts)
+{
+    HostMountList ordered;
+    ordered.reserve(mounts.size());
+    for (auto& mount : mounts) {
+        if (static_cast<size_t>(mount.device) >= kMaxHostMounts ||
+            FindHostMount(ordered, mount.device))
+            continue;
+        ordered.push_back(std::move(mount));
+    }
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const auto& a, const auto& b) { return a.device < b.device; });
+    mounts = std::move(ordered);
 }
 
 const char* HardDriveControllerName(HardDriveController controller)
@@ -365,7 +457,7 @@ std::optional<std::string> UaeConfigBuilder::HardfileGeometryFields(const HostDi
     return std::string(kRdbFields);
 }
 
-bool UaeConfigBuilder::ValidateControllerRoms(const std::array<HostDirectoryMount, 2>& mounts,
+bool UaeConfigBuilder::ValidateControllerRoms(const HostMountList& mounts,
                                               const HardDriveControllerRoms& roms,
                                               std::string& outError)
 {
@@ -396,20 +488,30 @@ bool UaeConfigBuilder::ValidateControllerRoms(const std::array<HostDirectoryMoun
     return true;
 }
 
-bool UaeConfigBuilder::ValidateMounts(std::array<HostDirectoryMount, 2>& mounts,
-                                      std::string& outError, bool testWritable)
+bool UaeConfigBuilder::ValidateMounts(HostMountList& mounts, std::string& outError,
+                                      bool testWritable)
 {
     outError.clear();
-    std::array<std::string, 2> canonicalPaths;
-    std::array<std::string, 2> labels;
+    for (size_t index = 0; index < mounts.size(); ++index) {
+        if (static_cast<size_t>(mounts[index].device) >= kMaxHostMounts) {
+            outError = fmt::format("hard drives go up to DH{}", kMaxHostMounts - 1);
+            return false;
+        }
+        for (size_t other = 0; other < index; ++other) {
+            if (mounts[other].device == mounts[index].device) {
+                outError =
+                    std::string(HostMountDeviceName(mounts[index].device)) + " is assigned twice";
+                return false;
+            }
+        }
+    }
+    std::stable_sort(mounts.begin(), mounts.end(),
+                     [](const auto& a, const auto& b) { return a.device < b.device; });
+    std::vector<std::string> canonicalPaths(mounts.size());
+    std::vector<std::string> labels(mounts.size());
 
     for (size_t index = 0; index < mounts.size(); ++index) {
         auto& mount = mounts[index];
-        if (mount.enabled && static_cast<size_t>(mount.device) != index) {
-            outError = "duplicate or mismatched host-mount device assignment";
-            return false;
-        }
-        mount.device = static_cast<HostMountDevice>(index);
         if (!mount.enabled)
             continue;
         if (mount.bootPriority < kMinBootPriority || mount.bootPriority > kMaxBootPriority) {
@@ -516,26 +618,33 @@ bool UaeConfigBuilder::ValidateMounts(std::array<HostDirectoryMount, 2>& mounts,
         labels[index] = LowerAscii(mount.volumeLabel);
     }
 
-    if (mounts[0].enabled && mounts[1].enabled) {
-        if (canonicalPaths[0] == canonicalPaths[1]) {
-            outError = mounts[0].IsHardfile()
-                           ? "DH0 and DH1 cannot use the same hardfile"
-                           : "DH0 and DH1 cannot use the same canonical host directory";
-            return false;
-        }
-        if (mounts[0].IsHardfile() && mounts[1].IsHardfile() &&
-            mounts[0].controller == mounts[1].controller &&
-            mounts[0].controller != HardDriveController::Uae &&
-            mounts[0].controllerUnit == mounts[1].controllerUnit) {
-            outError = fmt::format("DH0 and DH1 are both on {} unit {}",
-                                   HardDriveControllerName(mounts[0].controller),
-                                   mounts[0].controllerUnit);
-            return false;
-        }
-        if (!mounts[0].IsHardfile() && !mounts[1].IsHardfile() && !labels[0].empty() &&
-            labels[0] == labels[1]) {
-            outError = "DH0 and DH1 cannot use the same Amiga volume label";
-            return false;
+    for (size_t second = 1; second < mounts.size(); ++second) {
+        for (size_t first = 0; first < second; ++first) {
+            const auto& a = mounts[first];
+            const auto& b = mounts[second];
+            if (!a.enabled || !b.enabled)
+                continue;
+            const char* nameA = HostMountDeviceName(a.device);
+            const char* nameB = HostMountDeviceName(b.device);
+            if (canonicalPaths[first] == canonicalPaths[second]) {
+                outError = fmt::format("{} and {} cannot use the same {}", nameA, nameB,
+                                       a.IsHardfile() ? "hardfile" : "canonical host directory");
+                return false;
+            }
+            // UAE's own hardfile device numbers its units itself; a real controller has one
+            // drive per unit.
+            if (a.IsHardfile() && b.IsHardfile() && a.controller == b.controller &&
+                a.controller != HardDriveController::Uae && a.controllerUnit == b.controllerUnit) {
+                outError = fmt::format("{} and {} are both on {} unit {}", nameA, nameB,
+                                       HardDriveControllerName(a.controller), a.controllerUnit);
+                return false;
+            }
+            if (!a.IsHardfile() && !b.IsHardfile() && !labels[first].empty() &&
+                labels[first] == labels[second]) {
+                outError =
+                    fmt::format("{} and {} cannot use the same Amiga volume label", nameA, nameB);
+                return false;
+            }
         }
     }
     return true;
@@ -656,6 +765,14 @@ std::optional<std::string> UaeConfigBuilder::Build(const EmulatorLaunchProfile& 
             config += "scsi=true\n";
         config += "cdimage0=\"" + image + "\",\n";
     }
+    if (!profile.cd32FmvRom.empty() && TakesCd32Fmv(profile.modelId)) {
+        const std::string rom = PathUtf8(profile.cd32FmvRom);
+        if (HasUnsafeConfigCharacters(rom, false)) {
+            outError = "the CD32 FMV ROM path contains an unsafe character";
+            return std::nullopt;
+        }
+        config += Cd32FmvConfigRows(rom);
+    }
     return config;
 }
 
@@ -705,39 +822,56 @@ bool UaeConfigBuilder::WriteAtomic(const std::filesystem::path& path, const std:
     return true;
 }
 
-HostMountService::HostMountService()
-{
-    for (size_t index = 0; index < m_configured.size(); ++index) {
-        auto device = static_cast<HostMountDevice>(index);
-        m_configured[index].device = device;
-        m_configured[index].volumeLabel = HostMountDeviceName(device);
-        m_effective[index] = m_configured[index];
-    }
-}
+HostMountService::HostMountService() = default;
 
 void HostMountService::SetConfiguredMount(HostMountDevice device, const HostDirectoryMount& mount)
 {
-    const size_t index = static_cast<size_t>(device);
-    const auto previous = m_configured[index];
-    m_configured[index] = mount;
-    m_configured[index].device = device;
-    m_configured[index].source = HostMountSource::Preferences;
+    if (static_cast<size_t>(device) >= kMaxHostMounts)
+        return;
+    const auto* existing = FindHostMount(m_configured, device);
+    const auto previous = existing ? *existing : DefaultHostMount(device);
+    auto& slot = EnsureHostMount(m_configured, device);
+    slot = mount;
+    slot.device = device;
+    slot.source = HostMountSource::Preferences;
     m_lastError.clear();
-    if (previous != m_configured[index]) {
-        if (previous.enabled && !m_configured[index].enabled)
+    if (!existing) {
+        Logger::Info("Host mounts: {} added", HostMountDeviceName(device));
+        LogMount("requested", slot);
+    } else if (previous != slot) {
+        if (previous.enabled && !slot.enabled)
             Logger::Info("Host mounts: {} unmount requested; restart pending",
                          HostMountDeviceName(device));
         else if (previous.enabled)
             Logger::Info("Host mounts: {} replacement requested; restart pending",
                          HostMountDeviceName(device));
-        LogMount("requested", m_configured[index]);
+        LogMount("requested", slot);
     }
 }
 
-void HostMountService::SetConfiguredMounts(const std::array<HostDirectoryMount, 2>& mounts)
+void HostMountService::RemoveConfiguredMount(HostMountDevice device)
 {
-    for (size_t index = 0; index < mounts.size(); ++index)
-        SetConfiguredMount(static_cast<HostMountDevice>(index), mounts[index]);
+    const auto* existing = FindHostMount(m_configured, device);
+    if (!existing)
+        return;
+    const bool wasEnabled = existing->enabled;
+    RemoveHostMount(m_configured, device);
+    m_lastError.clear();
+    Logger::Info("Host mounts: {} removed{}", HostMountDeviceName(device),
+                 wasEnabled ? "; restart pending" : "");
+}
+
+void HostMountService::SetConfiguredMounts(const HostMountList& mounts)
+{
+    HostMountList ordered = mounts;
+    NormalizeHostMounts(ordered);
+    for (size_t index = 0; index < kMaxHostMounts; ++index) {
+        const auto device = static_cast<HostMountDevice>(index);
+        if (FindHostMount(m_configured, device) && !FindHostMount(ordered, device))
+            RemoveConfiguredMount(device);
+    }
+    for (const auto& mount : ordered)
+        SetConfiguredMount(mount.device, mount);
 }
 
 void HostMountService::SetControllerRoms(const HardDriveControllerRoms& roms)
@@ -803,13 +937,15 @@ void HostMountService::MarkEffective(const EmulatorLaunchProfile& profile)
     const bool wasTransient = m_transientOverride;
     m_effectiveProfile = profile;
     m_effective = profile.mounts;
+    // The order UaeConfigBuilder::Build wrote them in, which the unit numbers below follow.
+    NormalizeHostMounts(m_effective);
     ++m_effectiveGeneration;
     const bool preferenceProfile =
         !profile.transient &&
         std::all_of(profile.mounts.begin(), profile.mounts.end(),
                     [](const auto& mount) { return mount.source == HostMountSource::Preferences; });
     if (preferenceProfile)
-        m_configured = profile.mounts;
+        m_configured = m_effective;
     m_transientOverride = profile.transient;
     m_lastError.clear();
     m_activity = {};
@@ -830,9 +966,9 @@ void HostMountService::MarkEffective(const EmulatorLaunchProfile& profile)
         }
     }
     m_unitDevices.insert(m_unitDevices.end(), profile.volumesBefore.size(), std::nullopt);
-    for (size_t index = 0; index < m_effective.size(); ++index) {
-        if (m_effective[index].enabled)
-            m_unitDevices.push_back(static_cast<HostMountDevice>(index));
+    for (const auto& mount : m_effective) {
+        if (mount.enabled)
+            m_unitDevices.push_back(mount.device);
     }
     m_unitDevices.insert(m_unitDevices.end(), profile.volumesAfter.size(), std::nullopt);
     for (const auto& mount : m_effective)
@@ -868,12 +1004,8 @@ void HostMountService::ClearEffective()
                                           [](const auto& mount) { return mount.enabled; });
     const bool wasTransient = m_transientOverride;
     m_effectiveProfile.reset();
-    m_effective = {};
+    m_effective.clear();
     ++m_effectiveGeneration;
-    for (size_t index = 0; index < m_effective.size(); ++index) {
-        m_effective[index].device = static_cast<HostMountDevice>(index);
-        m_effective[index].volumeLabel = HostMountDeviceName(m_effective[index].device);
-    }
     m_transientOverride = false;
     m_activity = {};
     m_confirmed = {};
@@ -892,7 +1024,15 @@ bool HostMountService::HasPendingRestart() const
     if (m_transientOverride)
         return std::any_of(m_configured.begin(), m_configured.end(),
                            [](const auto& mount) { return mount.enabled; });
-    if (m_configured != m_effective)
+    // A drive that is switched off, or added and not yet given anything, changes nothing in
+    // the machine, so adding or removing one is not a reason to restart.
+    const auto enabledOnly = [](const HostMountList& mounts) {
+        HostMountList enabled;
+        std::copy_if(mounts.begin(), mounts.end(), std::back_inserter(enabled),
+                     [](const auto& mount) { return mount.enabled; });
+        return enabled;
+    };
+    if (enabledOnly(m_configured) != enabledOnly(m_effective))
         return true;
     // A ROM change only matters to a running machine that has a drive on that card.
     const auto onCard = [&](HardDriveController controller) {
@@ -908,8 +1048,8 @@ bool HostMountService::HasPendingRestart() const
 
 std::optional<HostMountDevice> HostMountService::DropTargetDevice() const
 {
-    // DH0 first, then DH1: a file dropped on the machine belongs on the boot volume unless that
-    // one cannot take it.
+    // In device order, DH0 first: a file dropped on the machine belongs on the boot volume unless
+    // that one cannot take it.
     for (const auto& mount : m_effective) {
         if (!mount.enabled || mount.readOnly)
             continue;
@@ -938,11 +1078,11 @@ std::optional<std::string> HostMountService::CopyFileToGuest(const std::filesyst
 
     const auto device = DropTargetDevice();
     if (!device) {
-        outError = "no writable directory is mounted - give DH0 or DH1 a host directory and turn "
-                   "off read-only in Hard Drives";
+        outError = "no writable directory is mounted - give a hard drive a host directory and "
+                   "turn off read-only in Hard Drives";
         return std::nullopt;
     }
-    const auto& mount = m_effective[static_cast<size_t>(*device)];
+    const auto& mount = *FindHostMount(m_effective, *device);
 
     // AmigaDOS has no use for a host path's directory part, and a name with a colon or a slash
     // in it would be read as a path by the guest.
@@ -997,11 +1137,13 @@ void HostMountService::RecordActivity(int unit, int status, uint32_t count)
     auto device = DeviceForUnit(unit);
     if (!device)
         return;
-    const size_t index = static_cast<size_t>(*device);
-    auto& activity = m_activity[index];
-    if (status == 2 && m_effective[index].readOnly && !activity.readOnlyViolationReported) {
+    const auto* mount = FindHostMount(m_effective, *device);
+    if (!mount)
+        return;
+    auto& activity = m_activity[static_cast<size_t>(*device)];
+    if (status == 2 && mount->readOnly && !activity.readOnlyViolationReported) {
         Logger::Warn("Host mounts: guest write reported for read-only {} ('{}')",
-                     HostMountDeviceName(*device), m_effective[index].volumeLabel);
+                     HostMountDeviceName(*device), mount->volumeLabel);
         activity.readOnlyViolationReported = true;
     }
     if (status == 1)
@@ -1015,6 +1157,8 @@ void HostMountService::RecordActivity(int unit, int status, uint32_t count)
 
 int HostMountService::ConsumeActivity(HostMountDevice device)
 {
+    if (static_cast<size_t>(device) >= kMaxHostMounts)
+        return 0;
     auto& activity = m_activity[static_cast<size_t>(device)];
     const int status = activity.latchedStatus;
     activity.latchedStatus = 0;
@@ -1024,6 +1168,8 @@ int HostMountService::ConsumeActivity(HostMountDevice device)
 int HostMountService::GetRecentActivityStatus(HostMountDevice device,
                                               std::chrono::steady_clock::time_point now) const
 {
+    if (static_cast<size_t>(device) >= kMaxHostMounts)
+        return 0;
     const auto& activity = m_activity[static_cast<size_t>(device)];
     return now < activity.recentUntil ? activity.recentStatus : 0;
 }
@@ -1034,21 +1180,19 @@ void HostMountService::ConfirmActiveUnits(const std::vector<int>& units)
         const auto device = DeviceForUnit(unit);
         if (!device)
             continue;
+        const auto* mount = FindHostMount(m_effective, *device);
         const size_t index = static_cast<size_t>(*device);
-        if (!m_confirmed[index]) {
+        if (mount && !m_confirmed[index]) {
             m_confirmed[index] = true;
             Logger::Info("Host mounts: guest confirmed {} mounted as '{}'",
-                         HostMountDeviceName(*device), m_effective[index].volumeLabel);
+                         HostMountDeviceName(*device), mount->volumeLabel);
         }
     }
-    m_waitingForConfirmation = false;
-    for (size_t index = 0; index < m_effective.size(); ++index) {
-        if (m_effective[index].enabled && IsGuestConfirmable(m_effective[index]) &&
-            !m_confirmed[index]) {
-            m_waitingForConfirmation = true;
-            break;
-        }
-    }
+    m_waitingForConfirmation =
+        std::any_of(m_effective.begin(), m_effective.end(), [&](const auto& m) {
+            return m.enabled && IsGuestConfirmable(m) &&
+                   !m_confirmed[static_cast<size_t>(m.device)];
+        });
 }
 
 bool HostMountService::CheckConfirmationTimeout(std::chrono::steady_clock::time_point now)
@@ -1056,12 +1200,11 @@ bool HostMountService::CheckConfirmationTimeout(std::chrono::steady_clock::time_
     if (!m_waitingForConfirmation || m_confirmationTimeoutReported || now < m_confirmationDeadline)
         return false;
     m_confirmationTimeoutReported = true;
-    for (size_t index = 0; index < m_effective.size(); ++index) {
-        if (m_effective[index].enabled && IsGuestConfirmable(m_effective[index]) &&
-            !m_confirmed[index])
+    for (const auto& mount : m_effective) {
+        if (mount.enabled && IsGuestConfirmable(mount) &&
+            !m_confirmed[static_cast<size_t>(mount.device)])
             Logger::Warn("Host mounts: timed out waiting for guest confirmation of {} ('{}')",
-                         HostMountDeviceName(static_cast<HostMountDevice>(index)),
-                         m_effective[index].volumeLabel);
+                         HostMountDeviceName(mount.device), mount.volumeLabel);
     }
     return true;
 }
@@ -1069,14 +1212,19 @@ bool HostMountService::CheckConfirmationTimeout(std::chrono::steady_clock::time_
 HostMountRuntimeState HostMountService::GetRuntimeState(HostMountDevice device) const
 {
     const size_t index = static_cast<size_t>(device);
-    if (!m_lastError.empty() && m_configured[index].enabled)
+    if (index >= kMaxHostMounts)
+        return HostMountRuntimeState::Disabled;
+    const auto* configured = FindHostMount(m_configured, device);
+    const auto* effective = FindHostMount(m_effective, device);
+    const bool configuredOn = configured && configured->enabled;
+    if (!m_lastError.empty() && configuredOn)
         return HostMountRuntimeState::Failed;
     if (m_confirmed[index])
         return HostMountRuntimeState::Confirmed;
-    if (m_effective[index].enabled)
-        return m_configured[index] == m_effective[index] ? HostMountRuntimeState::Effective
-                                                         : HostMountRuntimeState::PendingRestart;
-    if (m_configured[index].enabled)
+    if (effective && effective->enabled)
+        return configured && *configured == *effective ? HostMountRuntimeState::Effective
+                                                       : HostMountRuntimeState::PendingRestart;
+    if (configuredOn)
         return m_effectiveProfile ? HostMountRuntimeState::PendingRestart
                                   : HostMountRuntimeState::Configured;
     return HostMountRuntimeState::Disabled;

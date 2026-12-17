@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -11,6 +13,9 @@
 namespace adm::core {
 
 class DebugSymbols;
+
+// Where a runtime PC is in the program's link-time address space; nullopt outside the program.
+using ProgramPcToLink = std::function<std::optional<uint32_t>(uint32_t pc)>;
 
 /// Per-function aggregation of a frame's CPU cycles.
 struct FunctionStats
@@ -52,6 +57,11 @@ public:
      */
     void Update(const std::vector<InstructionStats>& perPc,
                 const std::vector<AmigaSegment>& segments, const DebugSymbols& syms);
+    /// The same through the program's placement (SourceDebugContext::ToLink): sections placed
+    /// by attach_symbols, or a relocated hunk map, as well as a SegList's code hunk. A PC it
+    /// does not map goes to the unresolved bucket.
+    void UpdatePlaced(const std::vector<InstructionStats>& perPc, const ProgramPcToLink& toLink,
+                      const DebugSymbols& syms);
 
     void Clear();
 

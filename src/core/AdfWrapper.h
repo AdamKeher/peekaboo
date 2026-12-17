@@ -210,6 +210,13 @@ public:
     bool Format(const std::string& label, bool useOFS = false);
 
     /**
+     * @brief Formats the currently mounted device with a DOS type's flags: bit 0 FFS, bit 1
+     * international, bit 2 directory cache (DOS\0 to DOS\5). ADFlib cannot write the
+     * long-name types DOS\6 and DOS\7: those flags fail.
+     */
+    bool FormatDosType(const std::string& label, uint8_t dosFlags);
+
+    /**
      * @brief Sets the volume name (label) of the mounted volume.
      * @param name New volume name (truncated to 30 characters).
      * @return true on success.

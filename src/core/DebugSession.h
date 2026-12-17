@@ -1,31 +1,34 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "GdbServer.h"
+#include "MachineListener.h"
+#include "ReverseSession.h"
 #include "TimeTravel.h"
 
-namespace adm::ui {
-class BreakpointsView;
-class DebuggerView;
-class EmulatorView;
-} // namespace adm::ui
+namespace adm {
+class AmigaEmulator;
+}
 
 namespace adm::core {
 
+class BreakpointModel;
 class CompiledProgram;
 class CpuTraceHistory;
 class FrameTimeline;
+class Machine;
 
 /**
  * @brief State a GDB debug session carries that is not the wire protocol.
  *
  * Two features, both of which outlive any single RSP packet and neither of which GdbServer can
  * hold itself: the stop-at-entry handshake that halts a launched program before its first
- * instruction, and the reverse-execution position that gives "step back" something to step back
- * from.
+ * instruction, and reverse execution (core/TimeTravel bound to the machine and the timeline),
+ * which every front end - GDB, the console, MCP, the CPU window - drives through here.
  *
  * Deliberately not the GDB server, and deliberately not its wiring. SetupGdbServer stays on
  * Application because it binds ~18 ops hooks reaching most of the app; what moved here is the
@@ -33,17 +36,22 @@ class FrameTimeline;
  *
  * Extracted from Application.
  */
-class DebugSession
+class DebugSession : public MachineListener
 {
 public:
+    // The machine stopped by itself: an attached GDB gets the stop reply it has been waiting
+    // for since the last resume. A stop the break filter swallowed never gets here, so log-mode
+    // watchpoint hits do not reach GDB either.
+    void OnDebugBreak() override;
+
     /**
      * @brief Supply the collaborators the session drives.
      *
-     * All are owned by Application and outlive this object. The two views may be null - the
-     * moved code already tested for that, since Application holds them by unique_ptr and
-     * releases them at shutdown. The other three are always present.
+     * All are owned by Application and outlive this object. `reportStop` is how a stop the
+     * session itself made (the halt at the program's entry) reaches the debugger's windows; it
+     * may be empty.
      */
-    void Init(ui::EmulatorView* emulatorView, ui::DebuggerView* debuggerView, GdbServer* gdbServer,
+    void Init(Machine* machine, std::function<void()> reportStop, GdbServer* gdbServer,
               CpuTraceHistory* cpuTraceHistory, FrameTimeline* timeline,
               CompiledProgram* compiledProgram);
 
@@ -65,16 +73,40 @@ public:
 
     void AbandonStopOnEntry(const std::string& why);
 
+    /// Told when a stop-on-entry handshake ends: at the entry point (ok, its pc) or abandoned
+    /// (why). The DAP server needs both: its launch waits for one or the other.
+    using EntryListener = std::function<void(bool ok, uint32_t pc, const std::string& why)>;
+    void SetEntryListener(EntryListener listener) { m_entryListener = std::move(listener); }
+
     // --- reverse execution ------------------------------------------------------------
 
-    /// Binds TimeTravel to the live emulator and syncs the position to where it is now.
-    bool PrepareTimeTravel(std::string& outError);
+    /// Whether this machine can run backwards at all: a core with patch 1530 and a 68000 or
+    /// 68010 CPU. Whether there is history to run back into is checked per operation.
+    bool ReverseSupported() const;
 
-    /// Step back one recorded instruction from the current position.
-    bool StepBack(std::string& outError);
+    /// Whether a reverse operation can run now; `why` says what is missing when not.
+    bool ReverseAvailable(std::string& why) const;
 
-    /// Run backwards until one of @p addresses is reached.
+    /// `count` instructions back. Every front end comes through here: GDB `bs`, the console's
+    /// RSTEP, MCP reverse_step and the CPU window's < Step.
+    bool ReverseStep(uint32_t count, std::string& outError);
+
+    /// Back to the newest earlier hit of one of @p addresses.
     bool ReverseContinue(const std::vector<uint32_t>& addresses, std::string& outError);
+    /// The same, to the enabled PC breakpoints of the Breakpoints window.
+    bool ReverseContinue(std::string& outError);
+    std::vector<uint32_t> EnabledPcBreakpoints();
+
+    /// The last write to [addr, addr + size) before here; see TimeTravel::LastWriter.
+    bool LastWriter(uint32_t addr, uint32_t size, bool seek, TimeTravel::WriterResult& out,
+                    std::string& outError);
+
+    /// The instruction position now (instructions executed since the core started).
+    uint64_t ReversePosition() const;
+    /// Whether the last move landed where the PC ring says the machine was.
+    bool LastSeekVerified() const { return m_reverse.LastSeekVerified(); }
+    /// The reverse half on its own, for the console's and the MCP server's hooks.
+    ReverseSession& Reverse() { return m_reverse; }
 
     // --- stop reporting ---------------------------------------------------------------
 
@@ -107,10 +139,11 @@ private:
         WaitEntry,       // one-shot armed on the program's first instruction
     };
 
-    ui::BreakpointsView* BreakpointsViewPtr();
+    BreakpointModel* Breakpoints();
+    adm::AmigaEmulator* Emulator() const;
 
-    ui::EmulatorView* m_emulatorView = nullptr;
-    ui::DebuggerView* m_debuggerView = nullptr;
+    Machine* m_machine = nullptr;
+    std::function<void()> m_reportStop;
     GdbServer* m_gdbServer = nullptr;
     CpuTraceHistory* m_cpuTraceHistory = nullptr;
     FrameTimeline* m_timeline = nullptr;
@@ -125,15 +158,12 @@ private:
     uint32_t m_stopOnEntryModuleAddr = 0; // &cli_Module of the CLI that will run the program
     int m_stopOnEntryWatchSlot = -1;
     std::string m_stopOnEntryName; // basename we are waiting for, lowercased
+    EntryListener m_entryListener;
 
-    // Reverse execution for the GDB server. Position is tracked here because RSP has no notion
-    // of one: gdb just says "go back one" and expects the target to know where it is.
-    TimeTravel m_timeTravel;
-    TimePosition m_timePosition;
-    bool m_timeTravelReady = false;
-    // One frame of recorded PCs, cached for the reverse-execution lookups.
-    std::vector<uint32_t> m_timeTravelFramePcs;
-    uint64_t m_timeTravelCacheFrame = UINT64_MAX;
+    // Reverse execution (core/ReverseSession, which peekaboo-headless owns one of too). The
+    // position is the core's instruction count (patch 1530), so there is nothing to anchor or
+    // track here: every operation reads where the machine is.
+    ReverseSession m_reverse;
 };
 
 } // namespace adm::core

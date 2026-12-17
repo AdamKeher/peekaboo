@@ -39,6 +39,7 @@ The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands 
 | ADFlib | GPL-2.0 / LGPL | https://github.com/adflib/ADFlib |
 | xdms | public domain | https://gitlab.com/heikkiorsila/xdms |
 | RECOIL | GPL-2.0-or-later | https://recoil.sourceforge.net |
+| fdi2raw, the core's FDI track decoder, copied for the disk browser (`external/fdi2raw/`) | GPL-2.0-or-later | https://github.com/libretro/libretro-uae |
 | libopenmpt | BSD-3-Clause | https://lib.openmpt.org |
 | mpg123 | LGPL-2.1 | https://www.mpg123.de |
 | libogg, libvorbis | BSD-3-Clause | https://xiph.org |
@@ -68,6 +69,7 @@ The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands 
 | Custom chip register reference (`assets/ChipRegisterDocs.xml`), converted from the Amiga memory map | as published | http://oscomp.hu/depot/amiga_memory_map.html |
 | Amiga NDK 3.9 library function definitions (`scripts/fd/`) and include files (`tests/native/include/`), for building and naming system calls | Commodore / Amiga, Inc. | |
 | TOSEC catalogue data (`tosec/`) | as published by TOSEC | https://www.tosecdev.org |
+| Action Replay 5 v5.2.0 by REbEL/Quartex (`assets/cartridges/action-replay-5.rom`, SHA-1 `43ccd1a54fe1a903366eea040b77a5f72fa233af`), the built-in freezer cartridge. Based on Datel Electronics' Action Replay MKIII and Parcon Software's Action Replay IV | no open-source licence, as its author states; shipped unmodified as its author distributes it (`assets/cartridges/README.md`) | https://github.com/dmcoles/ActionReplay5 |
 
 ## Fonts and icons
 

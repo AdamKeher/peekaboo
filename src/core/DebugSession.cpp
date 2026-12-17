@@ -6,16 +6,15 @@
 #include <string>
 #include <vector>
 
-#include "../ui/views/BreakpointsView.h"
-#include "../ui/views/DebuggerView.h"
-#include "../ui/views/EmulatorHostHooks.h"
-#include "../ui/views/EmulatorView.h"
 #include "AmigaEmulator.h"
 #include "ArMemoryAccess.h"
+#include "BreakpointModel.h"
 #include "CompiledProgram.h"
 #include "CpuTraceHistory.h"
+#include "EmulatorMemoryAccess.h"
 #include "FrameTimeline.h"
 #include "Logger.h"
+#include "Machine.h"
 
 namespace adm::core {
 
@@ -37,21 +36,48 @@ std::string LowerCopy(std::string text)
 
 } // namespace
 
-void DebugSession::Init(ui::EmulatorView* emulatorView, ui::DebuggerView* debuggerView,
-                        GdbServer* gdbServer, CpuTraceHistory* cpuTraceHistory,
-                        FrameTimeline* timeline, CompiledProgram* compiledProgram)
+void DebugSession::Init(Machine* machine, std::function<void()> reportStop, GdbServer* gdbServer,
+                        CpuTraceHistory* cpuTraceHistory, FrameTimeline* timeline,
+                        CompiledProgram* compiledProgram)
 {
-    m_emulatorView = emulatorView;
-    m_debuggerView = debuggerView;
+    m_machine = machine;
+    m_reportStop = std::move(reportStop);
     m_gdbServer = gdbServer;
     m_cpuTraceHistory = cpuTraceHistory;
     m_timeline = timeline;
     m_compiledProgram = compiledProgram;
+    m_reverse.Init([this]() { return Emulator(); }, timeline,
+                   [this]() {
+                       std::vector<uint32_t> addresses;
+                       if (auto* bps = Breakpoints()) {
+                           for (const auto& entry : bps->GetEntries()) {
+                               if (entry.type != "PC" || !entry.enabled)
+                                   continue;
+                               if (auto addr = core::ParseHexAddress(entry.address))
+                                   addresses.push_back(*addr);
+                           }
+                       }
+                       return addresses;
+                   });
 }
 
-ui::BreakpointsView* DebugSession::BreakpointsViewPtr()
+void DebugSession::OnDebugBreak()
 {
-    return m_debuggerView ? m_debuggerView->GetBreakpointsView() : nullptr;
+    if (!m_gdbServer)
+        return;
+    uint32_t stopAddr = 0;
+    const auto reason = ClassifyGdbStop(&stopAddr);
+    m_gdbServer->NotifyStopped(reason, stopAddr);
+}
+
+BreakpointModel* DebugSession::Breakpoints()
+{
+    return m_machine ? &m_machine->Breakpoints() : nullptr;
+}
+
+adm::AmigaEmulator* DebugSession::Emulator() const
+{
+    return m_machine ? &m_machine->Emulator() : nullptr;
 }
 
 void DebugSession::ArmStopOnEntry(const std::string& programPath)
@@ -71,21 +97,23 @@ void DebugSession::AbandonStopOnEntry(const std::string& why)
     if (m_stopOnEntryPhase == StopOnEntryPhase::Idle)
         return;
     m_stopOnEntryPhase = StopOnEntryPhase::Idle;
-    if (auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr)
+    if (auto* emu = Emulator())
         emu->CancelOneShotBreakpoint();
     if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = BreakpointsViewPtr())
+        if (auto* bps = Breakpoints())
             bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
         m_stopOnEntryWatchSlot = -1;
     }
     Logger::Warn("Debugger: stop-on-entry abandoned - {}", why);
+    if (m_entryListener)
+        m_entryListener(false, 0, why);
 }
 
 bool DebugSession::ConsumeStopOnEntryWatch()
 {
     if (m_stopOnEntryPhase != StopOnEntryPhase::WaitModuleWrite)
         return false;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (!emu)
         return false;
 
@@ -101,12 +129,12 @@ bool DebugSession::ConsumeStopOnEntryWatch()
     // instruction has completed and memory holds the whole value. hit.val is kept only as a
     // fallback for a core that cannot serve the read.
     core::ArMemoryAccess mem;
-    ui::BuildEmulatorMemoryAccess(mem, emu);
+    BuildEmulatorMemoryAccess(mem, emu);
     bool readOk = false;
     const uint32_t fromMemory = mem.ReadLong(m_stopOnEntryModuleAddr, &readOk);
     const uint32_t bptr = readOk ? fromMemory : hit.val;
     if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = BreakpointsViewPtr())
+        if (auto* bps = Breakpoints())
             bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
         m_stopOnEntryWatchSlot = -1;
     }
@@ -145,7 +173,7 @@ void DebugSession::ServiceStopOnEntry()
 {
     if (m_stopOnEntryPhase == StopOnEntryPhase::Idle)
         return;
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (!emu || !emu->HasOneShotBreakpoint()) {
         AbandonStopOnEntry("this core has no one-shot breakpoint support");
         return;
@@ -176,7 +204,7 @@ void DebugSession::ServiceStopOnEntry()
         // Walk to the running CLI. Every offset here is AmigaOS ABI and version-independent;
         // SegListResolver walks the same chain.
         core::ArMemoryAccess mem;
-        ui::BuildEmulatorMemoryAccess(mem, emu);
+        BuildEmulatorMemoryAccess(mem, emu);
         bool ok = false;
         const uint32_t execBase = mem.ReadLong(4, &ok);
         if (!ok || execBase == 0)
@@ -198,7 +226,7 @@ void DebugSession::ServiceStopOnEntry()
         spec.read = false;
         spec.source = "CPU";
         std::string err;
-        auto* bps = BreakpointsViewPtr();
+        auto* bps = Breakpoints();
         const int slot = bps ? bps->AddWatchpoint(spec, err) : -1;
         if (slot < 0) {
             AbandonStopOnEntry("no free watchpoint slot for the cli_Module trap: " + err);
@@ -226,8 +254,8 @@ void DebugSession::ServiceStopOnEntry()
     // Halted before the program's first instruction executes. Pause for real so it does not run
     // on while a debugger attaches, and relocate now that the seglist exists.
     m_stopOnEntryPhase = StopOnEntryPhase::Idle;
-    if (m_emulatorView && !m_emulatorView->IsPaused())
-        m_emulatorView->TogglePause();
+    if (m_machine && !m_machine->IsPaused())
+        m_machine->Run().TogglePause();
     std::string err;
     if (m_compiledProgram && m_compiledProgram->RelocateHunkMap(err))
         Logger::Info("Debugger: stopped at entry ${:08X}, {} sections relocated", stopPc,
@@ -235,148 +263,44 @@ void DebugSession::ServiceStopOnEntry()
     else
         Logger::Info("Debugger: stopped at entry ${:08X} (relocation unavailable: {})", stopPc,
                      err);
-    if (m_debuggerView)
-        m_debuggerView->NotifyDebugBreak();
-    m_gdbServer->NotifyStopped(core::GdbPacketHandler::StopReason::Trap);
+    // As any stop the machine reports: the hit counted first, then the debugger's windows told.
+    if (m_machine)
+        m_machine->Breakpoints().OnDebugBreak();
+    if (m_reportStop)
+        m_reportStop();
+    if (m_gdbServer)
+        m_gdbServer->NotifyStopped(core::GdbPacketHandler::StopReason::Trap);
+    if (m_entryListener)
+        m_entryListener(true, stopPc, {});
 }
 
-bool DebugSession::PrepareTimeTravel(std::string& outError)
+bool DebugSession::ReverseSupported() const { return m_reverse.Supported(); }
+
+bool DebugSession::ReverseAvailable(std::string& why) const { return m_reverse.Available(why); }
+
+uint64_t DebugSession::ReversePosition() const { return m_reverse.Position(); }
+
+bool DebugSession::ReverseStep(uint32_t count, std::string& outError)
 {
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-    if (!emu) {
-        outError = "no emulator";
-        return false;
-    }
-    if (!emu->HasDebugCommand()) {
-        outError = "this core cannot step instructions";
-        return false;
-    }
-    // Reverse debugging drives the machine itself, restoring states and replaying
-    // instructions. Two things steering the same machine is one too many, so the timeline
-    // transport lets go before it starts.
-    m_timeline->ReleaseMachine();
-
-    if (!m_timeTravelReady) {
-        core::TimeTravel::Deps deps;
-        deps.restoreFrame = [this](uint64_t frame) { return m_timeline->SeekTo(frame).empty(); };
-        deps.recordedRange = [this](uint64_t& oldest, uint64_t& newest) {
-            return m_timeline->History().Range(oldest, newest);
-        };
-        deps.replayInstructions = [emu](uint32_t n) {
-            // UAE's `t <n>` runs n instructions inside one retro_run(), which is what keeps a
-            // replay affordable; stepping one at a time would cost an emulator entry each.
-            std::string out;
-            if (!emu->ExecuteDebugCommand(fmt::format("t {}", n), out))
-                return false;
-            emu->RunForStep();
-            return true;
-        };
-        deps.currentPc = [emu]() -> uint32_t {
-            AmigaEmulator::CpuState cpu{};
-            return emu->GetCpuState(cpu) ? cpu.pc : 0u;
-        };
-        // One frame's worth of PCs, cached. A query per lookup would run a full trace scan for
-        // every instruction stepped, which is slow enough to wedge the emulator rather than
-        // merely feel sluggish.
-        auto framePcs = [this](uint64_t frame) -> const std::vector<uint32_t>& {
-            static std::vector<uint32_t> empty;
-            if (m_timeTravelCacheFrame == frame && !m_timeTravelFramePcs.empty())
-                return m_timeTravelFramePcs;
-            core::CpuTraceQuery q;
-            q.mode = core::TraceQueryMode::Filter;
-            q.haveFrame = true;
-            q.frame = frame;
-            q.limit = 0;
-            const core::CpuTraceSnapshot snap = m_cpuTraceHistory->Query(q);
-            if (!snap.available)
-                return empty;
-            m_timeTravelFramePcs.clear();
-            m_timeTravelFramePcs.reserve(snap.matches.size());
-            for (const auto& m : snap.matches)
-                m_timeTravelFramePcs.push_back(m.record.pc);
-            m_timeTravelCacheFrame = frame;
-            return m_timeTravelFramePcs;
-        };
-        deps.recordedPc = [framePcs](uint64_t frame, uint32_t index, uint32_t& outPc) {
-            const auto& pcs = framePcs(frame);
-            if (index >= pcs.size())
-                return false;
-            outPc = pcs[index];
-            return true;
-        };
-        deps.frameInstructionCount = [framePcs](uint64_t frame, uint32_t& outCount) {
-            const auto& pcs = framePcs(frame);
-            if (pcs.empty())
-                return false;
-            outCount = static_cast<uint32_t>(pcs.size());
-            return true;
-        };
-        deps.saveState = [emu] { return emu->SaveStateForRestore(); };
-        deps.loadState = [emu](const std::vector<uint8_t>& blob) { return emu->LoadState(blob); };
-        m_timeTravel.SetDeps(std::move(deps));
-        m_timeTravelReady = true;
-    }
-
-    const auto reach = m_timeTravel.Reachable();
-    if (!reach.available) {
-        outError = reach.hint;
-        return false;
-    }
-    // Anchor to where the machine actually is. This has to be derived, not assumed: RSP has no
-    // notion of a position, so "step back" is only meaningful once we know which recorded
-    // instruction the CPU is currently sitting on. Guessing index 0 while the machine is
-    // mid-frame makes every subsequent step back replay to the wrong place -- observed
-    // reverse-stepi landing on the instruction *after* the current one.
-    if (m_timePosition.frame == 0) {
-        AmigaEmulator::CpuState cpu{};
-        if (!emu->GetCpuState(cpu)) {
-            outError = "cannot read the CPU state to anchor reverse execution";
-            return false;
-        }
-        const uint64_t frame = emu->GetTotalFrameCount();
-
-        core::CpuTraceQuery q;
-        q.mode = core::TraceQueryMode::Filter;
-        q.haveFrame = true;
-        q.frame = frame;
-        q.limit = 0;
-        const core::CpuTraceSnapshot snap = m_cpuTraceHistory->Query(q);
-        if (!snap.available || snap.matches.empty()) {
-            outError = "the CPU trace has no record of the current frame, so there is no "
-                       "position to step back from (enable the CPU trace and let a frame run)";
-            return false;
-        }
-        // The last recorded instruction whose PC matches where the CPU is now. Searching from
-        // the end matters: a PC can recur many times in one frame, and the current one is the
-        // most recent.
-        size_t index = snap.matches.size();
-        for (size_t i = snap.matches.size(); i-- > 0;) {
-            if (snap.matches[i].record.pc == cpu.pc) {
-                index = i;
-                break;
-            }
-        }
-        if (index >= snap.matches.size()) {
-            outError = fmt::format("the CPU is at ${:08X}, which does not appear in the recorded "
-                                   "trace for frame {}; reverse execution cannot be anchored",
-                                   cpu.pc, frame);
-            return false;
-        }
-        m_timePosition.frame = frame;
-        m_timePosition.index = static_cast<uint32_t>(index);
-        m_timePosition.pc = cpu.pc;
-    }
-    return true;
-}
-
-bool DebugSession::StepBack(std::string& outError)
-{
-    return m_timeTravel.StepBack(m_timePosition, outError);
+    return m_reverse.Step(count, outError);
 }
 
 bool DebugSession::ReverseContinue(const std::vector<uint32_t>& addresses, std::string& outError)
 {
-    return m_timeTravel.ReverseContinue(addresses, m_timePosition, outError);
+    return m_reverse.Continue(addresses, outError);
+}
+
+bool DebugSession::ReverseContinue(std::string& outError) { return m_reverse.Continue(outError); }
+
+std::vector<uint32_t> DebugSession::EnabledPcBreakpoints()
+{
+    return m_reverse.EnabledPcBreakpoints();
+}
+
+bool DebugSession::LastWriter(uint32_t addr, uint32_t size, bool seek,
+                              TimeTravel::WriterResult& out, std::string& outError)
+{
+    return m_reverse.LastWriter(addr, size, seek, out, outError);
 }
 
 // Work out why the machine stopped, for GDB's T packet. Uses only the non-destructive
@@ -384,7 +308,7 @@ bool DebugSession::ReverseContinue(const std::vector<uint32_t>& addresses, std::
 // EmulatorView::HandlePostStepStop by the time this runs.
 GdbPacketHandler::StopReason DebugSession::ClassifyGdbStop(uint32_t* outAddr)
 {
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emulator();
     if (emu) {
         AmigaEmulator::MemwatchHit hit{};
         if (emu->GetLastMemwatchHit(hit)) {

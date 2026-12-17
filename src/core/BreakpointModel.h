@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
@@ -24,14 +25,14 @@ class MachineRunControl;
 
 // PC breakpoints, watchpoints and the core-side breaks (exception, beam, disk) of one machine:
 // the entries, the UAE debugger commands that set them in the core, their hit counts and the
-// log-mode watchpoint log. The application's Breakpoints window (ui::BreakpointsView) is this
-// plus its drawing; peekaboo-headless uses it as it is. Both reach the machine through its
-// MachineRunControl, and both must call Tick() once per host frame.
+// log-mode watchpoint log. core::Machine owns the one each host has: the application's
+// Breakpoints window (ui::BreakpointsView) draws it and peekaboo-headless uses it as it is. It
+// reaches the machine through its MachineRunControl, and Tick() must be called once per host
+// frame (Machine::BeginHostFrame does).
 class BreakpointModel
 {
 public:
     explicit BreakpointModel(MachineRunControl* run) : m_run(run) {}
-    virtual ~BreakpointModel() = default;
     BreakpointModel(const BreakpointModel&) = delete;
     BreakpointModel& operator=(const BreakpointModel&) = delete;
 
@@ -49,6 +50,7 @@ public:
     // it there is the difference between "the debugger is working" and "something is adding
     // breakpoints behind my back".
     static constexpr const char* kOriginGdb = "GDB";
+    static constexpr const char* kOriginDap = "DAP";
     // Record (or clear) the origin of the PC breakpoint at `address`. Kept beside the entry
     // list rather than inside it because RefreshFromCore rebuilds plain PC entries from UAE's
     // "fl" output, which cannot round-trip anything host-side.
@@ -149,6 +151,36 @@ public:
     };
 
     const std::vector<BreakpointEntry>& GetEntries() const { return m_entries; }
+
+    // For whoever keeps a selection over the entries (the Breakpoints window's table): the
+    // list was emptied or replaced, an entry was removed, or the list was re-read from the core.
+    enum class EntriesChange { Cleared, Removed, Refreshed };
+    void SetOnEntriesChanged(std::function<void(EntriesChange)> cb)
+    {
+        m_onEntriesChanged = std::move(cb);
+    }
+
+    // ---- By row, for a table over GetEntries() ----
+    // `addr` is hex as typed; false if it does not parse or an entry of that type is there.
+    bool ExecuteAdd(const std::string& addr, const std::string& type, int size = 2,
+                    const std::string& source = "CPU", bool valueEnabled = false,
+                    uint32_t value = 0, const std::string& regName = {});
+    void ExecuteRemove(int index);
+    void ExecuteToggle(int index);
+    // Forgets the ignored addresses (TRAIN IGNORE) of the watchpoint in row `index`.
+    void ClearEntryWatchIgnores(int index);
+    // Hex as typed to the 8-digit uppercase form entries are keyed by; empty if it is not hex.
+    std::string NormalizeAddress(const std::string& token) const;
+
+    // ---- Hits, keyed by an entry's address ----
+    uint64_t GetHitCount(const std::string& address) const;
+    // Null when the entry has not stopped the machine since its hits were last reset.
+    const HitInfo* GetLastHit(const std::string& address) const;
+    // The entry that stopped the machine most recently; empty when none has.
+    const std::string& GetLastHitAddress() const { return m_lastHitAddr; }
+    void ResetHits(const std::string& address);
+    // Null for a breakpoint set from Peekaboo itself.
+    const std::string* FindBreakpointOrigin(const std::string& address) const;
 
     // Serialize current breakpoints/watchpoints (address/type/enabled) for the .peek session
     // format. Slots are not persisted — they are reallocated on import.
@@ -262,31 +294,26 @@ public:
     // so they stop firing. Re-arm the debug trace; the nodes themselves are still there.
     void NotifyEmulatorReset();
 
-protected:
+private:
     // A machine to set breakpoints in, and its emulator.
     bool IsMachineRunning() const;
     adm::AmigaEmulator* Emu() const;
 
-    // The selection a window keeps over the entries: the list was emptied or replaced, an entry
-    // was removed, or the list was re-read from the core.
-    virtual void OnEntriesCleared() {}
-    virtual void OnEntryRemoved() {}
-    virtual void OnEntriesRefreshed() {}
+    void NotifyEntriesChanged(EntriesChange change)
+    {
+        if (m_onEntriesChanged)
+            m_onEntriesChanged(change);
+    }
+    std::function<void(EntriesChange)> m_onEntriesChanged;
 
     // Key for the locally-cached disabled set (not in core; address + type)
     using DisabledKey = std::pair<std::string, std::string>;
 
     void RefreshFromCore();
-    bool ExecuteAdd(const std::string& addr, const std::string& type, int size = 2,
-                    const std::string& source = "CPU", bool valueEnabled = false,
-                    uint32_t value = 0, const std::string& regName = {});
     // Allocate slots for a fully-built entry, push it to the core (if running) and cache
     // it. False if no memwatch/bpnode slot is free or the core rejected the command.
     bool InsertEntry(BreakpointEntry entry);
-    void ExecuteRemove(int index);
-    void ExecuteToggle(int index);
     bool RunCoreCommand(const std::string& uaeCmd);
-    std::string NormalizeAddress(const std::string& token) const;
     // A PC breakpoint is "fo <slot> PC == <addr>" / "fr <slot>". Watchpoints use UAE's memwatch
     // "w <slot> <addr> <size> <flags>" to add and "w <slot>" to remove.
     std::string BuildAddCommand(const BreakpointEntry& e) const;

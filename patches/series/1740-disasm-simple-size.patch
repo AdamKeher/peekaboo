@@ -1,0 +1,29 @@
+sm68k_disasm: the mnemonic's size the way the full disassembler writes it
+
+adm_disasm_one (0100) - behind the disassemble MCP tool, the console's D and every disassembly
+Peekaboo shows - calls sm68k_disasm, whose own size switch put a size on everything and knew
+nothing of the quick forms: $5245 came out as "ADD.W #$01,d5", a different instruction from
+ADDQ.W (which ADD.W #imm assembles to ADDI, four bytes longer), and NOP, RTS and JSR came out
+as NOP.L, RTS.L and JSR.L. The full disassembler's disasm_size() already has the rule - Q for
+the immediate-quick ADD/SUB/MOVE forms, no size on an unsized instruction - so use it here.
+Found by tests/debugger_target (F3).
+
+diff --git a/sources/src/disasm.c b/sources/src/disasm.c
+--- a/sources/src/disasm.c
++++ b/sources/src/disasm.c
+@@ -2536,12 +2536,9 @@ void sm68k_disasm (TCHAR *instrname, TCHAR *instrcode, uaecptr addr, uaecptr *ne
+ 	if (ccpt != 0) {
+ 		_tcsncpy (ccpt, ccnames[dp->cc], 2);
+ 	}
+-	switch (dp->size){
+-	case sz_byte: _tcscat (instrname, _T(".B ")); break;
+-	case sz_word: _tcscat (instrname, _T(".W ")); break;
+-	case sz_long: _tcscat (instrname, _T(".L ")); break;
+-	default: _tcscat (instrname, _T("   ")); break;
+-	}
++	/* ADM: the full disassembler's size rule - ADDQ/SUBQ/MOVEQ, and no size on NOP, RTS,
++	   JSR and the other unsized instructions (was a size on everything, and ADDQ as ADD). */
++	disasm_size (instrname, dp);
+ 
+ 	if (dp->suse) {
+ 		pc = ShowEA (0, pc, opcode, dp->sreg, dp->smode, dp->size, instrname, NULL, NULL, 0);

@@ -5,7 +5,7 @@
 
 #include "Application.h"
 
-#include <nfd.h>
+#include "FileDialogs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,77 +23,13 @@
 #include "HunkParser.h"
 #include "Logger.h"
 #include "MemorySearcher.h"
+#include "MountedDisk.h"
 #include "RipToolsService.h"
 
 namespace adm {
 namespace core {
 
 namespace {
-
-constexpr size_t kMaxImageScan = 64u * 1024 * 1024;
-
-std::string Lower(std::string s)
-{
-    for (auto& c : s)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-// "Workbench:c/dir", "df0:c/dir", "/c/dir" or "c/dir" -> {"c", "dir"}
-std::vector<std::string> SplitDiskPath(std::string path)
-{
-    if (const auto colon = path.find(':'); colon != std::string::npos)
-        path = path.substr(colon + 1);
-    std::vector<std::string> parts;
-    size_t pos = 0;
-    while (pos <= path.size()) {
-        const auto next = path.find('/', pos);
-        auto part = path.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
-        if (!part.empty())
-            parts.push_back(Lower(part));
-        if (next == std::string::npos)
-            break;
-        pos = next + 1;
-    }
-    return parts;
-}
-
-const FileNode* FindNodeByPath(const FileNode& root, const std::string& path)
-{
-    const FileNode* node = &root;
-    for (const auto& part : SplitDiskPath(path)) {
-        const FileNode* next = nullptr;
-        for (const auto& child : node->children) {
-            if (!child.isDeleted && Lower(child.name) == part) {
-                next = &child;
-                break;
-            }
-        }
-        if (!next)
-            return nullptr;
-        node = next;
-    }
-    return node == &root ? nullptr : node;
-}
-
-void ListTree(const FileNode& node, const std::string& prefix, int depth, ArDiskListing& out)
-{
-    for (const auto& child : node.children) {
-        if (child.isDeleted)
-            continue; // and the [Deleted Files] folder with them
-        ArDiskEntry e;
-        e.path = prefix.empty() ? child.name : prefix + "/" + child.name;
-        e.depth = depth;
-        e.isDir = child.isDir;
-        e.size = child.size;
-        e.dataType = child.dataType;
-        e.packer = child.packer;
-        e.linker = child.linker;
-        out.entries.push_back(e);
-        if (child.isDir)
-            ListTree(child, e.path, depth + 1, out);
-    }
-}
 
 bool WriteHostFile(const std::string& path, std::span<const uint8_t> data)
 {
@@ -400,15 +336,9 @@ std::vector<uint8_t> Application::ReadDocumentFile(DiskDocument* doc, uint32_t s
 
 std::vector<uint8_t> Application::ReadDocumentImage(DiskDocument* doc) const
 {
-    std::vector<uint8_t> image;
-    if (!doc || doc->kind == DocumentKind::HostDirectory || !doc->volume.IsMounted())
-        return image;
-    const uint32_t blocks = doc->volume.GetTotalBlocks();
-    for (uint32_t b = 0; b < blocks && image.size() < kMaxImageScan; ++b) {
-        const auto block = doc->volume.ReadBlock(b);
-        image.insert(image.end(), block.begin(), block.end());
-    }
-    return image;
+    if (!doc || doc->kind == DocumentKind::HostDirectory)
+        return {};
+    return ReadDiskImage(doc->volume);
 }
 
 bool Application::ReplaceDocumentFile(DiskDocument* doc, uint32_t sector,
@@ -549,7 +479,7 @@ void Application::HandleRipAction(DiskDocument* doc, int action, uint32_t sector
                     return;
                 }
                 nfdchar_t* outPath = nullptr;
-                if (NFD_PickFolder(&outPath, nullptr) != NFD_OKAY)
+                if (core::NfdPickFolder(&outPath, nullptr) != NFD_OKAY)
                     return;
                 const auto base = std::filesystem::u8path(outPath) / std::filesystem::u8path(name);
                 NFD_FreePath(outPath);
@@ -600,7 +530,7 @@ void Application::DecrunchBytesToHost(std::vector<uint8_t> bytes, const std::str
 void Application::SaveBytesToHost(const std::vector<uint8_t>& bytes, const std::string& name)
 {
     nfdchar_t* outPath = nullptr;
-    const nfdresult_t result = NFD_SaveDialog(&outPath, nullptr, 0, nullptr, name.c_str());
+    const nfdresult_t result = core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, name.c_str());
     ImGui::GetIO().ClearInputKeys();
     if (result != NFD_OKAY)
         return;
@@ -695,7 +625,7 @@ ArRipHost Application::MakeArRipHost()
         out.volume = doc->kind != DocumentKind::HostDirectory && doc->volume.IsMounted()
                          ? doc->volume.GetDiskInfo().name
                          : root.name;
-        ListTree(root, std::string(), 0, out);
+        ListDiskTree(root, std::string(), 0, out);
         out.waiting = doc->packers.pending.size();
         out.packersKnown = m_xfdUsable && m_userPrefs.Get().identifyPackers;
         if (doc->packers.identifying)
@@ -709,7 +639,7 @@ ArRipHost Application::MakeArRipHost()
             error = "No disk document is open";
             return false;
         }
-        const auto* node = FindNodeByPath(doc->fileListView->GetRoot(), path);
+        const auto* node = FindDiskNode(doc->fileListView->GetRoot(), path);
         if (!node || node->isDir) {
             error = node ? "'" + path + "' is a directory" : "No file '" + path + "' on the disk";
             return false;
@@ -734,7 +664,7 @@ ArRipHost Application::MakeArRipHost()
             error = "No disk document is open";
             return false;
         }
-        const auto* node = FindNodeByPath(doc->fileListView->GetRoot(), path);
+        const auto* node = FindDiskNode(doc->fileListView->GetRoot(), path);
         if (!node || node->isDir) {
             error = "No file '" + path + "' on the disk";
             return false;

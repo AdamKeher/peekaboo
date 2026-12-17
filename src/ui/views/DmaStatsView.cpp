@@ -396,7 +396,105 @@ void DmaStatsView::Draw()
     DrawGraph(dl, graphPos, contentWidth, kGraphHeight);
     ImGui::Dummy(ImVec2(contentWidth, kGraphHeight));
 
+    DrawCpuWaits(contentWidth);
+
     ImGui::End();
+}
+
+// Who made the CPU wait for the bus, and at which instructions. Always drawn; greyed until
+// there is a frame to show (capture off, no frame yet, or a core without the support).
+void DmaStatsView::DrawCpuWaits(float contentWidth)
+{
+    ImGui::Spacing();
+    ImGui::SeparatorText("CPU Waits");
+
+    const bool avail = m_emu->HasCpuWaits();
+    bool on = m_emu->IsCpuWaitCapture();
+    ImGui::BeginDisabled(!avail);
+    if (ImGui::Checkbox("Track##cpuwaits", &on))
+        m_emu->SetCpuWaitCapture(on);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip(avail ? "Charge every colour clock the CPU waits for the chip bus to the "
+                                  "channel that held it, and to the waiting instruction"
+                                : "Needs core 1.113.0 or later");
+
+    const uint64_t run = m_emu->GetRunCount();
+    if (run != m_lastCpuWaitRun || (!on && m_cpuWaits)) {
+        m_lastCpuWaitRun = run;
+        m_cpuWaits.reset();
+        m_cpuWaitText.clear();
+        if (on && m_emu->IsGameLoaded())
+            m_cpuWaits = m_emu->GetCpuWaits(m_emu->IsPartialFrame(), 12);
+        if (m_cpuWaits) {
+            for (const auto& p : m_cpuWaits->topPcs) {
+                char mnemo[128] = {0};
+                char hex[64] = {0};
+                uint32_t next = 0;
+                std::string text;
+                if (m_emu->Disassemble(p.pc, mnemo, sizeof(mnemo), hex, sizeof(hex), next)) {
+                    text = mnemo;
+                    const size_t s = text.find_first_not_of(' ');
+                    text = s == std::string::npos ? std::string() : text.substr(s);
+                }
+                m_cpuWaitText.push_back(std::move(text));
+            }
+        }
+    }
+
+    const adm::core::CpuWaitReport empty;
+    const auto& r = m_cpuWaits ? *m_cpuWaits : empty;
+    ImGui::SameLine();
+    if (on && m_emu->IsGameLoaded() && !m_emu->IsCpuWaitCycleExact())
+        ImGui::TextDisabled("the CPU is not cycle-exact: it never waits in this mode");
+    else if (m_cpuWaits)
+        ImGui::TextDisabled("%u cck, %.1f%% of the %s", r.waitCck, 100.0 * r.WaitShareOfFrame(),
+                            r.complete ? "frame" : "frame so far");
+
+    ImGui::BeginDisabled(!m_cpuWaits);
+    ImGui::Text("%u of %u CPU chip accesses waited", r.waited, r.accesses);
+
+    namespace cw = adm::core::cpuwait;
+    static const uint8_t kOwners[] = {cw::Bitplane, cw::Blitter, cw::BlitterNasty, cw::Copper,
+                                      cw::Sprite,   cw::Disk,    cw::Audio,        cw::Refresh};
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    constexpr float kH = 18.0f;
+    constexpr float kGap = 3.0f;
+    float y = start.y;
+    for (uint8_t o : kOwners) {
+        DrawChannelBar(dl, cw::OwnerName(o), r.ownerCck[o], r.waitCck,
+                       DmaTypeColor(cw::OwnerDmaRecordType(o)), 0.0f, {start.x, y}, contentWidth,
+                       kH);
+        y += kH + kGap;
+    }
+    ImGui::Dummy(ImVec2(contentWidth, y - start.y));
+
+    const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY;
+    if (ImGui::BeginTable("##cpuwaitpcs", 4, flags,
+                          ImVec2(0, 13 * ImGui::GetTextLineHeightWithSpacing()))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("PC", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+        ImGui::TableSetupColumn("CCK", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+        ImGui::TableSetupColumn("%", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+        ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < r.topPcs.size(); ++i) {
+            const auto& p = r.topPcs[i];
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("$%06X", p.pc);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u", p.cck);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::Text("%.1f", r.waitCck ? 100.0 * p.cck / r.waitCck : 0.0);
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(i < m_cpuWaitText.size() ? m_cpuWaitText[i].c_str() : "");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
 }
 
 } // namespace adm::ui

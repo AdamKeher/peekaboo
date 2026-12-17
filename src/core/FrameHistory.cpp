@@ -459,7 +459,10 @@ bool FrameHistory::Deserialize(const uint8_t* data, size_t size, size_t expected
         return false;
 
     ByteReader r(data, size);
-    if (r.Get<uint32_t>() != kSerialMagic || r.Get<uint32_t>() != kSerialVersion)
+    if (r.Get<uint32_t>() != kSerialMagic)
+        return false;
+    const uint32_t version = r.Get<uint32_t>();
+    if (version < kOldestSerialVersion || version > kSerialVersion)
         return false;
 
     const size_t blobSize = static_cast<size_t>(r.Get<uint64_t>());
@@ -487,7 +490,7 @@ bool FrameHistory::Deserialize(const uint8_t* data, size_t size, size_t expected
         if (e.keyframe && e.payload.size() != blobSize)
             return false;
 
-        if (!ReadFrameInput(r, e.input))
+        if (!ReadFrameInput(r, e.input, version))
             return false;
 
         // Frames must ascend, and the first entry has to be a keyframe or nothing after it

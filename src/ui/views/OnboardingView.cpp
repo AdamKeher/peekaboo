@@ -153,8 +153,7 @@ void OnboardingView::UseAsDh0(const fs::path& hardfile)
     if (!m_emulatorView)
         return;
     auto mounts = m_emulatorView->GetConfiguredHostMounts();
-    auto& dh0 = mounts[0];
-    dh0.device = core::HostMountDevice::DH0;
+    auto& dh0 = core::EnsureHostMount(mounts, core::HostMountDevice::DH0);
     dh0.backingType = core::HostMountBackingType::HardfileImage;
     dh0.hardfilePath = hardfile;
     dh0.enabled = true;
@@ -510,10 +509,11 @@ void OnboardingView::DrawDone()
         row("ROM folder", Utf8(dir));
         row("Machines ready", fmt::format("{} of {}", ready, static_cast<int>(m_machines.size())));
         row("Machine", machine);
-        const auto& mounts = m_emulatorView ? m_emulatorView->GetConfiguredHostMounts()
-                                            : std::array<core::HostDirectoryMount, 2>{};
-        const auto& dh0 = mounts[0];
-        row("DH0", dh0.enabled ? Utf8(dh0.HostPath()) : std::string("none"));
+        const auto* dh0 = m_emulatorView
+                              ? core::FindHostMount(m_emulatorView->GetConfiguredHostMounts(),
+                                                    core::HostMountDevice::DH0)
+                              : nullptr;
+        row("DH0", dh0 && dh0->enabled ? Utf8(dh0->HostPath()) : std::string("none"));
         ImGui::EndTable();
     }
     ImGui::Spacing();

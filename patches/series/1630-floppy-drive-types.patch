@@ -1,0 +1,121 @@
+Floppy drive types: HD and 5.25" drives
+
+Every floppy drive was a 3.5" DD drive whatever the host asked: retro_create_config()
+appended floppy0type=0 and DF1-3 as DD or off after the generated config, and inserting a
+disk set the drive back to DD. A DD drive reads no HD disk, so a 1.76 MB ADF could not be
+used by the Amiga at all.
+
+- ADM_DRIVEn_TYPE (0 3.5" DD, 1 3.5" HD, 2 5.25" SD; default DD) gives each drive its type at
+  every machine start, beside the existing ADM_DRIVEn_ENABLED.
+- The disk-insert path keeps the drive's type.
+- adm_set_drive_type(drive, type) changes it in the running machine, taking effect with the next
+  disk inserted (set in currprefs and changed_prefs together, as disk.c's state restore does:
+  changed_prefs alone makes DISK_check_change() reset the drive and drop its disk). A drive that
+  is off, or a FloppyBridge drive, keeps what it is. adm_get_drive_type(drive) reads it back.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -3692,6 +3692,21 @@ static char opt_adm_sound_board[16]        = "disabled";
+ static char opt_adm_cartridge[16]          = "disabled";
+ static char opt_adm_cartridge_file[RETRO_PATH_MAX] = "";
+ 
++/* PEEKaboo: each floppy drive's type - 0 3.5" DD, 1 3.5" HD, 2 5.25" SD. From ADM_DRIVEn_TYPE
++ * at each machine start, or adm_set_drive_type(); the disk-insert path keeps it (it forced DD). */
++static int adm_drive_type[4];
++
++static int adm_drive_type_from_env(int drive)
++{
++   char env_name[32];
++   const char *val;
++   snprintf(env_name, sizeof(env_name), "ADM_DRIVE%d_TYPE", drive);
++   val = getenv(env_name);
++   if (val && val[0] >= '0' && val[0] <= '2' && val[1] == 0)
++      return val[0] - '0';
++   return 0;
++}
++
+ /* The mmu_model value for `cpu`, or -1 to leave the core's own choice. */
+ static int adm_mmu_model_for(int cpu, bool *ec)
+ {
+@@ -5381,7 +5396,17 @@ bool retro_disk_set_eject_state(bool ejected)
+                   }
+ 
+                strcpy(changed_prefs.floppyslots[dc->index].df, dc->files[dc->index]);
+-               changed_prefs.floppyslots[dc->index].dfxtype = 0; // 3.5" DD
++               /* PEEKaboo: the drive's own type (was always 3.5" DD, which reads no HD disk).
++                * In both prefs, as disk.c's state restore does it: a type only in changed_prefs
++                * makes DISK_check_change() reset the drive, dropping the disk going in. */
++               if (dc->index < 4) {
++                  const int t = adm_drive_type[dc->index];
++                  if (currprefs.floppyslots[dc->index].dfxtype >= 0
++                      && currprefs.floppyslots[dc->index].dfxtype <= 2)
++                     currprefs.floppyslots[dc->index].dfxtype = t;
++                  changed_prefs.floppyslots[dc->index].dfxtype = t;
++               } else
++                  changed_prefs.floppyslots[dc->index].dfxtype = 0;
+                floppy_open_redirect(dc->index);
+                DISK_reinsert(dc->index);
+                break;
+@@ -8146,14 +8171,20 @@ static bool retro_create_config(void)
+       dc_add_file(dc, dummy_name, dummy_name);
+    }
+ 
+-   /* Enable 4 drive slots; per-drive type controlled by ADM_DRIVEn_ENABLED env vars */
++   /* Enable 4 drive slots: DF1-3 on or off from ADM_DRIVEn_ENABLED, each drive's type from
++    * ADM_DRIVEn_TYPE (PEEKaboo: 0 3.5" DD, 1 3.5" HD, 2 5.25" SD; it was always DD) */
+    retro_config_append("nr_floppies=4\n");
+-   retro_config_append("floppy0type=0\n"); /* DF0 always enabled */
+-   for (int i = 1; i < 4; i++) {
++   for (int i = 0; i < 4; i++) {
+       char env_name[32], config_line[32];
+-      snprintf(env_name, sizeof(env_name), "ADM_DRIVE%d_ENABLED", i);
+-      const char *val = getenv(env_name);
+-      int drive_type = (val && val[0] == '1') ? 0 : -1; /* 0=3.5"DD, -1=disabled */
++      int drive_type;
++      adm_drive_type[i] = adm_drive_type_from_env(i);
++      drive_type = adm_drive_type[i]; /* DF0 always enabled */
++      if (i > 0) {
++         snprintf(env_name, sizeof(env_name), "ADM_DRIVE%d_ENABLED", i);
++         const char *val = getenv(env_name);
++         if (!(val && val[0] == '1'))
++            drive_type = -1; /* disabled */
++      }
+       snprintf(config_line, sizeof(config_line), "floppy%dtype=%d\n", i, drive_type);
+       retro_config_append(config_line);
+    }
+@@ -10453,6 +10484,32 @@ extern int adm_force_boot_rom;
+ RETRO_API void adm_set_force_boot_rom(int on) { adm_force_boot_rom = on ? 1 : 0; }
+ RETRO_API int adm_get_force_boot_rom(void) { return adm_force_boot_rom; }
+ 
++/* PEEKaboo: a floppy drive's type (0 3.5" DD, 1 3.5" HD, 2 5.25" SD) in the running machine,
++ * and the type the disk-insert path gives it. The drive takes it with the next disk that goes in
++ * (re-insert the one in it to apply it now): set in both prefs, as disk.c's state restore does,
++ * because a type only in changed_prefs makes DISK_check_change() reset the drive and drop its
++ * disk. A drive that is off, or a FloppyBridge drive, keeps what it is; ADM_DRIVEn_TYPE sets it
++ * again at the next machine start. 0 for a bad drive or type. */
++RETRO_API int adm_set_drive_type(int drive, int type)
++{
++   int cur;
++   if (drive < 0 || drive >= 4 || type < 0 || type > 2)
++      return 0;
++   adm_drive_type[drive] = type;
++   cur = currprefs.floppyslots[drive].dfxtype;
++   if (cur >= 0 && cur <= 2 && cur != type)
++      currprefs.floppyslots[drive].dfxtype = changed_prefs.floppyslots[drive].dfxtype = type;
++   return 1;
++}
++
++/* The drive's type as the machine has it: -1 off, 0-2 as above, higher for other UAE types. */
++RETRO_API int adm_get_drive_type(int drive)
++{
++   if (drive < 0 || drive >= 4)
++      return -1;
++   return currprefs.floppyslots[drive].dfxtype;
++}
++
+ // --- Blitter event capture (ADM) ---
+ typedef struct {
+     uint16_t vpos;

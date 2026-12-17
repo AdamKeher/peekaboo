@@ -3,11 +3,11 @@
     Packages a built Peekaboo into a self-contained folder + zip that runs on another Windows PC.
 
 .DESCRIPTION
-    Copies the executable, MinGW runtime DLLs, the patched PuAE core, Kickstart ROMs, all the
+    Copies peekaboo.exe and peekaboo-headless.exe, the MinGW runtime DLLs, the patched PuAE core, Kickstart ROMs, all the
     runtime data folders, the workspaces, the licences, and a set of Workbench floppies /
     hardfiles / hard-drive directories from Amiga Forever's Shared folder (-Public: none of the
     ROMs or Workbench; -Private: the bundled Python and Exocet's tools as well). -Sign signs the
-    exe and the core with Authenticode before zipping. The
+    two executables and the core with Authenticode before zipping. The
     user_prefs.json is a sanitised copy of the build's: machine-specific paths, recent files, the
     MCP token and window geometry are reset, and the hard-drive mounts point at the bundled media
     with paths relative to the exe (the app sets its working directory to the exe folder at start).
@@ -67,6 +67,8 @@ $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $build = (Resolve-Path (Join-Path $repo $BuildDir)).Path
 $exeName = "peekaboo.exe"
+# The emulator and its MCP tools with no window (src/headless). Every build preset builds it.
+$headlessName = "peekaboo-headless.exe"
 
 . (Join-Path $PSScriptRoot "PeekabooSystemFiles.ps1")
 
@@ -114,7 +116,9 @@ function ConvertTo-Dictionary($value) {
 
 # --- Preconditions --------------------------------------------------------------------------
 
-if (-not (Test-Path (Join-Path $build $exeName))) { throw "no $exeName in $build - build first" }
+foreach ($f in @($exeName, $headlessName)) {
+    if (-not (Test-Path (Join-Path $build $f))) { throw "no $f in $build - build first" }
+}
 if (-not (Test-Path (Join-Path $build "emulation\puae_libretro.dll"))) {
     throw "no emulation\puae_libretro.dll in $build - run scripts\build_puae.ps1 and rebuild"
 }
@@ -150,10 +154,12 @@ if ($Sign) {
     if (-not $signtool) { throw "signtool.exe not found - install the Windows SDK's signing tools" }
 }
 
-$exeTime = (Get-Item (Join-Path $build $exeName)).LastWriteTime
 $headTime = [DateTime]::Parse((& git -C $repo log -1 --format=%cI).Trim())
-if ($exeTime -lt $headTime) {
-    Warn "$exeName ($exeTime) is older than HEAD ($headTime) - is the build current?"
+foreach ($f in @($exeName, $headlessName)) {
+    $exeTime = (Get-Item (Join-Path $build $f)).LastWriteTime
+    if ($exeTime -lt $headTime) {
+        Warn "$f ($exeTime) is older than HEAD ($headTime) - is the build current?"
+    }
 }
 
 $outRoot = Join-Path $repo $OutDir
@@ -165,7 +171,8 @@ Step "Staging $stage"
 # --- Program --------------------------------------------------------------------------------
 
 Step "Executable and runtime DLLs"
-foreach ($f in @($exeName, "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")) {
+foreach ($f in @($exeName, $headlessName, "libgcc_s_seh-1.dll", "libstdc++-6.dll",
+                 "libwinpthread-1.dll")) {
     Copy-One (Join-Path $build $f) $stage
 }
 
@@ -333,6 +340,10 @@ if (Test-Path $prefsSrc) {
                 $p["emulatorSettings"][$k] = "auto"
             }
         }
+        # A freezer cartridge is this machine's choice, and a "file" one a path on it: every
+        # package starts with none, the core's defaults.
+        $p["emulatorSettings"]["puae_cartridge"] = "disabled"
+        $p["emulatorSettings"]["puae_cartridge_file"] = "none"
     }
     # The setup wizard runs on the first start (it skips itself when the ROMs are already there).
     $p["onboardingDone"] = $false
@@ -454,6 +465,8 @@ Run it again from Help > Setup Wizard, or use Emulator > Preferences > System Fi
   THIRD_PARTY_NOTICES.md   What Peekaboo is built on, and the licences
 "@
 }
+$contents = "  peekaboo-headless.exe  The emulator and its MCP tools with no window - see Headless below`n" +
+             $contents
 $firstSteps = if ($Public) {
 @"
   * System files: the setup wizard on the first start, or Help > Setup Wizard.
@@ -495,6 +508,15 @@ Claude / MCP
 ------------
 The MCP server is on (127.0.0.1:7475). A new token is generated on first start - see
 Preferences > Claude / MCP Server, and extras\mcp\README.md for the Claude Desktop bridge.
+
+Headless
+--------
+peekaboo-headless.exe is the emulator and its MCP tools with no window, for agents and scripts
+that start it, drive it through the tools and stop it:
+
+    peekaboo-headless.exe --mcp-token <token>
+
+It prints the port it listens on. See "Headless" in the README on GitHub.
 "@
 Write-Utf8 (Join-Path $stage "README.txt") $readme
 
@@ -511,7 +533,8 @@ if ($Public) {
 # --- Signing --------------------------------------------------------------------------------
 
 if ($Sign) {
-    $targets = @((Join-Path $stage $exeName), (Join-Path $stage "emulation\puae_libretro.dll"))
+    $targets = @((Join-Path $stage $exeName), (Join-Path $stage $headlessName),
+                 (Join-Path $stage "emulation\puae_libretro.dll"))
     $signArgs = @("sign", "/fd", "SHA256", "/d", "PEEKaboo",
                   "/du", "https://github.com/AdamKeher/peekaboo")
     if ($PfxFile) {

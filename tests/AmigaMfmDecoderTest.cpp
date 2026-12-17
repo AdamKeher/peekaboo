@@ -216,3 +216,33 @@ TEST(AmigaMfmDecoderTest, ReportsSurfaceFieldsAndCellOffsets)
             << "sector " << int(sec.sectorNumber);
     }
 }
+
+// The sync mark 0x44894489 starts with a 0 cell, which an empty 32-bit window already
+// holds. A track that begins one cell into a mark therefore matched at bit 30, and the
+// sector's syncCell (bit - 31) wrapped to SIZE_MAX. A mark needs all 32 cells on the
+// track; the sectors after it are unaffected.
+TEST(AmigaMfmDecoderTest, AMarkCutByTheTrackStartIsNotASector)
+{
+    auto sectors = MakeSectors();
+    auto whole = AmigaMfmDecoder::EncodeStandardTrack(3, sectors);
+    auto reference = AmigaMfmDecoder::DecodeTrack(whole.data(), whole.size());
+    ASSERT_EQ(reference.sectors.size(), static_cast<size_t>(AmigaMfmDecoder::kSectorsPerTrack));
+
+    // The same cells from one past the first mark's start: its leading 0 is gone.
+    const size_t skip = reference.sectors.front().syncCell + 1;
+    const size_t bits = whole.size() * 8 - skip;
+    std::vector<uint8_t> cut((bits + 7) / 8, 0);
+    for (size_t i = 0; i < bits; ++i) {
+        const size_t from = skip + i;
+        if (whole[from / 8] & (0x80u >> (from % 8)))
+            cut[i / 8] |= static_cast<uint8_t>(0x80u >> (i % 8));
+    }
+
+    auto track = AmigaMfmDecoder::DecodeTrack(cut.data(), cut.size());
+    EXPECT_EQ(track.sectors.size(), static_cast<size_t>(AmigaMfmDecoder::kSectorsPerTrack - 1));
+    for (const auto& sec : track.sectors) {
+        EXPECT_LT(sec.syncCell, bits) << "sector " << int(sec.sectorNumber);
+        EXPECT_EQ(sec.cellCount, sec.endCell - sec.syncCell);
+        EXPECT_LE(sec.endCell, bits);
+    }
+}

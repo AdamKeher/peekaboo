@@ -28,10 +28,13 @@ extern "C" {
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace adm::core {
@@ -89,12 +92,40 @@ static unsigned calcHashValue(const uint8_t* name, bool intl)
 // default handlers write raw "Warning <...>" / "Error <...>" lines straight to stderr, bypassing
 // the timestamped/categorised log and the in-app LogView. These adapters format the printf-style
 // varargs into a buffer and forward them as an "ADFlib" log category.
+//
+// ADFlib's own format strings are not checked against their arguments, and some are wrong.
+// adfMountHd() reports an unreadable LoadSeg block as "sector %s" with an int32 sector number,
+// so formatting it reads that number as a string pointer: a crash on opening any RDB hardfile
+// whose filesystem's LSEG chain is damaged. Restoring a deleted file on a dircache volume and an
+// RDB geometry past 2^31 blocks do the same; "%:" is no conversion at all (the Windows CRT may
+// abort on it). Known-bad strings are swapped for corrected ones here, with the arguments
+// ADFlib passes; a string ADFlib later fixes simply no longer matches.
+static void FormatAdfMessage(char (&buf)[1024], const char* format, va_list args)
+{
+    static constexpr std::pair<const char*, const char*> kCorrected[] = {
+        {"%s: adfReadLSEGblock error, device %s, sector %s",
+         "%s: adfReadLSEGblock error, device %s, sector %d"},
+        {"%s: salvage on volumes with dircache not supported (volume %s)",
+         "%s: salvage on volumes with dircache not supported (sector %d, header key %d)"},
+        {" %s: size %u blocks is bigger than max. %u blocks",
+         "size %u blocks is bigger than max. %u blocks"},
+        {"%: unknown device type", "%s: unknown device type"},
+    };
+    for (const auto& [bad, good] : kCorrected) {
+        if (std::strcmp(format, bad) == 0) {
+            format = good;
+            break;
+        }
+    }
+    vsnprintf(buf, sizeof(buf), format, args);
+}
+
 static void AdfLogVerbose(const char* const format, ...)
 {
     va_list args;
     va_start(args, format);
     char buf[1024];
-    vsnprintf(buf, sizeof(buf), format, args);
+    FormatAdfMessage(buf, format, args);
     va_end(args);
     Logger::Debug("ADFlib: {}", buf);
 }
@@ -104,7 +135,7 @@ static void AdfLogWarn(const char* const format, ...)
     va_list args;
     va_start(args, format);
     char buf[1024];
-    vsnprintf(buf, sizeof(buf), format, args);
+    FormatAdfMessage(buf, format, args);
     va_end(args);
     Logger::Warn("ADFlib: {}", buf);
 }
@@ -114,7 +145,7 @@ static void AdfLogError(const char* const format, ...)
     va_list args;
     va_start(args, format);
     char buf[1024];
-    vsnprintf(buf, sizeof(buf), format, args);
+    FormatAdfMessage(buf, format, args);
     va_end(args);
     Logger::Error("ADFlib: {}", buf);
 }
@@ -175,6 +206,96 @@ bool AdfHandler::RequireWritable(const char* op) const
     return false;
 }
 
+// Walks a directory's hash chains, and its subdirectories', exactly as ADFlib's adfDirCheck() does
+// before a read-write mount - minus that check's two flaws. When an entry block in a chain cannot
+// be read (a bad checksum, a pointer past the volume) adfDirCheck() carries on with an
+// uninitialised entry and frees its garbage name pointer: a crash, on nothing worse than a damaged
+// floppy. And it only breaks a chain that links back to itself or into the hash table, so a loop
+// further down, or a directory that contains itself, never ends. Here an unreadable entry, or
+// more entries than the volume has blocks, ends the walk with false.
+static bool DirectoryChainsWalkable(AdfVolume* vol, ADF_SECTNUM dir, unsigned depth,
+                                    uint64_t& budget)
+{
+    constexpr unsigned kMaxDepth = 512; // ADFlib's own ADF_DIR_MAX_LEVELS
+    if (depth > kMaxDepth)
+        return false;
+    AdfEntryBlock parent{};
+    if (adfReadEntryBlock(vol, dir, &parent) != ADF_RC_OK ||
+        (parent.type != ADF_ST_ROOT && parent.type != ADF_ST_DIR))
+        return true; // adfDirCheck() rejects this directory itself, safely
+
+    for (const ADF_SECTNUM head : parent.hashTable) {
+        for (ADF_SECTNUM sector = head; sector != 0;) {
+            if (budget == 0)
+                return false;
+            --budget;
+            // adfFreeEntry() frees the entry and whatever names it holds: zeroed, a read that
+            // fails part-way leaves nothing it must not free.
+            auto* entry = static_cast<AdfEntry*>(calloc(1, sizeof(AdfEntry)));
+            if (!entry)
+                return false;
+            AdfEntryBlock block{};
+            const bool read = adfEntryRead(vol, sector, entry, &block) == ADF_RC_OK;
+            const bool isDir = read && entry->type == ADF_ST_DIR;
+            adfFreeEntry(entry);
+            if (!read)
+                return false;
+            if (isDir && !DirectoryChainsWalkable(vol, sector, depth + 1, budget))
+                return false;
+
+            // adfDirCheck()'s own chain ends, so both walks visit the same blocks.
+            const ADF_SECTNUM next = block.nextSameHash;
+            if (next == 0 || next == sector ||
+                std::find(std::begin(parent.hashTable), std::end(parent.hashTable), next) !=
+                    std::end(parent.hashTable))
+                break;
+            sector = next;
+        }
+    }
+    return true;
+}
+
+// ADFlib's adfMountHd() lists an RDB disk's partitions by following its PART chain. When a later
+// PART block, or a listed partition's boot block, cannot be read it returns an error and frees
+// only the names of the volumes listed so far (adfFreeTmpVolList), leaking the volumes; and a
+// chain that loops back on itself lists volumes until memory runs out. The same reads are made
+// here first; a chain that would fail or loop is refused before ADFlib allocates anything -
+// mounting it fails either way, so the disk opens in raw block mode as it would have.
+static bool PartitionChainReadable(AdfDevice* device)
+{
+    if (device->klass != ADF_DEVCLASS_HARDDISK)
+        return true;
+    AdfRDSKblock rdsk;
+    if (adfReadRDSKblock(device, &rdsk) != ADF_RC_OK)
+        return true; // adfMountHd fails on it too, before it allocates anything
+    std::set<int32_t> seen;
+    for (int32_t next = rdsk.partitionList; next != -1;) {
+        if (!seen.insert(next).second)
+            return false;
+        AdfPARTblock part;
+        if (adfReadPARTblock(device, next, &part) != ADF_RC_OK)
+            return false;
+        // ADFlib's own sum: an int32_t first block, read as a uint32_t sector.
+        const auto firstBlock =
+            static_cast<uint32_t>(static_cast<int64_t>(rdsk.cylBlocks) * part.lowCyl);
+        uint8_t boot[512];
+        if (adfDevReadBlock(device, firstBlock, sizeof boot, boot) != ADF_RC_OK)
+            return false;
+        next = part.next;
+    }
+    return true;
+}
+
+static ADF_RETCODE MountDevice(AdfDevice* device)
+{
+    if (!PartitionChainReadable(device)) {
+        Logger::Warn("AdfWrapper: the disk's partition table (RDB PART chain) is unreadable or "
+                     "loops; not mounting its partitions");
+        return ADF_RC_ERROR;
+    }
+    return adfDevMount(device);
+}
+
 static AdfVolume* MountWritableVolume(AdfDevice* device, int partition = 0)
 {
     // ADFlib's read-write wrapper calls adfVolCheckFilesystem() even when its internal
@@ -185,7 +306,19 @@ static AdfVolume* MountWritableVolume(AdfDevice* device, int partition = 0)
     AdfVolume* probe = adfVolMount(device, partition, ADF_ACCESS_MODE_READONLY);
     if (!probe)
         return nullptr;
+    // The checked mount walks the directory tree with adfDirCheck(), which crashes or never
+    // returns on some damaged trees (DirectoryChainsWalkable). A tree it would reject anyway
+    // gets the answer it would have given - no read-write volume - without the walk.
+    uint64_t budget = static_cast<uint64_t>(
+        std::max<int64_t>(int64_t{probe->lastBlock} - int64_t{probe->firstBlock} + 1, 1));
+    const bool walkable = DirectoryChainsWalkable(probe, probe->rootBlock, 0, budget);
     adfVolUnMount(probe);
+    if (!walkable) {
+        Logger::Warn("AdfWrapper: volume {} has a directory tree ADFlib cannot check (an "
+                     "unreadable or looping entry); not mounting it",
+                     partition);
+        return nullptr;
+    }
     return adfVolMount(device, partition, ADF_ACCESS_MODE_READWRITE);
 }
 
@@ -204,7 +337,7 @@ bool AdfHandler::Mount(std::vector<uint8_t> data)
     // Only attempt volume mount if device mount succeeds; calling adfVolMount
     // on a device with an empty volume list (NDOS disk) crashes adflib.
     m_partitionIndex = 0;
-    if (adfDevMount(m_device) == ADF_RC_OK) {
+    if (MountDevice(m_device) == ADF_RC_OK) {
         m_volume = MountWritableVolume(m_device);
     } else {
         Logger::Info("AdfWrapper: NDOS disk — no AmigaDOS filesystem, opening in raw block mode");
@@ -224,7 +357,7 @@ bool AdfHandler::MountLazy(GreaseweazelReader* reader)
     }
 
     m_partitionIndex = 0;
-    if (adfDevMount(m_device) == ADF_RC_OK) {
+    if (MountDevice(m_device) == ADF_RC_OK) {
         m_volume = MountWritableVolume(m_device);
     } else {
         Logger::Info(
@@ -250,7 +383,7 @@ bool AdfHandler::Mount(const std::string& path)
     // Only attempt volume mount if device mount succeeds; calling adfVolMount
     // on a device with an empty volume list (NDOS disk) crashes adflib.
     m_partitionIndex = 0;
-    if (adfDevMount(m_device) == ADF_RC_OK) {
+    if (MountDevice(m_device) == ADF_RC_OK) {
         m_volume = MountWritableVolume(m_device);
     } else {
         Logger::Info(
@@ -304,15 +437,18 @@ bool AdfHandler::CreateBlank(const std::string& path, const std::string& label, 
 
 bool AdfHandler::Format(const std::string& label, bool useOFS)
 {
+    return FormatDosType(label, useOFS ? 0 : FSMASK_FFS);
+}
+
+bool AdfHandler::FormatDosType(const std::string& label, uint8_t dosFlags)
+{
     if (!RequireWritable("format"))
         return false;
 
-    if (!m_device)
+    if (!m_device || dosFlags > (FSMASK_FFS | FSMASK_INTL | FSMASK_DIRCACHE))
         return false;
 
-    // Format as FFS or OFS
-    long fsMask = useOFS ? 0 : FSMASK_FFS;
-    ADF_RETCODE rc = adfCreateFlop(m_device, const_cast<char*>(label.c_str()), fsMask);
+    ADF_RETCODE rc = adfCreateFlop(m_device, const_cast<char*>(label.c_str()), dosFlags);
 
     if (rc == ADF_RC_OK) {
         // Remount the volume after formatting

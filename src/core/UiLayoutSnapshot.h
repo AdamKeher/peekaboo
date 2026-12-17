@@ -147,6 +147,8 @@ struct UiInputEvent
         MouseUp,
         Key,
         Text,
+        // Files dropped from the host's file manager at (x, y): what GLFW's drop callback posts.
+        FileDrop,
     };
 
     Kind kind = Kind::MouseMove;
@@ -155,8 +157,9 @@ struct UiInputEvent
     int key = 0;         // resolved ImGuiKey, for Kind::Key
     std::string keyName; // what the caller asked for, kept for error messages
     bool ctrl = false, shift = false, alt = false, super = false;
-    std::string text;   // for Kind::Text
-    int holdFrames = 1; // how long a click/key stays held
+    std::string text;               // for Kind::Text
+    std::vector<std::string> paths; // for Kind::FileDrop
+    int holdFrames = 1;             // how long a click/key stays held
 };
 
 // One line of Peekaboo's own log, as held by LogView.

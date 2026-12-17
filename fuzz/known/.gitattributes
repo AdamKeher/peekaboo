@@ -1,0 +1,2 @@
+# Inputs that still crash third-party code: bytes, no conversion.
+* binary

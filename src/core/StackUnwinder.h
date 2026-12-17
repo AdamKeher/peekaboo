@@ -37,8 +37,9 @@ struct UnwoundFrame
 /// unless the reason is carried out with the frames.
 enum class UnwindStop {
     EndOfStack,     // the outermost frame had no recoverable return address
-    NoCfi,          // the pc left the code covered by .debug_frame
-    NoDebugInfo,    // there was no CFI to begin with
+    NoCfi,          // the pc left the code covered by .debug_frame (or there is none, and
+                    // the symbols named only the top frame)
+    NoDebugInfo,    // nothing describes the pc: no CFI, and no symbol or line for it
     UnmappedMemory, // a stack read fell outside emulated RAM, or gave an odd pc
     DepthLimit,     // hit the frame cap
     NoProgress,     // the stack pointer stopped increasing (corrupt or mid-prologue)

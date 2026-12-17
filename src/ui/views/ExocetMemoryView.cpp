@@ -2,6 +2,7 @@
 #include "../FontRoles.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -226,58 +227,85 @@ void ExocetMemoryView::DrawContents(bool table)
         ImGui::TableSetupColumn("Memory");
         ImGui::TableHeadersRow();
 
-        std::vector<size_t> order(entries.size());
-        for (size_t i = 0; i < order.size(); ++i)
-            order[i] = i;
-        if (const ImGuiTableSortSpecs* ss = ImGui::TableGetSortSpecs(); ss && ss->SpecsCount) {
-            const ImGuiTableColumnSortSpecs spec = ss->Specs[0];
-            const bool asc = spec.SortDirection == ImGuiSortDirection_Ascending;
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const auto& x = entries[a];
-                const auto& y = entries[b];
-                int c = 0;
-                switch (spec.ColumnIndex) {
-                    case 0:
-                        c = (x.owner > y.owner) - (x.owner < y.owner);
-                        break;
-                    case 1:
-                        c = x.Label().compare(y.Label());
-                        break;
-                    case 3:
-                        c = (x.size > y.size) - (x.size < y.size);
-                        break;
-                    case 4:
-                        c = std::string(MemoryKind(x.addr)).compare(MemoryKind(y.addr));
-                        break;
-                    default:
-                        c = (x.addr > y.addr) - (x.addr < y.addr);
-                }
-                return asc ? c < 0 : c > 0;
-            });
+        // What the order depends on: every entry's fields and the sort. Hashing them is a pass
+        // over the table; sorting it, with a label formatted per comparison, was the cost.
+        ImGuiTableSortSpecs* ss = ImGui::TableGetSortSpecs();
+        const bool sorted = ss && ss->SpecsCount;
+        const ImGuiTableColumnSortSpecs spec = sorted ? ss->Specs[0] : ImGuiTableColumnSortSpecs{};
+        uint64_t key = 14695981039346656037ull;
+        auto mix = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+        mix(entries.size());
+        mix(sorted ? (uint64_t(spec.ColumnIndex) << 8 | uint64_t(spec.SortDirection)) : ~0ull);
+        for (const auto& e : entries) {
+            mix(uint64_t(e.addr) << 32 | e.size);
+            mix(uint64_t(uint8_t(e.owner)) << 24 | uint64_t(e.flags) << 16 | e.line);
+            for (const char ch : e.name)
+                mix(uint8_t(ch));
         }
-        for (size_t i : order) {
-            const auto& e = entries[i];
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            Swatch(OwnerColour(m, e.owner));
-            const bool sel = e.addr == m_selected;
-            if (ImGui::Selectable(fmt::format("{}##m{}", m.OwnerName(e.owner), i).c_str(), sel,
-                                  ImGuiSelectableFlags_SpanAllColumns))
-                m_selected = sel ? 0 : e.addr;
-            if (ImGui::IsItemHovered())
-                hovered = e.addr;
-            ImGui::TableNextColumn();
-            if (e.Named())
-                ImGui::TextUnformatted(e.Label().c_str());
-            else
-                ImGui::TextDisabled("%s", e.Label().c_str());
-            ImGui::TableNextColumn();
-            ImGui::Text("$%06X", e.addr);
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(Bytes(e.size).c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(MemoryKind(e.addr));
+        if (key != m_orderKey || m_order.size() != entries.size() || (ss && ss->SpecsDirty)) {
+            m_orderKey = key;
+            m_labels.resize(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i)
+                m_labels[i] = entries[i].Label();
+            m_order.resize(entries.size());
+            for (size_t i = 0; i < m_order.size(); ++i)
+                m_order[i] = i;
+            if (sorted) {
+                const bool asc = spec.SortDirection == ImGuiSortDirection_Ascending;
+                std::stable_sort(m_order.begin(), m_order.end(), [&](size_t a, size_t b) {
+                    const auto& x = entries[a];
+                    const auto& y = entries[b];
+                    int c = 0;
+                    switch (spec.ColumnIndex) {
+                        case 0:
+                            c = (x.owner > y.owner) - (x.owner < y.owner);
+                            break;
+                        case 1:
+                            c = m_labels[a].compare(m_labels[b]);
+                            break;
+                        case 3:
+                            c = (x.size > y.size) - (x.size < y.size);
+                            break;
+                        case 4:
+                            c = std::strcmp(MemoryKind(x.addr), MemoryKind(y.addr));
+                            break;
+                        default:
+                            c = (x.addr > y.addr) - (x.addr < y.addr);
+                    }
+                    return asc ? c < 0 : c > 0;
+                });
+            }
+            if (ss)
+                ss->SpecsDirty = false;
         }
+        // only the rows in view are drawn
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(m_order.size()));
+        while (clipper.Step())
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const size_t i = m_order[static_cast<size_t>(row)];
+                const auto& e = entries[i];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                Swatch(OwnerColour(m, e.owner));
+                const bool sel = e.addr == m_selected;
+                if (ImGui::Selectable(fmt::format("{}##m{}", m.OwnerName(e.owner), i).c_str(), sel,
+                                      ImGuiSelectableFlags_SpanAllColumns))
+                    m_selected = sel ? 0 : e.addr;
+                if (ImGui::IsItemHovered())
+                    hovered = e.addr;
+                ImGui::TableNextColumn();
+                if (e.Named())
+                    ImGui::TextUnformatted(m_labels[i].c_str());
+                else
+                    ImGui::TextDisabled("%s", m_labels[i].c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("$%06X", e.addr);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(Bytes(e.size).c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(MemoryKind(e.addr));
+            }
         ImGui::EndTable();
     }
     PopFontRole();

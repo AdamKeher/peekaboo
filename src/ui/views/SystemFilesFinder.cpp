@@ -1,7 +1,7 @@
 #include "SystemFilesFinder.h"
 
 #include <imgui.h>
-#include <nfd.h>
+#include "../../core/FileDialogs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -116,7 +116,7 @@ void SystemFilesFinder::DrawFolders()
     ImGui::BeginDisabled(IsScanning());
     if (ImGui::Button("Add folder...", ImVec2(Em(110), 0))) {
         nfdchar_t* out = nullptr;
-        if (NFD_PickFolder(&out, nullptr) == NFD_OKAY) {
+        if (core::NfdPickFolder(&out, nullptr) == NFD_OKAY) {
             const fs::path picked = fs::u8path(out);
             NFD_FreePath(out);
             const bool have = std::any_of(m_folders.begin(), m_folders.end(),
@@ -184,9 +184,9 @@ bool SystemFilesFinder::DrawRoms()
     const auto& roms = m_scan.roms;
     ImGui::Spacing();
     if (IsScanning())
-        ImGui::TextDisabled("Kickstart ROMs found - looking...");
+        ImGui::TextDisabled("ROMs found - looking...");
     else
-        ImGui::Text("Kickstart ROMs found: %d", static_cast<int>(roms.size()));
+        ImGui::Text("ROMs found: %d", static_cast<int>(roms.size()));
 
     const float height = ImGui::GetTextLineHeightWithSpacing() * 8.0f;
     ImGui::BeginDisabled(roms.empty() || IsScanning());

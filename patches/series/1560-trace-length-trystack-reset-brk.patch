@@ -1,0 +1,133 @@
+newcpu.c: three CPU-side fixes - trace length, the try stack, breakpoints across a reset
+
+adm_cpu_trace_pre read cputbl's length as a word count. It is bytes (gencpu's m68k_pc_total, -1
+for an F-line opcode), so every trace entry recorded twice the instruction's bytes, capped at 10:
+a NOP came back as 4 bytes, and the host's fall-through test (pc + length) called every
+instruction a branch. The words are now half the length, 1 to 5.
+
+The bounded one-shot breakpoint and the bootblock break (FB) return from inside the CPU loops'
+TRY blocks without STOPTRY, in all five loops that carry them. In this C build TRY is a stack
+of jmp_bufs (cpummu.c, 256 slots), so each such stop left a dead frame on it: the next ENDTRY
+restored __exbuf from the dead frame, a THROW outside any live TRY then longjmp'd into it, and
+once 256 had piled up pushes were dropped and the pops no longer matched. Each return now pops
+its frame first, as the reverse-execution stop (1530) already did.
+
+m68k_reset2 zeroed regs.spcflags, dropping SPCFLAG_BRK. Breakpoints and armed traces are
+checked from do_specialties only while it is set, so after a keyboard (warm) reset every PC
+breakpoint stayed dead: the host re-arms them, but a keyboard reset happens when the keys are
+released, frames later, and the host cannot see when. custom_reset already keeps the flag; the
+CPU reset now sets it again while the debugger is active.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/newcpu.c
++++ b/sources/src/newcpu.c
+@@ -322,7 +322,10 @@
+ 	 * instruction once - on the dispatch that sets regs.stopped - and skip the spin; the
+ 	 * gap to the next entry then measures the idle exactly. */
+ 	if (regs.stopped) return;
+-	adm_wlen = (int)cpudatatbl[r->opcode].length;
++	/* PEEKaboo 1560: the table's length is in bytes (gencpu's m68k_pc_total; -1 for an
++	 * F-line opcode), so the words are half of it. Reading it as words recorded twice
++	 * the instruction's bytes. */
++	adm_wlen = (int)cpudatatbl[r->opcode].length / 2;
+ 	if (adm_wlen < 1) adm_wlen = 1;
+ 	if (adm_wlen > 5) adm_wlen = 5;
+ 	adm_raw[0] = (uint8_t)(r->opcode >> 8);
+@@ -3832,6 +3835,15 @@
+ 	gui_led(LED_CPU, 0, -1);
+ 
+ 	regs.spcflags = 0;
++#ifdef DEBUGGER
++	/* PEEKaboo 1560: breakpoints and armed traces are checked from do_specialties only
++	 * while SPCFLAG_BRK is set. Zeroing the flags dropped it, so every PC breakpoint went
++	 * dead across a keyboard (warm) reset: the host re-arms them, but cannot tell when the
++	 * reset - which happens on the keys' release - is done. custom_reset already keeps the
++	 * flag; keep it here too. */
++	if (debugging)
++		set_special(SPCFLAG_BRK);
++#endif
+ 	m68k_reset_delay = 0;
+ 	regs.ipl[0] = regs.ipl[1] = regs.ipl_pin = 0;
+ 	for (int i = 0; i < IRQ_SOURCE_MAX; i++) {
+@@ -5287,6 +5299,7 @@
+ 					    adm_oneshot_check((uint32_t)r->instruction_pc)) {
+ 						extern bool libretro_frame_end;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -5300,6 +5313,7 @@
+ 						extern bool libretro_frame_end;
+ 						adm_debug_break_pending = 1;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -5467,6 +5481,7 @@
+ 					    adm_oneshot_check((uint32_t)r->instruction_pc)) {
+ 						extern bool libretro_frame_end;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -5480,6 +5495,7 @@
+ 						extern bool libretro_frame_end;
+ 						adm_debug_break_pending = 1;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6609,6 +6625,7 @@
+ 					    adm_oneshot_check((uint32_t)r->instruction_pc)) {
+ 						extern bool libretro_frame_end;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6622,6 +6639,7 @@
+ 						extern bool libretro_frame_end;
+ 						adm_debug_break_pending = 1;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6763,6 +6781,7 @@
+ 					    adm_oneshot_check((uint32_t)r->instruction_pc)) {
+ 						extern bool libretro_frame_end;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6776,6 +6795,7 @@
+ 						extern bool libretro_frame_end;
+ 						adm_debug_break_pending = 1;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6936,6 +6956,7 @@
+ 					    adm_oneshot_check((uint32_t)r->instruction_pc)) {
+ 						extern bool libretro_frame_end;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}
+@@ -6949,6 +6970,7 @@
+ 						extern bool libretro_frame_end;
+ 						adm_debug_break_pending = 1;
+ 						libretro_frame_end = true;
++						STOPTRY; /* PEEKaboo 1560: leaving the TRY - pop it */
+ 						return;
+ 					}
+ 				}

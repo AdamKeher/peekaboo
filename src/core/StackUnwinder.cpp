@@ -77,6 +77,30 @@ void PushFrameWithInlines(std::vector<UnwoundFrame>& out, UnwoundFrame base, uin
     out.push_back(std::move(base));
 }
 
+/**
+ * The frame the PC is in, from the symbols and line table alone: all that is known without a
+ * CFI row for it. Its CFA is unknown (0). False when nothing describes the PC.
+ */
+bool PushTopFrame(UnwindResult& result, const UnwindInputs& in)
+{
+    if (!in.toLink || (!in.symbols && !in.lines)) {
+        return false;
+    }
+    const auto link = in.toLink(in.regs.pc);
+    if (!link) {
+        return false;
+    }
+    UnwoundFrame frame;
+    frame.pc = in.regs.pc;
+    frame.sp = in.regs.reg[kDwarfRegSp];
+    Annotate(frame, *link, in);
+    if (frame.name.empty() && frame.file.empty()) {
+        return false;
+    }
+    PushFrameWithInlines(result.frames, std::move(frame), *link, in);
+    return true;
+}
+
 } // namespace
 
 UnwindResult StackUnwinder::Unwind(const UnwindInputs& in)
@@ -84,12 +108,13 @@ UnwindResult StackUnwinder::Unwind(const UnwindInputs& in)
     UnwindResult result;
     result.stopPc = in.regs.pc;
 
-    if (!in.frames || !in.frames->IsLoaded()) {
-        result.stop = UnwindStop::NoDebugInfo;
-        return result;
-    }
-    if (!in.readLong || !in.toLink) {
-        result.stop = UnwindStop::NoDebugInfo;
+    const bool haveCfi = in.frames && in.frames->IsLoaded();
+    if (!haveCfi || !in.readLong || !in.toLink) {
+        // No walking to the callers without CFI, but the symbols still name the function the
+        // PC is in: an assembled program (vasm writes no .debug_frame) has those and nothing
+        // else, and "no debug info" was untrue of it.
+        result.stop =
+            (!haveCfi && PushTopFrame(result, in)) ? UnwindStop::NoCfi : UnwindStop::NoDebugInfo;
         return result;
     }
 
@@ -114,6 +139,11 @@ UnwindResult StackUnwinder::Unwind(const UnwindInputs& in)
 
         CfiRow row;
         if (!in.frames->ResolveRow(*link, row)) {
+            // An assembled routine inside a compiled program: no rule to leave it by, but the
+            // symbols say where the PC is.
+            if (isTopFrame) {
+                PushTopFrame(result, in);
+            }
             result.stop = UnwindStop::NoCfi;
             return result;
         }

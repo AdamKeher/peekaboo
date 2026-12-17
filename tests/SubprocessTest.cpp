@@ -10,6 +10,13 @@
 
 #include "../src/core/Subprocess.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <cerrno>
+#endif
+
 using adm::core::Subprocess;
 
 namespace {
@@ -81,4 +88,47 @@ TEST(SubprocessTest, StderrFileKeepsStderrOutOfTheLines)
     EXPECT_NE(err.find("err"), std::string::npos);
     std::error_code ec;
     std::filesystem::remove(errFile, ec);
+}
+
+// EMU-07: Run's child inherits its own pipe and nothing else. Another thread's open pipe at
+// the moment Run starts a long child - a second Run's output, say - stands in here as a pipe
+// the test holds. Before the fix the child took a copy of it, so closing ours gave no EOF
+// until the child exited, and a short Run on another thread read on that long.
+TEST(SubprocessTest, RunsChildDoesNotHoldAnotherPipeOpen)
+{
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE readEnd = nullptr;
+    HANDLE writeEnd = nullptr;
+    ASSERT_TRUE(CreatePipe(&readEnd, &writeEnd, &sa, 0));
+    const std::vector<std::string> longChild = {"cmd", "/c", "ping -n 4 127.0.0.1 >nul"};
+#else
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0); // no close-on-exec: as inheritable as a descriptor gets
+    const std::vector<std::string> longChild = {"sh", "-c", "sleep 3"};
+#endif
+    Subprocess p;
+    std::thread runner([&] { p.Run(longChild, [](const std::string&) {}); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the child is up
+
+    // Close our write end: EOF at once, unless the child holds a copy.
+    char c = 0;
+#ifdef _WIN32
+    CloseHandle(writeEnd);
+    const auto t0 = std::chrono::steady_clock::now();
+    DWORD n = 0;
+    ReadFile(readEnd, &c, 1, &n, nullptr); // fails with ERROR_BROKEN_PIPE at EOF
+    CloseHandle(readEnd);
+#else
+    close(fds[1]);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (read(fds[0], &c, 1) < 0 && errno == EINTR) {
+    }
+    close(fds[0]);
+#endif
+    const double waited =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    p.Cancel();
+    runner.join();
+    EXPECT_LT(waited, 1.0) << "the child held the pipe until it exited";
 }

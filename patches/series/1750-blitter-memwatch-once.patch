@@ -1,0 +1,39 @@
+The cycle-exact blitter reports each D write to the memwatch once, not twice
+
+blitter_doddma_new and the cycle-exact line-mode write call record_dma_blit(0x00, ...) and then
+blit_chipmem_agnus_wput() for the same D word, and both called debug_putpeekdma_chipram: every
+blitter write hit a watchpoint twice (a BLT-source log watch on a 64-word XOR blit logged 128
+identical hits a frame; tests/debugger_target, F7). blit_chipmem_agnus_wput is the one every
+blitter path goes through, and it writes the value that really lands (the bus latch when D is
+off), so the report stays there and record_dma_blit keeps only the A/B/C reads, which nothing
+else reports. The fill-mode mask (MW_MASK_BLITTER_D_F) that only record_dma_blit computed moves
+to blitter_doddma_new's call, so a fill blit's writes keep their kind.
+
+diff --git a/sources/src/blitter.c b/sources/src/blitter.c
+--- a/sources/src/blitter.c
++++ b/sources/src/blitter.c
+@@ -313,13 +313,9 @@ static void record_dma_blit(uae_u16 reg, uae_u16 v, uae_u32 addr, int hpos)
+ 		}
+ 	}
+ 	if (memwatch_enabled) {
++		/* ADM: a D write (reg 0) is reported by blit_chipmem_agnus_wput, which every blitter
++		   path calls right after this - reporting it here too logged each write twice. */
+ 		if (reg == 0) {
+-			uae_u32 mask = MW_MASK_BLITTER_D_N;
+-			if (blitfill_c)
+-				mask = MW_MASK_BLITTER_D_F;
+-			if (blitline_c)
+-				mask = MW_MASK_BLITTER_D_L;
+-			debug_putpeekdma_chipram(addr, v, mask, reg, 0x054);
+ 		} else if (reg == 0x70) {
+ 			debug_getpeekdma_chipram(addr, MW_MASK_BLITTER_C, reg, 0x48);
+ 		} else if (reg == 0x72) {
+@@ -1442,7 +1438,7 @@ static void blitter_doddma_new(int hpos, bool addmod)
+ 	int mod = blit_modaddd;
+ 	if (!skip) {
+ 		record_dma_blit(0x00, ddat, bltdpt, hpos);
+-		blit_chipmem_agnus_wput(bltdpt, ddat, MW_MASK_BLITTER_D_N);
++		blit_chipmem_agnus_wput(bltdpt, ddat, blitfill_c ? MW_MASK_BLITTER_D_F : MW_MASK_BLITTER_D_N);
+ 	}
+ 	bool skipadd = alloc_cycle_blitter(hpos, &bltdpt, 4, addmod ? mod : 0);
+ 

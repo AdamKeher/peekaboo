@@ -6,6 +6,41 @@
 namespace adm {
 namespace ui {
 
+namespace {
+// ImGui's frame number when a file viewer last had the keyboard (IsAnyFocused).
+int s_focusedFrame = -2;
+} // namespace
+
+bool FileViewer::IsAnyFocused() { return s_focusedFrame >= ImGui::GetFrameCount() - 1; }
+
+bool FileViewer::CanSave() const { return !m_editor.IsReadOnly() && m_onSave; }
+
+bool FileViewer::Save()
+{
+    if (!m_onSave)
+        return false;
+    std::string text = m_editor.GetText();
+    std::vector<uint8_t> data(text.begin(), text.end());
+    const uint32_t newHeader = m_onSave(m_headerSector, m_parentSector, m_fileName, data);
+    if (newHeader == 0)
+        return false;
+    m_headerSector = newHeader;
+    // Resetting the text clears the undo buffer, the "modified" mark. It scrolls to the top;
+    // the cursor is put back.
+    const auto cursor = m_editor.GetCursorPosition();
+    m_editor.SetText(text);
+    m_editor.SetCursorPosition(cursor);
+    return true;
+}
+
+void FileViewer::RequestClose()
+{
+    if (!m_editor.IsReadOnly() && m_editor.CanUndo())
+        m_showUnsavedChangesDialog = true;
+    else
+        m_isOpen = false;
+}
+
 FileViewer::FileViewer()
 {
     m_hexState.BytesPerLine = 16;
@@ -175,38 +210,28 @@ void FileViewer::Draw()
             }
         }
 
+        // The File menu's Ctrl+S and Ctrl+W, with the text editor's own modifier (Cmd on macOS)
+        // so they match its Ctrl+Z and the rest. MainLayout leaves both keys to the viewer while
+        // it has the keyboard (IsAnyFocused).
+        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+            s_focusedFrame = ImGui::GetFrameCount();
+            const ImGuiIO& io = ImGui::GetIO();
+            const bool mod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
+            if (mod && !io.KeyShift && !io.KeyAlt) {
+                if (ImGui::IsKeyPressed(ImGuiKey_S, false) && CanSave())
+                    Save();
+                else if (ImGui::IsKeyPressed(ImGuiKey_W, false))
+                    RequestClose();
+            }
+        }
+
         if (ImGui::BeginMenuBar()) {
             if (ImGui::BeginMenu("File")) {
-                if (ImGui::MenuItem("Save", "Ctrl+S", false, !m_editor.IsReadOnly() && m_onSave)) {
-                    if (m_onSave) {
-                        std::string text = m_editor.GetText();
-                        // Convert string to vector<uint8_t> (simple cast usually fine for
-                        // ASCII/UTF-8)
-                        std::vector<uint8_t> data(text.begin(), text.end());
-
-                        uint32_t newHeader =
-                            m_onSave(m_headerSector, m_parentSector, m_fileName, data);
-                        if (newHeader != 0) {
-                            m_headerSector = newHeader;
-                            // Reset dirty state by resetting text (clears undo buffer)
-                            // Preserve cursor and scroll if possible?
-                            auto cursor = m_editor.GetCursorPosition();
-                            m_editor.SetText(text);
-                            m_editor.SetCursorPosition(cursor);
-                            // SetText forces scroll to top, so maybe we can't easily fix that
-                            // without modifying TextEditor. But correctness > scroll position for
-                            // now.
-                        }
-                    }
-                }
+                if (ImGui::MenuItem("Save", "Ctrl+S", false, CanSave()))
+                    Save();
                 ImGui::Separator();
-                if (ImGui::MenuItem("Close", "Ctrl+W")) {
-                    if (!m_editor.IsReadOnly() && m_editor.CanUndo()) {
-                        m_showUnsavedChangesDialog = true;
-                    } else {
-                        m_isOpen = false;
-                    }
-                }
+                if (ImGui::MenuItem("Close", "Ctrl+W"))
+                    RequestClose();
                 ImGui::EndMenu();
             }
 
@@ -259,24 +284,9 @@ void FileViewer::Draw()
             }
 
             if (ImGui::Button("Save", ImVec2(120, 0))) {
-                bool saveSuccess = false;
-                if (m_onSave) {
-                    std::string text = m_editor.GetText();
-                    std::vector<uint8_t> data(text.begin(), text.end());
-
-                    uint32_t newHeader = m_onSave(m_headerSector, m_parentSector, m_fileName, data);
-                    if (newHeader != 0) {
-                        m_headerSector = newHeader;
-                        saveSuccess = true;
-                    }
-                }
-
-                if (saveSuccess) {
+                if (Save())
                     m_isOpen = false; // Close window after save
-                    ImGui::CloseCurrentPopup();
-                } else {
-                    ImGui::CloseCurrentPopup();
-                }
+                ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
             if (ImGui::Button("Don't Save", ImVec2(120, 0))) {

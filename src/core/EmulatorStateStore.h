@@ -33,17 +33,31 @@ public:
         std::string coreVersion;
         std::string document; // path of the document that was mounted when saved
         std::string created;  // "YYYY-MM-DD HH:MM:SS" local time
+        bool hasThumbnail = false;
     };
+
+    // Quick slots are ordinary snapshots with reserved names: slot1 ... slot9.
+    static constexpr int kSlotCount = 9;
+    static std::string SlotName(int slot) { return "slot" + std::to_string(slot); }
+    // 1-9 for a slot's name, 0 for any other.
+    static int SlotOf(const std::string& name);
 
     // `directory` is where persisted snapshots are written. Created on first use.
     explicit EmulatorStateStore(std::filesystem::path directory = ProfilePath("states"));
 
     // Store `data` under `name`. Overwrites an existing snapshot of the same name.
-    // With persist, also writes <directory>/<name>.pkst. Returns false (and sets
-    // outError) only on a disk failure — the in-memory copy is kept either way.
+    // With persist, also writes <directory>/<name>.pkst, and the picture (a PNG of the screen,
+    // may be empty) as <name>.png beside it. Returns false (and sets outError) only on a disk
+    // failure — the in-memory copy is kept either way.
     bool Save(const std::string& name, std::vector<uint8_t> data, uint64_t frame,
               const std::string& coreVersion, const std::string& document, bool persist,
-              std::string& outError);
+              std::string& outError, std::vector<uint8_t> thumbnailPng = {});
+
+    // The snapshot's picture as PNG bytes, from memory or <name>.png. nullopt when it has none.
+    std::optional<std::vector<uint8_t>> Thumbnail(const std::string& name);
+
+    // Changes on every Save and Remove, so a view can tell when what it shows is stale.
+    uint64_t Generation() const { return m_generation; }
 
     // Fetch a snapshot by name, loading it from disk if it is not in memory. Returns
     // nullopt if there is no such snapshot.
@@ -72,17 +86,21 @@ private:
         StateInfo info;
         std::vector<uint8_t> data;
         bool dataLoaded = false;
+        std::vector<uint8_t> thumbnail; // empty until read, or when there is none
     };
 
     std::filesystem::path FilePath(const std::string& name) const;
-    // Read a .pkst file into an Entry. False if missing or malformed.
-    bool ReadFile(const std::string& name, Entry& out) const;
+    std::filesystem::path ThumbnailPath(const std::string& name) const;
+    // Read a .pkst file into an Entry - only its metadata with headerOnly. False if missing or
+    // malformed.
+    bool ReadFile(const std::string& name, Entry& out, bool headerOnly = false) const;
     // Fold any .pkst files on disk that are not already known into m_entries.
     void ScanDirectory();
 
     std::filesystem::path m_directory;
     std::map<std::string, Entry> m_entries;
     bool m_scanned = false;
+    uint64_t m_generation = 0;
 };
 
 } // namespace adm::core

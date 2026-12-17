@@ -157,12 +157,21 @@ CdImageResolver::FindImage(const std::filesystem::path& directory)
 
 namespace {
 
+// The archive's full path, not its name: two discs called Disc1.7z in different folders are
+// different archives, and only the path tells their cache folders apart.
+std::string ArchiveKey(const std::filesystem::path& archive)
+{
+    std::error_code ec;
+    const auto canonical = std::filesystem::weakly_canonical(archive, ec);
+    return Utf8(ec ? archive : canonical);
+}
+
 std::string MarkerText(const std::filesystem::path& archive)
 {
     std::error_code ec;
     const auto size = std::filesystem::file_size(archive, ec);
     const auto time = std::filesystem::last_write_time(archive, ec).time_since_epoch().count();
-    return fmt::format("{}\n{}\n{}\n", Utf8(archive.filename()), size, time);
+    return fmt::format("{}\n{}\n{}\n", ArchiveKey(archive), size, time);
 }
 
 constexpr const char* kMarkerName = ".peekaboo-extracted";
@@ -209,7 +218,7 @@ std::optional<CdImageSource> CdImageResolver::Resolve(const std::filesystem::pat
                    Utf8(input);
         return std::nullopt;
     }
-    // One cache directory per archive: a short readable prefix and a hash of the full name. Short
+    // One cache directory per archive: a short readable prefix and a hash of the full path. Short
     // matters - the core writes each extracted file with plain fopen, so the cache path plus a
     // TOSEC track name (60-odd characters) has to stay inside MAX_PATH.
     std::string folder;
@@ -221,8 +230,8 @@ std::optional<CdImageSource> CdImageResolver::Resolve(const std::filesystem::pat
     }
     while (!folder.empty() && folder.back() == ' ')
         folder.pop_back();
-    uint32_t hash = 2166136261u; // FNV-1a over the file name
-    for (unsigned char ch : Utf8(input.filename())) {
+    uint32_t hash = 2166136261u; // FNV-1a over the canonical path
+    for (unsigned char ch : ArchiveKey(source.original)) {
         hash ^= ch;
         hash *= 16777619u;
     }

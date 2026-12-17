@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 
 #include <stb_image_write.h> // declarations only; implementation in external/stb
 
@@ -56,7 +59,29 @@ ScenarioManifest DescribeMachine(const AmigaEmulator& emu)
         if (key == "puae_video_standard")
             m.videoStandard = value;
     }
+    const InputConfig& input = emu.GetInputConfig();
+    m.portDevices[0] = input.portDevices[0];
+    m.portDevices[1] = input.portDevices[1];
+    m.analogMouse = input.analogMouse;
     return m;
+}
+
+// The regions ComputeRamDigest hashes, as raw bytes: ram-<frame>-<address>.bin. A byte offset
+// in the file plus the address in its name is the Amiga address.
+void DumpRam(const AmigaEmulator& emu, const std::string& dir, uint64_t frame)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (const AmigaEmulator::MemoryRegion& region : emu.GetMemoryRegions()) {
+        if (!region.hostPtr || !region.writable || region.size == 0)
+            continue;
+        char name[40];
+        std::snprintf(name, sizeof name, "ram-%06llu-%08X.bin",
+                      static_cast<unsigned long long>(frame), region.amigaAddr);
+        std::ofstream out(std::filesystem::path(dir) / name, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(region.hostPtr),
+                  static_cast<std::streamsize>(region.size));
+    }
 }
 
 } // namespace
@@ -256,8 +281,11 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
         result.frames.push_back({digest.video, digest.audio, digest.audioSamples});
         presents.OnFrame(i, digest.video, emu.TakeGuestDebugEvents());
 
-        if (options.ramInterval > 0 && (i % options.ramInterval) == 0)
+        if (options.ramInterval > 0 && (i % options.ramInterval) == 0) {
             result.ram.push_back({i, emu.ComputeRamDigest()});
+            if (!options.ramDumpDir.empty())
+                DumpRam(emu, options.ramDumpDir, i);
+        }
 
         if (options.keyframeInterval > 0 && (i % options.keyframeInterval) == 0) {
             std::vector<uint8_t> rgb;

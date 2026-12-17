@@ -77,9 +77,10 @@ struct DriveChip
 // Draws the strip and returns the index the user just clicked, or -1 if the selection did not
 // change. `selected` is the currently highlighted chip. When `outClick` is given it receives the
 // clickable indicator the user pressed, if any; a press on an indicator never counts as a
-// selection change.
+// selection change. `outHovered` receives the chip under the cursor, -1 for none - where a file
+// dropped on the strip should go.
 int DrawDriveChips(const char* id, const std::vector<DriveChip>& chips, int selected,
-                   ChipIndicatorClick* outClick = nullptr);
+                   ChipIndicatorClick* outClick = nullptr, int* outHovered = nullptr);
 
 // Two-digit seven-segment readout drawn to `dl`. Unlit segments are drawn in `off` rather than
 // skipped, so the "88" ghost shows the way a real LED display does - and so the readout occupies

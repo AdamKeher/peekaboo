@@ -881,6 +881,36 @@ TEST_F(ExocetQueryTest, BulkKeysRollBackAtTheUndoCap)
     EXPECT_EQ(m_pack->UndoSteps(), 499u);
 }
 
+// EXO-12: Key every hit is one undo step. It was one a key - 120 hits of 3 keys took 357 of
+// the history's 500 steps - and one Undo took back a single key.
+TEST_F(ExocetQueryTest, KeyEveryHitIsOneUndoStep)
+{
+    Open();
+    // sample 1 on rows 0, 16, 32 and 48
+    json report = CheckReport();
+    for (const int r : {16, 32, 48})
+        report["rows"][r]["cells"] = report["rows"][0]["cells"];
+    ExocetCheck check;
+    ASSERT_TRUE(check.Parse(report));
+    m_session->AdoptCheckForTest(std::move(check));
+    ASSERT_EQ(m_session->HitRows(1), (std::vector<int>{0, 16, 32, 48}));
+
+    // the pattern: two keys on the first hit
+    std::string error;
+    ASSERT_TRUE(m_session->SetKey("a.level", 0, 10, "step", &error)) << error;
+    m_pack->BreakMerge();
+    ASSERT_TRUE(m_session->SetKey("a.level", 2, 20, "step", &error)) << error;
+    m_pack->BreakMerge();
+
+    const size_t keys = m_pack->KeyCount();
+    const size_t steps = m_pack->UndoSteps();
+    EXPECT_EQ(m_session->KeyEveryHit("a.level", 1, 0, &error), 6) << error;
+    EXPECT_EQ(m_pack->KeyCount(), keys + 6);
+    EXPECT_EQ(m_pack->UndoSteps(), steps + 1);
+    ASSERT_TRUE(m_pack->Undo());
+    EXPECT_EQ(m_pack->KeyCount(), keys);
+}
+
 TEST_F(ExocetQueryTest, BulkKeysRollBackOnMalformedEntry)
 {
     Open();

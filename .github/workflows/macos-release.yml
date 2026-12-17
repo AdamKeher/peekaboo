@@ -1,8 +1,9 @@
 name: macOS build
 
-# Builds Peekaboo and its PuAE core on Apple Silicon and makes the macOS download with
-# scripts/package_macos.sh, from the Windows public package of the same release (the data,
-# workspaces and settings in a package are put together on Windows).
+# Builds Peekaboo, peekaboo-headless and the PuAE core on Apple Silicon and makes the macOS
+# download with scripts/package_macos.sh, from the Windows public package of the same release
+# (the data, workspaces and settings in a package are put together on Windows). The packaged
+# peekaboo-headless is run through headless_mcp_test before the zip is attached.
 #
 # - A published release: builds its tag and attaches Peekaboo-<version>-macos-arm64.zip to it.
 #   The release must carry the Windows ...-public.zip (gh release create uploads it first).
@@ -85,8 +86,8 @@ jobs:
           path: ~/.cache/vcpkg/archives
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
-      - name: Build Peekaboo
-        run: cmake --build build/release --target peekaboo
+      - name: Build Peekaboo and peekaboo-headless
+        run: cmake --build build/release --target peekaboo peekaboo-headless headless_mcp_test
 
       - name: Build the PuAE core
         run: ./scripts/build_puae.sh
@@ -114,6 +115,14 @@ jobs:
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
           ls -l "$zip"
           shasum -a 256 "$zip"
+
+      # The packaged peekaboo-headless, started as an agent starts it and driven over MCP, as
+      # the Linux build does. A failure here keeps the zip off the release.
+      - name: Run peekaboo-headless from the package
+        run: |
+          rm -rf unpacked && mkdir unpacked
+          ditto -x -k "${{ steps.package.outputs.zip }}" unpacked
+          build/release/headless_mcp_test unpacked/Peekaboo-*/peekaboo-headless
 
       - name: Attach to the release
         if: env.TAG != ''

@@ -1,0 +1,2038 @@
+The emulated hardware graphics cards, next to uaegfx
+
+gfxboard.c has always carried WinUAE's hardware RTG boards - Picasso II, Piccolo, Spectrum,
+CyberVision 64 and 64/3D, Retina, Graffity, Visiona, Rainbow III, Domino, oMniBus - but this
+core built it with none of them: they need the PCem VGA chips under sources/src/pcem, which are
+C++, and gfxboard.c is C. This patch builds them. puae_gfxcard_type gains the boards that need
+no ROM image, by the names cfgfile.c matches against gfxboard_get_configname(); a "_Z3" name, or
+Rainbow III, is a Zorro III board and turns 24-bit addressing off as Zorro III uaegfx does.
+
+The build. gfxboard.c is compiled as C++ through gfxboard_hw.cpp, which defines
+WITH_GFXBOARD_HARDWARE and includes it; the C build of gfxboard.c is dropped. The core's own
+headers are read inside extern "C" (UAE_C_BEGIN/UAE_C_END, from the new include/uae_cxx.h,
+which first includes the C++ standard headers sysdeps.h would otherwise pull in inside the
+block). Every C++ object of the boards gets the C side's -D flags (GFXBOARD_DEFS), so structs
+are laid out the same on both sides of the seam. Seven PCem .c files are C++ in all but name and
+are compiled as C++; the two qemuvga .cpp files are C and are compiled as C. pcemglue.cpp's
+static cpus_ tables and model_init() lose `static`, which C++ refuses after an extern
+declaration. Voodoo's x86-64 recompiler does not build with GCC, so the core uses its
+interpreter (NO_CODEGEN), and vid_voodoo_render.cpp includes SSE2's header only on x86.
+
+The code was written for Windows, and three things in it were Windows-only. pcemglue.cpp ran
+PCem's threads, events and mutexes on Win32 objects behind UAE's thread names; under
+__LIBRETRO__ they are now the C++ standard library's, with WinUAE's semantics (a manual-reset
+event, a mutex another thread may release, thread_kill() a join), one implementation for every
+platform - the CyberVision 64/3D's ViRGE renders and drains its FIFO on threads. vid_permedia2.c
+used MSVC's _byteswap_ulong, and qemuuaeglue.h's container_of needs <stddef.h>, which MinGW's
+headers had brought in and glibc's do not.
+
+Upstream's PCem tree is mixed: the headers are WinUAE 5.3.1's, but pcemglue.cpp, vid_cl5429.cpp,
+vid_s3.cpp, vid_s3_virge.cpp, vid_svga.cpp, vid_svga_render.cpp and vid_voodoo_banshee.cpp were
+left at WinUAE 4.9.1 and do not compile against them (svga_t has no scrollcache, pci_set_irq
+changed). They are brought to WinUAE 5.3.1 (tag 5310), the release the rest of the tree is.
+
+gfxboard_host.cpp supplies what the boards reference from parts of WinUAE this core does not
+build: no PCI bridge, x86 bridgeboard or DraCo, so pci_bridge_get() finds none and the DraCo
+hooks do nothing - what WinUAE gives a Zorro board with no bridgeboard fitted. The PC I/O port
+space reads all ones and ignores writes, as an empty ISA bus does. device_get_config_int()
+answers PCem's per-device settings as WinUAE's x86.cpp does, but with one render thread where
+WinUAE uses up to four, so a Voodoo's busy state follows the emulation rather than the host's
+cores. The A2410, Harlequin and Rainbow II, whose chips this core lacks, fail their init, so
+selecting one fits no board. The PCI boards find no bridge and do not configure.
+
+Two fixes the boards needed, and uaegfx too, which no test had ever brought this far:
+
+- drawing.c: retro_run() returns when unlockscr() sets libretro_frame_end at the end of a
+  chipset frame. While an RTG screen is up check_prefs_picasso() sets IHF_PICASSO, count_frame()
+  holds framecnt at 1 and no chipset frame is drawn, so the frame never ended and the host waited
+  for ever. The frame now ends at vsync while the RTG screen is up; rtg_vsync() has already put
+  the field's picture in the buffer.
+- libretro-core.c: retro_update_av_info() started by putting retrow/retroh back to the chipset's
+  size, so the front end went on getting the chipset's geometry under an RTG screen. An RTG mode
+  is now sent as it is: no crop, no centring, square pixels, a full AV update only when it is
+  bigger than any size sent before.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by patches/series.txt.
+
+--- a/Makefile
++++ b/Makefile
+@@ -369,6 +369,28 @@
+ 	fi
+ 	$(CXX) $(fpic) $(CXXFLAGS) $(PLATFLAGS) $(INCDIRS) -c -o $@ $<
+ 
++# PEEKaboo: the hardware RTG boards (see GFXBOARD_* in Makefile.common). C++ files of
++# theirs named .c, and libretro's C ports of the QEMU VGA files named .cpp, each built as
++# what they are; and the C side's defines for every C++ file of the boards, which read the
++# core's headers (the C++ rule above has its own short list). GIT_VERSION is left out: its
++# value has a space in it, which make's word functions would cut in two.
++GFXBOARD_DEFS = $(filter-out -DGIT_VERSION%,$(filter -D%,$(CFLAGS)))
++$(addprefix $(OBJDIR)/,$(GFXBOARD_CXX:.cpp=.o)): CXXFLAGS += $(GFXBOARD_DEFS)
++
++$(addprefix $(OBJDIR)/,$(GFXBOARD_C_AS_CXX:.c=.o)): $(OBJDIR)/%.o: %.c
++	@mkdir -p $(dir $@)
++	@if [ $(SILENT) -ne 1 ]; then\
++		$(if $@, $(shell echo echo CXX $<),);\
++	fi
++	$(CXX) -x c++ $(fpic) $(CXXFLAGS) $(GFXBOARD_DEFS) $(PLATFLAGS) $(INCDIRS) -c -o $@ $<
++
++$(addprefix $(OBJDIR)/,$(GFXBOARD_CXX_AS_C:.cpp=.o)): $(OBJDIR)/%.o: %.cpp
++	@mkdir -p $(dir $@)
++	@if [ $(SILENT) -ne 1 ]; then\
++		$(if $@, $(shell echo echo CC $<),);\
++	fi
++	$(CC) -x c $(fpic) $(CFLAGS) $(PLATFLAGS) $(INCDIRS) -c -o $@ $<
++
+ $(OBJDIR)/%.o: %.S
+ 	@mkdir -p $(dir $@)
+ 	@if [ $(SILENT) -ne 1 ]; then\
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -326,6 +326,53 @@
+ 	$(EMU)/slirp/udp.cpp
+ endif
+ 
++# PEEKaboo: the hardware RTG boards - Picasso II/II+/IV, Piccolo (SD64), Spectrum,
++# CyberVision 64 and 64/3D, Retina, Merlin, Rainbow III, Visiona, Domino, oMniBus,
++# Voodoo 3 and the rest of WinUAE's list. gfxboard.c is WinUAE 5.3.1's gfxboard.cpp and the
++# chips are PCem's, all C++ as in WinUAE: gfxboard_hw.cpp builds gfxboard.c as C++ with the
++# boards on, reading the core's headers inside extern "C" (include/uae_cxx.h), and replaces
++# the C build of gfxboard.c, which is the uaegfx-only stub. Some PCem files are named .c
++# upstream but are WinUAE's C++ (GFXBOARD_C_AS_CXX); the QEMU VGA files are libretro's C
++# ports named .cpp (GFXBOARD_CXX_AS_C). The Makefile has the rules for both. Every file of
++# the boards that reads the core's headers gets the C side's defines (GFXBOARD_DEFS), so
++# that a struct has the same layout on both sides of extern "C".
++SOURCES_C := $(filter-out $(EMU)/gfxboard.c,$(SOURCES_C))
++GFXBOARD_CXX := \
++	$(EMU)/gfxboard_hw.cpp \
++	$(EMU)/gfxboard_host.cpp \
++	$(EMU)/pcem/pcemglue.cpp \
++	$(EMU)/pcem/timer.cpp \
++	$(EMU)/pcem/vid_cl5429.cpp \
++	$(EMU)/pcem/vid_s3.cpp \
++	$(EMU)/pcem/vid_s3_virge.cpp \
++	$(EMU)/pcem/vid_sdac_ramdac.cpp \
++	$(EMU)/pcem/vid_svga.cpp \
++	$(EMU)/pcem/vid_svga_render.cpp \
++	$(EMU)/pcem/vid_voodoo.cpp \
++	$(EMU)/pcem/vid_voodoo_banshee.cpp \
++	$(EMU)/pcem/vid_voodoo_banshee_blitter.cpp \
++	$(EMU)/pcem/vid_voodoo_blitter.cpp \
++	$(EMU)/pcem/vid_voodoo_display.cpp \
++	$(EMU)/pcem/vid_voodoo_fb.cpp \
++	$(EMU)/pcem/vid_voodoo_fifo.cpp \
++	$(EMU)/pcem/vid_voodoo_reg.cpp \
++	$(EMU)/pcem/vid_voodoo_render.cpp \
++	$(EMU)/pcem/vid_voodoo_setup.cpp \
++	$(EMU)/pcem/vid_voodoo_texture.cpp
++GFXBOARD_C_AS_CXX := \
++	$(EMU)/pcem/vid_bt482_ramdac.c \
++	$(EMU)/pcem/vid_et4000.c \
++	$(EMU)/pcem/vid_et4000w32.c \
++	$(EMU)/pcem/vid_inmos.c \
++	$(EMU)/pcem/vid_ncr.c \
++	$(EMU)/pcem/vid_permedia2.c \
++	$(EMU)/pcem/vid_sc1502x_ramdac.c
++GFXBOARD_CXX_AS_C := \
++	$(EMU)/qemuvga/qemuuaeglue.cpp \
++	$(EMU)/qemuvga/vga.cpp
++SOURCES_C += $(EMU)/qemuvga/cirrus_vga.c $(GFXBOARD_C_AS_CXX)
++SOURCES_CXX += $(GFXBOARD_CXX) $(GFXBOARD_CXX_AS_C)
++
+ SOURCES_CXX += $(EMU)/floppybridge/floppybridge_lib.cpp \
+                $(EMU)/floppybridge/CommonBridgeTemplate.cpp \
+                $(EMU)/floppybridge/RotationExtractor.cpp \
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -96,7 +96,9 @@
+ char opt_kickstart_ext[RETRO_PATH_MAX] = {0};
+ /* PEEKaboo: the RTG board. Held as strings and emitted by adm_machine_overrides_config(),
+  * NOT written into uae_config at the GET_VAR - see the comment there. */
+-char opt_gfxcard_type[16] = "ZorroIII";
++/* PEEKaboo: 32, not 16 - "Spectrum28/24_Z2" and "OmnibusET4000W32" are 16 characters
++ * on their own. */
++char opt_gfxcard_type[32] = "ZorroIII";
+ char opt_gfxcard_size[8] = "0";
+ 
+ struct preset_options
+@@ -1081,7 +1083,11 @@
+       {
+          /* Zorro II tops out at 8M of board space and needs a 24-bit machine; Zorro III is
+             what an 020+ with a 32-bit address space wants, and the only way to get more
+-            than 8M. cfgfile.c matches these strings against gfxboard_get_configname(). */
++            than 8M. cfgfile.c matches these strings against gfxboard_get_configname().
++            PEEKaboo: after the two uaegfx boards, the emulated hardware boards that need no
++            ROM (gfxboard.c with the PCem chips). Their VRAM is the board's own range:
++            main.c clamps puae_gfxcard_size into it. The Picasso IV and Merlin need their
++            flash ROM, the PCI boards a bridgeboard, and neither is offered. */
+          "puae_gfxcard_type",
+          "System > RTG Board Type",
+          "RTG Board Type",
+@@ -1091,6 +1097,26 @@
+          {
+             { "ZorroIII", "Zorro III" },
+             { "ZorroII", "Zorro II" },
++            { "PicassoII", "Picasso II [Zorro II]" },
++            { "PicassoII+", "Picasso II+ [Zorro II]" },
++            { "Piccolo_Z2", "Piccolo [Zorro II]" },
++            { "Piccolo_Z3", "Piccolo [Zorro III]" },
++            { "PiccoloSD64_Z2", "Piccolo SD64 [Zorro II]" },
++            { "PiccoloSD64_Z3", "Piccolo SD64 [Zorro III]" },
++            { "Spectrum28/24_Z2", "Spectrum 28/24 [Zorro II]" },
++            { "Spectrum28/24_Z3", "Spectrum 28/24 [Zorro III]" },
++            { "CV64_Z3", "CyberVision 64 [Zorro III]" },
++            { "CV643D_Z2", "CyberVision 64/3D [Zorro II]" },
++            { "CV643D_Z3", "CyberVision 64/3D [Zorro III]" },
++            { "Retina_Z2", "Retina [Zorro II]" },
++            { "Retina_Z3", "Retina [Zorro III]" },
++            { "GraffityZ2", "Graffity [Zorro II]" },
++            { "GraffityZ3", "Graffity [Zorro III]" },
++            { "Visiona", "Visiona [Zorro II]" },
++            { "RainbowIII", "Rainbow III [Zorro III]" },
++            { "Domino", "Domino [Zorro II]" },
++            { "OmnibusET4000", "oMniBus ET4000AX [Zorro II]" },
++            { "OmnibusET4000W32", "oMniBus ET4000W32 [Zorro II]" },
+             { NULL, NULL },
+          },
+          "ZorroIII"
+@@ -7289,7 +7315,9 @@
+    {
+       retro_config_append("gfxcard_size=%s\n", opt_gfxcard_size);
+       retro_config_append("gfxcard_type=%s\n", opt_gfxcard_type);
+-      if (!strcmp(opt_gfxcard_type, "ZorroIII"))
++      /* PEEKaboo: every Zorro III board, uaegfx or hardware ("..._Z3", "MerlinZ3", ...). */
++      if (!strcmp(opt_gfxcard_type, "ZorroIII") || !strcmp(opt_gfxcard_type, "RainbowIII")
++          || strstr(opt_gfxcard_type, "Z3"))
+          retro_config_append("cpu_24bit_addressing=false\n");
+    }
+ }
+@@ -8899,6 +8927,39 @@
+    unsigned base_height_old    = retroh_crop;
+    float    aspect_ratio_old   = aspect_ratio;
+ 
++#ifdef PICASSO96
++   /* PEEKaboo: update_audiovideo() has already set retrow/retroh to the RTG mode and asked
++    * for this update to send it. Everything below is the chipset's geometry - it starts by
++    * putting retrow/retroh back from video_config (retro_set_geometry()), so the front end
++    * went on being given the chipset's size and a frame drawn at the RTG mode's pitch was
++    * shown as garbage or not at all. An RTG mode is sent as it is: no crop, no centring,
++    * square pixels, and a full AV update only when it is bigger than any size sent yet. */
++   if (picasso_host_active())
++   {
++      struct retro_system_av_info rtg_av_info;
++      bool grow = false;
++
++      request_update_av_info        = false;
++      retro_av_info_change_timing   = false;
++      retro_av_info_change_geometry = false;
++      if (retrow > retrow_max)
++      {
++         retrow_max = retrow;
++         grow = true;
++      }
++      if (retroh > retroh_max)
++      {
++         retroh_max = retroh;
++         grow = true;
++      }
++      retro_get_system_av_info(&rtg_av_info);
++      retro_bmp_offset = 0;
++      environ_cb(grow ? RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO : RETRO_ENVIRONMENT_SET_GEOMETRY, &rtg_av_info);
++      aspect_ratio = rtg_av_info.geometry.aspect_ratio;
++      return true;
++   }
++#endif
++
+    static bool fake_ntsc_maybe = false;
+    if (fake_ntsc)
+       hz = currprefs.cr[CHIPSET_REFRESH_NTSC].rate;
+--- a/sources/src/drawing.c
++++ b/sources/src/drawing.c
+@@ -5315,6 +5315,19 @@
+ 				}
+ #endif
+ 			}
++#ifdef __LIBRETRO__
++			/* PEEKaboo: retro_run() returns when unlockscr() - at the end of drawing a chipset
++			 * frame - sets libretro_frame_end. While an RTG screen is up, check_prefs_picasso()
++			 * sets IHF_PICASSO, count_frame() keeps framecnt at 1 and no chipset frame is drawn,
++			 * so the frame never ended and the host waited forever (a hardware board's monitor
++			 * switch, or Picasso96 opening a uaegfx screen). rtg_vsync() has already put this
++			 * field's RTG picture in retro_bmp, so the frame ends here instead. */
++			if (ad->framecnt != 0 && ad->picasso_on) {
++				extern bool libretro_frame_end;
++				libretro_frame_end = true;
++				set_special(1);
++			}
++#endif
+ 			count_frame(monid);
+ 		}
+ #if 0
+--- a/sources/src/gfxboard.c
++++ b/sources/src/gfxboard.c
+@@ -28,17 +28,23 @@
+ #define BYTESWAP_WORD -1
+ #define BYTESWAP_LONG 1
+ 
++/* PEEKaboo: the hardware RTG boards (Picasso II/IV, CyberVision, Voodoo, ...) are
++ * emulated through the PCem device layer in sources/src/pcem. This file is WinUAE's
++ * gfxboard.cpp, which is C++: gfxboard_hw.cpp compiles it as C++ with
++ * WITH_GFXBOARD_HARDWARE defined, and the core's headers are read inside extern "C"
++ * (include/uae_cxx.h), so the rest of the core - which is C - calls its gfxboard_*
++ * functions as before. The PCem headers stay C++: the chips and pcemglue.cpp are C++
++ * too. Built as C (WITH_GFXBOARD_HARDWARE not defined), the stub block at the bottom
++ * stands in for the boards and PICASSO96 means uaegfx only. */
++#include "uae_cxx.h"
++UAE_C_BEGIN
+ #include "sysconfig.h"
+ #include "sysdeps.h"
++UAE_C_END
+ 
+-/* PEEKaboo: the hardware RTG boards (Picasso II/IV, CyberVision, Voodoo, ...) are
+- * emulated through the PCem device layer in sources/src/pcem, which is not in
+- * Makefile.common - and this file is WinUAE's gfxboard.cpp, which does not compile
+- * as C99. PICASSO96 on its own therefore means uaegfx only, and the stub block at
+- * the bottom of this file stands in for the boards. Defining WITH_GFXBOARD_HARDWARE
+- * is a separate project: it needs pcem built and this file compiled as C++. */
+ #if defined(PICASSO96) && defined(WITH_GFXBOARD_HARDWARE)
+ 
++UAE_C_BEGIN
+ #include "options.h"
+ #include "uae.h"
+ #include "memory.h"
+@@ -55,6 +61,18 @@
+ #include "devices.h"
+ #include "gfxfilter.h"
+ #include "flashrom.h"
++#include "pci.h"
++#include "pci_hw.h"
++#include "draco.h"
++#include "qemuvga/qemuuaeglue.h"
++#include "qemuvga/vga.h"
++/* gfxfilter.h declares these only under GFXFILTER, which this build does not
++ * define; picasso96.c exports them either way. */
++uae_u8 *uaegfx_getrtgbuffer(int monid, int *widthp, int *heightp, int *pitch, int *depth, uae_u8 *palette);
++void uaegfx_freertgbuffer(int monid, uae_u8 *dst);
++/* draco.c; WinUAE declares it where it calls it, which here would give it C++ linkage. */
++void draco_svga_irq(bool state);
++UAE_C_END
+ #include "pcem/device.h"
+ #include "pcem/vid_s3_virge.h"
+ #include "pcem/vid_cl5429.h"
+@@ -64,12 +82,7 @@
+ #include "pcem/vid_permedia2.h"
+ #include "pcem/vid_inmos.h"
+ #include "pcem/vid_et4000.h"
+-#include "pci.h"
+-#include "pci_hw.h"
+ #include "pcem/pcemglue.h"
+-#include "qemuvga/qemuuaeglue.h"
+-#include "qemuvga/vga.h"
+-#include "draco.h"
+ 
+ extern void put_io_pcem(uaecptr, uae_u32, int);
+ extern uae_u32 get_io_pcem(uaecptr, int);
+@@ -911,7 +924,6 @@
+ 		if (gb->pcemdev && gb->pcemobject) {
+ 			int irq = 0;
+ 			if (gb->board->bustype == GFXBOARD_BUSTYPE_DRACO) {
+-				void draco_svga_irq(bool state);
+ 				draco_svga_irq(gb->gfxboard_intreq);
+ 			} else if (gb->gfxboard_intena) {
+ 				bool intreq = gb->gfxboard_intreq;
+@@ -4892,30 +4904,30 @@
+ 	_stprintf(gb->lbsmemorybankname, _T("%s VRAM LONGSWAP"), gb->board->name);
+ 	_stprintf(gb->regbankname, _T("%s REG"), gb->board->name);
+ 
+-	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_wbsmemory, &tmpl_gfxboard_bank_wbsmemory, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_lbsmemory, &tmpl_gfxboard_bank_lbsmemory, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_nbsmemory, &tmpl_gfxboard_bank_nbsmemory, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_registers, &tmpl_gfxboard_bank_registers, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_registers2, &tmpl_gfxboard_bank_registers2, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_special, &tmpl_gfxboard_bank_special, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_memory_nojit, &tmpl_gfxboard_bank_memory_nojit, sizeof addrbank);
+-
+-	memcpy(&gb->gfxboard_bank_vram_pcem, &tmpl_gfxboard_bank_vram_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_vram_normal_pcem, &tmpl_gfxboard_bank_vram_normal_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_vram_wordswap_pcem, &tmpl_gfxboard_bank_vram_wordswap_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_vram_longswap_pcem, &tmpl_gfxboard_bank_vram_longswap_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_vram_cv_1_pcem, &tmpl_gfxboard_bank_vram_cv_1_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_vram_p4z2_pcem, &tmpl_gfxboard_bank_vram_p4z2_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_io_swap_pcem, &tmpl_gfxboard_bank_io_swap_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_io_swap2_pcem, &tmpl_gfxboard_bank_io_swap2_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_io_pcem, &tmpl_gfxboard_bank_io_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_pci_pcem, &tmpl_gfxboard_bank_pci_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_mmio_pcem, &tmpl_gfxboard_bank_mmio_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_mmio_wbs_pcem, &tmpl_gfxboard_bank_mmio_wbs_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_mmio_lbs_pcem, &tmpl_gfxboard_bank_mmio_lbs_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_special_pcem, &tmpl_gfxboard_bank_special_pcem, sizeof addrbank);
+-	memcpy(&gb->gfxboard_bank_bios, &tmpl_gfxboard_bank_bios, sizeof addrbank);
++	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_wbsmemory, &tmpl_gfxboard_bank_wbsmemory, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_lbsmemory, &tmpl_gfxboard_bank_lbsmemory, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_nbsmemory, &tmpl_gfxboard_bank_nbsmemory, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_registers, &tmpl_gfxboard_bank_registers, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_registers2, &tmpl_gfxboard_bank_registers2, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_special, &tmpl_gfxboard_bank_special, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_memory_nojit, &tmpl_gfxboard_bank_memory_nojit, sizeof(addrbank));
++
++	memcpy(&gb->gfxboard_bank_vram_pcem, &tmpl_gfxboard_bank_vram_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_vram_normal_pcem, &tmpl_gfxboard_bank_vram_normal_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_vram_wordswap_pcem, &tmpl_gfxboard_bank_vram_wordswap_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_vram_longswap_pcem, &tmpl_gfxboard_bank_vram_longswap_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_vram_cv_1_pcem, &tmpl_gfxboard_bank_vram_cv_1_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_vram_p4z2_pcem, &tmpl_gfxboard_bank_vram_p4z2_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_io_swap_pcem, &tmpl_gfxboard_bank_io_swap_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_io_swap2_pcem, &tmpl_gfxboard_bank_io_swap2_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_io_pcem, &tmpl_gfxboard_bank_io_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_pci_pcem, &tmpl_gfxboard_bank_pci_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_mmio_pcem, &tmpl_gfxboard_bank_mmio_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_mmio_wbs_pcem, &tmpl_gfxboard_bank_mmio_wbs_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_mmio_lbs_pcem, &tmpl_gfxboard_bank_mmio_lbs_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_special_pcem, &tmpl_gfxboard_bank_special_pcem, sizeof(addrbank));
++	memcpy(&gb->gfxboard_bank_bios, &tmpl_gfxboard_bank_bios, sizeof(addrbank));
+ 
+ 	gb->gfxboard_bank_memory.name = gb->memorybankname;
+ 	gb->gfxboard_bank_memory_nojit.name = gb->memorybanknamenojit;
+@@ -5046,7 +5058,7 @@
+ 	if (!aci->doinit)
+ 		return true;
+ 
+-	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof addrbank);
++	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof(addrbank));
+ 	gb->gfxboard_bank_memory.bget = gfxboard_bget_mem_autoconfig;
+ 	gb->gfxboard_bank_memory.bput = gfxboard_bput_mem_autoconfig;
+ 	return true;
+--- a/sources/src/qemuvga/qemuuaeglue.h
++++ b/sources/src/qemuvga/qemuuaeglue.h
+@@ -5,6 +5,7 @@
+ #include <stdlib.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <stddef.h> /* PEEKaboo: offsetof, for container_of - MinGW's headers brought it in */
+ 
+ extern void activate_debugger(void);
+ 
+--- a/sources/src/pcem/pcemglue.cpp
++++ b/sources/src/pcem/pcemglue.cpp
+@@ -1,5 +1,22 @@
+ 
++/* PEEKaboo: C++, reading the core's C headers inside extern "C" - see include/uae_cxx.h. */
++#ifdef __LIBRETRO__
++/* Before the UAE headers, whose min/max macros break these. */
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#endif
++#include "uae_cxx.h"
++UAE_C_BEGIN
++#include "sysconfig.h"
++#include "sysdeps.h"
+ #include "uae.h"
++#include "events.h"
++#include "threaddep/thread.h"
++#include "machdep/maccess.h"
++#include "gfxboard.h"
++UAE_C_END
+ #include "ibm.h"
+ #include "pit.h"
+ #include "pic.h"
+@@ -13,20 +30,13 @@
+ #include "rom.h"
+ #include "thread.h"
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(__LIBRETRO__)
+ #include <windows.h>
+ #include "midi.h"
+ #endif
+ 
+ #include "pcemglue.h"
+ 
+-#include "sysconfig.h"
+-#include "sysdeps.h"
+-#include "threaddep/thread.h"
+-#include "machdep/maccess.h"
+-#include "gfxboard.h"
+-#include "uae/time.h"
+-
+ #include "video.h"
+ #include "vid_svga.h"
+ 
+@@ -91,7 +101,9 @@
+ 	va_end(parms);
+ }
+ 
++UAE_C_BEGIN
+ extern void activate_debugger(void);
++UAE_C_END
+ void fatal(char const *format, ...)
+ {
+ 	va_list parms;
+@@ -176,7 +188,9 @@
+ }
+ 
+ 
+-static void model_init(void)
++/* PEEKaboo: not static - model.h and cpu.h declare these extern, which only MSVC lets
++ * a static definition follow. */
++void model_init(void)
+ {
+ 
+ }
+@@ -270,7 +284,7 @@
+ 	{ NULL, NULL, 0 }
+ };
+ 
+-static CPU cpus_8088[] =
++CPU cpus_8088[] =
+ {
+ 	/*8088 standard*/
+ 	{ "8088/4.77", CPU_8088, fpus_8088, 0, 4772728, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+@@ -282,7 +296,7 @@
+ 	{ "", -1, 0, 0, 0, 0 }
+ };
+ 
+-static CPU cpus_286[] =
++CPU cpus_286[] =
+ {
+ 	/*286*/
+ 	{ "286/6", CPU_286, fpus_80286, 0, 6000000, 1, 0, 0, 0, 0, 0, 2, 2, 2, 2, 1 },
+@@ -295,7 +309,7 @@
+ 	{ "", -1, 0, 0, 0, 0 }
+ };
+ 
+-static CPU cpus_i386SX[] =
++CPU cpus_i386SX[] =
+ {
+ 	/*i386SX*/
+ 	{ "i386SX/16", CPU_386SX, fpus_80386, 0, 16000000, 1, 0, 0x2308, 0, 0, 0, 3, 3, 3, 3, 2 },
+@@ -305,7 +319,7 @@
+ 	{ "", -1, 0, 0, 0 }
+ };
+ 
+-static CPU cpus_i386DX[] =
++CPU cpus_i386DX[] =
+ {
+ 	/*i386DX*/
+ 	{ "i386DX/16", CPU_386DX, fpus_80386, 0, 16000000, 1, 0, 0x0308, 0, 0, 0, 3, 3, 3, 3, 2 },
+@@ -315,7 +329,7 @@
+ 	{ "", -1, 0, 0, 0 }
+ };
+ 
+-static CPU cpus_i486[] =
++CPU cpus_i486[] =
+ {
+ 	/*i486*/
+ 	{ "i486SX/16", CPU_i486SX, fpus_none, 0, 16000000, 1, 16000000, 0x42a, 0, 0, CPU_SUPPORTS_DYNAREC, 3, 3, 3, 3, 2 },
+@@ -346,18 +360,23 @@
+ }
+ static int midi_open;
+ 
++/* PEEKaboo: MIDI out is the x86 bridgeboards' sound card's, which this build has not got. */
+ void midi_write(uint8_t v)
+ {
++#if defined(_WIN32) && !defined(__LIBRETRO__)
+ 	if (!midi_open) {
+ 		midi_open = Midi_Open();
+ 	}
+ 	Midi_Parse(midi_output, &v);
++#endif
+ }
+ 
+ void pcem_close(void)
+ {
++#if defined(_WIN32) && !defined(__LIBRETRO__)
+ 	if (midi_open)
+ 		Midi_Close();
++#endif
+ 	midi_open = 0;
+ }
+ 
+@@ -525,6 +544,22 @@
+ 	}
+ }
+ 
++void pcemvideorbswap(bool swapped)
++{
++	for (int c = 0; c < 65536; c++) {
++		if (swapped) {
++			video_15to32[c] = (((c >> 10) & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 0) & 31) << 19);
++		} else {
++			video_15to32[c] = ((c & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 10) & 31) << 19);
++		}
++		if (swapped) {
++			video_16to32[c] = (((c >> 11) & 31) << 3) | (((c >> 5) & 63) << 10) | (((c >> 0) & 31) << 19);
++		} else {
++			video_16to32[c] = ((c & 31) << 3) | (((c >> 5) & 63) << 10) | (((c >> 11) & 31) << 19);
++		}
++	}
++}
++
+ void initpcemvideo(void *p, bool swapped)
+ {
+ 	int c, d, e;
+@@ -572,23 +607,9 @@
+ 
+ 	if (!video_15to32)
+ 		video_15to32 = (uint32_t*)malloc(4 * 65536);
+-	for (c = 0; c < 65536; c++) {
+-		if (swapped) {
+-			video_15to32[c] = (((c >> 10) & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 0) & 31) << 19);
+-		} else {
+-			video_15to32[c] = ((c & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 10) & 31) << 19);
+-		}
+-	}
+-
+ 	if (!video_16to32)
+ 		video_16to32 = (uint32_t*)malloc(4 * 65536);
+-	for (c = 0; c < 65536; c++) {
+-		if (swapped) {
+-			video_16to32[c] = (((c >> 11) & 31) << 3) | (((c >> 5) & 63) << 10) | (((c >> 0) & 31) << 19);
+-		} else {
+-			video_16to32[c] = ((c & 31) << 3) | (((c >> 5) & 63) << 10) | (((c >> 11) & 31) << 19);
+-		}
+-	}
++	pcemvideorbswap(swapped);
+ 
+ 	if (!buffer32) {
+ 		buffer32 = (PCBITMAP *)calloc(sizeof(PCBITMAP) + sizeof(uint8_t *) * 4096, 1);
+@@ -709,7 +730,7 @@
+ 	//write_log(_T("pci_clear_irq %d %d\n"), card, pci_int);
+ 	gfxboard_intreq(gfxboard_priv, 0, true);
+ }
+-int rom_init(rom_t *rom, char *fn, uint32_t address, int size, int mask, int file_offset, uint32_t flags)
++int rom_init(rom_t *rom, const char *fn, uint32_t address, int size, int mask, int file_offset, uint32_t flags)
+ {
+ 	return 0;
+ }
+@@ -719,6 +740,98 @@
+ 	sleep_millis(n);
+ }
+ 
++#ifdef __LIBRETRO__
++/* PEEKaboo: PCem's threads, events and mutexes on the C++ standard library, one implementation
++ * for every platform. WinUAE's below are Win32 objects behind UAE's thread names, which only
++ * compile where uae_sem_t is a HANDLE. The semantics are WinUAE's:
++ * - an event is a manual-reset event: set, it stays set, and wakes every waiter, until reset;
++ * - a mutex is a binary semaphore, so another thread may release it;
++ * - thread_kill() comes after the device has told the thread to stop and seen it leave its
++ *   loop (s3_virge_close), so here it is a join. */
++struct pcem_event
++{
++	std::mutex lock;
++	std::condition_variable changed;
++	bool set = false;
++};
++
++struct pcem_mutex
++{
++	std::mutex lock;
++	std::condition_variable changed;
++	bool held = false;
++};
++
++thread_t *thread_create(void (*thread_rout)(void *param), void *param)
++{
++	return new std::thread(thread_rout, param);
++}
++void thread_kill(thread_t *handle)
++{
++	std::thread *thread = (std::thread *)handle;
++	if (thread->joinable())
++		thread->join();
++	delete thread;
++}
++event_t *thread_create_event(void)
++{
++	return new pcem_event;
++}
++void thread_set_event(event_t *_event)
++{
++	pcem_event *event = (pcem_event *)_event;
++	{
++		std::lock_guard<std::mutex> hold(event->lock);
++		event->set = true;
++	}
++	event->changed.notify_all();
++}
++void thread_reset_event(event_t *_event)
++{
++	pcem_event *event = (pcem_event *)_event;
++	std::lock_guard<std::mutex> hold(event->lock);
++	event->set = false;
++}
++int thread_wait_event(event_t *_event, int timeout)
++{
++	pcem_event *event = (pcem_event *)_event;
++	std::unique_lock<std::mutex> hold(event->lock);
++	if (timeout < 0)
++		event->changed.wait(hold, [event] { return event->set; });
++	else
++		event->changed.wait_for(hold, std::chrono::milliseconds(timeout), [event] { return event->set; });
++	return 0;
++}
++void thread_destroy_event(event_t *_event)
++{
++	delete (pcem_event *)_event;
++}
++
++mutex_t *thread_create_mutex(void)
++{
++	return new pcem_mutex;
++}
++void thread_lock_mutex(mutex_t *_mutex)
++{
++	pcem_mutex *mutex = (pcem_mutex *)_mutex;
++	std::unique_lock<std::mutex> hold(mutex->lock);
++	mutex->changed.wait(hold, [mutex] { return !mutex->held; });
++	mutex->held = true;
++}
++void thread_unlock_mutex(mutex_t *_mutex)
++{
++	pcem_mutex *mutex = (pcem_mutex *)_mutex;
++	{
++		std::lock_guard<std::mutex> hold(mutex->lock);
++		mutex->held = false;
++	}
++	mutex->changed.notify_one();
++}
++void thread_destroy_mutex(mutex_t *_mutex)
++{
++	delete (pcem_mutex *)_mutex;
++}
++#else
+ thread_t *thread_create(void (*thread_rout)(void *param), void *param)
+ {
+ 	uae_thread_id tid;
+@@ -783,6 +896,7 @@
+ 	CloseHandle(mutex->handle);
+ 	xfree(mutex);
+ }
++#endif
+ 
+ static mem_mapping_t *getmm(uaecptr *addrp)
+ {
+@@ -799,7 +913,7 @@
+ void put_mem_pcem(uaecptr addr, uae_u32 v, int size)
+ {
+ #if 0
+-	write_log("%08x %08x %d\n", addr, v, size);
++	write_log("put_mem_pcem %08x %08x %d\n", addr, v, size);
+ #endif
+ 	mem_mapping_t *m = getmm(&addr);
+ 	if (m) {
+@@ -825,6 +939,9 @@
+ 			v = m->read_l(addr, m->p);
+ 		}
+ 	}
++#if 0
++	write_log("get_mem_pcem %08x %08x %d\n", addr, v, size);
++#endif
+ 	return v;
+ }
+ 
+--- a/sources/src/pcem/vid_bt482_ramdac.c
++++ b/sources/src/pcem/vid_bt482_ramdac.c
+@@ -1,7 +1,7 @@
+ 
+ /* BT482 RAMDAC (based on 86box BT484) */
+ 
+-#include <memory>
++#include <stdlib.h> /* PEEKaboo: was <memory>, for malloc */
+ #include "ibm.h"
+ #include "mem.h"
+ #include "video.h"
+--- a/sources/src/pcem/vid_permedia2.c
++++ b/sources/src/pcem/vid_permedia2.c
+@@ -174,7 +174,11 @@
+ 
+ static __inline uint32_t do_byteswap_32(uint32_t v)
+ {
++#if defined(__GNUC__) /* PEEKaboo: _byteswap_ulong is MSVC's and MinGW's only */
++    return __builtin_bswap32(v);
++#else
+     return _byteswap_ulong(v);
++#endif
+ }
+ 
+ void permedia2_updatemapping(permedia2_t*);
+--- a/sources/src/pcem/vid_cl5429.cpp
++++ b/sources/src/pcem/vid_cl5429.cpp
+@@ -116,7 +116,9 @@
+         svga_t *mb_vga;
+         
+         uint32_t lfb_base;
+-        
++        uint32_t mmio_base;
++        uint32_t gpio_base;
++
+         int mmio_vram_overlap;
+         
+         uint8_t sr10_read, sr11_read;
+@@ -517,7 +519,7 @@
+                 break;
+                         
+                 case 0x3c4:
+-                svga->seqaddr = val;
++                svga->seqaddr = val & 0x1f;
+                 break;
+                 case 0x3c5:
+                 if (svga->seqaddr > 5)
+@@ -525,14 +527,12 @@
+                         svga->seqregs[svga->seqaddr & 0x1f] = val;
+                         switch (svga->seqaddr & 0x1f)
+                         {
+-                                case 0x10: case 0x30: case 0x50: case 0x70:
+-                                case 0x90: case 0xb0: case 0xd0: case 0xf0:
++                                case 0x10:
+                                 svga->hwcursor.x = (val << 3) | ((svga->seqaddr >> 5) & 7);
+                                 gd5429->sr10_read = svga->seqaddr & 0xe0;
+ //                                pclog("svga->hwcursor.x = %i\n", svga->hwcursor.x);
+                                 break;
+-                                case 0x11: case 0x31: case 0x51: case 0x71:
+-                                case 0x91: case 0xb1: case 0xd1: case 0xf1:
++                                case 0x11:
+                                 svga->hwcursor.y = (val << 3) | ((svga->seqaddr >> 5) & 7);
+                                 gd5429->sr11_read = svga->seqaddr & 0xe0;
+ //                                pclog("svga->hwcursor.y = %i\n", svga->hwcursor.y);
+@@ -561,6 +561,7 @@
+                                     }
+                                     svga->packed_chain4 = svga->seqregs[7] & 1;
+                                     svga_recalctimings(svga);
++                                    break;
+                                 case 0x0f:
+                                 case 0x17:
+                                 //UAE
+@@ -790,7 +791,7 @@
+                         old = val;
+                 }
+ 
+-                if (old != val)
++                if (1)
+                 {
+                         // overlay registers
+                         switch (svga->crtcreg)
+@@ -879,7 +880,7 @@
+                                 break;
+                         }
+ 
+-                        if (svga->crtcreg < 0xe || svga->crtcreg > 0x10)
++                        if ((svga->crtcreg < 0xe || svga->crtcreg > 0x10) && old != val)
+                         {
+                                 svga->fullchange = changeframecount;
+                                 svga_recalctimings(svga);
+@@ -1174,7 +1175,8 @@
+         if (svga->seqregs[7] & 0x01) {
+             svga->render = svga_render_8bpp_highres;
+         }
+-        
++
++
+         svga->ma_latch |= ((svga->crtc[0x1b] & 0x01) << 16) | (((svga->crtc[0x1b] >> 2) & 3) << 17);
+         if (gd5429->type >= CL_TYPE_GD5436) {
+             svga->ma_latch |= (((svga->crtc[0x1d] >> 7) & 1) << 19);
+@@ -1249,6 +1251,44 @@
+         svga->vram_display_mask = (svga->crtc[0x1b] & 2) ? gd5429->vram_mask : 0x3ffff;
+ }
+ 
++static void gd5429_adjust_panning(svga_t *svga)
++{
++    gd5429_t *gd5429 = (gd5429_t *)svga->p;
++    int ar11 = svga->attrregs[0x13] & 7;
++    int src = 0, dst = 8;
++    switch (svga->bpp)
++    {
++        case 8:
++            if (svga->horizontal_linedbl) {
++                dst = 8 - ((ar11 & 3) << 1);
++            } else {
++                dst = 8 - ar11;
++            }
++            break;
++        case 15:
++        case 16:
++            dst = 8 - ((ar11 & 2) >> 1);
++            break;
++        case 24:
++            if (gd5429->type >= CL_TYPE_GD5446) {
++                dst = 8 - ((ar11 & 3) << 1);
++                if (ar11 >= 4) {
++                    src += 3;
++                }
++            } else {
++                src = ar11;
++            }
++            break;
++        case 32:
++            dst = 8 - (ar11 & 1);
++            break;
++    }
++
++    dst += 24;
++    svga->scrollcache_dst = dst;
++    svga->scrollcache_src = src;
++}
++
+ void gd5429_hwcursor_draw(svga_t *svga, int displine)
+ {
+         gd5429_t *gd5429 = (gd5429_t *)svga->p;
+@@ -1799,7 +1839,7 @@
+         else
+                 addr<<=2;
+ 
+-//        addr &= svga->decode_mask;
++        addr &= svga->decode_mask;
+ 
+         if (latch_addr >= svga->vram_max)
+         {
+@@ -2657,6 +2697,16 @@
+                 case 0x12: return 0x00;
+                 case 0x13: return gd5429->lfb_base >> 24;
+ 
++                case 0x14: return gd5429->mmio_base >> 0; /* mmio */
++                case 0x15: return gd5429->mmio_base >> 8;
++                case 0x16: return gd5429->mmio_base >> 16;
++                case 0x17: return gd5429->mmio_base >> 24;
++
++                case 0x18: return gd5429->gpio_base >> 0; /* gpio (revb) */
++                case 0x19: return gd5429->gpio_base >> 8;
++                case 0x1a: return gd5429->gpio_base >> 16;
++                case 0x1b: return gd5429->gpio_base >> 24;
++
+                 case 0x30: return gd5429->pci_regs[0x30] & 0x01; /*BIOS ROM address*/
+                 case 0x31: return 0x00;
+                 case 0x32: return gd5429->pci_regs[0x32];
+@@ -2690,6 +2740,64 @@
+                 gd5429_recalc_mapping(gd5429); 
+                 break;                
+ 
++#if 0
++                case 0x14:
++                gd5429->mmio_base &= 0xffffff00;
++                if (gd5429->type < CL_TYPE_GD5446B) {
++                    gd5429->mmio_base |= (val & (0x80|0x40|0x20)) << 0;
++                }
++                gd5429_recalc_mapping(gd5429);
++                break;
++                case 0x15:
++                gd5429->mmio_base &= 0xffff0000;
++                if (gd5429->type == CL_TYPE_GD5446B) {
++                    gd5429->mmio_base |= (val & 0xf0) << 8;
++                } else {
++                    gd5429->mmio_base |= (val & 0xff) << 8;
++                }
++                gd5429_recalc_mapping(gd5429);
++                break;
++                case 0x16:
++                gd5429->mmio_base &= 0xff00ff00;
++                gd5429->mmio_base |= val << 16;
++                gd5429_recalc_mapping(gd5429);
++                break;
++                case 0x17:
++                gd5429->mmio_base &= 0x00ffff00;
++                gd5429->mmio_base |= val << 24;
++                gd5429_recalc_mapping(gd5429);
++                break;
++
++                case 0x18:
++                gd5429->gpio_base &= 0xffffff00;
++                if (gd5429->type >= CL_TYPE_GD5446B) {
++                    gd5429->gpio_base |= (val & (0x80|0x40|0x20)) << 0;
++                    gd5429_recalc_mapping(gd5429);
++                }
++                break;
++                case 0x19:
++                gd5429->gpio_base &= 0xffff0000;
++                if (gd5429->type >= CL_TYPE_GD5446B) {
++                    gd5429->gpio_base |= (val & 0xf0) << 8;
++                }
++                gd5429_recalc_mapping(gd5429);
++                break;
++                case 0x1a:
++                gd5429->gpio_base &= 0xff00ff00;
++                if (gd5429->type >= CL_TYPE_GD5446B) {
++                    gd5429->gpio_base |= val << 16;
++                    gd5429_recalc_mapping(gd5429);
++                }
++                break;
++                case 0x1b:
++                gd5429->gpio_base &= 0x00ffff00;
++                if (gd5429->type >= CL_TYPE_GD5446B) {
++                    gd5429->gpio_base |= val << 24;
++                    gd5429_recalc_mapping(gd5429);
++                }
++                break;
++#endif
++
+                 case 0x30: case 0x32: case 0x33:
+                 gd5429->pci_regs[addr] = val;
+                 if (gd5429->pci_regs[0x30] & 0x01)
+@@ -2734,7 +2842,8 @@
+                    gd5429_hwcursor_draw,
+                    gd5429_overlay_draw);
+ 
+-        gd5429->svga.vblank_start = gd5429_vblank_start;
++        gd5429->svga.vsync_callback = gd5429_vblank_start;
++        gd5429->svga.adjust_panning = gd5429_adjust_panning;
+ 
+         mem_mapping_set_handlerx(&gd5429->svga.mapping, gd5429_read, gd5429_readw, gd5429_readl, gd5429_write, gd5429_writew, gd5429_writel);
+         mem_mapping_set_px(&gd5429->svga.mapping, gd5429);
+@@ -2865,11 +2974,18 @@
+ }
+ static void *gd5434_vlb_swapped_init()
+ {
+-    gd5429_t *gd5429 = (gd5429_t *)cl_init(CL_TYPE_GD5434, "PicccoSD64", -1, 0);
++    gd5429_t *gd5429 = (gd5429_t *)cl_init(CL_TYPE_GD5434, "CL", -1, 0);
+     has_vlb = 1;
+     gd5429->svga.swaprb = 1;
+     return gd5429;
+ }
++static void *gd5434_vlb_init()
++{
++    gd5429_t *gd5429 = (gd5429_t *)cl_init(CL_TYPE_GD5434, "CL", -1, 0);
++    has_vlb = 1;
++    gd5429->svga.swaprb = 0;
++    return gd5429;
++}
+ static void *gd5446_init()
+ {
+     PCI = 1;
+@@ -3175,6 +3291,19 @@
+         gd5434_config
+ };
+ 
++device_t gd5434_vlb_device =
++{
++    "Cirrus Logic GD5434",
++    0,
++    gd5434_vlb_init,
++    gd5429_close,
++    gd5434_available,
++    gd5429_speed_changed,
++    gd5429_force_redraw,
++    gd5429_add_status_info,
++    gd5434_config
++};
++
+ device_t gd5434_vlb_swapped_device =
+ {
+     "Cirrus Logic GD5434",
+@@ -3212,4 +3341,4 @@
+     gd5429_force_redraw,
+     gd5429_add_status_info,
+     gd5434_config
+-};
+\ No newline at end of file
++};
+--- a/sources/src/pcem/vid_s3.cpp
++++ b/sources/src/pcem/vid_s3.cpp
+@@ -2847,7 +2847,7 @@
+                 svga->crtc[0x36] = 1 | (3 << 2) | (1 << 4) | (vram_sizes[vram] << 5);
+         svga->crtc[0x37] = 1 | (7 << 5);
+         
+-        svga->vblank_start = s3_vblank_start;
++        svga->vsync_callback = s3_vblank_start;
+ 
+         s3_io_set(s3);
+ 
+@@ -2953,6 +2953,22 @@
+ 
+ #endif
+ 
++void *s3_trio64_init()
++{
++    s3_t *s3 = (s3_t*)s3_init("86c764x1.bin", S3_TRIO64);
++
++    s3->id = 0xe1; /*Trio64*/
++    s3->id_ext = s3->id_ext_pci = 0x11;
++    s3->packed_mmio = 1;
++
++    s3->getclock = s3_trio64_getclock;
++    s3->getclock_p = s3;
++    s3->svga.fb_only = -1;
++
++    return s3;
++}
++
++
+ void *s3_cybervision_init()
+ {
+     s3_t *s3 = (s3_t*)s3_init("86c764x1.bin", S3_TRIO64);
+@@ -3204,6 +3220,19 @@
+     s3_close,
+     NULL,
+     s3_speed_changed,
++    s3_force_redraw,
++    s3_add_status_info,
++    NULL
++};
++
++device_t s3_trio64_device =
++{
++    "S3Trio64",
++    0,
++    s3_trio64_init,
++    s3_close,
++    NULL,
++    s3_speed_changed,
+     s3_force_redraw,
+     s3_add_status_info,
+     NULL
+--- a/sources/src/pcem/vid_s3_virge.cpp
++++ b/sources/src/pcem/vid_s3_virge.cpp
+@@ -785,15 +785,17 @@
+                         break;
+                 }
+                 virge->linear_base &= ~(virge->linear_size - 1);
+-//                pclog("%08X %08X  %02X %02X %02X\n", linear_base, linear_size, crtc[0x58], crtc[0x59], crtc[0x5a]);
++                //pclog("%08X %08X  %02X %02X %02X\n", virge->linear_base, virge->linear_size, svga->crtc[0x58], svga->crtc[0x59], svga->crtc[0x5a]);
+                 pclog("Linear framebuffer at %08X size %08X\n", virge->linear_base, virge->linear_size);
+                 if (virge->linear_base == 0xa0000)
+                 {
+                         mem_mapping_set_addrx(&svga->mapping, 0xa0000, 0x10000);
+                         mem_mapping_disablex(&virge->linear_mapping);
+                 }
+-                else
+-                        mem_mapping_set_addrx(&virge->linear_mapping, virge->linear_base, virge->linear_size);
++                else {
++                    virge->linear_base &= 0xfc000000;
++                    mem_mapping_set_addrx(&virge->linear_mapping, virge->linear_base, virge->linear_size);
++                }
+                 svga->fb_only = 1;
+         }
+         else
+@@ -1556,17 +1558,17 @@
+                 svga->fullchange = changeframecount;
+                 break;
+                 case 0x81d0:
+-                virge->streams.sec_fb0 = val;
++                virge->streams.sec_fb0 = val & 0x3fffff;
+                 svga_recalctimings(svga);
+                 svga->fullchange = changeframecount;
+                 break;
+                 case 0x81d4:
+-                virge->streams.sec_fb1 = val;
++                virge->streams.sec_fb1 = val & 0x3fffff;
+                 svga_recalctimings(svga);
+                 svga->fullchange = changeframecount;
+                 break;
+                 case 0x81d8:
+-                virge->streams.sec_stride = val;
++                virge->streams.sec_stride = val & 0xfff;
+                 svga_recalctimings(svga);
+                 svga->fullchange = changeframecount;
+                 break;
+@@ -2424,8 +2426,9 @@
+                 }
+                 break;
+ 
+-                default:
+-                fatal("s3_virge_bitblt : blit command %i %08x\n", (virge->s3d.cmd_set >> 27) & 0xf, virge->s3d.cmd_set);
++                // Amiga NetBSD has a bug: it writes %0111 instead of %1111 (NOP)
++                //default:
++                //fatal("s3_virge_bitblt : blit command %i %08x\n", (virge->s3d.cmd_set >> 27) & 0xf, virge->s3d.cmd_set);
+         }
+ }
+ 
+@@ -3960,7 +3963,7 @@
+                    s3_virge_in, s3_virge_out,
+                    s3_virge_hwcursor_draw,
+                    s3_virge_overlay_draw);
+-        virge->svga.vblank_start = s3_virge_vblank_start;
++        virge->svga.vsync_callback = s3_virge_vblank_start;
+ 
+         rom_init(&virge->bios_rom, "s3virge.bin", 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
+         if (PCI)
+@@ -4059,7 +4062,7 @@
+                    s3_virge_in, s3_virge_out,
+                    s3_virge_hwcursor_draw,
+                    s3_virge_overlay_draw);
+-        virge->svga.vblank_start = s3_virge_vblank_start;
++        virge->svga.vsync_callback = s3_virge_vblank_start;
+ 
+         rom_init(&virge->bios_rom, "86c375_1.bin", 0xc0000, 0x8000, 0x7fff, 0, MEM_MAPPING_EXTERNAL);
+         if (PCI)
+--- a/sources/src/pcem/vid_sc1502x_ramdac.c
++++ b/sources/src/pcem/vid_sc1502x_ramdac.c
+@@ -18,7 +18,7 @@
+  *          Copyright 2008-2018 Sarah Walker.
+  *          Copyright 2016-2018 Miran Grca.
+  */
+-#include <memory>
++#include <stdlib.h> /* PEEKaboo: was <memory>, for malloc */
+ #include "ibm.h"
+ #include "mem.h"
+ #include "video.h"
+--- a/sources/src/pcem/vid_svga.cpp
++++ b/sources/src/pcem/vid_svga.cpp
+@@ -24,7 +24,7 @@
+ bool svga_on(void *p)
+ {
+     svga_t *svga = (svga_t*)p;
+-    return svga->scrblank == 0 && svga->hdisp >= 128;
++    return svga->scrblank == 0 && svga->hdisp >= 80 && (svga->crtc[0x17] & 0x80);
+ }
+ 
+ int svga_get_vtotal(void *p)
+@@ -170,6 +170,7 @@
+                         svga->vgapal[svga->dac_write].r = svga->dac_r;
+                         svga->vgapal[svga->dac_write].g = svga->dac_g;
+                         svga->vgapal[svga->dac_write].b = val; 
++                        //pclog("%d: %02x %02x %02x\n", svga->dac_write, svga->dac_r, svga->dac_g, val);
+                         if (svga->ramdac_type == RAMDAC_8BIT)
+                                 svga->pallook[svga->dac_write] = makecol32(svga->vgapal[svga->dac_write].r, svga->vgapal[svga->dac_write].g, svga->vgapal[svga->dac_write].b);
+                         else
+@@ -498,6 +499,16 @@
+                 if (svga->render == svga_render_32bpp_highres)
+                     svga->render = svga_render_32bpp_lowres;
+             }
++            if (svga->swaprb) {
++                if (svga->render == svga_render_24bpp_lowres)
++                    svga->render = svga_render_24bpp_lowres_swaprb;
++                if (svga->render == svga_render_24bpp_highres)
++                    svga->render = svga_render_24bpp_highres_swaprb;
++                if (svga->render == svga_render_32bpp_lowres)
++                    svga->render = svga_render_32bpp_lowres_swaprb;
++                if (svga->render == svga_render_32bpp_highres)
++                    svga->render = svga_render_32bpp_highres_swaprb;
++            }
+         }
+ 
+         crtcconst = svga->clock * svga->char_width;
+@@ -552,6 +563,16 @@
+                         svga->hwcursor_oddeven = 1;
+                 }
+ 
++                if (svga->displine == ((svga->dac_hwcursor_latch.y < 0) ? 0 : svga->dac_hwcursor_latch.y) && svga->dac_hwcursor_latch.ena) {
++                    svga->dac_hwcursor_on = svga->dac_hwcursor_latch.ysize - svga->dac_hwcursor_latch.yoff;
++                    svga->dac_hwcursor_oddeven = 0;
++                }
++
++                if (svga->displine == (((svga->dac_hwcursor_latch.y < 0) ? 0 : svga->dac_hwcursor_latch.y) + 1) && svga->dac_hwcursor_latch.ena && svga->interlace) {
++                    svga->dac_hwcursor_on = svga->dac_hwcursor_latch.ysize - (svga->dac_hwcursor_latch.yoff + 1);
++                    svga->dac_hwcursor_oddeven = 1;
++                }
++
+                 if (svga->displine == svga->overlay_latch.y && svga->overlay_latch.ena)
+                 {
+                         svga->overlay_on = svga->overlay_latch.ysize - svga->overlay_latch.yoff;
+@@ -580,7 +601,7 @@
+                                 video_wait_for_buffer();
+                         }
+                         
+-                        if (svga->hwcursor_on || svga->overlay_on)
++                        if (svga->hwcursor_on || svga->dac_hwcursor_on || svga->overlay_on)
+                                 svga->changedvram[svga->ma >> 12] = svga->changedvram[(svga->ma >> 12) + 1] = svga->interlace ? 3 : 2;
+                       
+                         if (!svga->override)
+@@ -595,7 +616,7 @@
+                                         svga->overlay_on--;
+                         }
+ 
+-                        if (svga->hwcursor_on)
++                        if (svga->hwcursor_on && svga->hwcursor_draw)
+                         {
+                                 if (!svga->override)
+                                         svga->hwcursor_draw(svga, svga->displine);
+@@ -603,6 +624,14 @@
+                                 if (svga->hwcursor_on && svga->interlace)
+                                         svga->hwcursor_on--;
+                         }
++                        if (svga->dac_hwcursor_on && svga->dac_hwcursor_draw)
++                        {
++                            if (!svga->override)
++                                svga->dac_hwcursor_draw(svga, svga->displine);
++                            svga->dac_hwcursor_on--;
++                            if (svga->dac_hwcursor_on && svga->interlace)
++                                svga->dac_hwcursor_on--;
++                        }
+ 
+                         if (svga->lastline < svga->displine) 
+                                 svga->lastline = svga->displine;
+@@ -683,14 +712,14 @@
+ //                               pclog("VC split\n");
+                                 svga->ma = svga->maback = 0;
+                                 svga->sc = 0;
+-                                if (svga->attrregs[0x10] & 0x20)
+-                                        svga->scrollcache = 0;
++                                if (svga->attrregs[0x10] & 0x20) {
++                                        svga->scrollcache_dst = svga->scrollcache_dst_reset;
++                                        svga->scrollcache_src = 0;
++                                }
+                         }
+                 }
+                 if (svga->vc == svga->dispend)
+                 {
+-                        if (svga->vblank_start)
+-                                svga->vblank_start(svga);
+ //                        pclog("VC dispend\n");
+                         svga->dispon=0;
+                         if (svga->crtc[10] & 0x20) svga->cursoron = 0;
+@@ -783,9 +812,35 @@
+                                 }
+                             }
+                         }
+-//                        if (svga_interlace && oddeven) ma=maback=ma+(svga_rowoffset<<2);
++
++                        int scrollcache = svga->attrregs[0x13] & 7;
++                        if (svga->render == svga_render_4bpp_highres ||
++                            svga->render == svga_render_2bpp_highres) {
++                            svga->scrollcache_dst = (8 - scrollcache) + 24;
++                        } else if (svga->render == svga_render_4bpp_lowres ||
++                            svga->render == svga_render_2bpp_lowres) {
++                            svga->scrollcache_dst = ((8 - scrollcache) << 1) + 16;
++                        } else if (svga->render == svga_render_16bpp_highres ||
++                            svga->render == svga_render_15bpp_highres ||
++                            svga->render == svga_render_8bpp_highres ||
++                            svga->render == svga_render_32bpp_highres ||
++                            svga->render == svga_render_32bpp_highres_swaprb ||
++                            svga->render == svga_render_ABGR8888_highres ||
++                            svga->render == svga_render_RGBA8888_highres) {
++                            svga->scrollcache_dst = (8 - ((scrollcache & 6) >> 1)) + 24;
++                        } else {
++                            svga->scrollcache_dst = (8 - (scrollcache & 6)) + 24;
++                        }
++                        svga->scrollcache_src = 0;
++                        svga->scrollcache_dst_reset = svga->scrollcache_dst;
++
++                        if (svga->adjust_panning) {
++                            svga->adjust_panning(svga);
++                        }
++
++//                      if (svga_interlace && oddeven) ma=maback=ma+(svga_rowoffset<<2);
+                         
+-//                        pclog("Addr %08X vson %03X vsoff %01X  %02X %02X %02X %i %i\n",ma,svga_vsyncstart,crtc[0x11]&0xF,crtc[0xD],crtc[0xC],crtc[0x33], svga_interlace, oddeven);
++//                      pclog("Addr %08X vson %03X vsoff %01X  %02X %02X %02X %i %i\n",ma,svga_vsyncstart,crtc[0x11]&0xF,crtc[0xD],crtc[0xC],crtc[0x33], svga_interlace, oddeven);
+ 
+                         if (svga->vsync_callback)
+                                 svga->vsync_callback(svga);
+@@ -801,17 +856,23 @@
+                         svga->sc = svga->crtc[8] & 0x1f;
+                         svga->dispon = 1;
+                         svga->displine = (svga->interlace && svga->oddeven) ? 1 : 0;
+-                        svga->scrollcache = svga->attrregs[0x13] & 7;
+                         svga->linecountff = 0;
+                         
+                         svga->hwcursor_on = 0;
+                         svga->hwcursor_latch = svga->hwcursor;
+ 
++                        svga->dac_hwcursor_on = 0;
++                        svga->dac_hwcursor_latch = svga->dac_hwcursor;
++
+                         svga->overlay_on = 0;
+                         svga->overlay_latch = svga->overlay;
++
++
+ //                        pclog("Latch HWcursor addr %08X\n", svga_hwcursor_latch.addr);
+                         
+ //                        pclog("ADDR %08X\n",hwcursor_addr);
++
++                          //pclog("%08x %d %d %d\n", svga->ma_latch, svga->attrregs[0x13] & 7, svga->scrollcache_src, svga->scrollcache_dst);
+                 }
+                 if (svga->sc == (svga->crtc[10] & 31)) 
+                         svga->con = 1;
+--- a/sources/src/pcem/vid_svga_render.cpp
++++ b/sources/src/pcem/vid_svga_render.cpp
+@@ -48,7 +48,7 @@
+         
+         if (svga->fullchange)
+         {
+-                int offset = ((8 - svga->scrollcache) << 1) + 16;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 int x, xx;
+                 int drawcursor;
+@@ -115,7 +115,7 @@
+         
+         if (svga->fullchange)
+         {
+-                int offset = (8 - svga->scrollcache) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 int x, xx;
+                 int drawcursor;
+@@ -182,7 +182,7 @@
+         
+         if (svga->fullchange)
+         {
+-                int offset = (8 - svga->scrollcache) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 int x, xx;
+                 int drawcursor;
+@@ -318,7 +318,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = ((8 - svga->scrollcache) << 1) + 16;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -356,7 +356,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - svga->scrollcache) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -392,7 +392,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = ((8 - svga->scrollcache) << 1) + 16;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -434,7 +434,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - svga->scrollcache) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+         
+                 if (svga->firstline_draw == 4000) 
+@@ -474,7 +474,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - (svga->scrollcache & 6)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -523,7 +523,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000)
+@@ -576,7 +576,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - (svga->scrollcache & 6)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -623,7 +623,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000) 
+@@ -677,7 +677,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - (svga->scrollcache & 6)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -724,7 +724,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000) 
+@@ -778,7 +778,8 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - (svga->scrollcache & 6)) + 24;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000) 
+@@ -791,7 +792,7 @@
+                         
+                             for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
+                             {
+-                                uint32_t fg = svga->vram[svga->ma + 2] | (svga->vram[svga->ma + 1] << 8) | (svga->vram[svga->ma + 0] << 16);
++                                uint32_t fg = svga->vram[svga->ma + shift + 2] | (svga->vram[svga->ma + shift + 1] << 8) | (svga->vram[svga->ma + shift + 0] << 16);
+                                 svga->ma += 3;
+                                 svga->ma &= svga->vram_display_mask;
+                                 p[0] = p[1] = fg;
+@@ -804,9 +805,9 @@
+                         
+                             for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
+                             {
+-                                    uint32_t dat0 = *(uint32_t *)(&svga->vram[svga->ma & svga->vram_display_mask]);
+-                                    uint32_t dat1 = *(uint32_t *)(&svga->vram[(svga->ma + 4) & svga->vram_display_mask]);
+-                                    uint32_t dat2 = *(uint32_t *)(&svga->vram[(svga->ma + 8) & svga->vram_display_mask]);
++                                    uint32_t dat0 = *(uint32_t *)(&svga->vram[(svga->ma + shift) & svga->vram_display_mask]);
++                                    uint32_t dat1 = *(uint32_t *)(&svga->vram[(svga->ma + shift + 4) & svga->vram_display_mask]);
++                                    uint32_t dat2 = *(uint32_t *)(&svga->vram[(svga->ma + shift + 8) & svga->vram_display_mask]);
+ 
+                                     p[0] = p[1] = dat0 & 0xffffff;
+                                     p[2] = p[3] = (dat0 >> 24) | ((dat1 & 0xffff) << 8);
+@@ -826,11 +827,11 @@
+                                 uint32_t addr;
+ 
+                                 addr = svga->remap_func(svga, svga->ma);
+-                                dat0 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat0 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+                                 addr = svga->remap_func(svga, svga->ma + 4);
+-                                dat1 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat1 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+                                 addr = svga->remap_func(svga, svga->ma + 8);
+-                                dat2 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat2 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+ 
+                                 p[0] = p[1] = dat0 & 0xffffff;
+                                 p[2] = p[3] = (dat0 >> 24) | ((dat1 & 0xffff) << 8);
+@@ -844,6 +845,50 @@
+         }
+ }
+ 
++void svga_render_24bpp_lowres_swaprb(svga_t *svga)
++{
++        uint32_t changed_addr = svga->remap_func(svga, svga->ma);
++
++        if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
++        {
++                int x;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
++                uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
++
++                if (svga->firstline_draw == 4000) 
++                        svga->firstline_draw = svga->displine;
++                svga->lastline_draw = svga->displine;
++
++                if (!svga->remap_required)
++                {
++                            for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
++                            {
++                                uint32_t fg = svga->vram[svga->ma + shift + 2] | (svga->vram[svga->ma + shift + 1] << 8) | (svga->vram[svga->ma + shift + 0] << 16);
++                                svga->ma += 3;
++                                svga->ma &= svga->vram_display_mask;
++                                p[0] = p[1] = fg;
++                                p += 2;
++                            }
++                }
++                else
++                {
++                            for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
++                            {
++                                uint32_t addr;
++
++                                addr = svga->remap_func(svga, svga->ma);
++                                uint32_t fg = svga->vram[addr + shift + 2] | (svga->vram[addr + shift + 1] << 8) | (svga->vram[addr + shift + 0] << 16);
++                                svga->ma += 3;
++                                svga->ma &= svga->vram_display_mask;
++                                p[0] = p[1] = fg;
++                                p += 2;
++                            }
++                }
++        }
++}
++
++
+ void svga_render_24bpp_highres(svga_t *svga)
+ {
+         uint32_t changed_addr = svga->remap_func(svga, svga->ma);
+@@ -851,7 +896,8 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -862,9 +908,9 @@
+                 {
+                         for (x = 0; x <= svga->hdisp; x += 4)
+                         {
+-                                uint32_t dat0 = *(uint32_t *)(&svga->vram[svga->ma & svga->vram_display_mask]);
+-                                uint32_t dat1 = *(uint32_t *)(&svga->vram[(svga->ma + 4) & svga->vram_display_mask]);
+-                                uint32_t dat2 = *(uint32_t *)(&svga->vram[(svga->ma + 8) & svga->vram_display_mask]);
++                                uint32_t dat0 = *(uint32_t *)(&svga->vram[(svga->ma + shift) & svga->vram_display_mask]);
++                                uint32_t dat1 = *(uint32_t *)(&svga->vram[(svga->ma + shift + 4) & svga->vram_display_mask]);
++                                uint32_t dat2 = *(uint32_t *)(&svga->vram[(svga->ma + shift + 8) & svga->vram_display_mask]);
+ 
+                                 *p++ = dat0 & 0xffffff;
+                                 *p++ = (dat0 >> 24) | ((dat1 & 0xffff) << 8);
+@@ -882,11 +928,11 @@
+                                 uint32_t addr;
+ 
+                                 addr = svga->remap_func(svga, svga->ma);
+-                                dat0 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat0 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+                                 addr = svga->remap_func(svga, svga->ma + 4);
+-                                dat1 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat1 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+                                 addr = svga->remap_func(svga, svga->ma + 8);
+-                                dat2 = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat2 = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+ 
+                                 *p++ = dat0 & 0xffffff;
+                                 *p++ = (dat0 >> 24) | ((dat1 & 0xffff) << 8);
+@@ -900,6 +946,46 @@
+         }
+ }
+ 
++void svga_render_24bpp_highres_swaprb(svga_t *svga)
++{
++        uint32_t changed_addr = svga->remap_func(svga, svga->ma);
++
++        if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
++        {
++                int x;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
++                uint32_t *p = &((uint32_t*)buffer32->line[svga->displine])[offset];
++                
++                if (svga->firstline_draw == 4000) 
++                        svga->firstline_draw = svga->displine;
++                svga->lastline_draw = svga->displine;
++
++                if (!svga->remap_required)
++                {
++                        for (x = 0; x <= svga->hdisp; x++)
++                        {
++                                uint32_t fg = svga->vram[svga->ma + shift + 2] | (svga->vram[svga->ma + shift + 1] << 8) | (svga->vram[svga->ma + shift + 0] << 16);
++                                svga->ma += 3;
++                                svga->ma &= svga->vram_display_mask;
++                                *p++ = fg;
++                        }
++                }
++                else
++                {
++                        for (x = 0; x <= svga->hdisp; x += 4)
++                        {
++                                uint32_t addr = svga->remap_func(svga, svga->ma);
++                                uint32_t fg = svga->vram[addr + shift + 2] | (svga->vram[addr + shift + 1] << 8) | (svga->vram[addr + shift + 0] << 16);
++                                svga->ma += 3;
++                                svga->ma &= svga->vram_display_mask;
++                                *p++ = fg;
++                        }
++                }
++                svga->ma &= svga->vram_display_mask;
++        }
++}
++
+ void svga_render_32bpp_lowres(svga_t *svga)
+ {
+         uint32_t changed_addr = svga->remap_func(svga, svga->ma);
+@@ -907,7 +993,8 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - (svga->scrollcache & 6)) + 24;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000) 
+@@ -918,7 +1005,7 @@
+                 {
+                         for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
+                         {
+-                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + (x << 2)) & svga->vram_display_mask]);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + shift + (x << 2)) & svga->vram_display_mask]);
+                                 *p++ = dat & 0xffffff;
+                                 *p++ = dat & 0xffffff;
+                         }
+@@ -928,7 +1015,7 @@
+                 {
+                         for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
+                         {
+-                                uint32_t addr = svga->remap_func(svga, svga->ma);
++                                uint32_t addr = svga->remap_func(svga, svga->ma + shift);
+                                 uint32_t dat = *(uint32_t *)(&svga->vram[addr]);
+                                 *p++ = dat & 0xffffff;
+                                 *p++ = dat & 0xffffff;
+@@ -939,8 +1026,49 @@
+         }
+ }
+ 
+-/*72%
+-  91%*/
++void svga_render_32bpp_lowres_swaprb(svga_t *svga)
++{
++        uint32_t changed_addr = svga->remap_func(svga, svga->ma);
++
++        if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
++        {
++                int x;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
++                uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
++
++                if (svga->firstline_draw == 4000) 
++                        svga->firstline_draw = svga->displine;
++                svga->lastline_draw = svga->displine;
++
++                if (!svga->remap_required)
++                {
++                        for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
++                        {
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + shift + (x << 2)) & svga->vram_display_mask]);
++                                dat = ((dat & 0xff0000) >> 16) | ((dat & 0x0000ff) << 16) | ((dat & 0x00ff00));
++                                *p++ = dat & 0xffffff;
++                                *p++ = dat & 0xffffff;
++                        }
++                        svga->ma += x * 4;
++                }
++                else
++                {
++                        for (x = 0; x <= svga->hdisp << svga->horizontal_linedbl; x++)
++                        {
++                                uint32_t addr = svga->remap_func(svga, svga->ma + shift);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[addr]);
++                                dat = ((dat & 0xff0000) >> 16) | ((dat & 0x0000ff) << 16) | ((dat & 0x00ff00));
++                                *p++ = dat & 0xffffff;
++                                *p++ = dat & 0xffffff;
++                                svga->ma += 4;
++                        }
++                }
++                svga->ma &= svga->vram_display_mask;
++        }
++}
++
++
+ void svga_render_32bpp_highres(svga_t *svga)
+ {
+         uint32_t changed_addr = svga->remap_func(svga, svga->ma);
+@@ -948,7 +1076,8 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+                 
+                 if (svga->firstline_draw == 4000) 
+@@ -959,7 +1088,7 @@
+                 {
+                         for (x = 0; x <= svga->hdisp; x++)
+                         {
+-                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + (x << 2)) & svga->vram_display_mask]);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + shift + (x << 2)) & svga->vram_display_mask]);
+                                 *p++ = dat & 0xffffff;
+                         }
+                         svga->ma += x * 4;
+@@ -968,7 +1097,7 @@
+                 {
+                         for (x = 0; x <= svga->hdisp; x++)
+                         {
+-                                uint32_t addr = svga->remap_func(svga, svga->ma);
++                                uint32_t addr = svga->remap_func(svga, svga->ma + shift);
+                                 uint32_t dat = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
+                                 *p++ = dat & 0xffffff;
+                                 svga->ma += 4;
+@@ -979,6 +1108,48 @@
+         }
+ }
+ 
++void svga_render_32bpp_highres_swaprb(svga_t *svga)
++{
++        uint32_t changed_addr = svga->remap_func(svga, svga->ma);
++
++        if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
++        {
++                int x;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
++                uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
++                
++                if (svga->firstline_draw == 4000) 
++                        svga->firstline_draw = svga->displine;
++                svga->lastline_draw = svga->displine;
++
++                if (!svga->remap_required)
++                {
++                        for (x = 0; x <= svga->hdisp; x++)
++                        {
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + shift + (x << 2)) & svga->vram_display_mask]);
++                                dat = ((dat & 0xff0000) >> 16) | ((dat & 0x0000ff) << 16) | ((dat & 0x00ff00));
++                                *p++ = dat & 0xffffff;
++                        }
++                        svga->ma += x * 4;
++                }
++                else
++                {
++                        for (x = 0; x <= svga->hdisp; x++)
++                        {
++                                uint32_t addr = svga->remap_func(svga, svga->ma + shift);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                dat = ((dat & 0xff0000) >> 16) | ((dat & 0x0000ff) << 16) | ((dat & 0x00ff00));
++                                *p++ = dat & 0xffffff;
++                                svga->ma += 4;
++                        }
++                }
++
++                svga->ma &= svga->vram_display_mask;
++        }
++}
++
++
+ void svga_render_ABGR8888_highres(svga_t *svga)
+ {
+         uint32_t changed_addr = svga->remap_func(svga, svga->ma);
+@@ -986,7 +1157,8 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
++                int shift = svga->scrollcache_src;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000)
+@@ -997,7 +1169,7 @@
+                 {
+                         for (x = 0; x <= svga->hdisp; x++)
+                         {
+-                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + (x << 2)) & svga->vram_display_mask]);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(svga->ma + shift + (x << 2)) & svga->vram_display_mask]);
+                                 *p++ = ((dat & 0xff0000) >> 16) | (dat & 0x00ff00) | ((dat & 0x0000ff) << 16);
+                         }
+                         svga->ma += x * 4;
+@@ -1007,7 +1179,7 @@
+                         for (x = 0; x <= svga->hdisp; x++)
+                         {
+                                 uint32_t addr = svga->remap_func(svga, svga->ma);
+-                                uint32_t dat = *(uint32_t *)(&svga->vram[addr & svga->vram_display_mask]);
++                                uint32_t dat = *(uint32_t *)(&svga->vram[(addr + shift) & svga->vram_display_mask]);
+                                 *p++ = ((dat & 0xff0000) >> 16) | (dat & 0x00ff00) | ((dat & 0x0000ff) << 16);
+                                 svga->ma += 4;
+                         }
+@@ -1024,7 +1196,7 @@
+         if (svga->changedvram[changed_addr >> 12] || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange)
+         {
+                 int x;
+-                int offset = (8 - ((svga->scrollcache & 6) >> 1)) + 24;
++                int offset = svga->scrollcache_dst;
+                 uint32_t *p = &((uint32_t *)buffer32->line[svga->displine])[offset];
+ 
+                 if (svga->firstline_draw == 4000)
+--- a/sources/src/pcem/vid_voodoo_banshee.cpp
++++ b/sources/src/pcem/vid_voodoo_banshee.cpp
+@@ -2839,7 +2839,7 @@
+                 break;
+         }
+ 
+-        banshee->svga.vblank_start = banshee_vblank_start;
++        banshee->svga.vsync_callback = banshee_vblank_start;
+ 
+         return banshee;
+ }
+--- a/sources/src/pcem/vid_voodoo_render.cpp
++++ b/sources/src/pcem/vid_voodoo_render.cpp
+@@ -1,5 +1,9 @@
+ 
++/* PEEKaboo: SSE2 is for the x86 recompiler's tables only, and that is not built here
++ * (NO_CODEGEN); an ARM build has no such header. */
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+ #include <emmintrin.h>
++#endif
+ 
+ #include <math.h>
+ #include <stddef.h>
+@@ -645,7 +649,9 @@
+                 state->tex_a[0] ^= 0xff;
+ }
+ 
+-#if (defined i386 || defined __i386 || defined __i386__ || defined _X86_ || defined WIN32 || defined _WIN32 || defined _WIN32) && !(defined __amd64__)
++#if defined(NO_CODEGEN) /* PEEKaboo: see vid_voodoo_render.h */
++int voodoo_recomp = 0;
++#elif (defined i386 || defined __i386 || defined __i386__ || defined _X86_ || defined WIN32 || defined _WIN32 || defined _WIN32) && !(defined __amd64__)
+ #include "vid_voodoo_codegen_x86.h"
+ #elif (defined __amd64__)
+ #include "vid_voodoo_codegen_x86-64.h"
+--- a/sources/src/pcem/vid_voodoo_render.h
++++ b/sources/src/pcem/vid_voodoo_render.h
+@@ -1,3 +1,7 @@
++/* PEEKaboo: the code generator is MSVC-only; GCC builds use the interpreted renderer. */
++#if defined(__LIBRETRO__) && !defined(NO_CODEGEN)
++#define NO_CODEGEN
++#endif
+ #if !(defined i386 || defined __i386 || defined __i386__ || defined _X86_ || defined WIN32 || defined _WIN32 || defined _WIN32) && !(defined __amd64__)
+ #define NO_CODEGEN
+ #endif
+--- /dev/null
++++ b/sources/src/include/uae_cxx.h
+@@ -0,0 +1,31 @@
++/* PEEKaboo: the hardware RTG boards are WinUAE's gfxboard.cpp and its PCem video chips, which
++ * are C++, in a core that is otherwise C. The C++ side reaches the core through the core's own
++ * headers wrapped in extern "C" (UAE_C_BEGIN / UAE_C_END), so what it calls and what calls it
++ * keep C linkage. sysdeps.h asks for C++ standard headers when it sees __cplusplus, which must
++ * not be read inside extern "C": this pulls them in first, outside it, so sysdeps.h finds them
++ * already included. Including <cwchar> here first also keeps wchar.h's stdio declarations ahead
++ * of libretro's file_stream_transforms.h, which redefines FILE as RFILE. */
++#ifndef UAE_CXX_H
++#define UAE_CXX_H
++
++#ifdef __cplusplus
++#include <cassert>
++#include <cerrno>
++#include <climits>
++#include <cmath>
++#include <cstdarg>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cwchar>
++#include <string>
++#define UAE_C_BEGIN extern "C" {
++#define UAE_C_END }
++#else
++#define UAE_C_BEGIN
++#define UAE_C_END
++#endif
++
++#endif
+--- /dev/null
++++ b/sources/src/gfxboard_hw.cpp
+@@ -0,0 +1,3 @@
++/* PEEKaboo: gfxboard.c built as C++ with the hardware RTG boards (see the head of gfxboard.c). */
++#define WITH_GFXBOARD_HARDWARE 1
++#include "gfxboard.c"
+--- /dev/null
++++ b/sources/src/gfxboard_host.cpp
+@@ -0,0 +1,120 @@
++/*
++ * PEEKaboo: what the hardware RTG boards (gfxboard_hw.cpp and the PCem chips) take from parts
++ * of WinUAE this core does not build: the x86 bridgeboards (x86.cpp and PCem's x86 machine -
++ * cpu.cpp, pit.cpp), the PCI bridges (pci.c, WITH_PCI) and the DraCo (draco.c, WITH_DRACO).
++ *
++ * Every answer here is what WinUAE itself gives a Zorro RTG board when no bridgeboard is
++ * configured: the PC clocks and the time-stamp counter stay 0 (setpitclock() is only called
++ * by a bridgeboard; the boards time themselves through pcemglue), the x86 I/O space is empty,
++ * and device_get_config_int() answers the video keys as x86.cpp does. Without the PCI bridges
++ * the PCI boards (Voodoo 3, ViRGE/Trio64/GD5446 PCI, Permedia 2 PCI) find no bridge and do not
++ * configure; without the DraCo the DraCo board's hooks do nothing.
++ */
++
++#include "uae_cxx.h"
++UAE_C_BEGIN
++#include "sysconfig.h"
++#include "sysdeps.h"
++#include "options.h"
++#include "memory.h"
++#include "autoconf.h"
++#include "gfxboard.h"
++#include "pci.h"
++#include "pci_hw.h"
++UAE_C_END
++
++#include "pcem/ibm.h"
++#include "pcem/cpu.h"
++#include "pcem/mem.h"
++#include "pcem/io.h"
++#include "pcem/video.h"
++#include "pcem/device.h"
++
++#ifdef PICASSO96
++
++/* pit.cpp and cpu.cpp: set by an x86 bridgeboard only. */
++float cpuclock;
++uint64_t VGACONST1, VGACONST2;
++uint64_t tsc;
++int has_vlb;
++
++/* od-win32: gfxboard.c's register logging asks whether the console is logging. */
++int console_logging;
++
++/* x86.cpp: device settings. The chips ask for the video keys; an ISA card's keys (addr, irq,
++ * dma, ...) are 0 as in WinUAE once no bridgeboard is being set up. */
++UAE_C_BEGIN
++extern int pcem_getvramsize(void);
++UAE_C_END
++
++int device_get_config_int(const char *s)
++{
++	if (!strcmp(s, "bilinear") || !strcmp(s, "dithering") || !strcmp(s, "dacfilter") ||
++		!strcmp(s, "recompiler"))
++		return 1;
++	if (!strcmp(s, "memory"))
++		return pcem_getvramsize() >> 20;
++	/* One render thread: the Voodoo's guest-visible busy state then follows the emulation
++	 * rather than how many host cores share the drawing (WinUAE uses up to 4). */
++	if (!strcmp(s, "render_threads"))
++		return 1;
++	return 0;
++}
++
++/* x86.cpp: the bridgeboard's I/O space. A Zorro board's chip registers are reached through
++ * the board's own address space (pcemglue's io_sethandlerx), never through these. */
++uint8_t portin(uint16_t portnum) { return 0xff; }
++uint16_t portin16(uint16_t portnum) { return 0xffff; }
++uint32_t portin32(uint16_t portnum) { return 0xffffffff; }
++void portout(uint16_t portnum, uint8_t v) {}
++void portout16(uint16_t portnum, uint16_t v) {}
++void portout32(uint16_t portnum, uint32_t v) {}
++
++void io_removehandler(uint16_t base, int size,
++	uint8_t (*inb)(uint16_t addr, void *priv),
++	uint16_t (*inw)(uint16_t addr, void *priv),
++	uint32_t (*inl)(uint16_t addr, void *priv),
++	void (*outb)(uint16_t addr, uint8_t val, void *priv),
++	void (*outw)(uint16_t addr, uint16_t val, void *priv),
++	void (*outl)(uint16_t addr, uint32_t val, void *priv),
++	void *priv)
++{
++}
++
++/* mem.cpp: the PC memory map (a VGA BIOS ROM's mapping). */
++void mem_mapping_enable(mem_mapping_t *mapping) {}
++
++UAE_C_BEGIN
++
++#ifndef WITH_X86
++/* x86.cpp: a VGA board's linear frame buffer in a bridgeboard's PC memory. */
++void x86_map_lfb(int v) {}
++#endif
++
++#ifndef WITH_PCI
++struct pci_bridge *pci_bridge_get(void) { return NULL; }
++struct pci_board_state *pci_board_add(struct pci_bridge *pcib, const struct pci_board *pci, int slot, int func, struct autoconfig_info *aci, void *userdata) { return NULL; }
++bool pci_validate_address(uaecptr addr, uae_u32 size, bool io) { return false; }
++#endif
++
++#ifndef WITH_DRACO
++void draco_svga_irq(bool state) {}
++void draco_bustimeout(uaecptr addr) {}
++#endif
++
++/* The A2410 (TMS34010, a2410.cpp) and the Harlequin and Rainbow II frame buffers
++ * (framebufferboards.c) are not built. Their entries in gfxboard.c's list refuse to configure,
++ * and every hook is safe to call on a board that did not. */
++static bool nofunc_init(struct autoconfig_info *aci) { return false; }
++static void nofunc_void(void *p) {}
++static bool nofunc_vsync(void *p, struct gfxboard_mode *mode) { return false; }
++static bool nofunc_toggle(void *p, int mode) { return false; }
++static void nofunc_configured(void *p, uae_u32 address) {}
++#define NOFUNC { nofunc_init, nofunc_void, nofunc_void, nofunc_void, nofunc_vsync, nofunc_void, nofunc_toggle, nofunc_configured }
++struct gfxboard_func a2410_func = NOFUNC;
++struct gfxboard_func harlequin_func = NOFUNC;
++struct gfxboard_func rainbowii_func = NOFUNC;
++
++UAE_C_END
++
++#endif

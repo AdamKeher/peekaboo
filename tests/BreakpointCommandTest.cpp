@@ -66,3 +66,33 @@ TEST(BreakpointCommand, RemoveCountOnlyEmitsHeadOnly)
     ASSERT_EQ(cmds.size(), 1u);
     EXPECT_EQ(cmds[0], "fr 19");
 }
+
+// Memory operands in a condition (core 1.119.0): every accepted spelling lands on the one form
+// the core's "fo" parser reads, registers pass through upper-cased, and junk is refused.
+TEST(BreakpointCommand, ConditionOperandMemoryForms)
+{
+    using adm::core::IsMemoryConditionOperand;
+    using adm::core::NormalizeConditionOperand;
+    EXPECT_EQ(NormalizeConditionOperand("MC00002"), "M00C00002.W");
+    EXPECT_EQ(NormalizeConditionOperand("m$c00002.l"), "M00C00002.L");
+    EXPECT_EQ(NormalizeConditionOperand("[$400]"), "M00000400.W");
+    EXPECT_EQ(NormalizeConditionOperand("[DFF006].B"), "M00DFF006.B");
+    EXPECT_EQ(NormalizeConditionOperand("d0"), "D0");
+    EXPECT_EQ(NormalizeConditionOperand("MSP"), "MSP"); // a register, not memory at $SP
+    EXPECT_FALSE(NormalizeConditionOperand("[$400"));
+    EXPECT_FALSE(NormalizeConditionOperand("M$400.Q"));
+    EXPECT_FALSE(NormalizeConditionOperand("M123456789"));
+    EXPECT_FALSE(NormalizeConditionOperand(""));
+    EXPECT_TRUE(IsMemoryConditionOperand(*NormalizeConditionOperand("[$400]")));
+    EXPECT_FALSE(IsMemoryConditionOperand("D0"));
+}
+
+// The memory operand rides through the smart breakpoint builder untouched.
+TEST(BreakpointCommand, MemoryConditionNode)
+{
+    auto cmds = BuildSmartBreakpointAddCommands("00070000", 19, /*condEnabled=*/true, "M00C00002.W",
+                                                "==", 0x4000, 0xFFFF, 18, 0);
+    ASSERT_EQ(cmds.size(), 2u);
+    EXPECT_EQ(cmds[0], "fo 18 M00C00002.W == 4000 FFFF");
+    EXPECT_EQ(cmds[1], "fo 19 PC == 00070000 FFFFFFFF 0 H18");
+}

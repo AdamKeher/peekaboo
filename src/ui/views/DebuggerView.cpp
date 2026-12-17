@@ -1,10 +1,12 @@
 #include "DebuggerView.h"
 #include "../../core/DebugFrame.h"
 #include "../../core/DebugSymbols.h"
+#include "../../core/EmulatorMemoryAccess.h"
 #include "../../core/MemoryAnnotations.h"
 #include "../../core/MemoryLocks.h"
 #include "../../core/SegListResolver.h"
 #include "../../core/StackUnwinder.h"
+#include "../../core/TraceProfile.h"
 #include "../AddressLink.h"
 #include "ARConsoleView.h"
 #include "BreakpointsView.h"
@@ -22,11 +24,10 @@
 #include "DebuggerMemoryView.h"
 #include "DebuggerSpritesView.h"
 #include "DebuggerTrainerView.h"
-#include "EmulatorHostHooks.h"
 #include "EmulatorView.h"
 #include "MemoryAnnotationsView.h"
 
-#include <nfd.h>
+#include "../../core/FileDialogs.h"
 
 #include <filesystem>
 #include <fstream>
@@ -50,16 +51,16 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
       m_checkpointsView(std::make_unique<DebuggerCheckpointsView>()),
       m_annotations(std::make_unique<core::MemoryAnnotations>()),
       m_locks(std::make_unique<core::MemoryLocks>()),
-      m_breakpointsView(std::make_unique<BreakpointsView>(emulatorView)),
-      m_consoleView(std::make_unique<ARConsoleView>(emulatorView, m_breakpointsView.get(),
+      m_breakpointsView(std::make_unique<BreakpointsView>(*emulatorView)),
+      m_consoleView(std::make_unique<ARConsoleView>(emulatorView, &m_breakpointsView->Model(),
                                                     m_annotations.get(), m_locks.get())),
-      m_disasmView(std::make_unique<DebuggerDisassemblyView>(emulatorView, m_breakpointsView.get(),
-                                                             m_annotations.get())),
+      m_disasmView(std::make_unique<DebuggerDisassemblyView>(
+          emulatorView, &m_breakpointsView->Model(), m_annotations.get())),
       m_annotationsView(std::make_unique<MemoryAnnotationsView>(m_annotations.get()))
 {
     // The copper view is constructed before the breakpoint store, so wire it up now to enable
     // the Copper-breakpoint gutter.
-    m_copperView->SetBreakpointsView(m_breakpointsView.get());
+    m_copperView->SetBreakpoints(&m_breakpointsView->Model());
 
     // Built here rather than in the initialiser list because it binds a member function: the
     // trainer window resolves anchors through the same MakeLockContext() everything else uses.
@@ -102,7 +103,7 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
     // Scrubber timeline "Break at this line" → arm a raster (beam) breakpoint.
     m_scrubberView->m_onBreakAtLine = [this](int vpos) {
         if (m_breakpointsView)
-            m_breakpointsView->SetBeamBreak(vpos, -1);
+            m_breakpointsView->Model().SetBeamBreak(vpos, -1);
     };
 
     // Scrubber blit hover/pin → forward to Application for the emulator destination overlay
@@ -174,7 +175,9 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
     };
 
     // Any console command could change breakpoint state — tell BreakpointsView to re-query.
-    m_consoleView->m_onAnyCommandExecuted = [this]() { m_breakpointsView->MarkNeedsRefresh(); };
+    m_consoleView->m_onAnyCommandExecuted = [this]() {
+        m_breakpointsView->Model().MarkNeedsRefresh();
+    };
 
     // Console PROFILE / CALLSTACK commands read the live profiler snapshot (assembled from
     // the disassembly Profile view + the frame scrubber's call-stack reconstruction).
@@ -206,7 +209,7 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
 
 void DebuggerView::BuildAddressContext()
 {
-    m_addrCtx.breakpoints = m_breakpointsView.get();
+    m_addrCtx.breakpoints = &m_breakpointsView->Model();
     m_addrCtx.annotations = m_annotations.get();
 
     m_addrCtx.jumpToMemory = [this](uint32_t addr, size_t len) {
@@ -222,7 +225,7 @@ void DebuggerView::BuildAddressContext()
     };
     m_addrCtx.runConsoleCommand = [this](const std::string& cmd) {
         m_consoleView->RunCommandLine(cmd);
-        m_breakpointsView->MarkNeedsRefresh();
+        m_breakpointsView->Model().MarkNeedsRefresh();
     };
     m_addrCtx.readLong = [this](uint32_t addr, uint32_t& out) {
         return m_consoleView->ReadMemoryLong(addr, out);
@@ -256,7 +259,7 @@ void DebuggerView::BuildAddressContext()
     m_symbolsView->SetAddressContext(&m_addrCtx);
     m_symbolsView->onLoadExecutable = [this]() {
         nfdchar_t* outPath = nullptr;
-        const nfdresult_t r = NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+        const nfdresult_t r = core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
         ImGui::GetIO().ClearInputKeys(); // the dialog blocks and can swallow key-up events
         if (r != NFD_OKAY || !outPath)
             return;
@@ -275,6 +278,20 @@ void DebuggerView::BuildAddressContext()
 
     // Checkpoints window and CP share the profile.
     m_checkpointsView->onReset = [this]() { m_checkpointProfile.Reset(); };
+    m_checkpointsView->isOnPicture = [this]() {
+        const RasterSettings& r = GetRasterSettings();
+        return r.enabled && r.showCheckpoints;
+    };
+    m_checkpointsView->setOnPicture = [this](bool on) {
+        RasterSettings r = GetRasterSettings();
+        r.showCheckpoints = on;
+        // Showing them needs the overlay itself; hiding them leaves the overlay as it was.
+        const bool turnOn = on && !r.enabled;
+        r.enabled = r.enabled || on;
+        SetRasterSettings(r);
+        if (turnOn && m_onShowCopperRasterChanged)
+            m_onShowCopperRasterChanged(true);
+    };
     m_consoleView->SetCheckpointProfile(&m_checkpointProfile);
 
     // Frame timing: the same hooks for the window, FT and get_frame_timing.
@@ -604,10 +621,15 @@ void DebuggerView::SetSourceDebugContext(adm::core::SourceDebugContext context)
         m_disasmView->SetFunctionSymbols(nullptr, nullptr, {});
         m_scrubberView->SetFunctionSymbols(nullptr, nullptr, nullptr, {});
     }
+    // With the placement: a bare-metal program has no SegList, and its functions resolve only
+    // through the sections attach_symbols placed.
+    core::ProgramPcToLink placement;
+    if (core::ContextPlacesProgram(m_sourceDebug))
+        placement = core::ContextToLink(m_sourceDebug);
     m_disasmView->SetFunctionSymbols(m_sourceDebug.symbols, m_sourceDebug.lines,
-                                     m_sourceDebug.segments);
+                                     m_sourceDebug.segments, placement);
     m_scrubberView->SetFunctionSymbols(m_sourceDebug.symbols, m_sourceDebug.lines,
-                                       m_sourceDebug.inlines, m_sourceDebug.segments);
+                                       m_sourceDebug.inlines, m_sourceDebug.segments, placement);
 }
 
 // Why the trace-derived call stack has nothing to show. Reported as a state rather than a
@@ -632,51 +654,7 @@ bool DebuggerView::ComputeLiveCallStack(core::UnwindResult& outResult, std::stri
     if (!emu || !m_emulatorView->IsRunning() || !m_emulatorView->IsPaused()) {
         return false;
     }
-
-    adm::AmigaEmulator::CpuState cpu{};
-    if (!m_emulatorView->GetCpuState(cpu)) {
-        return false;
-    }
-
-    core::ArMemoryAccess mem;
-    {
-        std::vector<core::ArMemoryAccess::Region> regions;
-        for (const auto& r : m_emulatorView->GetFreshMemoryRegions()) {
-            if (r.hostPtr)
-                regions.push_back({r.hostPtr, r.amigaAddr, r.size, r.name, r.writable});
-        }
-        mem.SetRegions(std::move(regions));
-    }
-
-    core::UnwindInputs in;
-    for (int i = 0; i < 8; ++i) {
-        in.regs.reg[static_cast<size_t>(core::kDwarfRegD0) + i] = cpu.d[i];
-        in.regs.reg[static_cast<size_t>(core::kDwarfRegA0) + i] = cpu.a[i];
-    }
-    in.regs.pc = cpu.pc;
-    in.readLong = [&mem](uint32_t addr, uint32_t& out) {
-        bool ok = false;
-        out = mem.ReadLong(addr, &ok);
-        return ok;
-    };
-    const core::SourceDebugContext* ctx = &m_sourceDebug;
-    in.toLink = [ctx](uint32_t addr) { return ctx->ToLink(addr); };
-    in.frames = m_sourceDebug.frames;
-    in.symbols = m_sourceDebug.symbols;
-    in.lines = m_sourceDebug.lines;
-    in.inlines = m_sourceDebug.inlines;
-
-    core::UnwindResult result = core::StackUnwinder::Unwind(in);
-
-    // Name the region the walk stopped in, so "no CFI beyond $00FC1A2E" can say
-    // "(Kickstart ROM)" rather than leaving the user to look the address up.
-    std::string region;
-    if (const auto* r = mem.FindRegion(result.stopPc)) {
-        region = r->name;
-    }
-    outResult = std::move(result);
-    outRegion = std::move(region);
-    return true;
+    return core::UnwindLiveCallStack(*emu, m_sourceDebug, outResult, outRegion);
 }
 
 void DebuggerView::UpdateLiveCallStack()
@@ -804,7 +782,7 @@ core::LockContext DebuggerView::MakeLockContext()
     if (!emu || !m_emulatorView->IsRunning())
         return ctx; // ctx.mem stays null, which every caller treats as "not now"
 
-    BuildEmulatorMemoryAccess(m_lockMem, emu);
+    core::BuildEmulatorMemoryAccess(m_lockMem, emu);
     ctx.mem = &m_lockMem;
     // Resolved fresh every time rather than cached: a program that has not loaded yet has
     // no seglist, and one that just did must not be resolved against the previous
@@ -898,6 +876,16 @@ void DebuggerView::DrawSpritesOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 s
     m_spritesView->DrawOverlay(dl, screenMin, screenMax);
 }
 
+void DebuggerView::SetReverseHooks(core::ReverseHooks hooks)
+{
+    m_cpuView->SetReverseHooks(std::move(hooks));
+}
+
+void DebuggerView::DrawBartmanOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax)
+{
+    m_bartmanView->DrawScreenOverlay(dl, screenMin, screenMax);
+}
+
 void DebuggerView::DrawOverlays(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax)
 {
     m_displayView->DrawOverlays(dl, screenMin, screenMax);
@@ -985,13 +973,13 @@ void DebuggerView::NavigateToDisassembly(uint32_t pc)
 void DebuggerView::SetBeamBreakAt(int vpos, int hpos)
 {
     if (m_breakpointsView)
-        m_breakpointsView->SetBeamBreak(vpos, hpos);
+        m_breakpointsView->Model().SetBeamBreak(vpos, hpos);
 }
 
 void DebuggerView::GetBeamBreak(int& outVpos, int& outHpos) const
 {
-    outVpos = m_breakpointsView ? m_breakpointsView->GetBeamVpos() : -1;
-    outHpos = m_breakpointsView ? m_breakpointsView->GetBeamHpos() : -1;
+    outVpos = m_breakpointsView ? m_breakpointsView->Model().GetBeamVpos() : -1;
+    outHpos = m_breakpointsView ? m_breakpointsView->Model().GetBeamHpos() : -1;
 }
 
 void DebuggerView::RevealBreakpointsWindow()
@@ -1068,20 +1056,6 @@ void DebuggerView::SetOnGetRecentFiles(std::function<std::vector<std::string>()>
 {
     if (m_consoleView)
         m_consoleView->m_onGetRecentFiles = std::move(cb);
-}
-
-void DebuggerView::SetStateSnapshotHooks(
-    std::function<std::string(const std::string&, bool, std::string&)> save,
-    std::function<std::string(const std::string&)> load,
-    std::function<bool(const std::string&)> remove,
-    std::function<std::vector<core::ArHost::StateEntry>()> list)
-{
-    if (!m_consoleView)
-        return;
-    m_consoleView->m_onSaveState = std::move(save);
-    m_consoleView->m_onLoadState = std::move(load);
-    m_consoleView->m_onDeleteState = std::move(remove);
-    m_consoleView->m_onListStates = std::move(list);
 }
 
 void DebuggerView::SetScrubberFrameTimeline(bool enabled, bool recording, uint64_t oldest,
@@ -1182,9 +1156,9 @@ void DebuggerView::SetOnGetOpenDocumentInfo(
 }
 
 void DebuggerView::SetHostMountCallbacks(
-    std::function<std::array<core::HostDirectoryMount, 2>()> configured,
-    std::function<std::array<core::HostDirectoryMount, 2>()> effective,
+    std::function<core::HostMountList()> configured, std::function<core::HostMountList()> effective,
     std::function<bool(const core::HostDirectoryMount&, std::string&)> set,
+    std::function<bool(core::HostMountDevice, std::string&)> remove,
     std::function<bool(std::string&)> apply, std::function<bool(core::HostMountDevice)> open,
     std::function<bool(core::HostMountDevice)> refresh)
 {
@@ -1193,6 +1167,7 @@ void DebuggerView::SetHostMountCallbacks(
     m_consoleView->m_onGetConfiguredHostMounts = std::move(configured);
     m_consoleView->m_onGetEffectiveHostMounts = std::move(effective);
     m_consoleView->m_onSetHostMount = std::move(set);
+    m_consoleView->m_onRemoveHostMount = std::move(remove);
     m_consoleView->m_onApplyHostMounts = std::move(apply);
     m_consoleView->m_onOpenHostMount = std::move(open);
     m_consoleView->m_onRefreshHostMount = std::move(refresh);
@@ -1247,6 +1222,19 @@ void DebuggerView::SetOnLineCoverage(
 {
     if (m_consoleView)
         m_consoleView->m_onLineCoverage = std::move(cb);
+}
+
+void DebuggerView::SetOnExportProfile(
+    std::function<nlohmann::json(const std::string&, const std::string&, uint64_t)> cb)
+{
+    if (m_consoleView)
+        m_consoleView->m_onExportProfile = std::move(cb);
+}
+
+void DebuggerView::SetFloppyHooks(core::ArHost::FloppyHooks hooks)
+{
+    if (m_consoleView)
+        *m_consoleView->m_floppyHooks = std::move(hooks);
 }
 
 void DebuggerView::SetOnTraceHistory(std::function<bool()> isOn, std::function<void(bool)> setOn)
@@ -1329,9 +1317,7 @@ std::optional<std::string> DebuggerView::SourceLineText(const std::string& dwarf
 
 void DebuggerView::NotifyDebugBreak()
 {
-    // First, so the hit is counted (and a one-shot gone) before anything reports the stop.
-    if (m_breakpointsView)
-        m_breakpointsView->OnDebugBreak();
+    // The machine has counted the hit (and removed a one-shot) before reporting the stop here.
     if (m_consoleView)
         m_consoleView->OnDebugBreak();
     // Snap the disassembly listing to the stopped PC so it shows where execution broke,

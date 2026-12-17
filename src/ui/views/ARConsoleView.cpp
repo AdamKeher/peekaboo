@@ -8,12 +8,13 @@
 #include <sstream>
 
 #include <fmt/format.h>
-#include <nfd.h>
+#include "../../core/FileDialogs.h"
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/ArHostWiring.h"
 #include "../../core/Constants.h"
 #include "../../core/CopperDisassembler.h"
+#include "../../core/EmulatorMemoryAccess.h"
 #include "../../core/HexUtil.h"
 #include "../../core/Logger.h"
 #include "../../core/MemoryAnnotations.h"
@@ -21,8 +22,6 @@
 #include "../AddressLink.h"
 #include "../IconsFontAwesome6.h"
 #include "AddressMenuActions.h"
-#include "BreakpointsView.h"
-#include "EmulatorHostHooks.h"
 #include "EmulatorView.h"
 
 namespace adm::ui {
@@ -33,9 +32,9 @@ using core::ParseHexAddress;
 
 } // namespace
 
-ARConsoleView::ARConsoleView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+ARConsoleView::ARConsoleView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                              core::MemoryAnnotations* annotations, core::MemoryLocks* locks)
-    : m_emulatorView(emulatorView), m_breakpointsView(breakpointsView), m_annotations(annotations),
+    : m_emulatorView(emulatorView), m_breakpoints(breakpoints), m_annotations(annotations),
       m_locks(locks), m_disassembler([emulatorView](uint32_t pc, char* mnemo, int mnemoSz,
                                                     char* hex, int hexSz, uint32_t& nextPc) {
           auto* emu = emulatorView ? emulatorView->GetEmulator() : nullptr;
@@ -199,7 +198,7 @@ void ARConsoleView::BuildInterpreter()
     core::ArHost host;
     host.annotations = m_annotations;
     auto* view = m_emulatorView;
-    auto* bps = m_breakpointsView;
+    auto* bps = m_breakpoints;
 
     auto emulator = [view]() -> adm::AmigaEmulator* {
         return view ? view->GetEmulator() : nullptr;
@@ -218,9 +217,9 @@ void ARConsoleView::BuildInterpreter()
     };
 
     // Execution control + breakpoint/watchpoint hooks are shared verbatim with the
-    // MCP host (see EmulatorHostHooks.h), and the hooks that reach nothing but the emulator
+    // MCP host (core/Machine.h), and the hooks that reach nothing but the emulator
     // with peekaboo-headless's console (core/ArHostWiring.h); the rest follow.
-    WireEmulatorHostHooks(host, view, bps);
+    core::WireMachineHostHooks(host, view ? &view->GetMachine() : nullptr);
     core::WireArEmulatorHooks(host, emulator);
     core::WireArBreakpointHooks(host, bps, emulator);
 
@@ -244,7 +243,7 @@ void ARConsoleView::BuildInterpreter()
         if (m_captureSink)
             return std::nullopt;
         nfdchar_t* outPath = nullptr;
-        nfdresult_t result = NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+        nfdresult_t result = core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
         // NFD blocks and can miss key-up events
         ImGui::GetIO().ClearInputKeys();
         if (result != NFD_OKAY)
@@ -257,7 +256,7 @@ void ARConsoleView::BuildInterpreter()
         if (m_captureSink)
             return std::nullopt; // see requestOpenFile — never block a captured run
         nfdchar_t* outPath = nullptr;
-        nfdresult_t result = NFD_SaveDialog(&outPath, nullptr, 0, nullptr, "memory.bin");
+        nfdresult_t result = core::NfdSaveDialog(&outPath, nullptr, 0, nullptr, "memory.bin");
         ImGui::GetIO().ClearInputKeys();
         if (result != NFD_OKAY)
             return std::nullopt;
@@ -279,22 +278,9 @@ void ARConsoleView::BuildInterpreter()
         return ok;
     };
 
-    // BuildInterpreter() runs from the constructor, before the application wires m_onSaveState
-    // and friends, so these consult the members at call time rather than capturing them.
-    host.saveState = [this](const std::string& name, bool persist,
-                            std::string& outWarning) -> std::string {
-        return m_onSaveState ? m_onSaveState(name, persist, outWarning)
-                             : std::string("state snapshots unavailable");
-    };
-    host.loadState = [this](const std::string& name) -> std::string {
-        return m_onLoadState ? m_onLoadState(name) : std::string("state snapshots unavailable");
-    };
-    host.deleteState = [this](const std::string& name) {
-        return m_onDeleteState && m_onDeleteState(name);
-    };
-    host.listStates = [this]() -> std::vector<core::ArHost::StateEntry> {
-        return m_onListStates ? m_onListStates() : std::vector<core::ArHost::StateEntry>{};
-    };
+    // STATE: saving and restoring came with WireMachineHostHooks above; listing and deleting are
+    // on the machine's store, the one the save_state / load_state MCP tools use.
+    core::WireArStateStoreHooks(host, view ? &view->GetMachine().States() : nullptr);
 
     host.programSymbols = [this]() {
         return m_symbolHooks.list ? m_symbolHooks.list() : std::vector<core::ProgramSymbol>{};
@@ -325,6 +311,8 @@ void ARConsoleView::BuildInterpreter()
             m_checkpointProfile->Reset();
     };
     host.source = &m_sourceHooks;
+    host.reverse = &m_reverseHooks;
+    host.catches = [this]() { return m_catches; };
     host.frameTiming = &m_frameTimingHooks;
 
     host.frameHistoryInfo = [this]() -> core::ArHost::FrameHistoryInfo {
@@ -385,6 +373,13 @@ void ARConsoleView::BuildInterpreter()
         if (m_onLineCoverage)
             return m_onLineCoverage(file, line, frame);
         return nlohmann::json{{"error", "line coverage unavailable"}};
+    };
+    host.floppy = m_floppyHooks;
+    host.exportProfile = [this](const std::string& kind, const std::string& path,
+                                uint64_t frame) -> nlohmann::json {
+        if (m_onExportProfile)
+            return m_onExportProfile(kind, path, frame);
+        return nlohmann::json{{"error", "export unavailable"}};
     };
     host.isTraceHistory = [this]() { return m_onIsTraceHistory && m_onIsTraceHistory(); };
     host.setTraceHistory = [this](bool on) {
@@ -534,15 +529,16 @@ void ARConsoleView::BuildInterpreter()
                                        : std::vector<core::ArHost::DocumentInfo>{};
     };
     host.getConfiguredHostMounts = [this]() {
-        return m_onGetConfiguredHostMounts ? m_onGetConfiguredHostMounts()
-                                           : std::array<core::HostDirectoryMount, 2>{};
+        return m_onGetConfiguredHostMounts ? m_onGetConfiguredHostMounts() : core::HostMountList{};
     };
     host.getEffectiveHostMounts = [this]() {
-        return m_onGetEffectiveHostMounts ? m_onGetEffectiveHostMounts()
-                                          : std::array<core::HostDirectoryMount, 2>{};
+        return m_onGetEffectiveHostMounts ? m_onGetEffectiveHostMounts() : core::HostMountList{};
     };
     host.setHostMount = [this](const core::HostDirectoryMount& mount, std::string& error) {
         return m_onSetHostMount && m_onSetHostMount(mount, error);
+    };
+    host.removeHostMount = [this](core::HostMountDevice device, std::string& error) {
+        return m_onRemoveHostMount && m_onRemoveHostMount(device, error);
     };
     host.applyHostMounts = [this](std::string& error) {
         return m_onApplyHostMounts && m_onApplyHostMounts(error);
@@ -722,6 +718,26 @@ void ARConsoleView::BuildInterpreter()
         if (m_emulatorView)
             m_emulatorView->SetMachineSetting("puae_sound_board", board);
     };
+    host.getCd32Fmv = [this]() {
+        core::ArHost::Cd32FmvInfo info;
+        if (!m_emulatorView)
+            return info;
+        auto* emu = m_emulatorView->GetEmulator();
+        info.settings = emu->GetCd32Fmv();
+        // The ROM is identified through the core's database. Before the first start nothing has
+        // loaded it, so load it the way Preferences does for its ROM list: exports only, no
+        // machine.
+        if (!emu->IsCoreLoaded())
+            emu->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
+        info.lookup = emu->FindCd32FmvRom();
+        info.modelId = m_emulatorView->GetCurrentModelId();
+        info.romAddress = emu->GetCd32FmvRomAddress();
+        return info;
+    };
+    host.setCd32Fmv = [this](const core::Cd32FmvSettings& settings) {
+        if (m_emulatorView)
+            m_emulatorView->SetCd32Fmv(settings);
+    };
     host.setMidiDevices = [this](int outDevice, int inDevice) {
         if (m_emulatorView)
             m_emulatorView->SetMidiDevices(outDevice, inDevice);
@@ -805,7 +821,7 @@ void ARConsoleView::RefreshMemoryRegions()
         m_mem.SetRegions({});
         return;
     }
-    BuildEmulatorMemoryAccess(m_mem, emu);
+    core::BuildEmulatorMemoryAccess(m_mem, emu);
 }
 
 void ARConsoleView::PrintBanner()

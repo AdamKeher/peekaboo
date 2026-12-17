@@ -17,6 +17,7 @@
 #include "../../core/Logger.h"
 #include "../../core/M68kCycles.h"
 #include "../../core/MemoryAnnotations.h"
+#include "../../core/TraceProfile.h"
 #include "../../core/UserPreferences.h"
 #include "../ArColorPalette.h"
 #include "../FontRoles.h"
@@ -24,7 +25,6 @@
 #include "../RegionColors.h"
 #include "../TableLayout.h"
 #include "AddressMenuActions.h"
-#include "BreakpointsView.h"
 #include "EmulatorView.h"
 #include "TurboSuppressedPlaceholder.h"
 #include "imgui_md.h"
@@ -136,9 +136,9 @@ struct DisassemblyDocRenderer : public imgui_md
 } // namespace
 
 DebuggerDisassemblyView::DebuggerDisassemblyView(EmulatorView* emulatorView,
-                                                 BreakpointsView* breakpointsView,
+                                                 core::BreakpointModel* breakpoints,
                                                  core::MemoryAnnotations* annotations)
-    : m_emulatorView(emulatorView), m_breakpointsView(breakpointsView), m_annotations(annotations),
+    : m_emulatorView(emulatorView), m_breakpoints(breakpoints), m_annotations(annotations),
       m_disassembler([emulatorView](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
                                     uint32_t& nextPc) {
           auto* emu = emulatorView ? emulatorView->GetEmulator() : nullptr;
@@ -435,7 +435,8 @@ void DebuggerDisassemblyView::RebuildFormattedTrace()
         row.deltaCycles = (i < static_cast<int>(deltas.size())) ? deltas[i] : 0u;
 
         // Fall-through address = pc + instruction length. Prefer the disassembler's
-        // nextAddress (matches the shown mnemonic); raw_len is unreliable as a length.
+        // nextAddress (matches the shown mnemonic): raw_len is the instruction's length only
+        // up to 10 bytes (it was twice that before core 1.120.0).
         uint32_t fallThrough = entry.pc + entry.raw_len;
         const core::Disassembler::Line* line = nullptr;
         if (emu) {
@@ -575,8 +576,10 @@ void DebuggerDisassemblyView::RebuildProfileRows()
 
 void DebuggerDisassemblyView::SetFunctionSymbols(const adm::core::DebugSymbols* syms,
                                                  const adm::core::DebugLines* lines,
-                                                 std::vector<adm::core::AmigaSegment> segments)
+                                                 std::vector<adm::core::AmigaSegment> segments,
+                                                 adm::core::ProgramPcToLink toLink)
 {
+    m_toLink = std::move(toLink);
     // Application calls this every frame. Only mark dependents dirty when an input
     // actually moved: otherwise the source mapping pass (a ResolveLine per cached
     // instruction) and, far worse, RebuildFormattedTrace over the whole CPU trace would
@@ -698,7 +701,10 @@ void DebuggerDisassemblyView::RebuildFunctionRows()
         segs = m_segments;
     }
 
-    if (m_debugSymbols) {
+    if (m_debugSymbols && !m_useManualBase && m_toLink) {
+        // The program's placement: sections attach_symbols placed count as well as a SegList.
+        m_funcProfiler.UpdatePlaced(m_profiler.GetSorted(), m_toLink, *m_debugSymbols);
+    } else if (m_debugSymbols) {
         m_funcProfiler.Update(m_profiler.GetSorted(), segs, *m_debugSymbols);
     } else {
         m_funcProfiler.Clear();
@@ -743,22 +749,9 @@ DebuggerDisassemblyView::GetProfileInstructions(int maxRows, uint32_t pcLo, uint
                                                 size_t* totalRows, uint64_t* droppedCycles)
 {
     EnsureProfiler();
-    auto rows = m_profiler.GetSorted(); // already sorted by totalCycles desc
-    if (pcLo != 0 || pcHi != 0) {
-        std::erase_if(rows, [&](const adm::core::InstructionStats& s) {
-            return s.pc < pcLo || (pcHi != 0 && s.pc >= pcHi);
-        });
-    }
-    if (totalRows)
-        *totalRows = rows.size();
-    if (droppedCycles)
-        *droppedCycles = 0;
-    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows) {
-        if (droppedCycles)
-            for (size_t i = static_cast<size_t>(maxRows); i < rows.size(); ++i)
-                *droppedCycles += rows[i].totalCycles;
-        rows.resize(static_cast<size_t>(maxRows));
-    }
+    // Already sorted by totalCycles desc.
+    auto rows = core::SelectInstructionRows(m_profiler.GetSorted(), maxRows, pcLo, pcHi, totalRows,
+                                            droppedCycles);
     if (m_emulatorView && m_emulatorView->GetEmulator()) {
         for (auto& s : rows) {
             core::Disassembler::Line line;
@@ -775,18 +768,8 @@ DebuggerDisassemblyView::GetProfileFunctions(int maxRows, size_t* totalRows,
                                              uint64_t* droppedCycles)
 {
     EnsureFunctionRollup();
-    auto rows = m_funcProfiler.GetSorted(); // sorted by totalCycles desc
-    if (totalRows)
-        *totalRows = rows.size();
-    if (droppedCycles)
-        *droppedCycles = 0;
-    if (maxRows > 0 && static_cast<int>(rows.size()) > maxRows) {
-        if (droppedCycles)
-            for (size_t i = static_cast<size_t>(maxRows); i < rows.size(); ++i)
-                *droppedCycles += rows[i].totalCycles;
-        rows.resize(static_cast<size_t>(maxRows));
-    }
-    return rows;
+    // Sorted by totalCycles desc.
+    return core::SelectFunctionRows(m_funcProfiler.GetSorted(), maxRows, totalRows, droppedCycles);
 }
 
 void DebuggerDisassemblyView::DrawFunctionTable()
@@ -1754,13 +1737,13 @@ void DebuggerDisassemblyView::DrawLiveMode()
                 const ImVec2 col0Pos = ImGui::GetCursorScreenPos();
                 const float col0W = ImGui::GetContentRegionAvail().x;
 
-                auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(inst.address);
+                auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(inst.address);
 
                 if (ImGui::InvisibleButton("##bp_toggle", ImVec2(col0W, rowH))) {
-                    m_breakpointsView->ToggleBreakpointAt(inst.address);
+                    m_breakpoints->ToggleBreakpointAt(inst.address);
                 }
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    m_breakpointsView->RemoveBreakpointAt(inst.address);
+                    m_breakpoints->RemoveBreakpointAt(inst.address);
                 }
                 if (hasBp && ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(bpEnabled ? "Enabled" : "Disabled");
@@ -2849,7 +2832,7 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                 ImGui::TextDisabled("line %u generated no code; nearest is %u", lk.requestedLine,
                                     lk.resolvedLine);
             if (lk.sites.size() == 1) {
-                DrawBreakpointMenuItems(m_breakpointsView, lk.sites.front().lo + base);
+                DrawBreakpointMenuItems(m_breakpoints, lk.sites.front().lo + base);
             } else if (lk.sites.size() > 1) {
                 // Inlining and -flto duplicate a line across several addresses; silently
                 // picking the first would put the breakpoint somewhere the user did not ask.
@@ -2859,18 +2842,18 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                 if (ImGui::BeginMenu(label)) {
                     for (const auto& site : lk.sites) {
                         const uint32_t addr = site.lo + base;
-                        auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(addr);
+                        auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(addr);
                         (void)bpEnabled;
                         char item[48];
                         std::snprintf(item, sizeof(item), "$%08X", addr);
                         if (ImGui::MenuItem(item, nullptr, hasBp))
-                            m_breakpointsView->ToggleBreakpointAt(addr);
+                            m_breakpoints->ToggleBreakpointAt(addr);
                     }
                     ImGui::Separator();
                     if (ImGui::MenuItem("All sites"))
                         for (const auto& site : lk.sites)
-                            if (!m_breakpointsView->GetBreakpointStatus(site.lo + base).first)
-                                m_breakpointsView->ToggleBreakpointAt(site.lo + base);
+                            if (!m_breakpoints->GetBreakpointStatus(site.lo + base).first)
+                                m_breakpoints->ToggleBreakpointAt(site.lo + base);
                     ImGui::EndMenu();
                 }
             }
@@ -2888,7 +2871,7 @@ void DebuggerDisassemblyView::DrawSourceContextMenu()
                     if (ImGui::MenuItem(item)) {
                         auto alt = m_debugLines->ResolveLineToAddresses(m_srcCtxPath, nl);
                         if (!alt.sites.empty())
-                            m_breakpointsView->ToggleBreakpointAt(alt.sites.front().lo + base);
+                            m_breakpoints->ToggleBreakpointAt(alt.sites.front().lo + base);
                     }
                 }
                 ImGui::EndMenu();
@@ -2950,8 +2933,8 @@ void DebuggerDisassemblyView::DrawDisasmContextMenu()
         ImGui::Separator();
 
         // Breakpoint toggle + watchpoint submenu (shared with the AR console menu).
-        if (m_breakpointsView) {
-            DrawBreakpointMenuItems(m_breakpointsView, m_ctxLineAddr);
+        if (m_breakpoints) {
+            DrawBreakpointMenuItems(m_breakpoints, m_ctxLineAddr);
             ImGui::Separator();
         }
 
@@ -3201,13 +3184,13 @@ void DebuggerDisassemblyView::DrawTraceMode()
                 const ImVec2 col0Pos = ImGui::GetCursorScreenPos();
                 const float col0W = ImGui::GetContentRegionAvail().x;
 
-                auto [hasBp, bpEnabled] = m_breakpointsView->GetBreakpointStatus(addr);
+                auto [hasBp, bpEnabled] = m_breakpoints->GetBreakpointStatus(addr);
 
                 if (ImGui::InvisibleButton("##bp_toggle", ImVec2(col0W, rowH))) {
-                    m_breakpointsView->ToggleBreakpointAt(addr);
+                    m_breakpoints->ToggleBreakpointAt(addr);
                 }
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    m_breakpointsView->RemoveBreakpointAt(addr);
+                    m_breakpoints->RemoveBreakpointAt(addr);
                 }
                 if (hasBp && ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(bpEnabled ? "Enabled" : "Disabled");

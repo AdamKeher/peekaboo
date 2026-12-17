@@ -188,7 +188,7 @@ TEST(SessionSerializer, VersionTwoStoresDirectoryReferencesWithoutContents)
     reference.documentId = document.id;
     reference.originalPath = document.originalPath;
     reference.directoryFingerprint = document.directoryFingerprint;
-    source.hostMounts[1] = reference;
+    source.hostMounts.push_back(reference);
 
     std::string error;
     ASSERT_TRUE(SessionSerializer::Write(path.string(), source, error)) << error;
@@ -200,10 +200,10 @@ TEST(SessionSerializer, VersionTwoStoresDirectoryReferencesWithoutContents)
     EXPECT_TRUE(restored.documents[0].adfBytes.empty());
     EXPECT_EQ(restored.documents[0].directoryFingerprint, document.directoryFingerprint);
     EXPECT_EQ(restored.documents[0].windowState, document.windowState);
-    ASSERT_TRUE(restored.hostMounts[1]);
-    EXPECT_EQ(restored.hostMounts[1]->descriptor.device, HostMountDevice::DH1);
-    EXPECT_EQ(restored.hostMounts[1]->descriptor.source, HostMountSource::RestoredSession);
-    EXPECT_EQ(restored.hostMounts[1]->documentId, 7u);
+    ASSERT_EQ(restored.hostMounts.size(), 1u);
+    EXPECT_EQ(restored.hostMounts[0].descriptor.device, HostMountDevice::DH1);
+    EXPECT_EQ(restored.hostMounts[0].descriptor.source, HostMountSource::RestoredSession);
+    EXPECT_EQ(restored.hostMounts[0].documentId, 7u);
 
     std::filesystem::remove(path);
 }
@@ -226,7 +226,7 @@ TEST(SessionSerializer, VersionTwoCarriesHardfileMountsAndControllerRoms)
     reference.descriptor.readOnly = false;
     reference.descriptor.bootPriority = 0;
     reference.originalPath = "C:/images/workbench-311.hdf";
-    source.hostMounts[0] = reference;
+    source.hostMounts.push_back(reference);
     source.hardDriveControllerRoms.a590A2091 = "C:/roms/amiga-boot-a590.rom";
     source.cdImage = "C:/cd32/Chuck Rock II (1994)(Core)[!].7z";
 
@@ -234,15 +234,15 @@ TEST(SessionSerializer, VersionTwoCarriesHardfileMountsAndControllerRoms)
     ASSERT_TRUE(SessionSerializer::Write(path.string(), source, error)) << error;
     PeekSession restored;
     ASSERT_TRUE(SessionSerializer::Read(path.string(), restored, error)) << error;
-    ASSERT_TRUE(restored.hostMounts[0]);
-    const auto& mount = restored.hostMounts[0]->descriptor;
+    ASSERT_EQ(restored.hostMounts.size(), 1u);
+    const auto& mount = restored.hostMounts[0].descriptor;
+    EXPECT_EQ(mount.device, HostMountDevice::DH0);
     EXPECT_TRUE(mount.IsHardfile());
-    EXPECT_EQ(mount.hardfilePath, source.hostMounts[0]->descriptor.hardfilePath);
+    EXPECT_EQ(mount.hardfilePath, source.hostMounts[0].descriptor.hardfilePath);
     EXPECT_EQ(mount.controller, HardDriveController::ScsiA590A2091);
     EXPECT_EQ(mount.controllerUnit, 2);
     EXPECT_EQ(mount.geometry, reference.descriptor.geometry);
     EXPECT_FALSE(mount.readOnly);
-    EXPECT_FALSE(restored.hostMounts[1]);
     EXPECT_EQ(restored.hardDriveControllerRoms, source.hardDriveControllerRoms);
     EXPECT_EQ(restored.cdImage, source.cdImage);
 
@@ -297,8 +297,7 @@ TEST(SessionSerializer, StillReadsVersionOneDiskDocuments)
     ASSERT_EQ(restored.documents.size(), 1u);
     EXPECT_EQ(restored.documents[0].kind, DocumentKind::DiskImage);
     EXPECT_EQ(restored.documents[0].adfBytes, document.adfBytes);
-    EXPECT_FALSE(restored.hostMounts[0]);
-    EXPECT_FALSE(restored.hostMounts[1]);
+    EXPECT_TRUE(restored.hostMounts.empty());
 
     std::filesystem::remove(path);
 }
@@ -350,5 +349,43 @@ TEST(SessionSerializer, OmitsTheFrameHistoryTimelineWhenNotOptedIn)
     EXPECT_TRUE(restored.frameHistory.empty());
     EXPECT_EQ(restored.snapshot, source.snapshot);
 
+    std::filesystem::remove(path);
+}
+
+TEST(SessionSerializer, CarriesDrivesPastDh1InTheirPlaces)
+{
+    const auto path = TemporaryPeekPath();
+    PeekSession source;
+    source.version = 2;
+    for (const int number : {1, 5}) {
+        PeekMountReference reference;
+        reference.descriptor.device = HostMountDevice(number);
+        reference.descriptor.enabled = true;
+        reference.descriptor.hostDirectory = "C:/dh" + std::to_string(number);
+        reference.descriptor.volumeLabel = "Vol" + std::to_string(number);
+        reference.originalPath = reference.descriptor.hostDirectory.string();
+        source.hostMounts.push_back(reference);
+    }
+    std::string error;
+    ASSERT_TRUE(SessionSerializer::Write(path.string(), source, error)) << error;
+    PeekSession restored;
+    ASSERT_TRUE(SessionSerializer::Read(path.string(), restored, error)) << error;
+    ASSERT_EQ(restored.hostMounts.size(), 2u);
+    EXPECT_EQ(restored.hostMounts[0].descriptor.device, HostMountDevice::DH1);
+    EXPECT_EQ(restored.hostMounts[1].descriptor.device, HostMountDevice{5});
+    EXPECT_EQ(restored.hostMounts[1].descriptor.volumeLabel, "Vol5");
+    std::filesystem::remove(path);
+
+    // Files from before DH2 existed: entry n is DHn, null for none, device field optional.
+    WritePeek(path, {{"manifest.json", R"({"format": "adm.peek", "version": 2, "hostMounts":
+        [null, {"enabled": true, "canonicalPath": "C:/one"}, {"device": "DH9", "enabled": true,
+          "canonicalPath": "C:/nine"}, {"device": "DH9", "canonicalPath": "C:/again"}]})"}});
+    PeekSession legacy;
+    ASSERT_TRUE(SessionSerializer::Read(path.string(), legacy, error)) << error;
+    ASSERT_EQ(legacy.hostMounts.size(), 2u);
+    EXPECT_EQ(legacy.hostMounts[0].descriptor.device, HostMountDevice::DH1);
+    EXPECT_EQ(legacy.hostMounts[0].descriptor.hostDirectory, std::filesystem::path("C:/one"));
+    EXPECT_EQ(legacy.hostMounts[1].descriptor.device, HostMountDevice{9});
+    EXPECT_EQ(legacy.hostMounts[1].descriptor.hostDirectory, std::filesystem::path("C:/nine"));
     std::filesystem::remove(path);
 }

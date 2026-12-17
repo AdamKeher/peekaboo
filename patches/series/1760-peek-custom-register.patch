@@ -1,0 +1,70 @@
+adm_peek_custom_word: a debugger's read of a custom register that changes nothing
+
+The host reads the registers only hardware writes (DMACONR, VPOSR, VHPOSR, JOYxDAT, ADKCONR,
+POTxDAT, POTGOR, INTENAR, INTREQR, DENISEID, HHPOSR) through custom_bank.wget, as the CPU would.
+That is not a peek. On a chipset without DENISEID (OCS) or HHPOSR (OCS, ECS Denise without ECS
+Agnus), custom_wget_1 takes them as write-only registers and does what the hardware does on such
+a read: writes the chip-bus latch into the register, which the register-write log then records
+as a CPU write at the paused PC - every time the debugger looked at the registers
+(tests/debugger_target, F5: DENISEID and HHPOSR = $0100 at the stop point of every single-frame
+step). The same read of DMACONR fed adm_ft_poll while a frame-timing capture ran, the chipset
+checks saw a CPU access, and custom_wget2 ran sync_copper.
+
+adm_peek_custom_word(offset, &value) answers the readable registers with the functions
+custom_wget_1 uses, and nothing else: no write-only path, no poll, no access check. It returns
+0 for a register that does not read on this chipset, so the caller keeps the written value.
+
+diff --git a/sources/src/custom.c b/sources/src/custom.c
+--- a/sources/src/custom.c
++++ b/sources/src/custom.c
+@@ -16448,6 +16448,50 @@ static uae_u32 custom_wget2(uaecptr addr, bool byte)
+ 	return v;
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM: a debugger's peek at a register only hardware writes. custom_wget_1 is the CPU's read:
++   on a chipset that lacks the register it writes the bus latch into it (the write-only path),
++   and it feeds the frame-timing poll and the chipset checks. This answers the same registers
++   with none of that, and 0 for one this chipset cannot read. */
++int adm_peek_custom_word(uae_u32 offset, uae_u16 *out)
++{
++	int hpos = current_hpos();
++	int missing = 0;
++	uae_u16 v;
++	switch (offset & 0x1fe) {
++	case 0x002: /* DMACONR without its decide_* catch-up and without storing the bits */
++		v = (dmacon & ~(0x4000 | 0x2000)) | (blit_busy(hpos, true) ? 0x4000 : 0)
++			| (blt_info.blitzero ? 0x2000 : 0);
++		break;
++	case 0x004: v = VPOSR(); break;
++	case 0x006: v = VHPOSR(); break;
++	case 0x00A: v = JOY0DAT(); break;
++	case 0x00C: v = JOY1DAT(); break;
++	case 0x010: v = ADKCONR(); break;
++	case 0x012: v = POT0DAT(); break;
++	case 0x014: v = POT1DAT(); break;
++	case 0x016: v = POTGOR(); break;
++	case 0x01C: v = INTENAR(); break;
++	case 0x01E: v = INTREQR(); break;
++	case 0x07C:
++		v = DENISEID(&missing);
++		if (missing)
++			return 0;
++		break;
++	case 0x1DA:
++		if (!ecs_agnus)
++			return 0;
++		v = HHPOSR();
++		break;
++	default:
++		return 0;
++	}
++	if (out)
++		*out = v;
++	return 1;
++}
++#endif
++
+ static uae_u32 REGPARAM2 custom_wget(uaecptr addr)
+ {
+ 	uae_u32 v;

@@ -236,6 +236,45 @@ TEST(CopperRasterBuild, PaintsDmaSlotsAtTheirBeamPosition)
     EXPECT_EQ(out.pixels[10 * out.width + 51], 0u);
 }
 
+TEST(CopperRasterBuild, CpuWaitsPaintInTheDenyingChannelsColour)
+{
+    auto records = MakeRecords();
+    // 232 clocks a row, as the core's CPU wait map lays it out.
+    constexpr int kStride = 232;
+    std::vector<uint8_t> waits(static_cast<size_t>(kVpos) * kStride, 0);
+    waits[12 * kStride + 60] = 8; // blitter
+    waits[12 * kStride + 61] = 1; // bitplane
+
+    copraster::Input in;
+    in.records = records.data();
+    in.hposCount = kHpos;
+    in.vposCount = kVpos;
+    in.cpuWaitMap = waits.data();
+    in.cpuWaitLines = kVpos;
+    in.cpuWaitStride = kStride;
+
+    copraster::Options opt = QuietOptions();
+    opt.channelMask = 0;
+    opt.showCpuWaits = true;
+    const auto pal = TestPalette();
+    copraster::Result out;
+    const auto map = RasterFrameMap::Build(MakeScreenMap(), kHpos, kVpos);
+    copraster::Build(in, map, pal, opt, out);
+
+    EXPECT_EQ(out.cpuWaitCells, 2);
+    ASSERT_NE(out.At(60, 12), nullptr);
+    EXPECT_EQ(out.At(60, 12)->cpuWaitOwner, 8);
+    EXPECT_EQ(out.pixels[12 * out.width + 60], pal.channel[adm::AmigaEmulator::kDmaRecordBlitter]);
+    EXPECT_EQ(out.pixels[12 * out.width + 61], pal.channel[adm::AmigaEmulator::kDmaRecordBitplane]);
+    EXPECT_EQ(out.pixels[12 * out.width + 62], 0u);
+
+    // Off: nothing drawn, nothing counted.
+    opt.showCpuWaits = false;
+    copraster::Build(in, map, pal, opt, out);
+    EXPECT_EQ(out.cpuWaitCells, 0);
+    EXPECT_EQ(out.At(60, 12)->cpuWaitOwner, 0);
+}
+
 TEST(CopperRasterBuild, WrapColumnsCarryTheNextLinesLeadingClocks)
 {
     // With a widened raster the columns past the end of the 227-clock Agnus line stand for the

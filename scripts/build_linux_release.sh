@@ -184,7 +184,9 @@ smoke() {
     done
     [[ -n "$tools" ]] || fail "the MCP server did not answer within 120 s"
     local count
-    count=$(grep -o '"name"' <<<"$tools" | wc -l)
+    # One inputSchema per tool. ("name" also matches the arguments called name, and their
+    # required lists: 221 for 204 tools in 0.9.4.)
+    count=$(grep -o '"inputSchema"' <<<"$tools" | wc -l)
     [[ $count -gt 100 ]] || fail "the manifest lists $count tools"
     echo "PASS  the MCP server answers: $count tools"
 

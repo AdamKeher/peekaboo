@@ -108,6 +108,8 @@ TEST_F(WhdloadLaunchTest, BuildsWhdloadAheadOfTheGameAndSavesAfter)
     const auto dh1 = root / "work";
     std::filesystem::create_directories(dh1);
     adm::core::EmulatorLaunchProfile base;
+    base.mounts = {adm::core::DefaultHostMount(adm::core::HostMountDevice::DH0),
+                   adm::core::DefaultHostMount(adm::core::HostMountDevice::DH1)};
     base.mounts[0].device = adm::core::HostMountDevice::DH0;
     base.mounts[0].enabled = true;
     base.mounts[0].hostDirectory = root / "saved-dh0";

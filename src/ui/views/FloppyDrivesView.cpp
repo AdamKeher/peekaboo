@@ -1,9 +1,12 @@
 #include "FloppyDrivesView.h"
 
+#include <filesystem>
+
 #include <fmt/format.h>
 #include <imgui.h>
 
 #include "../DriveChips.h"
+#include "../FileDrop.h"
 #include "../IconsFontAwesome6.h"
 
 namespace adm::ui {
@@ -256,6 +259,12 @@ void FloppyDrivesView::Draw()
     ImGui::Spacing();
     DrawSlotPanel(m_selectedSlot);
 
+    // Files dropped anywhere else in the window are for the drive on show.
+    if (file_drop::Pending() && m_onDropFiles &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
+                               ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+        m_onDropFiles(m_selectedSlot, file_drop::Take());
+
     ImGui::End();
 }
 
@@ -346,7 +355,15 @@ void FloppyDrivesView::DrawDriveList()
     }
 
     ChipIndicatorClick indicatorClick;
-    const int clicked = DrawDriveChips("FloppyDriveChips", chips, m_selectedSlot, &indicatorClick);
+    int hoveredChip = -1;
+    int clicked =
+        DrawDriveChips("FloppyDriveChips", chips, m_selectedSlot, &indicatorClick, &hoveredChip);
+    // Files dropped on a chip go into that drive, which is then the one on show.
+    if (hoveredChip >= 0 && file_drop::Pending() && m_onDropFiles) {
+        m_onDropFiles(hoveredChip, file_drop::Take());
+        if (hoveredChip != m_selectedSlot)
+            clicked = hoveredChip;
+    }
     if (clicked >= 0) {
         m_selectedSlot = clicked;
         if (m_onSelectedSlotChanged)
@@ -507,6 +524,71 @@ void FloppyDrivesView::DrawImagePanel(int slot)
         ImGui::EndDisabled();
         ImGui::TextColored(DimColor(), "Click a document to mount it in %s.", kDriveSlots[slot]);
     }
+
+    DrawSwapList(slot);
+}
+
+void FloppyDrivesView::DrawSwapList(int slot)
+{
+    if (!m_onGetSwapList)
+        return;
+    const Status& st = m_status[slot];
+    const SwapList list = m_onGetSwapList(slot);
+    const bool any = !list.disks.empty();
+    const auto act = [&](SwapAction action, int index) {
+        if (m_onSwapAction)
+            m_onSwapAction(slot, action, index);
+    };
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Disk swapper");
+    HelpMarker("The disks a multi-disk program asks for, in order. Ctrl+F12 inserts the next one "
+               "and Ctrl+Shift+F12 the previous one, also while the Amiga has the mouse. Drop "
+               "several disks, or an .m3u playlist, on a drive to make its list. Click a disk to "
+               "insert it; a disk already open as a document goes in as it is, so what the "
+               "machine wrote to it is kept.");
+    // Drawn empty and greyed rather than left out, so it is plain where a list would go.
+    ImGui::BeginDisabled(!st.enabled);
+    ImGui::BeginDisabled(!any);
+    if (ImGui::BeginListBox("##SwapList",
+                            ImVec2(-FLT_MIN, 5 * ImGui::GetTextLineHeightWithSpacing()))) {
+        for (int i = 0; i < static_cast<int>(list.disks.size()); ++i) {
+            ImGui::PushID(i);
+            const std::u8string name = std::filesystem::u8path(list.disks[i]).filename().u8string();
+            const std::string label =
+                fmt::format("{:>2}  {}", i + 1, std::string(name.begin(), name.end()));
+            if (ImGui::Selectable(label.c_str(), i == list.current))
+                act(SwapAction::Insert, i);
+            ImGui::SetItemTooltip("%s", list.disks[i].c_str());
+            if (ImGui::BeginPopupContextItem("##disk")) {
+                if (ImGui::MenuItem("Insert"))
+                    act(SwapAction::Insert, i);
+                if (ImGui::MenuItem("Remove"))
+                    act(SwapAction::Remove, i);
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndListBox();
+    }
+    if (ImGui::Button(ICON_FA_BACKWARD_STEP " Previous"))
+        act(SwapAction::Previous, -1);
+    ImGui::SetItemTooltip("Ctrl+Shift+F12");
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_FA_FORWARD_STEP " Next"))
+        act(SwapAction::Next, -1);
+    ImGui::SetItemTooltip("Ctrl+F12");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_FA_PLUS " Add..."))
+        act(SwapAction::Add, -1);
+    ImGui::SetItemTooltip("Disk images or an .m3u playlist, added to the end of the list.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!any);
+    if (ImGui::Button(ICON_FA_TRASH " Clear"))
+        act(SwapAction::Clear, -1);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
 }
 
 void FloppyDrivesView::DrawLivePanel(int slot)

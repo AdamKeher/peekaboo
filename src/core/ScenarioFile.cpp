@@ -62,6 +62,16 @@ nlohmann::json ManifestToJson(const ScenarioManifest& m, uint64_t frameCount)
         j["startOnWrite"] = true;
     if (!m.debugArgs.empty())
         j["debugArgs"] = m.debugArgs;
+    if (m.portDevices[0] != PortDevice::Default || m.portDevices[1] != PortDevice::Default ||
+        !(m.analogMouse == AnalogMouseConfig{})) {
+        InputConfig input = InputConfig::Defaults();
+        input.portDevices[0] = m.portDevices[0];
+        input.portDevices[1] = m.portDevices[1];
+        input.analogMouse = m.analogMouse;
+        const nlohmann::json spelled = InputConfigToJson(input);
+        j["portDevices"] = spelled["portDevices"];
+        j["analogMouse"] = spelled["analogMouse"];
+    }
 
     nlohmann::json media = nlohmann::json::array();
     for (const auto& item : m.media) {
@@ -126,6 +136,17 @@ void ReadManifestFields(const nlohmann::json& j, ScenarioManifest& m)
     if (const auto it = j.find("debugArgs"); it != j.end() && it->is_array())
         for (const auto& v : *it)
             m.debugArgs.push_back(v.get<uint32_t>());
+
+    // The input configuration's own reader, so a name it does not know (or a device a port
+    // cannot take) is read the way configure_input would read it.
+    nlohmann::json input = nlohmann::json::object();
+    for (const char* key : {"portDevices", "analogMouse"})
+        if (const auto it = j.find(key); it != j.end())
+            input[key] = *it;
+    const InputConfig devices = InputConfigFromJson(input);
+    m.portDevices[0] = devices.portDevices[0];
+    m.portDevices[1] = devices.portDevices[1];
+    m.analogMouse = devices.analogMouse;
 
     m.userVariables.clear();
     if (const auto it = j.find("userVariables"); it != j.end() && it->is_object())
@@ -240,7 +261,7 @@ bool ScenarioFile::Deserialize(const uint8_t* data, size_t size, std::string& er
 
     ByteReader r(data + 4, size - 4);
     const uint32_t version = r.Get<uint32_t>();
-    if (!r.Ok() || version != kVersion) {
+    if (!r.Ok() || version < kOldestVersion || version > kVersion) {
         error = "unsupported scenario version " + std::to_string(version);
         return false;
     }
@@ -280,7 +301,7 @@ bool ScenarioFile::Deserialize(const uint8_t* data, size_t size, std::string& er
             ByteReader ir(body, static_cast<size_t>(length));
             while (ir.Remaining() > 0) {
                 FrameInput in;
-                if (!ReadFrameInput(ir, in)) {
+                if (!ReadFrameInput(ir, in, version)) {
                     error = "malformed input stream at frame " + std::to_string(input.size());
                     Clear();
                     return false;
@@ -435,6 +456,11 @@ bool ScenarioFile::MachineMatches(const ScenarioManifest& other, std::string& wh
         return mismatch("video standard", manifest.videoStandard, other.videoStandard);
     if (manifest.videoResolution != other.videoResolution)
         return mismatch("video resolution", manifest.videoResolution, other.videoResolution);
+    for (int port = 0; port < 2; ++port)
+        if (manifest.portDevices[port] != other.portDevices[port])
+            return mismatch("port " + std::to_string(port),
+                            PortDeviceName(manifest.portDevices[port]),
+                            PortDeviceName(other.portDevices[port]));
 
     if (manifest.media.size() != other.media.size()) {
         why = "media count: scenario has " + std::to_string(manifest.media.size()) +

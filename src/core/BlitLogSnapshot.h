@@ -39,7 +39,7 @@ struct BlitLogSnapshot
     int cpuBlits = 0;
     int copperBlits = 0;
     uint32_t totalDmaCycles = 0;
-    float busPercent = 0.0f; // totalDmaCycles / 71364 * 100
+    float busPercent = 0.0f; // totalDmaCycles as a share of the last frame's colour clocks
     bool truncated = false;  // true when more blits exist than were returned
     std::vector<BlitLogEntry> blits;
 };

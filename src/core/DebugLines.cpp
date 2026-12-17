@@ -66,6 +66,7 @@ public:
 
     bool Ok() const { return m_ok; }
     size_t Pos() const { return m_pos; }
+    size_t Remaining() const { return m_pos < m_end ? m_end - m_pos : 0; }
     // Clamped: several callers seek to file-derived offsets (header length, extended-opcode
     // length), which must not escape the cursor's window.
     void Seek(size_t p) { m_pos = std::min(p, m_end); }
@@ -455,7 +456,11 @@ size_t DebugLines::ParseUnit(std::span<const uint8_t> data, size_t unitOff,
             p.first = c.Uleb();  // content type
             p.second = c.Uleb(); // form
         }
-        uint64_t count = c.Uleb();
+        // The counts are the file's word: every real entry takes at least a byte, so no table
+        // holds more entries than bytes remain. Without the cap a damaged count asked reserve()
+        // for more than a vector can hold (std::length_error), and an empty entry format looped
+        // up to 2^64 times appending nothing-strings.
+        const uint64_t count = std::min<uint64_t>(c.Uleb(), c.Remaining());
         dirs.reserve(static_cast<size_t>(count));
         for (uint64_t i = 0; i < count && c.Ok(); ++i) {
             std::string path;
@@ -474,7 +479,7 @@ size_t DebugLines::ParseUnit(std::span<const uint8_t> data, size_t unitOff,
             p.first = c.Uleb();
             p.second = c.Uleb();
         }
-        uint64_t fileCount = c.Uleb();
+        const uint64_t fileCount = std::min<uint64_t>(c.Uleb(), c.Remaining());
         files.reserve(static_cast<size_t>(fileCount));
         for (uint64_t i = 0; i < fileCount && c.Ok(); ++i) {
             std::string name;
@@ -629,6 +634,46 @@ size_t DebugLines::ParseUnit(std::span<const uint8_t> data, size_t unitOff,
 
     ok = c.Ok();
     return unitEnd;
+}
+
+void DebugLines::AddSequence(const std::string& file,
+                             const std::vector<std::pair<uint32_t, uint32_t>>& addressLine,
+                             uint32_t end)
+{
+    const uint32_t fileId = InternFile(file);
+    std::vector<SequenceRow> rows;
+    rows.reserve(addressLine.size());
+    for (const auto& [address, line] : addressLine)
+        rows.push_back({address, line, fileId});
+    AddSequence(rows, end);
+}
+
+void DebugLines::AddSequence(const std::vector<SequenceRow>& rows, uint32_t end)
+{
+    if (rows.empty())
+        return;
+    const uint32_t seq = m_nextSeq++;
+    for (const SequenceRow& r : rows)
+        m_rows.push_back({r.address, r.line, r.fileId, false, true, seq});
+    m_rows.push_back({std::max(end, rows.back().address), 0, rows.back().fileId, true, false, seq});
+    std::stable_sort(m_rows.begin(), m_rows.end(), [](const Row& a, const Row& b) {
+        if (a.address != b.address)
+            return a.address < b.address;
+        return a.seq < b.seq;
+    });
+}
+
+void DebugLines::ForEachRange(
+    const std::function<void(uint32_t lo, uint32_t hi, uint32_t fileId, uint32_t line)>& fn) const
+{
+    for (size_t i = 0; i < m_rows.size(); ++i) {
+        const Row& r = m_rows[i];
+        if (r.endSequence || r.line == 0)
+            continue;
+        const uint32_t end = RowEnd(i);
+        if (end > r.address)
+            fn(r.address, end, r.fileId, r.line);
+    }
 }
 
 uint32_t DebugLines::RowEnd(size_t index) const

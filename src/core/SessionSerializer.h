@@ -12,15 +12,15 @@ namespace adm::core {
 
 // One open disk document captured in a .peek session. The ADF bytes are the decoded,
 // in-memory image (including any unsaved in-session edits) so a reopened session is fully
-// self-contained. ipfBytes is populated only for IPF-sourced documents so copy-protected
-// boot still works after restore.
+// self-contained. ipfBytes holds the raw image the emulator runs (IPF, UAE-1ADF, SCP or FDI -
+// the name predates the other three) so copy-protected boot still works after restore.
 struct PeekDocument
 {
     uint32_t id = 0;
     std::string name;
     std::string originalPath;       // advisory only (for a future "save back" — not used on load)
     std::string zipEntryName;       // advisory only
-    std::string sourceKind = "adf"; // adf | dms | zip | ipf | executable
+    std::string sourceKind = "adf"; // adf | dms | zip | ipf | extadf | scp | fdi | executable
     bool forceUnsaved = false;
     // Write protection for a disk-image document. Defaults true so a session written
     // before this existed restores protected rather than writable.
@@ -109,7 +109,8 @@ struct PeekSession
     std::vector<BridgedSlot> bridgedSlots;
 
     std::vector<PeekDocument> documents;
-    std::array<std::optional<PeekMountReference>, 2> hostMounts;
+    // The drives the session had, in device order; each one's device is in its descriptor.
+    std::vector<PeekMountReference> hostMounts;
     HardDriveControllerRoms hardDriveControllerRoms;
     // The disc CD0 held: an image, or the archive it was extracted from. Referenced, never
     // embedded.

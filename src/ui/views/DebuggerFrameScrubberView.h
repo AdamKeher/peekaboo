@@ -16,6 +16,7 @@
 #include "../../core/CallStackProfiler.h"
 #include "../../core/CopperDisassembler.h"
 #include "../../core/SegListResolver.h"
+#include "../../core/TraceProfile.h"
 #include "../BlitDestPreview.h"
 #include "../FramePreview.h"
 #include "AddressActions.h"
@@ -88,7 +89,8 @@ public:
     // show file:line in the hover tooltip (syms=nullptr disables).
     void SetFunctionSymbols(const adm::core::DebugSymbols* syms, const adm::core::DebugLines* lines,
                             const adm::core::DebugInline* inlines,
-                            std::vector<adm::core::AmigaSegment> segments);
+                            std::vector<adm::core::AmigaSegment> segments,
+                            adm::core::ProgramPcToLink toLink = {});
 
     // Frame-history timeline state, fed each frame. Drives the seek bar above the in-frame
     // timeline: that bar picks *which* frame, the timeline below picks where inside it.
@@ -308,14 +310,8 @@ private:
     // Per-instruction CCK span, derived from the CPU trace. Instruction i owns the half-open
     // slot range [startLRef, endLRef) (endLRef = next instruction's lRef). Used to tie DMA
     // slots back to the instruction that issued them. Sorted ascending by startLRef.
-    struct CpuInstrSpan
-    {
-        uint32_t startLRef;
-        uint32_t endLRef;
-        uint32_t pc; // instruction address (for source-level + inline resolution)
-        uint32_t sp; // stack pointer (A7) — drives the real-call stack depth
-        int index;   // sequential trace index (the disassembly's "#")
-    };
+    // One traced instruction's stretch of the frame (core/TraceProfile).
+    using CpuInstrSpan = adm::core::TraceSpan;
     std::vector<CpuInstrSpan> m_cpuSpans;
 
     // Returns the index into m_cpuSpans whose [start,end) contains lRef, or -1 if none.
@@ -337,6 +333,10 @@ private:
     const adm::core::DebugLines* m_debugLines = nullptr;
     const adm::core::DebugInline* m_debugInline = nullptr;
     std::vector<adm::core::AmigaSegment> m_segments;
+    // The program's placement (core/TraceProfile ContextToLink); m_placed: it maps something
+    // without a SegList (attach_symbols, a relocated hunk map).
+    adm::core::ProgramPcToLink m_toLink;
+    bool m_placed = false;
     bool m_bandsDirty = false;
     bool m_showFuncBands = true;
     void EnsureCpuTraceProcessed();
@@ -387,7 +387,8 @@ public:
     // off" from "traced, but nothing under the playhead" in the Call Stack window.
     bool HasCpuTrace() const { return m_hasCpuTrace; }
     // Whether the running program's load address is known (seglist walked).
-    bool HasSegments() const { return !m_segments.empty(); }
+    // The program has a placement: a SegList, or sections placed by attach_symbols.
+    bool HasSegments() const { return !m_segments.empty() || m_placed; }
 
 private:
     // Hover tooltip for an instruction's DMA slot-run: instruction text, expected vs measured
@@ -397,6 +398,10 @@ private:
     // Dedup for m_onCpuSlotHovered.
     uint32_t m_lastCpuSlotHovered = UINT32_MAX;
     void EmitCpuSlotHover(uint32_t lRef);
+
+    // The Export button beside the band mode, and what its last export did.
+    void DrawProfileExportButton();
+    std::string m_exportNote;
 
     // Frame-history seek bar state.
     bool m_histEnabled = false;   // Frame History -> Record frames

@@ -162,6 +162,37 @@ public:
         m_onSelectedSlotChanged = std::move(cb);
     }
 
+    // --- disk swapper ---
+
+    // A drive's swapper list: the disks it steps through (host paths) and the one last
+    // inserted from it, -1 for none.
+    struct SwapList
+    {
+        std::vector<std::string> disks;
+        int current = -1;
+    };
+    enum class SwapAction {
+        Insert, // the disk at `index`
+        Previous,
+        Next,
+        Remove, // the disk at `index`
+        Add,    // a file dialog for more disks
+        Clear,
+    };
+    void SetOnGetSwapList(std::function<SwapList(int driveSlot)> cb)
+    {
+        m_onGetSwapList = std::move(cb);
+    }
+    void SetOnSwapAction(std::function<void(int driveSlot, SwapAction, int index)> cb)
+    {
+        m_onSwapAction = std::move(cb);
+    }
+    // Files dropped on a drive chip, or anywhere else in the window for the selected drive.
+    void SetOnDropFiles(std::function<void(int driveSlot, std::vector<std::string>)> cb)
+    {
+        m_onDropFiles = std::move(cb);
+    }
+
     // Restore persisted live configuration for one slot. Deliberately config only -
     // a slot is never re-attached automatically at startup, because live hardware
     // state cannot be restored and silently spinning up a drive would be wrong.
@@ -176,6 +207,7 @@ private:
     void DrawDriveList();
     void DrawSlotPanel(int slot);
     void DrawImagePanel(int slot);
+    void DrawSwapList(int slot);
     void DrawLivePanel(int slot);
     void RefreshComPorts();
     void SaveSettings(int slot);
@@ -222,6 +254,9 @@ private:
     std::function<void(int)> m_onEject;
     std::function<void(int, bool)> m_onSetWriteProtect;
     std::function<void(int, bool)> m_onSetEnabled;
+    std::function<SwapList(int)> m_onGetSwapList;
+    std::function<void(int, SwapAction, int)> m_onSwapAction;
+    std::function<void(int, std::vector<std::string>)> m_onDropFiles;
 };
 
 } // namespace adm::ui

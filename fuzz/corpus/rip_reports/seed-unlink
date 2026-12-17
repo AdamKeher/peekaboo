@@ -1,0 +1,1 @@
+{"schema": 1, "mode": "unlink", "files": [{"path": "in", "size": 200, "status": "unlinked", "linker": "4EF9 Linker", "parts": [{"size": 68, "path": "part1"}, {"size": 120, "path": "part2"}], "error": null}], "error": null}

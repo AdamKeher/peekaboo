@@ -403,7 +403,8 @@ private:
     std::vector<ExocetIssue> m_injectIssues;
     std::string m_lastInject;
     uint64_t m_injections = 0;
-    uint16_t m_reseatSent = 0; // the `reseat` last written; 0: none outstanding
+    uint64_t m_everyHitEdits = 0; // names each KeyEveryHit's undo step
+    uint16_t m_reseatSent = 0;    // the `reseat` last written; 0: none outstanding
     bool m_reseatPending = false;
     ExocetCheck m_playing; // the check of the song on the machine (by digest)
     void ApplyInject(const std::vector<uint8_t>& music, const std::vector<uint8_t>& bin);

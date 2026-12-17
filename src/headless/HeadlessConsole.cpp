@@ -4,15 +4,15 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 #include <fmt/format.h>
 
-#include "HeadlessMachine.h"
+#include "HeadlessHost.h"
 #include "core/ArHostWiring.h"
 #include "core/CdMedia.h"
 #include "core/CopperDisassembler.h"
 #include "core/EmulatorMemoryAccess.h"
-#include "core/EmulatorStateOps.h"
 #include "core/HexUtil.h"
 #include "core/Logger.h"
 #include "core/MemoryAnnotations.h"
@@ -28,13 +28,12 @@ constexpr int kMaxScrollPages = 64;
 
 } // namespace
 
-HeadlessConsole::HeadlessConsole(HeadlessMachine* machine, core::EmulatorStateStore* states,
-                                 core::MemoryAnnotations* annotations)
-    : m_machine(machine), m_states(states), m_annotations(annotations),
-      m_disassembler(
-          [machine](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz, uint32_t& nextPc) {
-              return machine->GetEmulator()->Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
-          })
+HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations)
+    : m_headless(headless), m_annotations(annotations),
+      m_disassembler([headless](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
+                                uint32_t& nextPc) {
+          return headless->Machine().Emulator().Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
+      })
 {
     LoadCustomRegisterNames();
     BuildInterpreter();
@@ -95,8 +94,9 @@ void HeadlessConsole::BuildInterpreter()
 {
     core::ArHost host;
     host.annotations = m_annotations;
-    auto* machine = m_machine;
-    auto emulator = [machine]() -> adm::AmigaEmulator* { return machine->GetEmulator(); };
+    auto* headless = m_headless;
+    auto* machine = &headless->Machine();
+    auto emulator = [machine]() -> adm::AmigaEmulator* { return &machine->Emulator(); };
 
     // Seglist anchors need the running process's segment bases. Resolved on demand rather
     // than cached: a program that has not loaded yet has no seglist.
@@ -110,9 +110,10 @@ void HeadlessConsole::BuildInterpreter()
 
     // Execution control and breakpoints, shared with the MCP host; and the hooks that reach
     // nothing but the emulator, shared with the application's console window.
-    WireMachineHostHooks(host, machine);
+    WireHeadlessHostHooks(host, *headless);
     core::WireArEmulatorHooks(host, emulator);
     core::WireArBreakpointHooks(host, &machine->Breakpoints(), emulator);
+    host.catches = [machine]() { return &machine->Catches(); };
     // A console command can change the core's breakpoints behind the model's back ("f", "w"):
     // re-read them, as the application's Breakpoints window does after every command.
     host.onStateChanged = [machine]() { machine->Breakpoints().MarkNeedsRefresh(); };
@@ -127,53 +128,62 @@ void HeadlessConsole::BuildInterpreter()
         return ins.name + " " + ins.details;
     };
     host.customRegName = [this](uint32_t offset) { return CustomRegisterName(offset); };
+    // Each looks at m_ripHost when the command runs (SetRipHost comes after construction).
+    host.rip.service = [this]() -> core::RipToolsService* {
+        return m_ripHost.service ? m_ripHost.service() : nullptr;
+    };
+    host.rip.listDisk = [this](core::ArDiskListing& out, std::string& error) {
+        if (!m_ripHost.listDisk) {
+            error = "No disk document is open";
+            return false;
+        }
+        return m_ripHost.listDisk(out, error);
+    };
+    host.rip.readDiskFile = [this](const std::string& path, std::vector<uint8_t>& out,
+                                   std::string& error) {
+        if (!m_ripHost.readDiskFile) {
+            error = "No disk document is open";
+            return false;
+        }
+        return m_ripHost.readDiskFile(path, out, error);
+    };
+    host.rip.readDiskImage = [this](std::vector<uint8_t>& out, std::string& error) {
+        if (!m_ripHost.readDiskImage) {
+            error = "No disk image is open";
+            return false;
+        }
+        return m_ripHost.readDiskImage(out, error);
+    };
     host.customRegDesc = [this](uint32_t offset) { return CustomRegisterDescription(offset); };
 
-    host.loadDocument = [machine](const std::string& path, bool /*force*/) -> bool {
+    host.loadDocument = [headless](const std::string& path, bool /*force*/) -> bool {
         std::string error;
-        if (machine->LoadDocument(path, error))
+        if (headless->LoadDocument(path, error))
             return true;
         core::Logger::Error("Console: {}", error);
         return false;
     };
-    host.getOpenDocuments = [machine]() -> std::vector<std::string> {
-        if (!machine->HasDocument())
+    host.getOpenDocuments = [headless]() -> std::vector<std::string> {
+        if (!headless->HasDocument())
             return {};
-        return {machine->DocumentPath()};
+        return {headless->DocumentPath()};
     };
-    host.runDocumentByIndex = [machine](int idx) {
-        if (idx == 0 && machine->HasDocument())
-            machine->Start();
+    host.runDocumentByIndex = [headless](int idx) {
+        if (idx == 0 && headless->HasDocument())
+            headless->Start();
     };
 
-    // Whole-machine snapshots: the store the save_state / load_state MCP tools use, through the
-    // same checks (EmulatorStateOps).
-    host.saveState = [this, machine](const std::string& name, bool persist,
-                                     std::string& outWarning) -> std::string {
-        const auto r = core::SaveEmulatorState(*machine->GetEmulator(), *m_states, name,
-                                               machine->DocumentPath(), persist);
-        outWarning = r.warning;
-        return r.error;
-    };
-    host.loadState = [this, machine](const std::string& name) -> std::string {
-        const auto r = core::LoadEmulatorState(*machine->GetEmulator(), *m_states, name,
-                                               machine->DocumentPath());
-        return r.ok ? std::string{} : r.error;
-    };
-    host.deleteState = [this](const std::string& name) { return m_states->Remove(name); };
-    host.listStates = [this]() {
-        std::vector<core::ArHost::StateEntry> out;
-        for (const auto& s : m_states->List())
-            out.push_back({s.name, s.bytes, s.frame, s.persisted, s.created});
-        return out;
-    };
+    // Whole-machine snapshots: saving and restoring are the machine's and came with
+    // WireHeadlessHostHooks; listing and deleting are on its store, the one the save_state /
+    // load_state MCP tools use.
+    core::WireArStateStoreHooks(host, &machine->States());
 
     host.resetEmulator = [machine]() {
         if (machine->IsRunning())
             machine->Reset();
     };
-    host.toggleTurbo = [machine]() { machine->ToggleTurbo(); };
-    host.isTurbo = [machine]() { return machine->IsTurbo(); };
+    host.toggleTurbo = [machine]() { machine->Run().ToggleTurbo(); };
+    host.isTurbo = [machine]() { return machine->Run().IsTurbo(); };
 
     host.getModelId = [emulator]() -> std::string {
         return adm::GetAmigaModelInfo(emulator()->GetCurrentModel()).id;
@@ -191,8 +201,8 @@ void HeadlessConsole::BuildInterpreter()
         }
         return models;
     };
-    host.selectModel = [machine](const std::string& id, std::string& error) {
-        if (machine->SelectModel(id))
+    host.selectModel = [headless](const std::string& id, std::string& error) {
+        if (headless->SelectModel(id))
             return true;
         error = "unknown machine";
         return false;
@@ -200,8 +210,15 @@ void HeadlessConsole::BuildInterpreter()
 
     m_interp = std::make_unique<core::ArCommandInterpreter>(&m_mem, std::move(host));
     m_interp->emitLine = [this](const core::ArLine& line) {
-        if (!m_captureSink)
+        if (!m_captureSink) {
+            // A tool job's lines, after the command that started it returned.
+            if (m_collectLate) {
+                if (!m_lateOutput.empty())
+                    m_lateOutput += '\n';
+                m_lateOutput += line.text;
+            }
             return;
+        }
         if (!m_captureSink->empty())
             *m_captureSink += '\n';
         *m_captureSink += line.text;
@@ -212,11 +229,11 @@ void HeadlessConsole::BuildInterpreter()
 
 void HeadlessConsole::RefreshMemoryRegions()
 {
-    if (!m_machine->IsRunning()) {
+    if (!m_headless->Machine().IsRunning()) {
         m_mem.SetRegions({});
         return;
     }
-    core::BuildEmulatorMemoryAccess(m_mem, m_machine->GetEmulator());
+    core::BuildEmulatorMemoryAccess(m_mem, &m_headless->Machine().Emulator());
 }
 
 std::string HeadlessConsole::RunCommandCapture(const std::string& cmd)
@@ -240,7 +257,15 @@ std::string HeadlessConsole::RunCommandCapture(const std::string& cmd)
     }
     m_interp->rewriteLine = nullptr;
     m_captureSink = nullptr;
+    m_lateOutput.clear();
+    m_collectLate = ToolJobsPending();
     return captured;
+}
+
+std::string HeadlessConsole::TakeLateOutput()
+{
+    m_collectLate = false;
+    return std::exchange(m_lateOutput, std::string());
 }
 
 void HeadlessConsole::OnDebugBreak()

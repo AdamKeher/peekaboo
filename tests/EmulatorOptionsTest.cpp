@@ -158,8 +158,13 @@ TEST(EmulatorOptions, EveryValueTheDialogOffersIsOneTheCoreParses)
         const auto& accepted = it->second.values;
         for (std::size_t i = 0; i < option.valueCount; ++i) {
             const std::string value = option.values[i].value;
-            EXPECT_NE(std::find(accepted.begin(), accepted.end(), value), accepted.end())
-                << option.key << " offers \"" << value
+            // What the core is handed for the choice: Peekaboo's own values (the freezer
+            // cartridge's "ar5") are put in the core's words first.
+            emulator->SetUserVariable(option.key, value);
+            const std::string answered = emulator->AnswerCoreVariable(option.key);
+            emulator->ClearUserVariable(option.key);
+            EXPECT_NE(std::find(accepted.begin(), accepted.end(), answered), accepted.end())
+                << option.key << " offers \"" << value << "\", handed to the core as \"" << answered
                 << "\", which this core does not recognise - selecting it would change nothing";
         }
     }

@@ -15,9 +15,9 @@
  * retro_bmp is the same buffer the chipset frame is drawn into, and only one of
  * the two is live at a time (adisplays[0].picasso_on), so they cannot collide.
  *
- * Only uaegfx is supported. The hardware boards in gfxboard.c need the PCem
- * device layer, which is not in this build - see the comment at the top of
- * sources/src/gfxboard.c.
+ * Both kinds of board come through here: uaegfx (picasso96.c) and, from core
+ * 1.136.0, the emulated hardware boards (gfxboard.c over the PCem chips), whose
+ * chip renders into the same buffer through gfx_lock_picasso().
  */
 
 #include "sysconfig.h"
@@ -221,12 +221,23 @@ void gfx_set_picasso_state(int monid, int on)
 {
 	struct AmigaMonitor *mon = &AMonitors[monid];
 	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
+	struct picasso96_state_struct *state = &picasso96_state[monid];
 
 	if (mon->screen_is_picasso == on)
 		return;
 	mon->screen_is_picasso = on;
 	if (monid == 0)
 		screen_is_picasso = on;
+
+	/* A hardware board sets its mode (gfxboard_setmode()) before it asks for the
+	 * switch, and gfx_set_picasso_modeinfo() ignores a mode while the screen is
+	 * still the chipset's - WinUAE's keeps it for when the window opens. Nothing
+	 * else sends it again for a hardware board (picasso_enablescreen() re-applies
+	 * only uaegfx's), so the screen came up 0x0 and never showed. Apply the mode
+	 * the board left in the state; for uaegfx this is the mode it is about to
+	 * apply anyway. */
+	if (on && state->Width > 0 && state->Height > 0 && state->RGBFormat != RGBFB_NONE)
+		gfx_set_picasso_modeinfo(monid, state->RGBFormat);
 
 	/* Both directions are a geometry change: on, to the RTG mode; off, back to
 	 * whatever the chipset machinery works out for itself. */

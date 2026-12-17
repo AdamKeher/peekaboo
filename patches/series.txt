@@ -205,6 +205,52 @@ series/1450-cancel-trace.patch
 series/1460-guest-debug-registers.patch
 series/1470-frame-timing.patch
 
+# --- Copperline parity (copper step, CPU waits, validator, SMC, overlay, reverse) ------
+series/1480-copper-step.patch
+series/1490-cpu-waits.patch
+series/1500-chipset-checks.patch
+series/1510-smc-detector.patch
+series/1520-bartman-debug-draw.patch
+series/1530-reverse-execution.patch
+series/1540-trace-pc-outside.patch
+
+# --- Ten gaps (step out, memory operands) -------------------------------------
+series/1550-step-out-mem-operand.patch
+
+# --- Open bugs (trace length, try stack, breakpoints across a warm reset) -------
+series/1560-trace-length-trystack-reset-brk.patch
+
+# --- Known bugs (A1200 address space after a live CPU change, exception break) --
+series/1570-cpu-model-address-space-exception-break.patch
+
+# --- Ten gaps 2 (beam break hpos, interrupt log) ----------------------------
+series/1580-beam-break-hpos.patch
+series/1590-irq-log-reg-writes-since.patch
+series/1600-freezer-cartridge.patch
+series/1610-fixed-rtc.patch
+
+# --- Todo sweep (clipboard sharing, floppy drive types) ----------------------
+series/1620-clipboard-sharing.patch
+series/1630-floppy-drive-types.patch
+
+# --- Next five (the cycle-exact blitter poll) ---------------------------------
+series/1640-ce-blitter-poll.patch
+series/1650-fdi2raw-raw-and-flux.patch
+
+# --- Next ten -----------------------------------------------------------------
+series/1660-reverse-020.patch
+series/1670-port0-analog-lightpen.patch
+series/1680-fault-injection.patch
+series/1690-cdtrace-bus-events.patch
+series/1700-cpu-test-mode.patch
+series/1710-clipboard-pictures-ks1.patch
+series/1720-pcmcia-hot-insert.patch
+series/1730-hardware-rtg-boards.patch
+series/1740-disasm-simple-size.patch
+series/1750-blitter-memwatch-once.patch
+series/1760-peek-custom-register.patch
+series/1770-gfxboard-clang-narrowing.patch
+
 # --- finishing steps ---------------------------------------------------------
 @install-link-t
 @set-version

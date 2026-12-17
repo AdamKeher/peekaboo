@@ -1,0 +1,266 @@
+Fault injection: bus errors on address ranges, seeded floppy faults
+
+The hooks for patches/adm_fault.inc (installed into sources/src by the install-adm-includes step,
+exported through link.T: adm_fault_bus_set/get/last, adm_fault_disk_set/get).
+
+memory.c includes adm_fault.inc. Every CPU access in every CPU loop goes through
+memory_get_{long,word,byte}{,i} and memory_put_{long,word,byte} (the cycle-exact paths reach them
+through wait_cpu_cycle_read/write, the MMU paths through phys_get_*), so a range armed by the host
+raises the CPU's bus error there: hardware_exception2(), which on a cycle-exact or prefetch-exact
+68000/010 sets hardware_bus_error for the generated code to take after the access, and elsewhere
+THROWs to the CPU loop. Data accesses are faulted only while an instruction's own code runs
+(adm_rev_in_insn, patch 1660) and the CPU is in m68k_go (adm_cc_in_run), so the exception's own
+vector fetch and frame, and the host's reads between frames, never are. Nothing is checked unless
+a range is armed: one load and a not-taken branch.
+
+newcpu.c: adm_loop_count() checks the opcode fetch for the loops that fetch through a direct
+pointer and never come to memory_get_wordi (68000 not prefetch-exact, 68020 not prefetch-exact).
+
+disk.c: a word disk DMA delivers to memory may get one bit flipped (corrupt), in doreaddma() and
+the turbo read. A sync mark may be lost (nosync): the shift register's last bit is read wrong as
+the mark goes by, so neither the word sync nor a reader that looks for the mark in unsynced data
+(Kickstart 1.x's trackdisk reads that way, with DSKSYNC never set) finds it - a mark is the DSKSYNC
+value or AmigaDOS's $4489; the next revolution reads it afresh. A DMA write may not land
+(dropwrite): drive_write_data() forgets the track buffer instead of writing it, so the track
+reads back as it was. disk_doupdate_read() records the drive for doreaddma(), which is not told.
+
+savestate.c: the ADFI chunk carries the floppy faults' generator, so a restored state draws the
+same faults again.
+
+tests/FaultInjectionTest.cpp covers every CPU loop (bus errors on a read, a write and a fetch,
+and only there) and the floppy faults (a dropped write read back by the guest, a lost sync mark
+or corrupt words on the boot cylinder stopping the boot, the seed, the ADFI chunk).
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/sources/src/memory.c
++++ b/sources/src/memory.c
+@@ -4147,9 +4147,19 @@
+ 	return res;
+ }
+ 
++#ifdef __LIBRETRO__
++/* ADM fault injection (1680): implementation in patches/adm_fault.inc. A bus error on a CPU
++   access; when the CPU takes it after the access (68000/010 exact) the access itself is skipped. */
++#include "adm_fault.inc"
++#define ADM_FAULT_HOOK(check, ret) do { if (adm_fault_bus_count && (check)) return ret; } while (0)
++#else
++#define ADM_FAULT_HOOK(check, ret) do { } while (0)
++#endif
++
+ uae_u32 memory_get_longi(uaecptr addr)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_ifetch(addr, sz_long), 0xffffffff);
+ 	if (!ab->baseaddr_direct_r) {
+ 		return call_mem_get_func(ab->lgeti, addr);
+ 	} else {
+@@ -4163,6 +4173,7 @@
+ uae_u32 memory_get_wordi(uaecptr addr)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_ifetch(addr, sz_word), 0xffff);
+ 	if (!ab->baseaddr_direct_r) {
+ 		return call_mem_get_func(ab->wgeti, addr);
+ 	} else {
+@@ -4176,6 +4187,7 @@
+ uae_u32 memory_get_long(uaecptr addr)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_long, ADM_FAULT_READ, 0), 0xffffffff);
+ 	if (!ab->baseaddr_direct_r) {
+ 		return call_mem_get_func(ab->lget, addr);
+ 	} else {
+@@ -4189,6 +4201,7 @@
+ uae_u32 memory_get_word(uaecptr addr)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_word, ADM_FAULT_READ, 0), 0xffff);
+ 	if (!ab->baseaddr_direct_r) {
+ 		return call_mem_get_func(ab->wget, addr);
+ 	} else {
+@@ -4202,6 +4215,7 @@
+ uae_u32 memory_get_byte(uaecptr addr)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_byte, ADM_FAULT_READ, 0), 0xff);
+ 	if (!ab->baseaddr_direct_r) {
+ 		return call_mem_get_func(ab->bget, addr);
+ 	} else {
+@@ -4229,6 +4243,7 @@
+ void memory_put_long(uaecptr addr, uae_u32 v)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_long, ADM_FAULT_WRITE, v), );
+ 	if (adm_protect_count && adm_protect_check(addr, 4, &v))
+ 		return;
+ 	ADM_SMC_WRITE(addr, 4, v);
+@@ -4245,6 +4260,7 @@
+ void memory_put_word(uaecptr addr, uae_u32 v)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_word, ADM_FAULT_WRITE, v), );
+ 	if (adm_protect_count && adm_protect_check(addr, 2, &v))
+ 		return;
+ 	ADM_SMC_WRITE(addr, 2, v);
+@@ -4261,6 +4277,7 @@
+ void memory_put_byte(uaecptr addr, uae_u32 v)
+ {
+ 	addrbank *ab = &get_mem_bank(addr);
++	ADM_FAULT_HOOK(adm_fault_bus_data(addr, sz_byte, ADM_FAULT_WRITE, v), );
+ 	if (adm_protect_count && adm_protect_check(addr, 1, &v))
+ 		return;
+ 	ADM_SMC_WRITE(addr, 1, v);
+--- a/sources/src/newcpu.c
++++ b/sources/src/newcpu.c
+@@ -394,6 +394,12 @@
+ 
+ static void adm_loop_count(uint32_t pc)
+ {
++	{ /* PEEKaboo 1680: fault injection, for the loops that fetch through a pointer */
++		extern int adm_fault_bus_count;
++		extern void adm_fault_bus_fetch(uaecptr pc);
++		if (adm_fault_bus_count)
++			adm_fault_bus_fetch(pc);
++	}
+ 	if (!regs.stopped) {
+ 		if (adm_rev_ring) {
+ 			adm_rev_slot_t *adm_s = &adm_rev_ring[adm_icount & ADM_REV_RING_MASK];
+--- a/sources/src/disk.c
++++ b/sources/src/disk.c
+@@ -287,6 +287,26 @@
+ 
+ static uae_u16 bigmfmbufw[MAXMFMBUF];
+ static drive floppy[MAX_FLOPPY_DRIVES];
++#ifdef __LIBRETRO__
++/* PEEKaboo 1680: fault injection (patches/adm_fault.inc, in memory.c). The drive the DMA read
++ * runs on, for doreaddma(), which is not told. */
++extern int adm_fault_disk_count;
++extern uae_u16 adm_fault_disk_word(int drive, int cyl, int side, uae_u16 w);
++extern int adm_fault_disk_nosync(int drive, int cyl, int side);
++extern int adm_fault_disk_dropwrite(int drive, int cyl, int side);
++static drive *adm_fault_read_drv;
++#define ADM_FAULT_WORD(drv, w) \
++	(adm_fault_disk_count && (drv) ? adm_fault_disk_word((int)((drv) - floppy), (drv)->cyl, side, (w)) : (w))
++#define ADM_FAULT_NOSYNC(drv) \
++	(adm_fault_disk_count && (drv) && adm_fault_disk_nosync((int)((drv) - floppy), (drv)->cyl, side))
++/* A sync mark: the one DSKSYNC asks for, or AmigaDOS's $4489 - Kickstart 1.x's trackdisk reads
++ * without word sync and finds it itself, with DSKSYNC never set. */
++#define ADM_FAULT_IS_SYNC(w) ((w) == dsksync || (w) == 0x4489)
++#else
++#define ADM_FAULT_WORD(drv, w) (w)
++#define ADM_FAULT_NOSYNC(drv) 0
++#endif
++
+ #ifndef __LIBRETRO__
+ static TCHAR dfxhistory[HISTORY_MAX][MAX_PREVIOUS_IMAGES][MAX_DPATH];
+ #endif
+@@ -3011,6 +3031,13 @@
+ 		drv->buffered_side = 2;
+ 		return;
+ 	}
++#ifdef __LIBRETRO__
++	if (adm_fault_disk_count && adm_fault_disk_dropwrite((int)(drv - floppy), drv->cyl, side)) {
++		/* PEEKaboo 1680: fault injection - the write does not land, as on a protected disk */
++		drv->buffered_side = 2;
++		return;
++	}
++#endif
+ 	if (drv->writediskfile) {
+ 		drive_write_ext2 (drv->bigmfmbuf, drv->writediskfile, &drv->writetrackdata[tr],
+ 			floppy_writemode > 0 ? dsklength2 * 8 : drv->tracklen);
+@@ -4410,7 +4437,7 @@
+ 				if (disk_fifostatus() < 0 && dsklength == 0) {
+ 					disk_dmafinished();
+ 				} else {
+-					DSKDAT(word);
++					DSKDAT(ADM_FAULT_WORD(adm_fault_read_drv, word));
+ #if DISK_DEBUG_X > 1
+ 					write_log("buffer load %d %d\n", floppy[0].mfmpos, dsklength);
+ #endif
+@@ -4535,8 +4562,20 @@
+ 	}
+ }
+ 
++static int disk_doupdate_read_1(drive *drv, int floppybits);
+ static int disk_doupdate_read(drive *drv, int floppybits)
+ {
++#ifdef __LIBRETRO__
++	adm_fault_read_drv = drv; /* PEEKaboo 1680 */
++	floppybits = disk_doupdate_read_1(drv, floppybits);
++	adm_fault_read_drv = NULL;
++	return floppybits;
++#else
++	return disk_doupdate_read_1(drv, floppybits);
++#endif
++}
++static int disk_doupdate_read_1(drive *drv, int floppybits)
++{
+ 	/*
+ 	uae_u16 *mfmbuf = drv->bigmfmbuf;
+ 	dsksync = 0x4444;
+@@ -4573,6 +4612,13 @@
+ 			else
+ 				word |= getonebit(drv, drv->bigmfmbuf, drv->mfmpos, &inc);
+ 		}
++#ifdef __LIBRETRO__
++		/* PEEKaboo 1680: a lost sync mark. Its last bit is read wrong, so neither the word sync
++		 * nor a reader that looks for the mark in unsynced data (Kickstart 1.x's trackdisk) finds
++		 * it; the next revolution reads it afresh. */
++		if (ADM_FAULT_IS_SYNC(word) && ADM_FAULT_NOSYNC(drv))
++			word ^= 1;
++#endif
+ 
+ 		//write_log (_T("%08X bo=%d so=%d mfmpos=%d dma=%d\n"), (word & 0xffffff), bitoffset, syncoffset, drv->mfmpos, dma_enable);
+ 		if (doreaddma() < 0) {
+@@ -5164,7 +5210,7 @@
+ 					for (i = 0; i < drv->tracklen; i += 16) {
+ 						pos += 16;
+ 						pos %= drv->tracklen;
+-						if (drv->bigmfmbuf[pos >> 4] == dsksync) {
++						if (drv->bigmfmbuf[pos >> 4] == dsksync && !ADM_FAULT_NOSYNC(drv)) {
+ 							/* must skip first disk sync marker */
+ 							pos += 16;
+ 							pos %= drv->tracklen;
+@@ -5177,7 +5223,14 @@
+ 				// read nothing if not supported and MFMSYNC is on.
+ 				if ((floppysupported) || (!floppysupported && !(adkcon & 0x400))) {
+ 					while (dsklength-- > 0) {
++#ifdef __LIBRETRO__
++						uae_u16 w = drv->bigmfmbuf[pos >> 4]; /* PEEKaboo 1680 */
++						if (ADM_FAULT_IS_SYNC(w) && ADM_FAULT_NOSYNC(drv))
++							w ^= 1;
++						chipmem_wput_indirect (dskpt, floppysupported ? ADM_FAULT_WORD(drv, w) : uaerand());
++#else
+ 						chipmem_wput_indirect (dskpt, floppysupported ? drv->bigmfmbuf[pos >> 4] : uaerand());
++#endif
+ #ifdef __LIBRETRO__
+ 						if (adm_smc_on | adm_wlog_on)
+ 							adm_smc_dma(dskpt, 2, (uae_u16)chipmem_wget_indirect(dskpt));
+--- a/sources/src/savestate.c
++++ b/sources/src/savestate.c
+@@ -712,6 +712,10 @@
+ 			extern uae_u8 *restore_cpu_adm(uae_u8 *);
+ 			end = restore_cpu_adm (chunk);
+ 		}
++		else if (!_tcscmp (name, _T("ADFI"))) { /* PEEKaboo 1680: the fault injection generator */
++			extern uae_u8 *restore_fault_adm(uae_u8 *);
++			end = restore_fault_adm (chunk);
++		}
+ 		else if (!_tcscmp (name, _T("ADLP"))) { /* PEEKaboo: the light pen pipeline */
+ 			extern uae_u8 *restore_lightpen_adm(uae_u8 *);
+ 			end = restore_lightpen_adm (chunk);
+@@ -1114,6 +1118,12 @@
+ 		save_chunk (f, dst, len, _T("ADLP"), 0);
+ 		xfree (dst);
+ 	}
++	{ /* PEEKaboo 1680: the fault injection generator */
++		extern uae_u8 *save_fault_adm(size_t *, uae_u8 *);
++		dst = save_fault_adm (&len, 0);
++		save_chunk (f, dst, len, _T("ADFI"), 0);
++		xfree (dst);
++	}
+ #endif
+ 
+ 	dst = save_custom_event_delay (&len, 0);

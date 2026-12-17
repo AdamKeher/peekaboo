@@ -18,4 +18,10 @@ bool IsRemoteSession();
 void ClipCursorToWindow(GLFWwindow* window);
 void ReleaseCursorClip();
 
+// True while the primary button is held down outside this application with the cursor over the
+// window - a drag from the file manager, most likely, which GLFW does not report until the drop.
+// `x`, `y` are then the cursor in window coordinates (ImGui's, without viewports). Windows only;
+// false elsewhere.
+bool ExternalDragOverWindow(GLFWwindow* window, double& x, double& y);
+
 } // namespace adm::ui

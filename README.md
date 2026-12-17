@@ -144,6 +144,11 @@ change):
   file.
 - **Drives**: four floppy drives (each can be write-protected), hard drives from hardfiles or host
   folders, and a CD drive. *Copy File to Guest* drops a host file into the running machine.
+- **Disk swapper**: drop a disk on a drive chip (*Disk > Floppy Drives*) or a `DFn` readout under
+  the picture to insert it there, or floppy images on the picture for DF0. Several disks, or an
+  `.m3u` playlist, become that drive's list, in file-name order: Ctrl+F12 inserts the next disk and
+  Ctrl+Shift+F12 the previous one, also while the Amiga has the mouse. The console's `SWAP` and
+  the `swap_disks` MCP tool drive the same lists.
 - **Controls**: mouse, keyboard joystick, gamepads, and the CD32 controller (*Emulator >
   Controller*). F12 or the middle mouse button releases a captured mouse.
 - **Time**: pause, step a frame or an instruction, turbo, and **Frame History** - a timeline of
@@ -172,17 +177,40 @@ Workspaces*) save and restore whole arrangements.
 |---|---|
 | CPU | CPU (every register the configured CPU has, FPU and MMU included), Disassembly, Call Stack, Breakpoints (PC, memory watchpoints, exceptions, beam position, boot block entry), Debugger Console |
 | Memory | Memory, Memory Map, Annotations (labels and comments that stay with the program) |
-| Chipset | Custom Registers (decoded bit by bit, with documentation), Register Operations (every custom register write), Copper, DMA Stats, CIA |
-| Graphics | Display (bitplane and sprite masks, palette), Bitplanes, Sprites, Blitter Operations (every blit, with what it wrote), Blitter Minterm, Bartman Bitmaps |
+| Chipset | Custom Registers (decoded bit by bit, with documentation), Register Operations (every custom register write), Copper, DMA Stats, CIA, Chipset Checks |
+| Graphics | Display (bitplane and sprite masks, palette), Bitplanes, Sprites, Blitter Operations (every blit, with what it read and wrote), Blitter Minterm, Bartman Bitmaps |
 | Audio and disk | Audio (Paula, channel by channel), Disk I/O (every disk DMA transfer) |
 | Time | Frame Scrubber (a frame's events against the beam), Profile (time per function and per source line), Trainer (memory locks and cheats, RetroArch `.cht` files) |
 
 - **Debugger Console** (`Shift+F12`): an Action Replay-style command line - memory, registers,
   disassembly and assembly, breakpoints, trace, search, fill and more. `HELP` lists every command.
 - **Source-level debugging**: a program's `.elf` beside it supplies symbols, source lines and call
-  stacks (DWARF), so the disassembly, profiler and call stack speak C and assembler source.
+  stacks (DWARF), so the disassembly, profiler and call stack speak C and assembler source. An
+  assembler program built straight to a hunk executable needs no `.elf`: its own labels and `LINE`
+  debug blocks (`vasm -linedebug`, vlink, SAS/C) give the same source lines and stepping.
+- **Stepping**: by instruction, over a call, or out of one - *Step Out* finds the caller with
+  no source lines, and `OUTROM` runs until the CPU leaves Kickstart. The Copper window steps
+  one Copper instruction (`CSTEP`). On a 68000 or 68010 the CPU window also steps and runs
+  *back* (`RSTEP`, `RRUN`), and `WRITER` finds the instruction that last wrote an address;
+  these replay from Frame History, so turn that on first.
+- **Conditions and catches**: a breakpoint can test memory as well as registers
+  (`BS 40100 IF M$4003A.W == 5`), and a memory watch can fire only for accesses by one
+  instruction (`MS .. PC addr`). `CATCHALERT` stops at any Alert() - a guru meditation - and
+  decodes it (`GURU` decodes a code by hand); `CATCHTASK name` stops when that task first
+  runs, even one not created yet.
+- **Checks**: the *Chipset Checks* window (`CHIPCHECK`, `SMC`) lists chipset registers used
+  wrongly - byte access, reads of write-only registers, unused bits, DMA pointers past chip
+  RAM - and self-modifying code: writes onto code the CPU already ran, including the word a
+  68000 has already prefetched.
+- **Where the bus went**: each colour clock the CPU waited for the chip bus, charged to what
+  held it (*CPU Waits* in the raster overlay and DMA Stats, `CPUWAIT`), and a chip RAM
+  heatmap of who read and wrote where (*Heatmap* in the Memory Map).
+- **Exports**: line coverage as an lcov tracefile (`COV LCOV`), a frame's call stacks for
+  speedscope or Chrome's trace viewer (`PROFILE EXPORT`, or the export button in the Frame
+  Scrubber), and the CPU trace as text or JSON lines (`TRACE SAVE`). MCP: `export_profile`.
 - **Overlays on the picture**: the raster beam view, blit provenance (which blit drew each pixel),
-  bitplane and sprite isolation, and the performance graph.
+  bitplane and sprite isolation, the performance graph, and what the program drew with
+  Bartman's `debug_rect` / `debug_text`.
 
 ### Screenshots
 
@@ -233,7 +261,10 @@ The Debugger's *Raster (Beam View)* overlay insets the emulator picture inside t
 colour-clock beam and paints each colour clock with what the bus did in it - Copper instructions
 coloured by destination register, optionally every DMA channel, plus blanking, per-line DDF/DIW
 events, WAIT stalls and cycles where the Copper was refused the bus. Clicking a colour clock syncs
-the Copper trace, Frame Scrubber and disassembly to it.
+the Copper trace, Frame Scrubber and disassembly to it. With *Checkpoints* ticked (or *On
+picture* in the Checkpoints window), each ENGINE9000 checkpoint is drawn across the beam on the
+line the program wrote it, named, with how many scanlines its phase took and a shaded band where
+that line moves from loop to loop.
 
 The feature is adapted from the **ENGINE9000** debugger by alpine9000
 (<https://github.com/alpine9000/engine9000-public>), GPL-2 - specifically its adjusted-window
@@ -277,6 +308,33 @@ Each F5 run starts a clean emulated machine. See the
 default), so VS Code can set breakpoints in C source, step, and show variables and the call stack
 while the program runs in Peekaboo.
 
+### VS Code: debugging over DAP (no gdb)
+
+*Preferences > DAP Server* (or `--dap-port N`) serves the Debug Adapter Protocol on port 2347, so
+VS Code talks to Peekaboo's own debugger with no gdb in between. A `debugServer` entry sends a
+configuration there instead of starting an adapter; with the Peekaboo extension installed:
+
+```jsonc
+{
+    "type": "peekaboo",
+    "request": "launch",
+    "name": "Peekaboo (DAP)",
+    "debugServer": 2347,
+    "preLaunchTask": "compile",
+    "program": "${workspaceFolder}/out/a.exe",
+    "stopOnEntry": true
+}
+```
+
+`launch` starts the program the way F5 does and stops at its first instruction when
+`stopOnEntry` is set; `"request": "attach"` debugs whatever is already running. Breakpoints take
+source lines (DWARF, hunk `LINE` or stabs), function names and instruction addresses, with
+register or memory conditions (`d0 == $10`, `[$400].w >= 44`) and hit counts; the exception
+filters break on CPU exception vectors. Step by statement or by instruction (the Disassembly
+view), step back when frame history is recording, read and write memory, and type console
+commands in the Debug Console after a `>` (`> d $c00000`). KPrintF and serial output appear
+there too. Breakpoints set this way show in the Breakpoints window marked DAP.
+
 ### Claude and other AI assistants (MCP)
 
 Peekaboo can serve its debugger as MCP tools: registers, memory, disassembly, chipset state,
@@ -301,7 +359,7 @@ peekaboo.exe [options] [disk image]
   --turbo, --mute, --silent
   --dh0-dir PATH, --dh1-dir PATH, --dh0-ro, --dh1-ro
   --profile DIR         keep prefs, workspaces and annotations in DIR (several instances)
-  --http-port N, --mcp-port N, --mcp-token T, --gdb-port N
+  --http-port N, --mcp-port N, --mcp-token T, --gdb-port N, --dap-port N
   --minimized, --hidden
 ```
 
@@ -311,7 +369,8 @@ peekaboo.exe [options] [disk image]
 
 `peekaboo-headless` is the emulator and the MCP tool server with no window, for an agent that
 starts Peekaboo as a child process, drives it through the tools and stops it. It needs no display,
-no OpenGL and no sound device, and builds without the GUI libraries (see *Building*).
+no OpenGL and no sound device, and builds without the GUI libraries (see *Building*). Every
+download has it next to `peekaboo` (`peekaboo-headless.exe` on Windows).
 
 ```text
 peekaboo-headless --mcp-token T [options] [disk image]
@@ -331,6 +390,36 @@ watchpoints and their log, exception, beam, disk, Copper, KPrintF and DOS breakp
 application's own code, so they behave as they do there. Tools that belong to one of the
 application's other windows - the profiler, the blitter / register / disk logs, frame history,
 Peekaboo's own UI - answer that they are unavailable.
+
+#### Batch runs: picture checks
+
+Without `--mcp-token`, `--frames` (or `--seconds`) makes it a batch run for tests and CI: boot, run
+that many frames at full speed, write or check the last picture, print one line of JSON to stdout
+and exit - **0** done (and matched), **3** the picture did not match, **1** failed, **2** a bad
+command line.
+
+```text
+peekaboo-headless --frames N | --seconds S [picture options] [--model ID] [disk image]
+  --screenshot F        write the last frame as a PNG
+  --expect F            compare it with F: a PNG, or raw RGB (vAmiga's 716x285 pictures)
+  --raw-size WxH        the size of another raw file
+  --offset XxY          the reference's top left is the capture's (X, Y) (vAmiga on an A500: -22x0)
+  --search N|XxY        let it sit up to N pixels off that
+  --region X,Y,W,H      compare only this rectangle of the reference
+  --channel-tolerance N a colour channel this close counts as equal
+  --tolerance P         percent of the compared pixels allowed to differ
+  --coverage P          percent of the reference the capture must cover (default 90)
+  --diff F              the reference with differing pixels red, uncovered blue
+  --dump-frames DIR     every frame (or every --dump-every K) as DIR/frame_NNNNNN.png
+  --black-palette       power on with every colour register black, as vAmiga does
+```
+
+`scripts/vamigats_sweep.py` runs [vAmigaTS](https://github.com/dirkwhoffmann/vAmigaTS), Dirk
+Hoffmann's chipset test suite, through it against vAmiga's pictures, and with `--baseline` (an
+earlier run's `--results`) fails on any test that passed before and does not now. Tests that
+differ for a reason already looked at are reported as `known`, with the reason.
+`mcp/peekaboo_diverge.py` runs two headless machines - two builds, two settings, two disks - in
+lockstep and reports the first frame where they differ, and how.
 
 ## Emulator setup
 

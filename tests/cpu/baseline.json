@@ -1,0 +1,504 @@
+{
+ "core": "1.133.0+2b0ed42",
+ "corpus": "SingleStepTests/680x0@e0d5ece9670205cc84a0101081837deb446f86a3",
+ "files": {
+  "ABCD": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ADD.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ADD.l": {
+   "passed": 6324,
+   "tests": 8065
+  },
+  "ADD.w": {
+   "passed": 6291,
+   "tests": 8065
+  },
+  "ADDA.l": {
+   "passed": 6419,
+   "tests": 8065
+  },
+  "ADDA.w": {
+   "passed": 6457,
+   "tests": 8065
+  },
+  "ADDX.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ADDX.l": {
+   "passed": 5472,
+   "tests": 8065
+  },
+  "ADDX.w": {
+   "passed": 5465,
+   "tests": 8065
+  },
+  "AND.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "AND.l": {
+   "passed": 6099,
+   "tests": 8065
+  },
+  "AND.w": {
+   "passed": 6055,
+   "tests": 8065
+  },
+  "ANDItoCCR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ANDItoSR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ASL.b": {
+   "passed": 8063,
+   "tests": 8065
+  },
+  "ASL.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ASL.w": {
+   "passed": 7513,
+   "tests": 8065
+  },
+  "ASR.b": {
+   "passed": 6423,
+   "tests": 8065
+  },
+  "ASR.l": {
+   "passed": 7034,
+   "tests": 8065
+  },
+  "ASR.w": {
+   "passed": 6463,
+   "tests": 8065
+  },
+  "BCHG": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "BCLR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "BSET": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "BSR": {
+   "passed": 4085,
+   "tests": 8065
+  },
+  "BTST": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "Bcc": {
+   "passed": 5865,
+   "tests": 8065
+  },
+  "CHK": {
+   "passed": 5856,
+   "tests": 8065
+  },
+  "CLR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "CLR.l": {
+   "passed": 6191,
+   "tests": 8065
+  },
+  "CLR.w": {
+   "passed": 6172,
+   "tests": 8065
+  },
+  "CMP.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "CMP.l": {
+   "passed": 5998,
+   "tests": 8065
+  },
+  "CMP.w": {
+   "passed": 5986,
+   "tests": 8065
+  },
+  "CMPA.l": {
+   "passed": 6485,
+   "tests": 8065
+  },
+  "CMPA.w": {
+   "passed": 6377,
+   "tests": 8065
+  },
+  "DBcc": {
+   "passed": 6101,
+   "tests": 8065
+  },
+  "DIVS": {
+   "passed": 3361,
+   "tests": 8065
+  },
+  "DIVU": {
+   "passed": 4348,
+   "tests": 8065
+  },
+  "EOR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "EOR.l": {
+   "passed": 6243,
+   "tests": 8065
+  },
+  "EOR.w": {
+   "passed": 6255,
+   "tests": 8065
+  },
+  "EORItoCCR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "EORItoSR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "EXG": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "EXT.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "EXT.w": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "JMP": {
+   "passed": 4259,
+   "tests": 8065
+  },
+  "JSR": {
+   "passed": 4183,
+   "tests": 8065
+  },
+  "LEA": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "LINK": {
+   "passed": 7060,
+   "tests": 8065
+  },
+  "LSL.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "LSL.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "LSL.w": {
+   "passed": 7550,
+   "tests": 8065
+  },
+  "LSR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "LSR.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "LSR.w": {
+   "passed": 7513,
+   "tests": 8065
+  },
+  "MOVE.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MOVE.l": {
+   "passed": 4395,
+   "tests": 8065
+  },
+  "MOVE.q": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MOVE.w": {
+   "passed": 4412,
+   "tests": 8065
+  },
+  "MOVEA.l": {
+   "passed": 6433,
+   "tests": 8065
+  },
+  "MOVEA.w": {
+   "passed": 6379,
+   "tests": 8065
+  },
+  "MOVEM.l": {
+   "passed": 4704,
+   "tests": 8065
+  },
+  "MOVEM.w": {
+   "passed": 4753,
+   "tests": 8065
+  },
+  "MOVEP.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MOVEP.w": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MOVEfromSR": {
+   "passed": 6279,
+   "tests": 8065
+  },
+  "MOVEfromUSP": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MOVEtoCCR": {
+   "passed": 6169,
+   "tests": 8065
+  },
+  "MOVEtoSR": {
+   "passed": 6189,
+   "tests": 8065
+  },
+  "MOVEtoUSP": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "MULS": {
+   "passed": 6188,
+   "tests": 8065
+  },
+  "MULU": {
+   "passed": 6182,
+   "tests": 8065
+  },
+  "NBCD": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "NEG.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "NEG.l": {
+   "passed": 6276,
+   "tests": 8065
+  },
+  "NEG.w": {
+   "passed": 6197,
+   "tests": 8065
+  },
+  "NEGX.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "NEGX.l": {
+   "passed": 6229,
+   "tests": 8065
+  },
+  "NEGX.w": {
+   "passed": 6208,
+   "tests": 8065
+  },
+  "NOP": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "NOT.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "NOT.l": {
+   "passed": 6254,
+   "tests": 8065
+  },
+  "NOT.w": {
+   "passed": 6214,
+   "tests": 8065
+  },
+  "OR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "OR.l": {
+   "passed": 6026,
+   "tests": 8065
+  },
+  "OR.w": {
+   "passed": 6017,
+   "tests": 8065
+  },
+  "ORItoCCR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ORItoSR": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "PEA": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "RESET": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROL.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROL.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROL.w": {
+   "passed": 7481,
+   "tests": 8065
+  },
+  "ROR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROR.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROR.w": {
+   "passed": 7541,
+   "tests": 8065
+  },
+  "ROXL.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROXL.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROXL.w": {
+   "passed": 7521,
+   "tests": 8065
+  },
+  "ROXR.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROXR.l": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "ROXR.w": {
+   "passed": 7556,
+   "tests": 8065
+  },
+  "RTE": {
+   "passed": 4011,
+   "tests": 8065
+  },
+  "RTR": {
+   "passed": 4038,
+   "tests": 8065
+  },
+  "RTS": {
+   "passed": 4008,
+   "tests": 8065
+  },
+  "SBCD": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "SUB.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "SUB.l": {
+   "passed": 6311,
+   "tests": 8065
+  },
+  "SUB.w": {
+   "passed": 6316,
+   "tests": 8065
+  },
+  "SUBA.l": {
+   "passed": 6405,
+   "tests": 8065
+  },
+  "SUBA.w": {
+   "passed": 6421,
+   "tests": 8065
+  },
+  "SUBX.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "SUBX.l": {
+   "passed": 5481,
+   "tests": 8065
+  },
+  "SUBX.w": {
+   "passed": 5387,
+   "tests": 8065
+  },
+  "SWAP": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "Scc": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "TAS": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "TRAP": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "TRAPV": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "TST.b": {
+   "passed": 8065,
+   "tests": 8065
+  },
+  "TST.l": {
+   "passed": 6300,
+   "tests": 8065
+  },
+  "TST.w": {
+   "passed": 6201,
+   "tests": 8065
+  },
+  "UNLINK": {
+   "passed": 8065,
+   "tests": 8065
+  }
+ },
+ "passed": 864218,
+ "tests": 1000060
+}

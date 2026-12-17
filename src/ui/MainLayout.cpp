@@ -5,12 +5,13 @@
 #include "IconsFontAwesome6.h"
 #include "MenuIcons.h"
 #include "TableLayout.h"
+#include "views/FileViewer.h"
 
 #include <fmt/core.h>
 #include <imgui.h>
-#include <nfd.h>
 #include <algorithm>
 #include <filesystem>
+#include "../core/FileDialogs.h"
 
 namespace adm {
 namespace ui {
@@ -35,6 +36,7 @@ bool MainLayout::s_workspaceSwitcherOpen = false;
 int MainLayout::s_workspaceSwitcherIndex = -1;
 bool MainLayout::s_showNewDiskDialog = false;
 int MainLayout::s_newDiskTemplateIdx = 0;
+bool MainLayout::s_newDiskHd = false;
 char MainLayout::s_newDiskLabel[64] = "Empty";
 bool MainLayout::s_newDiskBootable = false;
 int MainLayout::s_newDiskBootBlockIdx = 0;
@@ -67,6 +69,8 @@ bool MainLayout::Draw(const DrawContext& ctx)
     // signature spelled these out as ~50 separate parameters.)
     const auto& onOpenFile = ctx.onOpenFile;
     const auto& onMountHostDirectory = ctx.onMountHostDirectory;
+    const auto& hardDriveDevices = ctx.hardDriveDevices;
+    const int nextHardDriveDevice = ctx.nextHardDriveDevice;
     const auto& recentFiles = ctx.recentFiles;
     const auto& recentDirectories = ctx.recentDirectories;
     const auto& availableFonts = ctx.availableFonts;
@@ -84,6 +88,10 @@ bool MainLayout::Draw(const DrawContext& ctx)
     const bool hasDiskImage = ctx.hasDiskImage;
     const bool canRun = ctx.canRun;
     const auto& diskTemplates = ctx.diskTemplates;
+    const auto& diskTemplatesHd = ctx.diskTemplatesHd;
+    auto templateCanBeHd = [&](size_t i) {
+        return i < diskTemplatesHd.size() && diskTemplatesHd[i];
+    };
     const auto& onNewDisk = ctx.onNewDisk;
     const auto& onFormatDisk = ctx.onFormatDisk;
     const auto& onShowBootBlockView = ctx.onShowBootBlockView;
@@ -190,10 +198,15 @@ bool MainLayout::Draw(const DrawContext& ctx)
         return ImGui::IsKeyPressed(key, false);
     };
 
+    // A text file viewer with the keyboard has its own Ctrl+S (save the file) and Ctrl+W (close
+    // it), as its File menu shows, and its editor's Del and F2: none of them may also save the
+    // disk image, open the workspace switcher, or delete or rename the file list's selection.
+    const bool viewerHasKeyboard = FileViewer::IsAnyFocused();
+
     // Global actions (handled before Menu to allow shortcuts to work even if menu closed)
     // Only allow search shortcuts if a file is loaded
     bool triggerOpen = IsShortcutPressed(ImGuiKey_O, true, false, false);
-    bool triggerSave = IsShortcutPressed(ImGuiKey_S, true, false, false);
+    bool triggerSave = !viewerHasKeyboard && IsShortcutPressed(ImGuiKey_S, true, false, false);
     bool triggerFind = hasDiskImage && IsShortcutPressed(ImGuiKey_F, true, false, false);
     bool triggerAdvancedFind = hasDiskImage && IsShortcutPressed(ImGuiKey_F, true, true, false);
     bool triggerFindNext = hasDiskImage && IsShortcutPressed(ImGuiKey_F3, false, false, false);
@@ -216,12 +229,25 @@ bool MainLayout::Draw(const DrawContext& ctx)
         canSourceStep && IsShortcutPressed(ImGuiKey_F11, false, true, false); // Shift+F11
     bool triggerExit =
         IsShortcutPressed(ImGuiKey_F4, false, false, true); // Alt+F4 (keep Alt explicit)
+    // Quick save-state slots: Ctrl+Shift+1-9 save, Ctrl+1-9 load.
+    int triggerSaveSlot = 0;
+    int triggerLoadSlot = 0;
+    if (isEmulatorRunning) {
+        for (int i = 1; i <= 9; ++i) {
+            const ImGuiKey key = static_cast<ImGuiKey>(ImGuiKey_0 + i);
+            if (IsShortcutPressed(key, true, true, false))
+                triggerSaveSlot = i;
+            else if (IsShortcutPressed(key, true, false, false) && (ctx.usedStateSlots & (1u << i)))
+                triggerLoadSlot = i;
+        }
+    }
     // Edit-menu shortcuts. F2 is a function key and needs no extra guard, but a bare Delete is a
     // real typing key: it is consumed by the AR console input, the vendored text editor and the
     // boot block view, and is forwarded to the Amiga keyboard. IsShortcutPressed already bails
     // while the emulator has captured input; WantTextInput covers every other focused field.
-    bool triggerRename = editState.canRename && IsShortcutPressed(ImGuiKey_F2, false, false, false);
-    bool triggerDelete = editState.canDelete && !io.WantTextInput &&
+    bool triggerRename = editState.canRename && !viewerHasKeyboard &&
+                         IsShortcutPressed(ImGuiKey_F2, false, false, false);
+    bool triggerDelete = editState.canDelete && !io.WantTextInput && !viewerHasKeyboard &&
                          IsShortcutPressed(ImGuiKey_Delete, false, false, false);
     // Interface zoom. Shift is allowed on Ctrl+= because '+' is Shift+= on most layouts.
     bool triggerTextLarger = IsShortcutPressed(ImGuiKey_Equal, true, false, false) ||
@@ -247,7 +273,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
         };
 
         if (!s_workspaceSwitcherOpen) {
-            if (wPressed && isModPressed && !otherModPressed && !io.KeyAlt) {
+            if (wPressed && isModPressed && !otherModPressed && !io.KeyAlt && !viewerHasKeyboard) {
                 s_workspaceSwitcherOpen = true;
                 auto it = std::find(workspaceState.names.begin(), workspaceState.names.end(),
                                     workspaceState.selectedWorkspace);
@@ -309,8 +335,16 @@ bool MainLayout::Draw(const DrawContext& ctx)
             }
 
             if (BeginMenuIcon(ICON_FA_FOLDER_OPEN, "Mount Host Directory")) {
-                for (int device = 0; device < 2; ++device) {
-                    const std::string deviceName = fmt::format("DH{}", device);
+                // Each drive the machine has, then the next one Hard Drives would add.
+                std::vector<int> menuDevices = hardDriveDevices;
+                if (nextHardDriveDevice >= 0)
+                    menuDevices.push_back(nextHardDriveDevice);
+                for (const int device : menuDevices) {
+                    const bool isNew = device == nextHardDriveDevice;
+                    if (isNew && !hardDriveDevices.empty())
+                        ImGui::Separator();
+                    const std::string deviceName =
+                        isNew ? fmt::format("New DH{}", device) : fmt::format("DH{}", device);
                     if (!ImGui::BeginMenu(deviceName.c_str()))
                         continue;
                     if (MenuItemIcon(ICON_FA_FOLDER_OPEN, "Choose Directory...") &&
@@ -349,12 +383,18 @@ bool MainLayout::Draw(const DrawContext& ctx)
                 if (diskTemplates.empty()) {
                     ImGui::MenuItem("No templates found", nullptr, false, false);
                 } else {
-                    for (const auto& templateName : diskTemplates) {
-                        if (ImGui::MenuItem(templateName.c_str())) {
-                            if (onNewDisk) {
-                                onNewDisk(templateName);
-                            }
+                    // The templates are DD images; an HD disk is formatted with the same
+                    // filesystem, which ADFlib cannot do for the long-name types.
+                    for (const bool hd : {false, true}) {
+                        ImGui::PushID(hd ? 1 : 0);
+                        ImGui::SeparatorText(hd ? "HD" : "DD");
+                        for (size_t i = 0; i < diskTemplates.size(); ++i) {
+                            if (ImGui::MenuItem(diskTemplates[i].c_str(), nullptr, false,
+                                                !hd || templateCanBeHd(i)) &&
+                                onNewDisk)
+                                onNewDisk(diskTemplates[i], hd);
                         }
+                        ImGui::PopID();
                     }
                 }
                 ImGui::Separator();
@@ -545,6 +585,11 @@ bool MainLayout::Draw(const DrawContext& ctx)
                 if (onResetEmulator)
                     onResetEmulator();
             }
+            if (MenuItemIcon(ICON_FA_MICROCHIP, "Freeze Cartridge", "Alt+F12", false,
+                             isEmulatorRunning && ctx.cartridgePlugged)) {
+                if (ctx.onFreezeCartridge)
+                    ctx.onFreezeCartridge();
+            }
             if (MenuItemIcon(ICON_FA_EJECT, "Eject Disk", nullptr, false, isEmulatorRunning)) {
                 if (onEjectEmulatorDisk)
                     onEjectEmulatorDisk();
@@ -621,6 +666,31 @@ bool MainLayout::Draw(const DrawContext& ctx)
                     onSourceStep(core::SourceStepKind::Out);
                 triggerStepOut = false;
             }
+
+            ImGui::Separator();
+            if (BeginMenuIcon(ICON_FA_FLOPPY_DISK, "Save State", isEmulatorRunning)) {
+                for (int i = 1; i <= 9; ++i) {
+                    const std::string label = fmt::format("Slot {}", i);
+                    const std::string keys = fmt::format("Ctrl+Shift+{}", i);
+                    if (ImGui::MenuItem(label.c_str(), keys.c_str()) && ctx.onSaveStateSlot)
+                        ctx.onSaveStateSlot(i);
+                }
+                ImGui::EndMenu();
+            }
+            if (BeginMenuIcon(ICON_FA_FOLDER_OPEN, "Load State",
+                              isEmulatorRunning && ctx.usedStateSlots != 0)) {
+                for (int i = 1; i <= 9; ++i) {
+                    const std::string label = fmt::format("Slot {}", i);
+                    const std::string keys = fmt::format("Ctrl+{}", i);
+                    if (ImGui::MenuItem(label.c_str(), keys.c_str(), false,
+                                        (ctx.usedStateSlots & (1u << i)) != 0) &&
+                        ctx.onLoadStateSlot)
+                        ctx.onLoadStateSlot(i);
+                }
+                ImGui::EndMenu();
+            }
+            WindowToggle(ctx.windows, "Save States");
+            ImGui::Separator();
 
             // Sits with the step controls because it is what makes Step Frame Back possible.
             if (BeginMenuIcon(ICON_FA_ROTATE_LEFT, "Frame History")) {
@@ -830,14 +900,13 @@ bool MainLayout::Draw(const DrawContext& ctx)
             }
 
             if (BeginMenuIcon(ICON_FA_GAMEPAD, "Controller")) {
-                if (ImGui::MenuItem("Keyboard Joystick", "Arrows + A/S", keyboardJoystickEnabled)) {
+                if (ImGui::MenuItem("Keyboard Joystick", nullptr, keyboardJoystickEnabled)) {
                     if (onKeyboardJoystickToggled)
                         onKeyboardJoystickToggled(!keyboardJoystickEnabled);
                 }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(
-                        "Use the cursor keys as a joystick;\nA = fire button 1, S = fire button 2");
-                }
+                WindowToggle(ctx.windows, "Amiga Keyboard");
+                if (ImGui::MenuItem("Input Settings...") && ctx.onShowInputPreferences)
+                    ctx.onShowInputPreferences();
                 ImGui::Separator();
 
                 if (connectedControllers.empty()) {
@@ -1077,7 +1146,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
             WindowToggle(windows, "Call Stack");
             WindowToggle(windows, "Symbols");
             WindowToggle(windows, "Breakpoints");
-            WindowToggle(windows, "Debugger Console", nullptr, "Shift-F12");
+            WindowToggle(windows, "Debugger Console", nullptr, "Shift+F12");
 
             ImGui::Separator();
 
@@ -1092,6 +1161,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
                 WindowToggle(windows, "Register Operations");
                 WindowToggle(windows, "Copper");
                 WindowToggle(windows, "DMA Stats");
+                WindowToggle(windows, "Chipset Checks");
                 WindowToggle(windows, "CIA");
                 ImGui::EndMenu();
             }
@@ -1114,6 +1184,9 @@ bool MainLayout::Draw(const DrawContext& ctx)
 
             WindowToggle(windows, "Frame Scrubber");
             WindowToggle(windows, "Profile");
+            WindowToggle(windows, "Waveform");
+            WindowToggle(windows, "Fault Injection");
+            WindowToggle(windows, "CD Trace");
             WindowToggle(windows, "Checkpoints");
             WindowToggle(windows, "Trainer");
 
@@ -1412,6 +1485,11 @@ bool MainLayout::Draw(const DrawContext& ctx)
 
     if (triggerStepFrameBack && onStepFrameBack)
         onStepFrameBack();
+
+    if (triggerSaveSlot && ctx.onSaveStateSlot)
+        ctx.onSaveStateSlot(triggerSaveSlot);
+    else if (triggerLoadSlot && ctx.onLoadStateSlot)
+        ctx.onLoadStateSlot(triggerLoadSlot);
 
     if (triggerStepInstruction && onStepInstruction)
         onStepInstruction();
@@ -1774,6 +1852,19 @@ bool MainLayout::Draw(const DrawContext& ctx)
         }
 
         ImGui::Spacing();
+        ImGui::Text("Density:");
+        const bool canHd = templateCanBeHd(static_cast<size_t>(s_newDiskTemplateIdx));
+        if (!canHd)
+            s_newDiskHd = false;
+        if (ImGui::RadioButton("DD", !s_newDiskHd))
+            s_newDiskHd = false;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canHd);
+        if (ImGui::RadioButton("HD", s_newDiskHd))
+            s_newDiskHd = true;
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
         ImGui::Text("Volume label:");
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::InputText("##label", s_newDiskLabel, sizeof(s_newDiskLabel));
@@ -1824,7 +1915,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
             std::string bbName =
                 (s_newDiskBootable && haveBootBlocks) ? bootBlockNames[s_newDiskBootBlockIdx] : "";
             onNewDiskAdvanced(templateName, std::string(s_newDiskLabel), s_newDiskBootable, bbName,
-                              s_newDiskBootable && s_newDiskEmptyStartup);
+                              s_newDiskBootable && s_newDiskEmptyStartup, s_newDiskHd);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
@@ -1891,7 +1982,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
     // Handle file open dialog
     if (openDialog) {
         nfdchar_t* outPath;
-        nfdresult_t result = NFD_OpenDialog(&outPath, nullptr, 0, nullptr);
+        nfdresult_t result = core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
 
         // Reset ImGui input state because NFD_OpenDialog blocks and can miss key-up events
         ImGui::GetIO().ClearInputKeys();
@@ -1904,7 +1995,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
         } else if (result == NFD_CANCEL) {
             // User cancelled
         } else {
-            fmt::print(stderr, "Error: {}\n", NFD_GetError());
+            fmt::print(stderr, "Error: {}\n", core::NfdError());
         }
     }
 

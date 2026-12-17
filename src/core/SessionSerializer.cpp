@@ -7,6 +7,7 @@
 #include "Logger.h"
 
 #include <zip.h>
+#include <algorithm>
 #include <ctime>
 #include <deque>
 #include <optional>
@@ -43,28 +44,29 @@ std::optional<HostMountDevice> ParseDevice(const nlohmann::json& value)
 {
     if (value.is_number_integer()) {
         const int raw = value.get<int>();
-        if (raw == 0 || raw == 1)
+        if (raw >= 0 && static_cast<size_t>(raw) < kMaxHostMounts)
             return static_cast<HostMountDevice>(raw);
     }
-    if (value.is_string()) {
-        const std::string text = value.get<std::string>();
-        if (text == "DH0")
-            return HostMountDevice::DH0;
-        if (text == "DH1")
-            return HostMountDevice::DH1;
-    }
+    if (value.is_string())
+        return ParseHostMountDevice(value.get<std::string>());
     return std::nullopt;
 }
 
-std::optional<PeekMountReference> ParseMount(const nlohmann::json& json, HostMountDevice expected)
+// `position` is the entry's place in the array, which is its device in every file written so
+// far; the "device" field says the same and wins when both are there.
+std::optional<PeekMountReference> ParseMount(const nlohmann::json& json, size_t position)
 {
     if (!json.is_object())
         return std::nullopt;
     const std::string backing = json.value("backingType", std::string("directory"));
     if (backing != "directory" && backing != "hardfile" && backing != "archive")
         return std::nullopt;
-    auto device = json.contains("device") ? ParseDevice(json["device"]) : expected;
-    if (!device || *device != expected)
+    std::optional<HostMountDevice> device;
+    if (json.contains("device"))
+        device = ParseDevice(json["device"]);
+    else if (position < kMaxHostMounts)
+        device = static_cast<HostMountDevice>(position);
+    if (!device)
         return std::nullopt;
     PeekMountReference result;
     result.descriptor.device = *device;
@@ -221,12 +223,17 @@ bool SessionSerializer::Write(const std::string& path, const PeekSession& sessio
         }
     }
     if (session.version >= 2) {
+        // Entry n is DHn, null where the session had no such drive: the layout files from
+        // before DH2 existed used, so an older reader still finds DH0 and DH1 where it expects.
         manifest["hostMounts"] = nlohmann::json::array();
-        for (size_t index = 0; index < session.hostMounts.size(); ++index) {
-            if (session.hostMounts[index])
-                manifest["hostMounts"].push_back(MountJson(*session.hostMounts[index]));
-            else
-                manifest["hostMounts"].push_back(nullptr);
+        for (const auto& reference : session.hostMounts) {
+            const size_t position = static_cast<size_t>(reference.descriptor.device);
+            if (position >= kMaxHostMounts)
+                continue;
+            auto& mounts = manifest["hostMounts"];
+            while (mounts.size() <= position)
+                mounts.push_back(nullptr);
+            mounts[position] = MountJson(reference);
         }
         manifest["hardDriveControllerRoms"] = ControllerRomsJson(session.hardDriveControllerRoms);
         manifest["cdImage"] = session.cdImage;
@@ -397,12 +404,23 @@ bool SessionSerializer::Read(const std::string& path, PeekSession& out, std::str
         if (out.version >= 2 && manifest.contains("hostMounts") &&
             manifest["hostMounts"].is_array()) {
             const auto& mounts = manifest["hostMounts"];
-            for (size_t index = 0; index < out.hostMounts.size() && index < mounts.size();
-                 ++index) {
-                if (!mounts[index].is_null())
-                    out.hostMounts[index] =
-                        ParseMount(mounts[index], static_cast<HostMountDevice>(index));
+            for (size_t index = 0; index < mounts.size(); ++index) {
+                if (mounts[index].is_null())
+                    continue;
+                auto reference = ParseMount(mounts[index], index);
+                if (!reference)
+                    continue;
+                const bool taken = std::any_of(
+                    out.hostMounts.begin(), out.hostMounts.end(), [&](const auto& existing) {
+                        return existing.descriptor.device == reference->descriptor.device;
+                    });
+                if (!taken)
+                    out.hostMounts.push_back(std::move(*reference));
             }
+            std::stable_sort(out.hostMounts.begin(), out.hostMounts.end(),
+                             [](const auto& a, const auto& b) {
+                                 return a.descriptor.device < b.descriptor.device;
+                             });
             out.cdImage = manifest.value("cdImage", std::string{});
             if (manifest.contains("hardDriveControllerRoms"))
                 out.hardDriveControllerRoms =

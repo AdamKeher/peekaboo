@@ -14,7 +14,7 @@ namespace {
 // Members the decode pipeline (Application::ConvertToAdfBytes) can turn into a
 // mountable image, in preference order. ".adf" leads so ZipPayload::AdfOnly is just
 // the first entry of this list.
-const char* const kImageExts[] = {".adf", ".ipf", ".dms", ".scp", ".exe"};
+const char* const kImageExts[] = {".adf", ".adz", ".ipf", ".dms", ".scp", ".fdi", ".exe"};
 
 std::string LowerExtension(const std::string& entryName)
 {

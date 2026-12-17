@@ -164,6 +164,28 @@ TEST(UaeSavestateTest, ReadsWriteOnlyRegistersThatDoNotSurviveARestore)
     EXPECT_EQ(Find(regs, 0x09E), 0x1100);
 }
 
+TEST(UaeSavestateTest, DiwhighCarriesOnlyTheRegisterNotUaesWindowState)
+{
+    // save_custom() packs "written" (bit 15) and the display window's state (bits 14 and 7)
+    // into DIWHIGH's word. An OCS machine that never wrote DIWHIGH saves $4080 there (no
+    // written bit; waiting for the stop and for the start) and must read back 0; a written
+    // DIWHIGH keeps its own bits and loses the state.
+    StateBuilder never;
+    never.AddChunk("CHIP", MakeChipPayload({{0x1E4, 0x4080}}));
+    never.AddEnd();
+    const auto a = ExtractCustomRegisters(never.Data().data(), never.Data().size());
+    ASSERT_FALSE(a.empty());
+    EXPECT_EQ(Find(a, 0x1E4), 0x0000);
+
+    StateBuilder written;
+    written.AddChunk("CHIP",
+                     MakeChipPayload({{0x1E4, 0x8000 | 0x4000 | 0x2100 | 0x0080 | 0x0021}}));
+    written.AddEnd();
+    const auto b = ExtractCustomRegisters(written.Data().data(), written.Data().size());
+    ASSERT_FALSE(b.empty());
+    EXPECT_EQ(Find(b, 0x1E4), 0x2121);
+}
+
 TEST(UaeSavestateTest, SplitsPointerRegistersHighWordFirst)
 {
     // custom_storage holds COP1LCH at $080 and COP1LCL at $082; GetCustomRegisters()

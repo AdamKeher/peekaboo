@@ -313,4 +313,78 @@ TEST(BreakpointLifecycle, StopsInsideACatchUpBatchAreExact)
     }
 }
 
+uint8_t* ChipRamAtZero(const adm::AmigaEmulator& emulator)
+{
+    for (const auto& region : emulator.GetMemoryRegions())
+        if (region.name == "Chip RAM" && region.hostPtr && region.amigaAddr == 0)
+            return region.hostPtr;
+    return nullptr;
+}
+
+// A warm reset (Ctrl+Amiga+Amiga, the MCP reset_emulator) used to leave every PC breakpoint dead:
+// the CPU reset zeroed the core's special flags, SPCFLAG_BRK with them, and the host's re-arm
+// came frames too early - the reset happens when the keys are released, and the CPU is held in
+// reset until then. Fixed in core 1.120.0 (patch 1560). The breakpoint is on Kickstart's own
+// VBlank handler, which the rebooted Kickstart installs again; TRAP #0's vector, which Kickstart
+// rewrites while it comes up, says a stop came after the reboot.
+TEST(BreakpointLifecycle, APcBreakpointSurvivesAWarmReset)
+{
+    auto emulator = BootA500WithStub();
+    SKIP_WITHOUT_MACHINE(emulator);
+    uint8_t* chip = ChipRamAtZero(*emulator);
+    ASSERT_NE(chip, nullptr);
+    const uint32_t handler = PeekLong(chip, kStub + 8);
+    ASSERT_GE(handler, 0x00F80000u) << "Kickstart's VBlank handler should be in ROM";
+    constexpr uint32_t kVectorTrap0 = 0x80;
+    constexpr uint32_t kSentinel = 0x5A5A5A5Au;
+    PokeLong(chip, kVectorTrap0, kSentinel);
+
+    SetNode(*emulator, 19, handler);
+    ASSERT_TRUE(emulator->Reset()) << "a running machine takes the warm-reset path";
+    emulator->ArmDebugTrace(); // what BreakpointModel::NotifyEmulatorReset does, then and there
+
+    bool hitAfterReboot = false;
+    for (int frame = 0; frame < 600 && !hitAfterReboot; ++frame) {
+        const uint32_t pc = RunUntilBreak(*emulator, 1);
+        if (pc == 0)
+            continue;
+        ASSERT_EQ(pc, handler) << "stopped at $" << std::hex << pc;
+        hitAfterReboot = PeekLong(chip, kVectorTrap0) != kSentinel;
+        Resume(*emulator);
+    }
+    EXPECT_TRUE(hitAfterReboot) << "the breakpoint should fire again once Kickstart has rebooted";
+}
+
+// Each trace entry carries the instruction's own bytes. Before core 1.120.0 the core read its
+// opcode table's length (bytes) as words: a NOP came back as 4 bytes and the stub's 6-byte JMP
+// as 10, so pc + length - the fall-through the Frame Scrubber and the trace view test - was past
+// the next instruction and every instruction looked like a branch.
+TEST(CpuTraceCore, EachEntryHoldsItsInstructionsLength)
+{
+    auto emulator = BootA500WithStub();
+    SKIP_WITHOUT_MACHINE(emulator);
+    emulator->SetCpuTraceEnabled(true);
+    emulator->StepOneFrame(false);
+    emulator->StepOneFrame(false);
+
+    int nops = 0, jmps = 0;
+    const auto* entries = emulator->GetCpuTracePtr();
+    for (int i = 0; i < emulator->GetCpuTraceCount(); ++i) {
+        const auto& e = entries[i];
+        if (e.pc == kStub || e.pc == kStub + 2 || e.pc == kStub + 4) {
+            EXPECT_EQ(e.raw_len, 2) << "NOP at $" << std::hex << e.pc;
+            EXPECT_EQ(e.raw[0], 0x4E);
+            EXPECT_EQ(e.raw[1], 0x71);
+            ++nops;
+        } else if (e.pc == kStub + 6) {
+            EXPECT_EQ(e.raw_len, 6) << "JMP (abs).L";
+            EXPECT_EQ(e.raw[0], 0x4E);
+            EXPECT_EQ(e.raw[1], 0xF9);
+            ++jmps;
+        }
+    }
+    EXPECT_GE(nops, 3) << "the trace should hold the stub's NOPs";
+    EXPECT_GE(jmps, 1) << "and its JMP";
+}
+
 } // namespace

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include <imgui.h>
@@ -53,6 +54,12 @@ private:
     // Right-click menu on a colour clock: arms a one-shot beam breakpoint through
     // BreakpointsView, so it appears in the Breakpoints window like any other.
     void DrawContextMenu();
+    // The checkpoints layer: drawn, not rasterised, so each line can carry its name.
+    void DrawCheckpoints(ImDrawList* dl, ImVec2 rasterMin, ImVec2 rasterMax);
+    void CheckpointTooltipLines(int line);
+    // Screen pixels a raster line takes, as last drawn: a line is often under two pixels, so
+    // the hover matches a checkpoint within a few pixels rather than on its exact line.
+    float m_pxPerLine = 1.0f;
 
     static constexpr const char* kRasterContextPopup = "##rasterctx";
     // PAL long frame; used until a DMA record arrives to say otherwise.
@@ -71,6 +78,10 @@ private:
     // is unavailable (recording not yet armed) instead of collapsing to nothing.
     int m_rasterHposCount = 0;
     int m_rasterVposCount = 0;
+
+    // The CPU wait layer's frame, refreshed each Update while the layer is on.
+    std::optional<core::CpuWaitReport> m_cpuWaits;
+    bool m_cpuWaitsArmedHere = false; // this layer turned capture on, so it turns it off
 };
 
 } // namespace adm::ui

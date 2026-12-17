@@ -36,12 +36,18 @@ namespace beam {
 // long-frame lines (228 CCK) don't collide with the next line's slot 0. L-reference =
 // vpos * CCKPerLine + hpos (shared by the CPU, Copper, and Blitter traces).
 constexpr uint32_t CCKPerLine = 228;
-constexpr uint32_t TotalCCK = 71364; // 313 lines * 228 CCK per short PAL frame
+// The L-Ref span of a PAL frame: 313 lines at the 228 stride. An address space, not a duration -
+// a PAL frame lasts PalFrameCCK below.
+constexpr uint32_t TotalCCK = 71364;
 
 // Colour clocks an Agnus line actually has: 227 on PAL and on a short NTSC line (custom.c
 // maxhpos), one more on a long NTSC line. CCKPerLine above is the L-Ref stride, not this: on PAL
 // hpos 227 never happens, and the displayed line wraps into the next Agnus line at 227.
 constexpr uint32_t CCKPerAgnusLine = 227;
+
+// Colour clocks a PAL frame lasts: 313 lines of 227. What a share of a frame's bus is a share
+// of, where the machine has not said how long its last frame was.
+constexpr uint32_t PalFrameCCK = 313 * CCKPerAgnusLine; // 71,051
 
 // Denise's horizontal counter trails the Agnus beam by this many colour clocks. A register
 // written at hpos H changes the picture at lores position 2*H - 8 (custom.c hpos_to_diwx,

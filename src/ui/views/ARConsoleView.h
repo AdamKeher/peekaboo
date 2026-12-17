@@ -24,14 +24,13 @@ class MemoryLocks;
 namespace adm::ui {
 
 class EmulatorView;
-class BreakpointsView;
 
 // Action Replay style debugger/monitor console: a type-over terminal backed by
 // ArCommandInterpreter, wired to the emulator and the Breakpoints window.
 class ARConsoleView
 {
 public:
-    ARConsoleView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+    ARConsoleView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                   core::MemoryAnnotations* annotations, core::MemoryLocks* locks);
 
     void Draw();
@@ -63,6 +62,9 @@ public:
 
     // STEP / NEXT / FINISH, PRINT, LOCALS and BS by name or file:line (Application's).
     void SetSourceDebugHooks(core::SourceDebugHooks hooks) { m_sourceHooks = std::move(hooks); }
+    // RSTEP / RRUN / WRITER (Application's).
+    void SetReverseHooks(core::ReverseHooks hooks) { m_reverseHooks = std::move(hooks); }
+    void SetCatches(core::Catches* catches) { m_catches = catches; }
 
     // Prints the AR-style break banner (registers + disasm at PC).
     void OnDebugBreak();
@@ -106,17 +108,8 @@ public:
     // Called by LIST to retrieve the recent-files list.
     std::function<std::vector<std::string>()> m_onGetRecentFiles;
 
-    // Called by STATE. Backed by the same snapshot store as the save_state/load_state MCP
-    // tools, so a snapshot taken from either front end is visible to the other. Save and
-    // load return an error string, empty on success. All null -> STATE reports unavailable.
-    std::function<std::string(const std::string& name, bool persist, std::string& outWarning)>
-        m_onSaveState;
-    std::function<std::string(const std::string& name)> m_onLoadState;
-    std::function<bool(const std::string& name)> m_onDeleteState;
-    std::function<std::vector<core::ArHost::StateEntry>()> m_onListStates;
-
     // Called by HISTORY / REWIND / GOTO / LOOP / DIFF. The frame-history timeline lives on
-    // the application, not the emulator, so these cannot go through WireEmulatorHostHooks.
+    // the application, not the emulator, so these cannot go through core::WireMachineHostHooks.
     // All null -> the commands report the timeline as unavailable.
     std::function<core::ArHost::FrameHistoryInfo()> m_onFrameHistoryInfo;
     std::function<std::string(uint64_t frame)> m_onFrameHistorySeek;
@@ -124,6 +117,8 @@ public:
     core::CheckpointProfile* m_checkpointProfile = nullptr;
     core::FrameTimingHooks m_frameTimingHooks; // the interpreter keeps a pointer to it
     core::SourceDebugHooks m_sourceHooks;
+    core::ReverseHooks m_reverseHooks;  // the interpreter keeps a pointer to it
+    core::Catches* m_catches = nullptr; // Application's
     std::function<std::string(uint64_t count)> m_onFrameHistoryRewind;
     std::function<std::string(uint64_t a, uint64_t b)> m_onFrameHistoryLoop;
     std::function<void()> m_onFrameHistoryClear;
@@ -147,9 +142,10 @@ public:
     // Called by CLOSE dN to close the 0-based document index.
     std::function<void(int idx)> m_onCloseDocumentByIndex;
 
-    std::function<std::array<core::HostDirectoryMount, 2>()> m_onGetConfiguredHostMounts;
-    std::function<std::array<core::HostDirectoryMount, 2>()> m_onGetEffectiveHostMounts;
+    std::function<core::HostMountList()> m_onGetConfiguredHostMounts;
+    std::function<core::HostMountList()> m_onGetEffectiveHostMounts;
     std::function<bool(const core::HostDirectoryMount&, std::string&)> m_onSetHostMount;
+    std::function<bool(core::HostMountDevice, std::string&)> m_onRemoveHostMount;
     std::function<bool(std::string&)> m_onApplyHostMounts;
     std::function<bool(core::HostMountDevice)> m_onOpenHostMount;
     std::function<bool(core::HostMountDevice)> m_onRefreshHostMount;
@@ -172,6 +168,12 @@ public:
     // COV: coverage lives in Application (it needs the debug info, hunk map and trace history
     // together), so the console reaches it through here.
     std::function<nlohmann::json(const std::string&, uint32_t, uint64_t)> m_onLineCoverage;
+    // COV LCOV / PROFILE EXPORT / TRACE SAVE: (kind, path, frame) -> the export_profile answer
+    std::function<nlohmann::json(const std::string&, const std::string&, uint64_t)>
+        m_onExportProfile;
+    // SWAP: filled in by the application (DebuggerView::SetFloppyHooks)
+    std::shared_ptr<core::ArHost::FloppyHooks> m_floppyHooks =
+        std::make_shared<core::ArHost::FloppyHooks>();
     std::function<bool()> m_onIsTraceHistory;
     std::function<void(bool)> m_onSetTraceHistory;
     std::function<core::RegLogSnapshot(int limit)> m_onGetRegLog;
@@ -196,7 +198,7 @@ private:
     void ExecuteCommandLine(const std::string& cmd);
 
     EmulatorView* m_emulatorView = nullptr;
-    BreakpointsView* m_breakpointsView = nullptr;
+    core::BreakpointModel* m_breakpoints = nullptr;
     core::MemoryAnnotations* m_annotations = nullptr;
     core::MemoryLocks* m_locks = nullptr;
     const AddressActionContext* m_addrCtx = nullptr;

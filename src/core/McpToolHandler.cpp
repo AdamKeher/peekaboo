@@ -6,20 +6,28 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 
 #include <fmt/format.h>
+#include <stb_image.h>
 #include <stb_image_write.h> // declarations; implemented in external/stb
 
 #include "AmigaCustom.h"
 #include "AmigaEmulator.h"
 #include "AmigaScreenMap.h"
 #include "ArMemoryAccess.h"
+#include "BartmanDraw.h"
 #include "BitplaneDecoder.h"
+#include "BlitDestImage.h"
+#include "BlitProfiler.h"
+#include "BreakpointCommand.h"
+#include "ChipChecks.h"
 #include "Constants.h"
 #include "CopperDisassembler.h"
+#include "CpuWaits.h"
 #include "DisplayMasks.h"
 #include "DmaSlotCount.h"
 #include "EmulatorStateOps.h"
@@ -27,19 +35,27 @@
 #include "ExocetPack.h"
 #include "ExocetQuery.h"
 #include "ExocetSession.h"
+#include "FrameDigest.h"
 #include "HexUtil.h"
 #include "IndexFrame.h"
 #include "Logger.h"
+#include "McpCdTraceTools.h"
 #include "McpConsoleTools.h"
+#include "McpFaultTools.h"
+#include "McpPortDeviceTools.h"
+#include "McpProfileTools.h"
 #include "McpReTools.h"
 #include "McpRipTools.h"
 #include "McpServer.h"
 #include "McpUiTools.h"
+#include "McpWaveformTools.h"
 #include "MemoryAnnotations.h"
+#include "MemoryHeatmap.h"
 #include "PrivateFeatures.h"
 #include "ProgramImage.h"
 #include "RegisterReplay.h"
 #include "RetroKeyNames.h"
+#include "SmcReport.h"
 
 namespace adm::core {
 
@@ -226,7 +242,7 @@ json ImageOriginJson(const adm::AmigaEmulator* emu, int width, int height)
            {"line", smap.vbase},
            {"pixelsPerLores", smap.loresScale},
            {"rowsPerLine", smap.vScale},
-           {"beamCCK", smap.hbase / 2.0 + constants::beam::DeniseLagCCK}};
+           {"beamCCK", smap.HOrigin() / 2.0 + constants::beam::DeniseLagCCK}};
     core::Custom regs{};
     if (emu->GetCustomRegisters(regs)) {
         // OCS decoding, as the display geometry overlay does it: DIWSTOP's H has an implied
@@ -236,7 +252,7 @@ json ImageOriginJson(const adm::AmigaEmulator* emu, int width, int height)
         int vStop = (regs.diwstop >> 8) & 0xFF;
         if ((vStop & 0x80) == 0)
             vStop |= 0x100;
-        j["displayWindow"] = {{"x", static_cast<int>((hStart - smap.hbase) * smap.loresScale)},
+        j["displayWindow"] = {{"x", static_cast<int>((hStart - smap.HOrigin()) * smap.loresScale)},
                               {"y", static_cast<int>((vStart - smap.vbase) * smap.vScale)},
                               {"width", static_cast<int>((hStop - hStart) * smap.loresScale)},
                               {"height", static_cast<int>((vStop - vStart) * smap.vScale)},
@@ -738,7 +754,10 @@ json DisplayMasksToJson(const DisplayMasks& masks, adm::AmigaEmulator* emu)
 
 } // namespace
 
-McpToolHandler::McpToolHandler(McpHost host) : m_host(std::move(host))
+McpToolHandler::~McpToolHandler() = default;
+
+McpToolHandler::McpToolHandler(McpHost host)
+    : m_host(std::move(host)), m_profileTools(std::make_unique<McpProfileTools>(m_host))
 {
     std::ifstream f("assets/custom_registers.json");
     if (f.is_open())
@@ -797,14 +816,366 @@ nlohmann::json McpToolHandler::BuildFrameCapture(const json& args, AmigaEmulator
 nlohmann::json McpToolHandler::Handle(const std::string& name, const nlohmann::json& args)
 {
     auto t0 = std::chrono::steady_clock::now();
-    json result = Dispatch(name, args);
+    json result;
+    // collect: a run verb evaluates inspection calls where it stops and answers them in the
+    // same reply, which saves an agent a round trip per call.
+    std::vector<CollectCall> collect;
+    bool collecting = false;
+    json callArgs = args;
+    if (args.is_object() && args.contains("collect") && CollectVerbs().count(name)) {
+        std::set<std::string> known;
+        for (const auto& [tool, _] : m_toolArgs)
+            known.insert(tool);
+        const std::string err = ParseCollect(args["collect"], known, collect);
+        if (!err.empty()) {
+            result = Err(err);
+        } else {
+            collecting = true;
+            callArgs.erase("collect");
+            // Collecting while the run is still going would read a moving machine.
+            if (name == "run_until_frame")
+                callArgs["wait"] = true;
+        }
+    }
+    if (result.is_null())
+        result = collecting && (name == "resume" || name == "step_over" || name == "step_out")
+                     ? RunToStop(name, callArgs)
+                     : Dispatch(name, callArgs);
+    // A deferred tool is re-dispatched every frame until it finishes; only the call that
+    // actually completes belongs in the activity log, and only it is collected at.
+    const bool deferred = result.is_object() && result.value(McpServer::kRetryKey, false);
+    if (!deferred && collecting && result.is_object() && !result.contains("error"))
+        result["collected"] = RunCollect(collect);
     double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    // A deferred tool is re-dispatched every frame until it finishes; only the call that
-    // actually completes belongs in the activity log.
-    if (!(result.is_object() && result.value(McpServer::kRetryKey, false)))
+    if (!deferred)
         Record(name, args, result, ms);
     return result;
+}
+
+json McpToolHandler::RunCollect(const std::vector<CollectCall>& calls)
+{
+    json out = json::array();
+    for (const auto& c : calls) {
+        json r = Dispatch(c.tool, c.args);
+        if (r.is_object() && r.value(McpServer::kRetryKey, false))
+            r = Err(c.tool + " waits for the machine, so it cannot be collected");
+        out.push_back({{"tool", c.tool}, {"result", std::move(r)}});
+    }
+    return out;
+}
+
+json McpToolHandler::RunToStop(const std::string& name, const json& args)
+{
+    // resume and step_over return as soon as the machine runs. With collect they wait for it
+    // to stop - a breakpoint, a watchpoint, the end of the step over - and collect there.
+    constexpr int64_t kStopWaitMs = 60000;
+    const json retry{{McpServer::kRetryKey, true},
+                     {McpServer::kRetryBudgetKey, kStopWaitMs + kFrameWaitMarginMs}};
+    const bool paused = m_host.isPaused && m_host.isPaused();
+    if (m_stopWait.active && m_stopWait.name == name && m_stopWait.args == args) {
+        if (!paused && std::chrono::steady_clock::now() < m_stopWait.deadline)
+            return json(retry);
+        json r = m_stopWait.result;
+        m_stopWait = {};
+        if (!paused)
+            return Err(fmt::format("{} did not stop within {} s, so there was nothing to collect "
+                                   "(the machine is still running)",
+                                   name, kStopWaitMs / 1000));
+        r["paused"] = true;
+        r["stopped"] = true;
+        if (auto* emu = m_host.emulator ? m_host.emulator() : nullptr) {
+            r["frameCount"] = emu->GetTotalFrameCount();
+            AmigaEmulator::CpuState cpu{};
+            if (emu->GetCpuState(cpu))
+                r["pc"] = fmt::format("${:08X}", cpu.pc);
+        }
+        return r;
+    }
+    m_stopWait = {};
+    json r = Dispatch(name, args);
+    if (!r.is_object() || r.contains("error") || (m_host.isPaused && m_host.isPaused()))
+        return r; // failed, or already stopped (a step over that was a single step)
+    m_stopWait.active = true;
+    m_stopWait.name = name;
+    m_stopWait.args = args;
+    m_stopWait.result = r;
+    m_stopWait.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kStopWaitMs);
+    return json(retry);
+}
+
+bool McpToolHandler::ReadPointer(AmigaEmulator* emu, int& hstart, int& vstart) const
+{
+    // Intuition's pointer is sprite 0. Its control words are read where the Copper pointed
+    // sprite 0 this frame: the SPR0POS/CTL registers hold whatever the DMA last fetched, which
+    // at the end of a frame is the terminator.
+    std::vector<AmigaEmulator::SprptEvent> events(256);
+    const int n = emu->GetSprptEvents(events.data(), static_cast<int>(events.size()));
+    uint32_t ptr = 0;
+    for (int i = 0; i < n; ++i) {
+        if (events[i].spriteIdx == 0) {
+            ptr = events[i].ptr;
+            break;
+        }
+    }
+    uint16_t pos = 0, ctl = 0;
+    if (ptr != 0) {
+        ArMemoryAccess mem;
+        RefreshMem(mem, emu);
+        uint8_t b[4] = {};
+        std::vector<bool> valid;
+        if (mem.Read(ptr, b, 4, &valid) != 4)
+            return false;
+        pos = static_cast<uint16_t>((b[0] << 8) | b[1]);
+        ctl = static_cast<uint16_t>((b[2] << 8) | b[3]);
+    } else {
+        core::Custom regs{};
+        if (!emu->GetCustomRegisters(regs))
+            return false;
+        pos = regs.spr[0].pos;
+        ctl = regs.spr[0].ctl;
+    }
+    if (pos == 0 && ctl == 0)
+        return false;
+    vstart = ((pos >> 8) & 0xFF) | ((ctl & 4) ? 0x100 : 0);
+    hstart = ((pos & 0xFF) << 1) | (ctl & 1);
+    return true;
+}
+
+json McpToolHandler::MouseResult(AmigaEmulator* emu, bool reached, bool stalled, int steps,
+                                 uint64_t frames, const json& args)
+{
+    json j{{"ok", true},
+           {"reached", reached},
+           {"steps", steps},
+           {"frames", frames},
+           {"target", {{"x", args["x"]}, {"y", args["y"]}}}};
+    int h = 0, v = 0;
+    const core::AmigaScreenMap smap =
+        core::AmigaScreenMap::Build(emu->GetDisplayGeometry(), static_cast<int>(emu->GetWidth()),
+                                    static_cast<int>(emu->GetHeight()));
+    if (ReadPointer(emu, h, v)) {
+        j["sprite"] = {{"hstart", h}, {"vstart", v}};
+        if (smap.valid)
+            j["pointer"] = {{"x", static_cast<int>(std::lround((h + kSpriteHLead - smap.HOrigin()) *
+                                                               smap.loresScale))},
+                            {"y", static_cast<int>(std::lround((v - smap.vbase) * smap.vScale))}};
+    }
+    if (stalled)
+        j["note"] = "the pointer stopped getting closer: the target is past the edge the pointer "
+                    "is held to, or the program moves the pointer itself";
+    else if (!reached)
+        j["note"] = "ran out of time before the pointer got there";
+    if (m_host.onStateChanged)
+        m_host.onStateChanged();
+    return j;
+}
+
+void McpToolHandler::ResetEventBaseline()
+{
+    auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
+    m_evRunning = (m_host.isRunning && m_host.isRunning()) && emu && emu->IsGameLoaded();
+    m_evSession = emu ? emu->GetSessionId() : 0;
+    m_evPaused = m_host.isPaused && m_host.isPaused();
+    // Frame events start at the next multiple of frameEvery, not with the frame already shown.
+    const uint64_t every = m_events.FrameEvery();
+    m_evNextFrame = emu ? (emu->GetTotalFrameCount() / every + 1) * every : 0;
+    if (emu) {
+        std::vector<std::pair<uint64_t, std::string>> none;
+        m_evSerialSeq = emu->GetSerialLinesAfter(UINT64_MAX, none);
+        for (int i = 0; i < 4; ++i)
+            m_evDisk[i] = emu->IsDiskInserted(i);
+        // The taps start now: off and on again drops what they held.
+        emu->SetEventTaps(false, false);
+        emu->SetEventTaps(m_events.Wants(kEventInterrupt), m_events.Wants(kEventRegister));
+        emu->SetCdBusTaps(false, false);
+        emu->SetCdBusTaps(m_events.Wants(kEventCd), m_events.Wants(kEventBus));
+    }
+    m_evRegFrame = UINT64_MAX;
+    m_evRegPushed = 0;
+    m_evRegDropped = 0;
+}
+
+std::optional<uint16_t> McpToolHandler::CustomRegisterOffset(const std::string& name) const
+{
+    if (!m_host.customRegName)
+        return std::nullopt;
+    std::string want = name;
+    for (auto& c : want)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (uint16_t off = 0; off <= 0x1FE; off += 2) {
+        std::string n = m_host.customRegName(off);
+        for (auto& c : n)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (!n.empty() && n == want)
+            return off;
+    }
+    return std::nullopt;
+}
+
+void McpToolHandler::PumpTapEvents(AmigaEmulator* emu)
+{
+    const bool wantIrq = m_events.Wants(kEventInterrupt);
+    const bool wantRegs = m_events.Wants(kEventRegister);
+    if (!emu->HasEventTaps())
+        return;
+    // A core reload drops the taps; put them back.
+    if (emu->IsIrqTapOn() != wantIrq || emu->IsRegTapOn() != wantRegs)
+        emu->SetEventTaps(wantIrq, wantRegs);
+    if (!wantIrq && !wantRegs)
+        return;
+    std::vector<AmigaEmulator::TappedIrq> irqs;
+    std::vector<AmigaEmulator::TappedRegWrite> writes;
+    uint64_t lostIrqs = 0, lostWrites = 0;
+    emu->DrainEventTaps(irqs, writes, lostIrqs, lostWrites);
+    for (const auto& t : irqs) {
+        const auto& e = t.ev;
+        if (!(m_evIrqLevels & (1u << (e.level & 7))))
+            continue;
+        m_events.Push(kEventInterrupt,
+                      json{{"frame", t.frame},
+                           {"level", e.level},
+                           {"causes", InterruptCauses(e.level, e.intreq, e.intena)},
+                           {"intreq", fmt::format("${:04X}", e.intreq)},
+                           {"intena", fmt::format("${:04X}", e.intena)},
+                           {"sr", fmt::format("${:04X}", e.sr)},
+                           {"pc", fmt::format("${:08X}", e.pc)},
+                           {"handler", fmt::format("${:08X}", e.handler)},
+                           {"beam", {{"vpos", e.vpos}, {"hpos", e.hpos}}}});
+    }
+    if (lostIrqs > 0)
+        m_events.Push(kEventInterrupt, json{{"lost", lostIrqs},
+                                            {"note", "interrupts the tap could not keep: the "
+                                                     "core's ring overflowed between reads"}});
+    auto flushDropped = [&]() {
+        if (m_evRegDropped > 0 && m_evRegFrame != UINT64_MAX)
+            m_events.Push(kEventRegister,
+                          json{{"frame", m_evRegFrame},
+                               {"dropped", m_evRegDropped},
+                               {"note", fmt::format("more matching writes this frame than "
+                                                    "registerLimit ({}); the rest were dropped",
+                                                    m_evRegisterLimit)}});
+    };
+    for (const auto& t : writes) {
+        const auto& w = t.ev;
+        if (!m_evRegisters.empty() && !m_evRegisters.count(w.reg))
+            continue;
+        if (t.frame != m_evRegFrame) {
+            flushDropped();
+            m_evRegFrame = t.frame;
+            m_evRegPushed = 0;
+            m_evRegDropped = 0;
+        }
+        if (m_evRegPushed >= m_evRegisterLimit) {
+            ++m_evRegDropped;
+            continue;
+        }
+        ++m_evRegPushed;
+        const std::string regName = m_host.customRegName ? m_host.customRegName(w.reg) : "";
+        m_events.Push(kEventRegister, json{{"frame", t.frame},
+                                           {"register", regName.empty() || regName == "-"
+                                                            ? fmt::format("${:03X}", w.reg)
+                                                            : regName},
+                                           {"offset", fmt::format("${:03X}", w.reg)},
+                                           {"value", fmt::format("${:04X}", w.value)},
+                                           {"writer", w.fromCopper ? "copper" : "cpu"},
+                                           {"pc", fmt::format("${:08X}", w.pc)},
+                                           {"beam", {{"vpos", w.vpos}, {"hpos", w.hpos}}}});
+    }
+    if (lostWrites > 0)
+        m_events.Push(kEventRegister,
+                      json{{"lost", lostWrites},
+                           {"note", "register writes the tap could not keep: more than the "
+                                    "core's ring holds went by between reads"}});
+}
+
+void McpToolHandler::PumpCdBusEvents(AmigaEmulator* emu)
+{
+    const bool wantCd = m_events.Wants(kEventCd) && emu->HasCdTrace();
+    const bool wantBus = m_events.Wants(kEventBus) && emu->HasBusEvents();
+    // A core reload drops the taps; put them back.
+    if (emu->IsCdTapOn() != wantCd || emu->IsBusTapOn() != wantBus)
+        emu->SetCdBusTaps(wantCd, wantBus);
+    if (!wantCd && !wantBus)
+        return;
+    std::vector<AmigaEmulator::TappedCd> cd;
+    std::vector<AmigaEmulator::TappedBus> bus;
+    uint64_t lostBus = 0;
+    emu->DrainCdBusTaps(cd, bus, lostBus);
+    if (!cd.empty()) {
+        const double hz = emu->ColourClockHz();
+        for (const auto& t : cd) {
+            json j = CdTraceToJson(t.rec, hz);
+            j["frame"] = t.frame;
+            m_events.Push(kEventCd, std::move(j));
+        }
+    }
+    for (const auto& t : bus)
+        m_events.Push(kEventBus, BusEventToJson(t.ev, t.frame));
+    if (lostBus > 0)
+        m_events.Push(kEventBus, json{{"lost", lostBus},
+                                      {"note", "bus errors the tap could not keep: more than "
+                                               "the core's ring holds went by between reads"}});
+}
+
+void McpToolHandler::Tick()
+{
+    if (m_events.Kinds() == 0)
+        return;
+    auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
+    const bool running = (m_host.isRunning && m_host.isRunning()) && emu && emu->IsGameLoaded();
+    const uint64_t session = emu ? emu->GetSessionId() : 0;
+    if (running != m_evRunning || session != m_evSession) {
+        m_events.Push(kEventReset, json{{"running", running}, {"frameSession", session}});
+        m_evRunning = running;
+        m_evSession = session;
+        m_evPaused = m_host.isPaused && m_host.isPaused();
+        m_evNextFrame = 0;
+    }
+    if (!emu)
+        return;
+    PumpTapEvents(emu);
+    PumpCdBusEvents(emu);
+    if (running) {
+        const bool paused = m_host.isPaused && m_host.isPaused();
+        const uint64_t frame = emu->GetTotalFrameCount();
+        if (paused != m_evPaused) {
+            json d{{"frame", frame}};
+            if (paused) {
+                AmigaEmulator::CpuState cpu{};
+                if (emu->GetCpuState(cpu))
+                    d["pc"] = fmt::format("${:08X}", cpu.pc);
+                if (const json beam = BeamJson(emu); !beam.is_null())
+                    d["beam"] = beam;
+            }
+            m_events.Push(paused ? kEventStop : kEventRun, std::move(d));
+            m_evPaused = paused;
+        }
+        if (m_events.Wants(kEventFrame) && frame > 0 && frame >= m_evNextFrame) {
+            json d{{"frame", frame}};
+            if (m_events.FrameDigest()) {
+                // Something else (a run_until stableFrames run) may have turned it off.
+                if (!emu->IsFrameDigestEnabled())
+                    emu->SetFrameDigestEnabled(true);
+                else
+                    d["digest"] = fmt::format("{:016x}", emu->GetLastFrameDigest().video);
+            }
+            m_events.Push(kEventFrame, std::move(d));
+            const uint64_t every = m_events.FrameEvery();
+            m_evNextFrame = (frame / every + 1) * every;
+        }
+    }
+    std::vector<std::pair<uint64_t, std::string>> lines;
+    m_evSerialSeq = std::max(m_evSerialSeq, emu->GetSerialLinesAfter(m_evSerialSeq, lines));
+    for (auto& line : lines)
+        m_events.Push(kEventSerial, json{{"text", std::move(line.second)}});
+    for (int i = 0; i < 4; ++i) {
+        const bool in = emu->IsDiskInserted(i);
+        if (in != m_evDisk[i]) {
+            m_events.Push(kEventMedia, json{{"drive", fmt::format("DF{}", i)}, {"inserted", in}});
+            m_evDisk[i] = in;
+        }
+    }
 }
 
 void McpToolHandler::Record(const std::string& tool, const json& args, const json& result,
@@ -847,6 +1218,241 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
     [[maybe_unused]] auto requireEmu = [&]() -> bool { return emu != nullptr; };
 
     // ---- Status / read ----
+    if (name == "get_digest") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        const bool wantFrame =
+            args.contains("frame") && args["frame"].is_boolean() && args["frame"].get<bool>();
+        if (args.contains("frame") && !args["frame"].is_boolean())
+            return Err("frame must be true or false");
+        if (!wantFrame && !args.contains("memory") && !args.contains("region"))
+            return Err("ask for memory (a list of {addr, len}), frame:true or a region");
+        json j{{"ok", true},
+               {"frameCount", emu->GetTotalFrameCount()},
+               {"frameSession", emu->GetSessionId()}};
+        if (const json beam = BeamJson(emu); !beam.is_null())
+            j["beam"] = beam;
+        if (args.contains("memory")) {
+            if (!args["memory"].is_array() || args["memory"].empty())
+                return Err("memory must be a non-empty array of {addr, len}");
+            uint64_t total = 0;
+            for (const auto& r : args["memory"]) {
+                uint32_t a = 0;
+                if (!r.is_object() || !GetAddrArg(r, "addr", a) || !r.contains("len") ||
+                    !r["len"].is_number_integer() || r["len"].get<int64_t>() < 1)
+                    return Err("each memory range needs addr and a len of at least 1");
+                total += r["len"].get<uint64_t>();
+            }
+            if (total > 0x1000000)
+                return Err("the memory ranges add up to more than 16 MB");
+            ArMemoryAccess mem;
+            RefreshMem(mem, emu);
+            json ranges = json::array();
+            uint64_t all = core::kFnvOffsetBasis;
+            for (const auto& r : args["memory"]) {
+                uint32_t addr = 0;
+                GetAddrArg(r, "addr", addr);
+                const size_t len = r["len"].get<size_t>();
+                std::vector<uint8_t> buf(len);
+                std::vector<bool> valid;
+                const size_t got = mem.Read(addr, buf.data(), len, &valid);
+                const uint64_t d = core::Fnv1a64(buf.data(), buf.size());
+                all = core::Fnv1a64Value(d, all);
+                json e{{"addr", fmt::format("${:08X}", addr)},
+                       {"len", len},
+                       {"digest", fmt::format("{:016x}", d)}};
+                if (got != len)
+                    e["unmappedBytes"] = len - got; // hashed as zeros
+                ranges.push_back(std::move(e));
+            }
+            j["memory"] = std::move(ranges);
+            j["memoryDigest"] = fmt::format("{:016x}", all);
+        }
+        if (wantFrame || args.contains("region")) {
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            if (!emu->CaptureFrameRGBA(rgba, w, h) || w <= 0 || h <= 0)
+                return Err("no picture yet");
+            if (wantFrame)
+                j["frame"] = {{"digest", fmt::format("{:016x}", HashRgbaRegion(rgba.data(), w, h, 0,
+                                                                               0, w, h))},
+                              {"width", w},
+                              {"height", h}};
+            if (args.contains("region")) {
+                const json& r = args["region"];
+                auto num = [&](const char* k, int& out) {
+                    if (!r.is_object() || !r.contains(k) || !r[k].is_number_integer())
+                        return false;
+                    out = r[k].get<int>();
+                    return true;
+                };
+                int x = 0, y = 0, rw = 0, rh = 0;
+                if (!num("x", x) || !num("y", y) || !num("width", rw) || !num("height", rh))
+                    return Err("region is {x, y, width, height} in picture pixels");
+                if (x < 0 || y < 0 || rw < 1 || rh < 1 || x + rw > w || y + rh > h)
+                    return Err(fmt::format("the region is not inside the {}x{} picture", w, h));
+                j["region"] = {{"x", x},
+                               {"y", y},
+                               {"width", rw},
+                               {"height", rh},
+                               {"digest", fmt::format("{:016x}", HashRgbaRegion(rgba.data(), w, h,
+                                                                                x, y, rw, rh))}};
+            }
+        }
+        return j;
+    }
+    if (name == "subscribe_events") {
+        uint32_t kinds = kEventStop | kEventRun | kEventSerial | kEventMedia | kEventReset;
+        if (args.contains("kinds")) {
+            const json& k = args["kinds"];
+            if (k.is_string() && k.get<std::string>() == "all") {
+                kinds = 0;
+                for (const auto& n : EventKindNames())
+                    kinds |= EventKindFromName(n);
+            } else if (k.is_array()) {
+                kinds = 0;
+                for (const auto& n : k) {
+                    const uint32_t bit =
+                        n.is_string() ? EventKindFromName(n.get<std::string>()) : 0;
+                    if (!bit) {
+                        std::string list;
+                        for (const auto& name2 : EventKindNames())
+                            list += (list.empty() ? "" : ", ") + name2;
+                        return Err(
+                            fmt::format("unknown event kind {} (kinds: {})", n.dump(), list));
+                    }
+                    kinds |= bit;
+                }
+            } else {
+                return Err("kinds is an array of kind names, or \"all\"");
+            }
+        }
+        uint32_t every = 50;
+        if (args.contains("frameEvery")) {
+            if (!args["frameEvery"].is_number_integer() || args["frameEvery"].get<int64_t>() < 1 ||
+                args["frameEvery"].get<int64_t>() > 100000)
+                return Err("frameEvery must be between 1 and 100000");
+            every = args["frameEvery"].get<uint32_t>();
+        }
+        if (args.contains("digest") && !args["digest"].is_boolean())
+            return Err("digest must be true or false");
+        std::set<uint16_t> registers;
+        if (args.contains("registers")) {
+            if (const std::string e = ParseRegisterFilter(
+                    args["registers"],
+                    [this](const std::string& n) { return CustomRegisterOffset(n); }, registers);
+                !e.empty())
+                return Err(e);
+        }
+        int registerLimit = 64;
+        if (args.contains("registerLimit")) {
+            if (!args["registerLimit"].is_number_integer() ||
+                args["registerLimit"].get<int64_t>() < 1 ||
+                args["registerLimit"].get<int64_t>() > 4096)
+                return Err("registerLimit must be between 1 and 4096");
+            registerLimit = args["registerLimit"].get<int>();
+        }
+        uint8_t irqLevels = 0xFE;
+        if (args.contains("interruptLevels")) {
+            if (!args["interruptLevels"].is_array() || args["interruptLevels"].empty())
+                return Err("interruptLevels is a non-empty array of levels 1-7");
+            irqLevels = 0;
+            for (const auto& l : args["interruptLevels"]) {
+                if (!l.is_number_integer() || l.get<int>() < 1 || l.get<int>() > 7)
+                    return Err("interruptLevels is a non-empty array of levels 1-7");
+                irqLevels |= static_cast<uint8_t>(1u << l.get<int>());
+            }
+        }
+        m_evRegisters = registers;
+        m_evRegisterLimit = registerLimit;
+        m_evIrqLevels = irqLevels;
+        const bool digest = args.value("digest", false) && (kinds & kEventFrame) != 0;
+        if (emu) {
+            const bool owned = m_events.FrameDigest();
+            if (digest && !owned) {
+                m_eventsDigestWasOn = emu->IsFrameDigestEnabled();
+                emu->SetFrameDigestEnabled(true);
+            } else if (!digest && owned && !m_eventsDigestWasOn) {
+                emu->SetFrameDigestEnabled(false);
+            }
+        }
+        m_events.Subscribe(kinds, every, digest);
+        ResetEventBaseline();
+        json names = json::array();
+        for (const auto& n : EventKindNames())
+            if (kinds & EventKindFromName(n))
+                names.push_back(n);
+        json reply{{"ok", true},
+                   {"kinds", names},
+                   {"frameEvery", every},
+                   {"digest", digest},
+                   {"lastSeq", m_events.LastSeq()}};
+        if ((kinds & (kEventCd | kEventBus)) && (!emu || !emu->HasCdTrace()))
+            reply["noteCdBus"] = "cd and bus events need core 1.132.0: none arrive until such "
+                                 "a core is loaded";
+        if (kinds & (kEventInterrupt | kEventRegister)) {
+            if (!emu || !emu->HasEventTaps())
+                reply["note"] = "interrupt and register events need core 1.123.0: none arrive "
+                                "until such a core is loaded";
+            if (kinds & kEventRegister) {
+                json regs = json::array();
+                for (const uint16_t r : registers)
+                    regs.push_back(fmt::format("${:03X}", r));
+                reply["registers"] = registers.empty() ? json("all") : regs;
+                reply["registerLimit"] = registerLimit;
+            }
+        }
+        return reply;
+    }
+    if (name == "poll_events") {
+        uint64_t since = 0;
+        if (args.contains("since")) {
+            if (!args["since"].is_number_integer() || args["since"].get<int64_t>() < 0)
+                return Err("since must be a sequence number (0 for everything still held)");
+            since = args["since"].get<uint64_t>();
+        }
+        size_t max = 100;
+        if (args.contains("max")) {
+            if (!args["max"].is_number_integer() || args["max"].get<int64_t>() < 1 ||
+                args["max"].get<int64_t>() > 1000)
+                return Err("max must be between 1 and 1000");
+            max = args["max"].get<size_t>();
+        }
+        int64_t waitMs = 0;
+        if (args.contains("waitMs")) {
+            if (!args["waitMs"].is_number_integer() || args["waitMs"].get<int64_t>() < 0 ||
+                args["waitMs"].get<int64_t>() > 60000)
+                return Err("waitMs must be between 0 and 60000");
+            waitMs = args["waitMs"].get<int64_t>();
+        }
+        const McpEventQueue::PollResult r = m_events.Poll(since, max);
+        const bool reentry = m_pollWait.active && m_pollWait.args == args;
+        if (r.events.empty() && r.missed == 0 && waitMs > 0 && m_events.Kinds() != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!reentry) {
+                m_pollWait.active = true;
+                m_pollWait.args = args;
+                m_pollWait.deadline = now + std::chrono::milliseconds(waitMs);
+            }
+            if (now < m_pollWait.deadline)
+                return json{{McpServer::kRetryKey, true},
+                            {McpServer::kRetryBudgetKey, waitMs + kFrameWaitMarginMs}};
+        }
+        if (reentry)
+            m_pollWait = {};
+        json names = json::array();
+        for (const auto& n : EventKindNames())
+            if (m_events.Wants(EventKindFromName(n)))
+                names.push_back(n);
+        json j{{"ok", true},
+               {"events", r.events},
+               {"next", r.next},
+               {"missed", r.missed},
+               {"subscribed", names}};
+        if (m_events.Kinds() == 0)
+            j["note"] = "nothing is subscribed: call subscribe_events first";
+        return j;
+    }
     if (name == "get_status") {
         json j;
         j["coreLoaded"] = emu && emu->IsCoreLoaded();
@@ -878,8 +1484,10 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
             if (emu->GetLastKprintfHit(kh))
                 j["lastKprintfMatch"] = {{"text", kh.text}, {"line", kh.line}};
 
-            // DH0/DH1 as configured, with what the running machine actually has and whether a
-            // restart is pending. Configure them with manage_hard_drives (the HD console command).
+            // The hard drives as configured, with what the running machine actually has and
+            // whether a restart is pending. Configure them with manage_hard_drives (the HD console
+            // command). A device either side has is listed: one just removed, or one a
+            // WHDLoad/Bartman launch put in the machine, has "configured": false.
             const auto& service = emu->GetHostMountService();
             const auto stateName = [](core::HostMountRuntimeState state) {
                 switch (state) {
@@ -899,10 +1507,16 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
                 return "unknown";
             };
             json drives = json::array();
-            for (size_t index = 0; index < 2; ++index) {
-                const auto& mount = service.GetConfiguredMounts()[index];
-                const auto& effective = service.GetEffectiveMounts()[index];
+            for (size_t index = 0; index < core::kMaxHostMounts; ++index) {
+                const auto device = static_cast<core::HostMountDevice>(index);
+                const auto* configured = core::FindHostMount(service.GetConfiguredMounts(), device);
+                const auto* inMachine = service.FindEffectiveMount(device);
+                if (!configured && !inMachine)
+                    continue;
+                const auto mount = configured ? *configured : core::DefaultHostMount(device);
+                const auto effective = inMachine ? *inMachine : core::DefaultHostMount(device);
                 json drive = {{"device", core::HostMountDeviceName(mount.device)},
+                              {"configured", configured != nullptr},
                               {"enabled", mount.enabled},
                               {"backing", mount.IsHardfile() ? "hardfile" : "directory"},
                               {"path", mount.HostPath().generic_string()},
@@ -946,9 +1560,12 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
             // A WHDLoad launch: the effective DH0 came from launch_whdload rather than the
             // hard-drive configuration.
             const auto& effectiveProfile = service.GetEffectiveProfile();
-            if (effectiveProfile &&
-                effectiveProfile->mounts[0].source == core::HostMountSource::TransientWhdload) {
-                const auto& game = effectiveProfile->mounts[0];
+            const auto* whdloadGame =
+                effectiveProfile
+                    ? core::FindHostMount(effectiveProfile->mounts, core::HostMountDevice::DH0)
+                    : nullptr;
+            if (whdloadGame && whdloadGame->source == core::HostMountSource::TransientWhdload) {
+                const auto& game = *whdloadGame;
                 j["whdload"] = {
                     {"active", true},
                     {"volumeLabel", game.volumeLabel},
@@ -958,6 +1575,33 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
                 j["whdload"] = {{"active", false}};
             }
             j["hardDrivesRestartPending"] = service.HasPendingRestart();
+
+            // Display geometry: crop and position as configured (set_core_option puae_crop,
+            // puae_crop_mode, puae_crop_delay, puae_horizontal_pos, puae_vertical_pos), beside
+            // the picture the core is handing over now. cropX/cropY are frame pixels taken
+            // off the left/top of the full frame; every overlay maps through them.
+            {
+                json display;
+                display["configured"] = {
+                    {"crop", emu->ResolveCoreVariable("puae_crop")},
+                    {"cropMode", emu->ResolveCoreVariable("puae_crop_mode")},
+                    {"cropDelay", emu->ResolveCoreVariable("puae_crop_delay") == "enabled"},
+                    {"horizontalPos", emu->ResolveCoreVariable("puae_horizontal_pos")},
+                    {"verticalPos", emu->ResolveCoreVariable("puae_vertical_pos")}};
+                if (emu->IsGameLoaded()) {
+                    const auto geom = emu->GetDisplayGeometry();
+                    display["running"] = {{"width", emu->GetWidth()},
+                                          {"height", emu->GetHeight()},
+                                          {"fullWidth", geom.fullW},
+                                          {"fullHeight", geom.fullH},
+                                          {"cropX", geom.cropX},
+                                          {"cropY", geom.cropY},
+                                          {"visibleLeftBorder", geom.visibleLeftBorder},
+                                          {"firstLine", geom.frameYAdjust},
+                                          {"aspect", emu->GetAspectRatio()}};
+                }
+                j["display"] = std::move(display);
+            }
 
             // The chipset revisions as configured (configure_machine / MACHINE) beside what the
             // running machine really has. "auto" follows the model preset.
@@ -1006,6 +1650,27 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
             }
             if (emu->HasSoundBoard())
                 j["soundCard"] = emu->ResolveCoreVariable("puae_sound_board");
+            if (emu->HasCartridgeButton() && emu->IsGameLoaded())
+                j["cartridge"] = emu->GetCartridgeName();
+            // The CD32 FMV module, on a CD32 or wherever it is switched on: the setting (FMV in
+            // the console changes it) and whether the running machine has the board, from UAE's
+            // memory map.
+            if (const auto& fmv = emu->GetCd32Fmv();
+                fmv.enabled || TakesCd32Fmv(GetAmigaModelInfo(emu->GetCurrentModel()).id)) {
+                const auto rom = fmv.rom.generic_u8string();
+                json cd32Fmv = {{"enabled", fmv.enabled},
+                                {"rom", fmv.rom.empty()
+                                            ? std::string("auto")
+                                            : std::string(reinterpret_cast<const char*>(rom.data()),
+                                                          rom.size())}};
+                if (emu->IsGameLoaded()) {
+                    const auto at = emu->GetCd32FmvRomAddress();
+                    cd32Fmv["inMachine"] = at.has_value();
+                    if (at)
+                        cd32Fmv["romAddress"] = fmt::format("${:06X}", *at);
+                }
+                j["cd32Fmv"] = std::move(cd32Fmv);
+            }
             if (emu->HasBsdsocket()) {
                 json network = {
                     {"bsdsocket", emu->ResolveCoreVariable("puae_bsdsocket") == "enabled"}};
@@ -1680,6 +2345,188 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             m_host.resume();
         return json{{"ok", true}, {"paused", m_host.isPaused && m_host.isPaused()}};
     }
+    if (name == "amiga_clipboard") {
+        if (!requireEmu())
+            return Err("no emulator");
+        if (args.contains("text") && !args["text"].is_string())
+            return Err("text must be a string");
+        if (args.contains("sharing") && !args["sharing"].is_boolean())
+            return Err("sharing must be true or false");
+        for (const char* key : {"picture", "savePicture"})
+            if (args.contains(key) &&
+                (!args[key].is_string() || args[key].get<std::string>().empty()))
+                return Err(std::string(key) + " must be a file path");
+        if (args.contains("text") && args.contains("picture"))
+            return Err("text or picture, not both: the clipboard holds one clip");
+        if (!emu->HasClipboardSharing())
+            return Err("this core has no clipboard sharing (needs core 1.126.0)");
+        if ((args.contains("picture") || args.contains("savePicture")) &&
+            !emu->HasClipboardPictures())
+            return Err("this core has no clipboard pictures (needs core 1.134.9)");
+        if (args.contains("sharing"))
+            emu->SetClipboardSharing(args["sharing"].get<bool>());
+        bool accepted = false;
+        if (args.contains("text")) {
+            accepted = emu->PutAmigaClipboardText(args["text"].get<std::string>());
+            if (!accepted)
+                return Err("the Amiga is still taking an earlier clip; try again shortly");
+        }
+        json sent;
+        if (args.contains("picture")) {
+            const std::string path = args["picture"].get<std::string>();
+            std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+            if (!in)
+                return Err("cannot open " + path);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                             std::istreambuf_iterator<char>());
+            int put = -1;
+            if (bytes.size() >= 12 && std::memcmp(bytes.data(), "FORM", 4) == 0) {
+                put = emu->PutAmigaClipboardIff(bytes); // an IFF file goes over as it is
+                sent = {{"form", std::string(bytes.begin() + 8, bytes.begin() + 12)},
+                        {"bytes", bytes.size()}};
+            } else {
+                int w = 0, h = 0, n = 0;
+                stbi_uc* px = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
+                                                    &w, &h, &n, 3);
+                if (!px)
+                    return Err(path + " is not a picture this reads (PNG, BMP, JPEG, GIF, or an "
+                                      "IFF file)");
+                put = emu->PutAmigaClipboardPicture(px, w, h);
+                stbi_image_free(px);
+                sent = {{"form", "ILBM"}, {"width", w}, {"height", h}};
+            }
+            if (put == 0)
+                return Err("the Amiga is still taking an earlier clip; try again shortly");
+            if (put < 0)
+                return Err(path + ": not an IFF FORM, or over 10 MB as an ILBM");
+            accepted = true;
+        }
+        const auto st = emu->GetClipboardStatus();
+        std::string amigaText;
+        uint32_t writes = 0;
+        const bool hasText = emu->GetAmigaClipboardText(amigaText, &writes);
+        json amigaPicture = nullptr;
+        if (st.amigaPicture) {
+            core::IlbmImage pic;
+            std::string error;
+            std::vector<uint8_t> form;
+            emu->GetAmigaClipboardIff(form);
+            if (core::DecodeIlbm(form.data(), form.size(), pic, error)) {
+                amigaPicture = {{"width", pic.width},         {"height", pic.height},
+                                {"planes", pic.planes},       {"ham", pic.ham},
+                                {"halfBrite", pic.halfBrite}, {"bytes", form.size()}};
+            } else {
+                amigaPicture = {{"bytes", form.size()}, {"error", error}};
+            }
+            if (args.contains("savePicture")) {
+                const std::string path = args["savePicture"].get<std::string>();
+                auto ext = std::filesystem::u8path(path).extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                bool saved = false;
+                if (ext == ".iff" || ext == ".ilbm" || ext == ".lbm") {
+                    std::ofstream o(std::filesystem::u8path(path), std::ios::binary);
+                    o.write(reinterpret_cast<const char*>(form.data()),
+                            static_cast<std::streamsize>(form.size()));
+                    saved = static_cast<bool>(o);
+                } else if (!pic.rgb.empty()) {
+                    saved = stbi_write_png(path.c_str(), pic.width, pic.height, 3, pic.rgb.data(),
+                                           pic.width * 3) != 0;
+                }
+                if (!saved)
+                    return Err("could not write " + path);
+                amigaPicture["savedTo"] = path;
+            }
+        } else if (args.contains("savePicture")) {
+            return Err("the Amiga's last clip is not a picture");
+        }
+        json out{{"ok", true},
+                 {"sharing", st.sharing},
+                 {"amigaReady", st.amigaReady},
+                 {"hostTextWaiting", st.hostTextWaiting},
+                 {"amigaWrites", st.amigaWrites},
+                 {"delivered", st.delivered},
+                 {"amigaText", hasText ? json(amigaText) : json(nullptr)},
+                 {"amigaPicture", amigaPicture}};
+        if (args.contains("text") || args.contains("picture"))
+            out["accepted"] = accepted;
+        if (!sent.is_null())
+            out["sent"] = sent;
+        if (args.contains("sharing"))
+            out["note"] = "sharing applies from the next machine start";
+        return out;
+    }
+    if (name == "pcmcia") {
+        if (!requireEmu())
+            return Err("no emulator");
+        const std::string action = args.contains("action") && args["action"].is_string()
+                                       ? args["action"].get<std::string>()
+                                       : std::string("status");
+        if (action != "status" && action != "insert" && action != "eject")
+            return Err("action is status, insert or eject");
+        if (!emu->HasPcmciaControl())
+            return Err("this core cannot change PCMCIA cards (needs core 1.135.0)");
+        std::string error;
+        if (action == "insert") {
+            const std::string kindName = args.contains("kind") && args["kind"].is_string()
+                                             ? args["kind"].get<std::string>()
+                                             : std::string("sram");
+            if (kindName != "sram" && kindName != "cf")
+                return Err("kind is sram or cf");
+            if (!args.contains("path") || !args["path"].is_string() ||
+                args["path"].get<std::string>().empty())
+                return Err("insert needs path: the card's image");
+            if (args.contains("readOnly") && !args["readOnly"].is_boolean())
+                return Err("readOnly must be true or false");
+            const auto path = std::filesystem::u8path(args["path"].get<std::string>());
+            const auto kind = kindName == "sram" ? AmigaEmulator::PcmciaCardKind::Sram
+                                                 : AmigaEmulator::PcmciaCardKind::CompactFlash;
+            if (args.contains("createBytes")) {
+                if (kind != AmigaEmulator::PcmciaCardKind::Sram ||
+                    !args["createBytes"].is_number_integer() ||
+                    args["createBytes"].get<int64_t>() <= 0)
+                    return Err("createBytes is the size of a new, blank SRAM card");
+                if (!AmigaEmulator::CreateBlankSramCard(
+                        path, static_cast<size_t>(args["createBytes"].get<int64_t>()), error))
+                    return Err(error);
+            }
+            if (!emu->InsertPcmciaCard(kind, path, args.value("readOnly", false), error))
+                return Err(error);
+        } else if (action == "eject") {
+            if (!emu->EjectPcmciaCard(error))
+                return Err(error);
+        }
+        const auto s = emu->GetPcmciaStatus();
+        const auto image = s.image.u8string();
+        json out{{"ok", true},
+                 {"hasSlot", s.hasSlot},
+                 {"card", core::PcmciaCardKindName(s.kind)},
+                 {"readOnly", s.readOnly},
+                 {"image",
+                  image.empty() ? json(nullptr) : json(std::string(image.begin(), image.end()))},
+                 {"insertPending", s.insertPending},
+                 {"ejectPending", s.ejectPending},
+                 {"lastInsertFailed", s.lastInsertFailed},
+                 {"memoryHidden", s.memoryHidden}};
+        if (action != "status")
+            out["note"] = "the card changes at the next scanline: run a frame, then ask again";
+        return out;
+    }
+    if (name == "freeze_cartridge") {
+        if (!m_host.freezeCartridge)
+            return Err("freeze unavailable: no emulator attached");
+        std::string message;
+        if (!m_host.freezeCartridge(message))
+            return Err(message);
+        if (m_host.onStateChanged)
+            m_host.onStateChanged();
+        return json{{"ok", true},
+                    {"cartridge", message},
+                    {"paused", m_host.isPaused && m_host.isPaused()},
+                    {"note", "the cartridge takes the machine at its next instruction; its "
+                             "monitor runs on the Amiga (screenshot to see it, press_key / "
+                             "type_text to drive it)"}};
+    }
     if (name == "step") {
         if (!m_host.stepInto)
             return Err("step unavailable");
@@ -1688,8 +2535,21 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         int count = args.value("count", 1);
         if (count < 1 || count > 65536)
             return Err("count must be between 1 and 65536");
-        for (int i = 0; i < count; ++i)
+        const bool wasPaused = m_host.isPaused && m_host.isPaused();
+        for (int i = 0; i < count; ++i) {
             m_host.stepInto();
+            // A CPU parked in STOP is not stepped but run until an interrupt wakes it.
+            if (wasPaused && !m_host.isPaused()) {
+                if (m_host.onStateChanged)
+                    m_host.onStateChanged();
+                return json{{"ok", true},
+                            {"stepped", i},
+                            {"running", true},
+                            {"note", "the CPU was parked in STOP: it runs until an interrupt "
+                                     "wakes it and stops on the handler's first instruction "
+                                     "(get_status shows paused once it does)"}};
+            }
+        }
         if (m_host.onStateChanged)
             m_host.onStateChanged();
         return json{{"ok", true}, {"stepped", count}};
@@ -1698,6 +2558,67 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (!m_host.stepOver)
             return Err("step_over unavailable");
         return json{{"ok", m_host.stepOver()}};
+    }
+    if (name == "step_out") {
+        const bool rom = args.value("rom", false);
+        auto& fn = rom ? m_host.stepOutOfRom : m_host.stepOut;
+        if (!fn)
+            return Err("step_out unavailable");
+        if (m_host.isRunning && !m_host.isRunning())
+            return Err("emulator not running");
+        if (m_host.isPaused && !m_host.isPaused() && m_host.pause)
+            m_host.pause();
+        const std::string err = fn();
+        if (!err.empty())
+            return Err(err);
+        if (m_host.onStateChanged)
+            m_host.onStateChanged();
+        return json{{"ok", true}, {"running", true}};
+    }
+    if (name == "step_copper") {
+        if (!m_host.stepCopper || !m_host.lastCopperStep)
+            return Err("Copper stepping needs core 1.112.0 or later");
+        auto report = [this](const CopperStepReport& r) {
+            if (r.gaveUp)
+                return json{{"ok", false},
+                            {"gaveUp", true},
+                            {"note", "the Copper executed nothing in 3 frames (Copper DMA off, "
+                                     "or the list ended); the machine is paused"}};
+            json j = CopperInstructionToJson(r.ip, r.ir0, r.ir1, m_customRegsDef);
+            j["ok"] = true;
+            j["vpos"] = r.vpos;
+            j["hpos"] = r.hpos;
+            j["next"] = ToHex(r.ip + 4, 8);
+            return j;
+        };
+        constexpr int64_t kCopperStepTimeoutMs = 5000;
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, kCopperStepTimeoutMs + kFrameWaitMarginMs}};
+        const auto now = std::chrono::steady_clock::now();
+        if (m_copperStepWait.active &&
+            now < m_copperStepWait.deadline + std::chrono::milliseconds(kFrameWaitMarginMs)) {
+            const CopperStepReport last = m_host.lastCopperStep();
+            if (last.seq > m_copperStepWait.beforeSeq) {
+                m_copperStepWait = {};
+                if (m_host.onStateChanged)
+                    m_host.onStateChanged();
+                return report(last);
+            }
+            if (now < m_copperStepWait.deadline)
+                return json(retry);
+            m_copperStepWait = {};
+            return Err("the Copper step did not report in time");
+        }
+        m_copperStepWait = {};
+        if (!(m_host.isRunning && m_host.isRunning()) || !(m_host.isPaused && m_host.isPaused()))
+            return Err("pause the emulator first");
+        const uint64_t beforeSeq = m_host.lastCopperStep().seq;
+        if (!m_host.stepCopper())
+            return Err("the Copper step could not start");
+        m_copperStepWait.active = true;
+        m_copperStepWait.beforeSeq = beforeSeq;
+        m_copperStepWait.deadline = now + std::chrono::milliseconds(kCopperStepTimeoutMs);
+        return json(retry);
     }
     if (name == "step_source") {
         const SourceDebugHooks& src = m_host.source;
@@ -1945,6 +2866,134 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         return json(retry);
     }
 
+    if (name == "run_until") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        RunUntilPlan plan;
+        auto parseAddr = [](const json& v, uint32_t& out) {
+            return GetAddrArg(json{{"a", v}}, "a", out);
+        };
+        if (const std::string err =
+                ParseRunUntil(args, parseAddr, kDefaultFrameWaitMs, kMaxFrameWaitMs, plan);
+            !err.empty())
+            return Err(err);
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, plan.timeoutMs + kFrameWaitMarginMs}};
+
+        // Re-entry: the machine has been running since the call that armed the run.
+        if (m_runUntil.active && m_runUntil.args == args) {
+            const bool paused = m_host.isPaused && m_host.isPaused();
+            const bool expired = std::chrono::steady_clock::now() >= m_runUntil.deadline;
+            if (!paused && !expired)
+                return json(retry);
+            const PendingRunUntil fin = m_runUntil;
+            m_runUntil = {};
+            RunUntilStop stop;
+            stop.timedOut = !paused;
+            if (!paused && m_host.pause)
+                m_host.pause();
+            AmigaEmulator::CpuState cpu{};
+            stop.pc = emu->GetCpuState(cpu) ? cpu.pc : 0u;
+            int v = -1, h = 0;
+            emu->GetBeamPosition(v, h);
+            stop.vpos = v;
+            stop.frame = emu->GetTotalFrameCount();
+            const int stableRun = emu->StableFrameRun();
+            stop.stableHit = emu->ConsumeStableFrameHit();
+            // The stop lands at the first instruction boundary after the line start, or after
+            // hpos colour clocks into the line.
+            stop.beamHit = BeamStopHit(plan, v, h);
+            const std::string reason =
+                RunUntilReason(plan, stop, fin.frameTarget, fin.frameTargetWhich);
+            // Disarm whatever did not fire, or the next run stops on it.
+            emu->SetStableFrameStop(0);
+            if (plan.line)
+                emu->ArmBeamBreak(-1);
+            if (plan.HasPcCondition() && reason != "pc" && reason != "pcOutside")
+                emu->CancelDebugTrace();
+            if (m_host.cancelRunUntilFrame)
+                m_host.cancelRunUntilFrame();
+            json j{{"ok", true},
+                   {"reason", reason},
+                   {"pc", fmt::format("${:08X}", stop.pc)},
+                   {"frameCount", stop.frame},
+                   {"framesRun", stop.frame - fin.startFrame},
+                   {"frameSession", emu->GetSessionId()}};
+            char mnemo[128] = {0};
+            char hex[64] = {0};
+            uint32_t nextPc = 0;
+            if (emu->Disassemble(stop.pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
+                std::string m(mnemo);
+                const size_t s = m.find_first_not_of(' ');
+                j["instruction"] = s == std::string::npos ? std::string() : m.substr(s);
+            }
+            if (const json beam = BeamJson(emu); !beam.is_null())
+                j["beam"] = beam;
+            if (plan.stableFrames > 0)
+                j["stableRun"] = stableRun;
+            if (reason == "timeout")
+                j["note"] = fmt::format("nothing fired within timeoutMs ({} ms); the machine is "
+                                        "paused and every condition disarmed",
+                                        plan.timeoutMs);
+            else if (reason == "break")
+                j["note"] = "something else stopped the machine first: a breakpoint, a "
+                            "watchpoint or a pause";
+            else if (reason == "maxFrames")
+                j["note"] = fmt::format("no condition fired within maxFrames ({})", plan.maxFrames);
+            if (m_host.onStateChanged)
+                m_host.onStateChanged();
+            return j;
+        }
+
+        m_runUntil = {};
+        if (!(m_host.isRunning && m_host.isRunning()) || !emu->IsGameLoaded())
+            return Err("emulator not running");
+        if (!m_host.runUntilFrame)
+            return Err("run_until unavailable");
+        if (plan.line && !emu->HasBeamBreak())
+            return Err("this core cannot stop on a beam position");
+        if (plan.outsideLo && !CoreVersionAtLeast(emu->GetCoreVersion(), 1, 118))
+            return Err("pcOutside needs core 1.118.0 or later");
+        if (plan.hpos && !CoreVersionAtLeast(emu->GetCoreVersion(), 1, 122))
+            return Err("hpos needs core 1.122.0 or later");
+        const uint64_t cur = emu->GetTotalFrameCount();
+        std::string which;
+        const uint64_t target = RunUntilFrameTarget(plan, cur, emu->GetTargetFps(), which);
+        std::string out;
+        if (plan.pc &&
+            !emu->ExecuteDebugCommand(fmt::format("f {:x} {:x}", *plan.pc, *plan.pc + 1), out))
+            return Err("the CPU trace could not be armed");
+        if (plan.outsideLo &&
+            !emu->ExecuteDebugCommand(fmt::format("fx {:x} {:x}", *plan.outsideLo, *plan.outsideHi),
+                                      out))
+            return Err("the CPU trace could not be armed");
+        if (plan.line)
+            emu->ArmBeamBreak(*plan.line, plan.hpos.value_or(-1));
+        if (plan.stableFrames > 0)
+            emu->SetStableFrameStop(plan.stableFrames);
+        if (!m_host.runUntilFrame(target, plan.turbo)) {
+            emu->SetStableFrameStop(0);
+            if (plan.line)
+                emu->ArmBeamBreak(-1);
+            if (plan.HasPcCondition())
+                emu->CancelDebugTrace();
+            return Err("the run could not start");
+        }
+        // A machine that was already running is not re-armed by runUntilFrame: resume arms
+        // the trace that pc / pcOutside set.
+        if (m_host.resume)
+            m_host.resume();
+        m_runUntil.active = true;
+        m_runUntil.args = args;
+        m_runUntil.startFrame = cur;
+        m_runUntil.frameTarget = target;
+        m_runUntil.frameTargetWhich = which;
+        m_runUntil.deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(plan.timeoutMs);
+        if (m_host.onStateChanged)
+            m_host.onStateChanged();
+        return json(retry);
+    }
     if (name == "capture_frame") {
         if (!requireEmu())
             return Err("emulator not available");
@@ -2083,6 +3132,159 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         return j;
     }
 
+    if (name == "move_mouse_to") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!(m_host.isRunning && m_host.isRunning()) || !emu->IsGameLoaded()) {
+            m_mouse = PendingMouse();
+            return Err("emulator not running");
+        }
+        if (!args.contains("x") || !args["x"].is_number_integer() || !args.contains("y") ||
+            !args["y"].is_number_integer())
+            return Err("x and y are required: integers, in the pixels screenshot returns");
+        int tolerance = 0;
+        if (args.contains("tolerance")) {
+            if (!args["tolerance"].is_number_integer() || args["tolerance"].get<int>() < 0 ||
+                args["tolerance"].get<int>() > 16)
+                return Err("tolerance must be between 0 and 16 (lores pixels)");
+            tolerance = args["tolerance"].get<int>();
+        }
+        int64_t timeoutMs = 10000;
+        if (args.contains("timeoutMs")) {
+            if (!args["timeoutMs"].is_number_integer() || args["timeoutMs"].get<int64_t>() < 1 ||
+                args["timeoutMs"].get<int64_t>() > 60000)
+                return Err("timeoutMs must be between 1 and 60000");
+            timeoutMs = args["timeoutMs"].get<int64_t>();
+        }
+        const json retry{{McpServer::kRetryKey, true},
+                         {McpServer::kRetryBudgetKey, timeoutMs + kFrameWaitMarginMs}};
+        const bool paused = m_host.isPaused && m_host.isPaused();
+        uint64_t frame = emu->GetTotalFrameCount();
+
+        // Steering that waited for atFrame keeps the deadline the first call set.
+        std::optional<std::chrono::steady_clock::time_point> keepDeadline;
+        if (m_mouse.active && m_mouse.args == args && m_mouse.waiting) {
+            const bool expired = std::chrono::steady_clock::now() >= m_mouse.deadline;
+            if (paused || expired) {
+                m_mouse = PendingMouse();
+                return Err(paused ? "the machine paused before atFrame; the pointer was not moved"
+                                  : "timeoutMs ran out before atFrame; the pointer was not moved");
+            }
+            if (frame < m_mouse.atFrame)
+                return json(retry);
+            keepDeadline = m_mouse.deadline;
+            m_mouse = PendingMouse();
+        }
+
+        // Re-entry: one move per two frames on a running machine.
+        if (m_mouse.active && m_mouse.args == args) {
+            const bool expired = std::chrono::steady_clock::now() >= m_mouse.deadline;
+            if (paused || expired) {
+                const PendingMouse fin = m_mouse;
+                m_mouse = PendingMouse();
+                return MouseResult(emu, false, false, fin.steer.Steps(), frame - fin.startFrame,
+                                   args);
+            }
+            if (frame < m_mouse.readyFrame)
+                return json(retry);
+            int px = 0, py = 0;
+            if (!ReadPointer(emu, px, py)) {
+                m_mouse = PendingMouse();
+                return Err("lost the pointer sprite while moving it");
+            }
+            const PointerSteer::Move mv = m_mouse.steer.Next(px, py, m_mouse.tx, m_mouse.ty);
+            if (mv.done || mv.stalled) {
+                const PendingMouse fin = m_mouse;
+                m_mouse = PendingMouse();
+                return MouseResult(emu, mv.done, mv.stalled, fin.steer.Steps(),
+                                   frame - fin.startFrame, args);
+            }
+            emu->AddMouseDelta(static_cast<int16_t>(mv.dx), static_cast<int16_t>(mv.dy));
+            m_mouse.readyFrame = frame + 2;
+            return json(retry);
+        }
+
+        m_mouse = PendingMouse();
+        if (!keepDeadline) {
+            std::optional<uint64_t> at;
+            if (const std::string e = ParseInputTime(args, frame, emu->GetTargetFps(), at);
+                !e.empty())
+                return Err(e);
+            if (at && *at > frame) {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+                if (!paused) {
+                    m_mouse.active = true;
+                    m_mouse.waiting = true;
+                    m_mouse.atFrame = *at;
+                    m_mouse.args = args;
+                    m_mouse.deadline = deadline;
+                    return json(retry);
+                }
+                // Paused: step there here, then steer as a paused call does.
+                if (!m_host.stepFrame)
+                    return Err("step_frame unavailable");
+                while (emu->GetTotalFrameCount() < *at) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        return Err("timeoutMs ran out stepping to atFrame; the pointer was not "
+                                   "moved");
+                    m_host.stepFrame();
+                }
+                frame = emu->GetTotalFrameCount();
+            }
+        }
+        const core::AmigaScreenMap smap = core::AmigaScreenMap::Build(
+            emu->GetDisplayGeometry(), static_cast<int>(emu->GetWidth()),
+            static_cast<int>(emu->GetHeight()));
+        if (!smap.valid)
+            return Err("no picture to place x, y on yet");
+        // The target as the HSTART that draws the sprite's corner on that pixel.
+        const int tx =
+            static_cast<int>(std::floor(smap.HOrigin() + args["x"].get<int>() / smap.loresScale)) -
+            kSpriteHLead;
+        const int ty =
+            smap.vbase + static_cast<int>(std::floor(args["y"].get<int>() / smap.vScale));
+        int px = 0, py = 0;
+        if (!ReadPointer(emu, px, py))
+            return Err("no pointer: sprite 0 shows nothing this frame (is a screen with a mouse "
+                       "pointer up, and the machine past its first frame?)");
+        PointerSteer steer(tolerance);
+        if (paused) {
+            // Paused: step the frames here, in this one call.
+            if (!m_host.stepFrame)
+                return Err("step_frame unavailable");
+            uint64_t frames = 0;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                const PointerSteer::Move mv = steer.Next(px, py, tx, ty);
+                if (mv.done || mv.stalled)
+                    return MouseResult(emu, mv.done, mv.stalled, steer.Steps(), frames, args);
+                emu->AddMouseDelta(static_cast<int16_t>(mv.dx), static_cast<int16_t>(mv.dy));
+                m_host.stepFrame();
+                m_host.stepFrame();
+                frames += 2;
+                if (!ReadPointer(emu, px, py))
+                    return Err("lost the pointer sprite while moving it");
+            }
+            return MouseResult(emu, false, false, steer.Steps(), frames, args);
+        }
+        const PointerSteer::Move mv = steer.Next(px, py, tx, ty);
+        if (mv.done)
+            return MouseResult(emu, true, false, steer.Steps(), 0, args);
+        emu->AddMouseDelta(static_cast<int16_t>(mv.dx), static_cast<int16_t>(mv.dy));
+        m_mouse.active = true;
+        m_mouse.args = args;
+        m_mouse.steer = steer;
+        m_mouse.tx = tx;
+        m_mouse.ty = ty;
+        m_mouse.startFrame = frame;
+        m_mouse.readyFrame = frame + 2;
+        m_mouse.deadline =
+            keepDeadline ? *keepDeadline
+                         : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        return json(retry);
+    }
     if (name == "click_mouse") {
         if (!requireEmu() || !emu->IsGameLoaded())
             return Err("emulator not running");
@@ -2110,13 +3312,32 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                 return Err("durationFrames must be >= 1");
         }
 
+        std::optional<uint64_t> at;
+        if (const std::string e =
+                ParseInputTime(args, emu->GetTotalFrameCount(), emu->GetTargetFps(), at);
+            !e.empty())
+            return Err(e);
         const auto mouseButton = button == "LEFT" ? adm::AmigaEmulator::MouseButton::Left
                                                   : adm::AmigaEmulator::MouseButton::Right;
-        const uint64_t releaseFrame = emu->ClickMouseButton(mouseButton, durationFrames);
-        return json{{"ok", true},
-                    {"button", button == "LEFT" ? "left" : "right"},
-                    {"durationFrames", durationFrames},
-                    {"releaseFrame", releaseFrame}};
+        uint64_t releaseFrame = 0;
+        if (at && *at > emu->GetTotalFrameCount()) {
+            AmigaEmulator::ScheduledInput in;
+            in.kind = AmigaEmulator::ScheduledInput::Kind::MouseClick;
+            in.frame = *at;
+            in.button = mouseButton;
+            in.durationFrames = durationFrames;
+            emu->ScheduleInput(in);
+            releaseFrame = *at + durationFrames;
+        } else {
+            releaseFrame = emu->ClickMouseButton(mouseButton, durationFrames);
+        }
+        json j{{"ok", true},
+               {"button", button == "LEFT" ? "left" : "right"},
+               {"durationFrames", durationFrames},
+               {"releaseFrame", releaseFrame}};
+        if (at)
+            j["atFrame"] = *at;
+        return j;
     }
 
     if (name == "press_key") {
@@ -2167,7 +3388,13 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             }
         }
 
-        const auto press = emu->PressKey(keyCode, durationFrames, modifiers);
+        std::optional<uint64_t> at;
+        if (const std::string e =
+                ParseInputTime(args, emu->GetTotalFrameCount(), emu->GetTargetFps(), at);
+            !e.empty())
+            return Err(e);
+        const auto press = at ? emu->PressKeyAt(keyCode, *at, durationFrames, modifiers)
+                              : emu->PressKey(keyCode, durationFrames, modifiers);
         const char* canonical = RetroKeyName(keyCode);
         json j{{"ok", true},
                {"key", canonical ? canonical : std::to_string(keyCode)},
@@ -2178,6 +3405,8 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                {"queued", press.queued}};
         if (m_host.getFrameCount)
             j["frameCount"] = m_host.getFrameCount();
+        if (at)
+            j["atFrame"] = *at;
         if (press.queued) {
             j["note"] = "the same key was still held by an earlier press, so this one was "
                         "queued behind it and goes down at pressFrame. The machine must reach "
@@ -2225,17 +3454,26 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             strokes.push_back(stroke);
         }
 
+        std::optional<uint64_t> at;
+        if (const std::string e =
+                ParseInputTime(args, emu->GetTotalFrameCount(), emu->GetTargetFps(), at);
+            !e.empty())
+            return Err(e);
+
         // Each character owns a framesPerKey window: held for all but the last frame, then
-        // released, so "aa" is two presses rather than one long hold.
-        const uint64_t startFrame = emu->GetTotalFrameCount();
+        // released, so "aa" is two presses rather than one long hold. A shifted character
+        // takes a frame more (Shift goes down a frame ahead of its key), and the next one
+        // waits for it: a key pressed on the frame Shift comes up would still be shifted.
+        const uint64_t startFrame = at.value_or(emu->GetTotalFrameCount());
         const uint32_t hold = framesPerKey - 1;
         const std::vector<int> shift{static_cast<int>(adm::AmigaEmulator::RetroKey::LShift)};
         uint64_t releaseFrame = startFrame;
+        uint64_t pressFrame = startFrame;
         for (size_t i = 0; i < strokes.size(); ++i) {
-            const uint64_t pressFrame = startFrame + static_cast<uint64_t>(i) * framesPerKey;
             releaseFrame = emu->PressKeyAt(strokes[i].code, pressFrame, hold,
                                            strokes[i].shift ? shift : std::vector<int>{})
                                .releaseFrame;
+            pressFrame = releaseFrame + (framesPerKey - hold);
         }
 
         return json{{"ok", true},
@@ -2247,6 +3485,68 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                              "frameCount reaches releaseFrame"}};
     }
 
+    if (name == "configure_input") {
+        if (!requireEmu())
+            return Err("no emulator");
+        if (args.contains("config") && !args["config"].is_object())
+            return Err("config must be an object, in the shape this tool returns");
+        if (args.contains("config")) {
+            // Refuse the whole patch rather than apply the part of it that parses: a name the
+            // parser drops would otherwise change nothing and still report success.
+            const auto problems = ValidateInputConfigJson(args["config"]);
+            if (!problems.empty()) {
+                std::string msg = "config not applied:";
+                for (const auto& p : problems)
+                    msg += "\n  " + p;
+                return Err(msg);
+            }
+        }
+        const bool reset = args.value("reset", false);
+        const bool persist = args.value("persist", false);
+        const bool editing = reset || args.contains("config");
+        const InputConfig before = emu->GetInputConfig();
+        if (editing) {
+            // A partial object changes only what it names: it is merged over the current
+            // configuration (or the defaults, with reset) as a JSON merge patch.
+            json merged =
+                InputConfigToJson(reset ? InputConfig::Defaults() : emu->GetInputConfig());
+            if (args.contains("config"))
+                merged.merge_patch(args["config"]);
+            const InputConfig cfg = InputConfigFromJson(merged);
+            if (m_host.setInputConfig)
+                m_host.setInputConfig(cfg, persist);
+            else if (persist)
+                return Err("persist is unavailable: this host keeps no preferences");
+            else
+                emu->SetInputConfig(cfg);
+        }
+        auto held = [&](int amigaPort) {
+            json names = json::array();
+            const uint32_t mask = emu->GetHostJoypadMask(amigaPort);
+            for (const auto& f : JoyFunctions())
+                if (mask & (1u << f.joypadId))
+                    names.push_back(f.name);
+            return names;
+        };
+        json controllers = json::array();
+        for (const auto& c : emu->GetConnectedControllers())
+            controllers.push_back(c.name);
+        json functions = json::array();
+        for (const auto& f : JoyFunctions())
+            functions.push_back(f.name);
+        json padInputs = json::array();
+        for (const auto& in : PadInputs())
+            padInputs.push_back(in.name);
+        return json{{"ok", true},
+                    {"changed", !(emu->GetInputConfig() == before)},
+                    {"persisted", editing && persist},
+                    {"config", InputConfigToJson(emu->GetInputConfig())},
+                    {"keyboardJoystickEnabled", emu->IsKeyboardJoystickEnabled()},
+                    {"connectedControllers", controllers},
+                    {"hostHeld", {{"port0", held(0)}, {"port1", held(1)}}},
+                    {"joystickFunctions", functions},
+                    {"padInputs", padInputs}};
+    }
     if (name == "set_joystick") {
         if (!requireEmu() || !emu->IsGameLoaded())
             return Err("emulator not running");
@@ -2272,19 +3572,33 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             {"up", 4}, {"down", 5}, {"left", 6}, {"right", 7}, {"fire", 0}, {"fire2", 8},
         };
 
-        bool any = false;
+        uint32_t changeMask = 0, downMask = 0;
         for (const auto& [argName, padId] : kButtons) {
             if (!args.contains(argName))
                 continue;
             if (!args[argName].is_boolean())
                 return Err(std::string(argName) + " must be a boolean");
-            emu->SetInjectedJoypadButton(retroPort, padId, args[argName].get<bool>());
-            any = true;
+            changeMask |= 1u << padId;
+            if (args[argName].get<bool>())
+                downMask |= 1u << padId;
         }
-        if (!args.contains("release") && !any)
+        if (!args.contains("release") && changeMask == 0)
             return Err("give at least one of up/down/left/right/fire/fire2, or release:true");
-        if (args.value("release", false))
-            emu->ClearInjectedJoypad(retroPort);
+        const bool release = args.value("release", false);
+        std::optional<uint64_t> at;
+        if (const std::string e =
+                ParseInputTime(args, emu->GetTotalFrameCount(), emu->GetTargetFps(), at);
+            !e.empty())
+            return Err(e);
+        // release:true lets go of everything, the buttons named included.
+        AmigaEmulator::ScheduledInput in;
+        in.kind = AmigaEmulator::ScheduledInput::Kind::Joypad;
+        in.frame = at.value_or(0);
+        in.port = retroPort;
+        in.changeMask = release ? 0 : changeMask;
+        in.downMask = release ? 0 : downMask;
+        in.releaseAll = release;
+        emu->ScheduleInput(in); // a frame already reached (or none) applies now
 
         json state = json::object();
         const uint32_t mask = emu->GetInjectedJoypadMask(retroPort);
@@ -2300,11 +3614,82 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                {"fireBit", amigaPort == 1 ? "CIA-A PRA bit 7" : "CIA-A PRA bit 6"},
                {"retroPort", retroPort},
                {"state", state}};
+        if (at && *at > emu->GetTotalFrameCount()) {
+            j["atFrame"] = *at;
+            json changes = json::object();
+            for (const auto& [argName, padId] : kButtons) {
+                if (release)
+                    changes[argName] = false;
+                else if (changeMask & (1u << padId))
+                    changes[argName] = (downMask & (1u << padId)) != 0;
+            }
+            j["changes"] = changes;
+        }
         if (amigaPort == 0) {
             // Real hardware cannot have both either: one DE-9 socket, one set of pins.
             j["note"] = "Amiga port 0 is shared with the emulated mouse. A joystick is now "
                         "attached there, so click_mouse / mouse motion no longer reach the "
                         "guest on this port until the emulator is restarted (start/stop).";
+        }
+        return j;
+    }
+
+    if (name == "scheduled_input") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (args.contains("clear") && !args["clear"].is_boolean())
+            return Err("clear must be true or false");
+        json keys = json::array();
+        for (const auto& k : emu->GetPendingKeys()) {
+            const char* keyName = RetroKeyName(k.code);
+            keys.push_back({{"key", keyName ? keyName : std::to_string(k.code)},
+                            {"pressFrame", k.pressFrame},
+                            {"releaseFrame", k.pressFrame + k.durationFrames}});
+        }
+        json other = json::array();
+        static const char* kPadNames[16] = {"fire", nullptr, nullptr, nullptr, "up",
+                                            "down", "left",  "right", "fire2"};
+        for (const auto& in : emu->GetScheduledInput()) {
+            json e{{"atFrame", in.frame}};
+            switch (in.kind) {
+                case AmigaEmulator::ScheduledInput::Kind::MouseClick:
+                    e["kind"] = "click_mouse";
+                    e["button"] = in.button == AmigaEmulator::MouseButton::Left ? "left" : "right";
+                    e["releaseFrame"] = in.frame + in.durationFrames;
+                    break;
+                case AmigaEmulator::ScheduledInput::Kind::Joypad: {
+                    e["kind"] = "set_joystick";
+                    e["port"] = in.port == 0 ? 1 : 0; // back to Amiga numbering
+                    if (in.releaseAll)
+                        e["release"] = true;
+                    json changes = json::object();
+                    for (int id = 0; id < 16; ++id) {
+                        if ((in.changeMask & (1u << id)) && kPadNames[id])
+                            changes[kPadNames[id]] = (in.downMask & (1u << id)) != 0;
+                    }
+                    e["changes"] = changes;
+                    break;
+                }
+                case AmigaEmulator::ScheduledInput::Kind::LightPen:
+                case AmigaEmulator::ScheduledInput::Kind::Analog:
+                    if (auto row =
+                            DescribeScheduledPortDeviceInput(in, static_cast<int>(emu->GetWidth()),
+                                                             static_cast<int>(emu->GetHeight())))
+                        e = std::move(*row);
+                    break;
+            }
+            other.push_back(std::move(e));
+        }
+        json j{{"ok", true},
+               {"frameCount", emu->GetTotalFrameCount()},
+               {"keys", keys},
+               {"input", other}};
+        if (m_mouse.active && m_mouse.waiting)
+            j["moveMouseTo"] = {{"atFrame", m_mouse.atFrame}, {"args", m_mouse.args}};
+        if (args.value("clear", false)) {
+            emu->ClearPendingKeys();
+            emu->ClearScheduledInput();
+            j["cleared"] = keys.size() + other.size();
         }
         return j;
     }
@@ -2326,12 +3711,12 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
 
         if (!requireEmu())
             return Err("emulator not available");
-        const std::string document =
-            m_host.activeDocumentPath ? m_host.activeDocumentPath() : std::string{};
+        if (!m_host.saveState || !m_host.loadState)
+            return Err("state snapshots unavailable");
 
         if (name == "save_state") {
             const bool persist = args.value("persist", false);
-            const auto r = SaveEmulatorState(*emu, *m_host.states, stateName, document, persist);
+            const auto r = m_host.saveState(stateName, persist);
             if (!r.ok)
                 return Err(r.error);
             json j{{"ok", true},
@@ -2345,22 +3730,54 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return j;
         }
 
-        // load_state
-        const auto r = LoadEmulatorState(*emu, *m_host.states, stateName, document);
+        // load_state. What a restore has to be followed by - the breakpoints re-read, the views
+        // told - is the machine's to do, as it is for the console's STATE LOAD.
+        const auto r = m_host.loadState(stateName);
         if (!r.ok)
             return Err(r.error);
-
-        // The restore may have replaced the core's breakpoint/watchpoint tables, so make
-        // the host re-read them rather than trusting its cached view.
-        if (m_host.refreshBreakpoints)
-            m_host.refreshBreakpoints();
-        if (m_host.onStateChanged)
-            m_host.onStateChanged();
         return json{{"ok", true},
                     {"name", stateName},
                     {"bytes", r.info.bytes},
                     {"frame", r.info.frame},
                     {"frameCount", emu->GetTotalFrameCount()}};
+    }
+
+    if (name == "import_state") {
+        if (!m_host.states)
+            return Err("state snapshots unavailable");
+        if (!requireEmu())
+            return Err("emulator not available");
+        const std::string path = args.value("path", std::string{});
+        if (path.empty())
+            return Err("path required (a .uss state file)");
+        const auto file = std::filesystem::u8path(path);
+        const std::string stateName = args.contains("name") && args["name"].is_string()
+                                          ? args["name"].get<std::string>()
+                                          : UssSnapshotName(file);
+        if (!EmulatorStateStore::IsValidName(stateName))
+            return Err("name must be 1-64 characters of letters, digits, '-', '_' or '.'");
+        if (!m_host.importUssState)
+            return Err("state snapshots unavailable");
+        // What a restore has to be followed by is the machine's to do, as for load_state.
+        const auto r = m_host.importUssState(file, stateName);
+        if (!r.ok) {
+            json e = Err(r.error);
+            if (!r.notes.empty())
+                e["notes"] = r.notes;
+            return e;
+        }
+        json j{{"ok", true},
+               {"name", stateName},
+               {"writer", r.uss.emulator + " " + r.uss.version},
+               {"cpu", r.uss.cpuModel},
+               {"chipBytes", r.uss.chipBytes},
+               {"slowBytes", r.uss.slowBytes},
+               {"fastBytes", r.uss.fastBytes},
+               {"notes", r.notes},
+               {"frameCount", emu->GetTotalFrameCount()}};
+        if (!r.warning.empty())
+            j["warning"] = r.warning;
+        return j;
     }
 
     if (name == "list_states") {
@@ -2374,7 +3791,8 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                            {"persisted", s.persisted},
                            {"coreVersion", s.coreVersion},
                            {"document", s.document},
-                           {"created", s.created}});
+                           {"created", s.created},
+                           {"picture", s.hasThumbnail}});
         }
         return json{{"states", arr}, {"directory", m_host.states->Directory().string()}};
     }
@@ -2411,7 +3829,7 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             if (!args["state"].is_string())
                 return Err("state must be a snapshot name");
             stateName = args["state"].get<std::string>();
-            if (!m_host.states)
+            if (!m_host.states || !m_host.loadState)
                 return Err("state snapshots unavailable");
             if (!EmulatorStateStore::IsValidName(stateName))
                 return Err("state must be 1-64 characters of letters, digits, '-', '_' or '.'");
@@ -2442,16 +3860,12 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
 
         json reply{{"ok", true}};
         if (!stateName.empty()) {
-            const std::string document =
-                m_host.activeDocumentPath ? m_host.activeDocumentPath() : std::string{};
-            const auto r = LoadEmulatorState(*emu, *m_host.states, stateName, document);
+            const auto r = m_host.loadState(stateName);
             if (!r.ok) {
                 if (wasRunning && m_host.resume)
                     m_host.resume();
                 return Err("load_state " + stateName + ": " + r.error);
             }
-            if (m_host.refreshBreakpoints)
-                m_host.refreshBreakpoints();
             reply["state"] = {{"name", stateName}, {"frame", r.info.frame}};
         }
 
@@ -2525,6 +3939,16 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         reply["sections"] = sections;
         if (img->hunk)
             reply["relocations"] = img->relocations;
+        // Labels and LINE debug blocks the executable carries itself, placed where its hunks
+        // went, so source lines, coverage and breakpoints by line work without an .elf.
+        if (img->hunk && m_host.attachHunkDebug) {
+            std::vector<uint32_t> bases;
+            for (const auto& s : img->sections)
+                bases.push_back(s.addr);
+            const json dbg = m_host.attachHunkDebug(file, bases);
+            if (dbg.value("loaded", false))
+                reply["debug"] = dbg.value("summary", std::string{});
+        }
         if (!warnings.empty())
             reply["warnings"] = warnings;
 
@@ -2621,8 +4045,17 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (!smart)
             return finish(m_host.addBreakpoint(addr), json::object());
 
-        const std::string reg =
-            hasCondition ? UpperTrimmed(args["register"].get<std::string>()) : "";
+        std::string reg = hasCondition ? UpperTrimmed(args["register"].get<std::string>()) : "";
+        if (hasCondition) {
+            const auto operand = NormalizeConditionOperand(reg);
+            if (!operand)
+                return Err("register must be a CPU register or memory as M$addr.W / [$addr].W");
+            reg = *operand;
+            auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
+            if (IsMemoryConditionOperand(reg) && emu &&
+                !CoreVersionAtLeast(emu->GetCoreVersion(), 1, 119))
+                return Err("memory in a condition needs core 1.119.0 or later");
+        }
         const std::string oper = hasCondition ? args["operator"].get<std::string>() : "";
         const bool ok = m_host.addSmartBreakpoint(addr, hasCondition, reg, oper, value, mask,
                                                   ignoreCount, oneShot);
@@ -2766,6 +4199,11 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                 return Err("addrMask must be an integer or hex string");
             spec.cond.addrMaskEnabled = true;
         }
+        if (args.contains("pc")) {
+            if (!ParseAddr(args["pc"], spec.cond.pc))
+                return Err("pc must be an integer or hex string");
+            spec.cond.pcEnabled = true;
+        }
 
         if (!m_host.addWatchpointFull)
             return Err("watchpoints unavailable");
@@ -2843,6 +4281,7 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                                {"valueMask", ToHex(w.cond.valueMask, 8)},
                                {"addrMask", w.cond.addrMaskEnabled ? json(ToHex(w.cond.addrMask, 8))
                                                                    : json(nullptr)},
+                               {"pc", w.cond.pcEnabled ? json(ToHex(w.cond.pc, 8)) : json(nullptr)},
                                {"ignored", [&w] {
                                     json a = json::array();
                                     for (uint32_t x : w.cond.ignoreAddrs)
@@ -3217,11 +4656,25 @@ McpToolHandler::DispatchConsoleTools(const std::string& name, const json& args, 
     if (auto result = DispatchMcpReTool(name, args, m_host))
         return std::move(*result);
 
+    if (auto result = m_profileTools->Dispatch(name, args))
+        return std::move(*result);
+
     // xfd-native and prowiz: packers, decrunching, unlinking, music rips
     if (auto result = DispatchMcpRipTool(name, args, m_host))
         return std::move(*result);
 
     if (auto result = DispatchMcpUiTool(name, args, m_host))
+        return std::move(*result);
+
+    if (auto result = DispatchMcpPortDeviceTool(name, args, m_host))
+        return std::move(*result);
+
+    if (auto result = DispatchMcpWaveformTool(name, args, m_host))
+        return std::move(*result);
+
+    if (auto result = DispatchMcpCdTraceTool(name, args, m_host))
+        return *result;
+    if (auto result = DispatchMcpFaultTool(name, args, m_host))
         return std::move(*result);
 
     return std::nullopt; // not one of this category's tools
@@ -3273,6 +4726,474 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         // depends entirely on where the beam is.
         if (const json beam = BeamJson(emu); !beam.is_null())
             r["beam"] = beam;
+        return r;
+    }
+
+    if (name == "get_blit_channels") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running");
+        const BlitProfiler* prof = m_host.blitProfiler ? m_host.blitProfiler() : nullptr;
+        if (!prof)
+            return Err("blitter profiler unavailable");
+        if (!emu->HasDmaDebug())
+            return Err("this core does not record DMA slots");
+        // The source channels exist only in the DMA record. Arming it here is the same
+        // contract as get_dma_slots: it fills from the next whole frame.
+        if (emu->GetDebugDma() == 0) {
+            emu->SetDebugDma(1);
+            return Err("DMA slot recording was off and is on from the next frame. Run at least "
+                       "one whole frame (step_frame, or back to your breakpoint) and ask again.");
+        }
+        for (const char* k : {"index", "maxRows", "maxWidth", "words"})
+            if (args.contains(k) && !args[k].is_number_integer())
+                return Err(fmt::format("{} must be an integer", k));
+        if (args.contains("channels") && !args["channels"].is_string())
+            return Err("channels must be a string such as \"ABC\"");
+
+        const auto& blits = prof->GetCurrentFrame();
+        const int count = static_cast<int>(blits.size());
+        using SourceState = BlitProfiler::SourceState;
+        const SourceState st = prof->GetSourceState();
+        const char* stName = st == SourceState::Captured    ? "captured"
+                             : st == SourceState::NoBlitter ? "noBlitterSlots"
+                                                            : "off";
+        json r{{"ok", true}, {"blits", count}, {"sources", stName}};
+        if (st == SourceState::NoBlitter)
+            r["note"] = "the DMA record holds no blitter slots: the blitter is not cycle-exact, "
+                        "so only D (from destination capture) can be shown";
+        else if (st == SourceState::Off)
+            r["note"] = "the DMA record did not cover the whole of this frame; run a frame";
+        if (count == 0)
+            return r;
+
+        int index = args.value("index", 0);
+        if (index < 0)
+            index += count;
+        if (index < 0 || index >= count)
+            return Err(fmt::format("index out of range: the frame has {} blits (0-{}, or -1 for "
+                                   "the last)",
+                                   count, count - 1));
+        const BlitRecord& rec = blits[static_cast<size_t>(index)];
+        const bool bitmap = args.value("bitmap", true);
+        const int maxRows = std::clamp(args.value("maxRows", 64), 1, 512);
+        const int maxWidth = std::clamp(args.value("maxWidth", 128), 16, 1024);
+        const int maxWords = std::clamp(args.value("words", 0), 0, 4096);
+        std::string want = args.value("channels", std::string("ABCD"));
+
+        r["index"] = index;
+        r["line"] = rec.startLine;
+        r["clock"] = rec.startClock;
+        r["lRef"] = rec.lRef;
+        r["trigger"] = rec.raw.fromCopper ? "copper" : "cpu";
+        r["bltcon0"] = fmt::format("${:04X}", rec.raw.bltcon0);
+        r["bltcon1"] = fmt::format("${:04X}", rec.raw.bltcon1);
+        r["lineMode"] = rec.lineMode;
+        r["wordsPerRow"] = rec.wordsPerRow;
+        r["rows"] = rec.rows;
+
+        const bool used[4] = {rec.useA, rec.useB, rec.useC, rec.useD};
+        const uint32_t ptrs[4] = {rec.raw.bltapt, rec.raw.bltbpt, rec.raw.bltcpt, rec.raw.bltdpt};
+        json chans = json::object();
+        for (char& ch : want)
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        for (int idx = 0; idx < 4; ++idx) {
+            const char ch = static_cast<char>('A' + idx);
+            if (want.find(ch) == std::string::npos)
+                continue;
+            json c{{"used", used[idx]},
+                   {"ptr", fmt::format("${:06X}", ptrs[idx])},
+                   {"mod", BlitChannelModulo(rec, ch)}};
+            const std::vector<adm::AmigaEmulator::BlitWord>* w = nullptr;
+            bool fromRing = false;
+            if (idx == 3 && rec.destWords && !rec.destWords->empty()) {
+                w = rec.destWords.get();
+                fromRing = true;
+            } else {
+                w = rec.Channel(idx);
+            }
+            if (!w) {
+                c["words"] = 0;
+                if (!used[idx])
+                    c["note"] = "channel off (BLTCON0); its data register holds a constant";
+                else if (rec.lineMode && idx < 2)
+                    c["note"] = "line mode: A and B are not fetched from memory";
+                chans[std::string(1, ch)] = std::move(c);
+                continue;
+            }
+            uint32_t lo = w->front().addr, hi = w->front().addr;
+            for (const auto& bw : *w) {
+                lo = std::min(lo, bw.addr);
+                hi = std::max(hi, bw.addr);
+            }
+            c["words"] = w->size();
+            c["from"] = fromRing ? "destinationCapture" : "dmaRecord";
+            c["lowAddr"] = fmt::format("${:06X}", lo);
+            c["highAddr"] = fmt::format("${:06X}", hi);
+            if (fromRing && rec.destTruncated)
+                c["truncated"] = true;
+            if (maxWords > 0) {
+                json d = json::array();
+                const size_t n = std::min(w->size(), static_cast<size_t>(maxWords));
+                for (size_t i = 0; i < n; ++i)
+                    d.push_back(json::array({fmt::format("${:06X}", (*w)[i].addr),
+                                             fmt::format("${:04X}", (*w)[i].val)}));
+                c["data"] = std::move(d);
+            }
+            if (bitmap) {
+                const BlitDestImage img = BuildBlitChannelImage(rec, ch, w->data(), w->size());
+                if (img.valid) {
+                    const int rowsOut = std::min(img.height, maxRows);
+                    const int colsOut = std::min(img.width, maxWidth);
+                    json rows = json::array();
+                    for (int y = 0; y < rowsOut; ++y) {
+                        std::string line(static_cast<size_t>(colsOut), ' ');
+                        const uint8_t* px = img.pixels.data() + static_cast<size_t>(y) * img.width;
+                        for (int x = 0; x < colsOut; ++x)
+                            line[static_cast<size_t>(x)] = px[x] == BlitDestImage::kSet     ? '#'
+                                                           : px[x] == BlitDestImage::kClear ? '.'
+                                                                                            : ' ';
+                        rows.push_back(std::move(line));
+                    }
+                    c["image"] = {{"width", img.width},
+                                  {"height", img.height},
+                                  {"baseAddr", fmt::format("${:06X}", img.baseAddr)},
+                                  {"rowStride", img.rowStride},
+                                  {"clipped", rowsOut < img.height || colsOut < img.width},
+                                  {"rows", std::move(rows)}};
+                }
+            }
+            chans[std::string(1, ch)] = std::move(c);
+        }
+        r["channels"] = std::move(chans);
+        return r;
+    }
+
+    if (name == "get_chipset_report") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (args.contains("enable") && !args["enable"].is_boolean())
+            return Err("enable must be true or false");
+        if (args.contains("limit") && !args["limit"].is_number_integer())
+            return Err("limit must be an integer");
+        if (emu->IsCoreLoaded() && !emu->HasChipChecks())
+            return Err("this core has no chipset checks (needs core 1.114.0 or later)");
+        if (args.contains("enable"))
+            emu->SetChipChecks(args["enable"].get<bool>()); // kept and applied at load
+        if (args.value("clear", false))
+            emu->ClearChipChecks();
+        chipcheck::Report rep;
+        if (!emu->GetChipChecks(rep))
+            return json{{"ok", true},
+                        {"on", emu->IsChipChecks()},
+                        {"note", "no core loaded yet: the setting applies when a machine starts"}};
+        const chipcheck::RegNameFn regName = [this](uint16_t reg) {
+            const std::string key = fmt::format("{:03X}", reg & 0x1FE);
+            if (m_customRegsDef.contains(key) && m_customRegsDef[key].contains("name") &&
+                m_customRegsDef[key]["name"].is_string())
+                return m_customRegsDef[key]["name"].get<std::string>();
+            return std::string();
+        };
+        std::vector<ProgramSymbol> symbols;
+        if (m_host.programSymbols)
+            symbols = m_host.programSymbols();
+        std::function<std::string(uint32_t)> describe = [emu, &symbols](uint32_t pc) {
+            std::string out;
+            uint32_t offset = 0;
+            if (const ProgramSymbol* s = FindSymbolForAddress(symbols, pc, offset))
+                out = offset ? fmt::format("{}+${:X}", s->name, offset) : s->name;
+            char mnemo[128] = {0};
+            char hex[64] = {0};
+            uint32_t nextPc = 0;
+            if (emu->Disassemble(pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
+                std::string m(mnemo);
+                const size_t s = m.find_first_not_of(' ');
+                m = s == std::string::npos ? std::string() : m.substr(s);
+                out = out.empty() ? m : out + ": " + m;
+            }
+            return out;
+        };
+        const size_t limit = static_cast<size_t>(std::clamp(args.value("limit", 50), 0, 256));
+        json j = chipcheck::ToJson(rep, regName, &describe, limit);
+        j["ok"] = true;
+        if (!rep.on && rep.entries.empty())
+            j["note"] = "checks are off: call with enable:true, then run the program";
+        return j;
+    }
+
+    if (name == "get_debug_overlay") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (emu->IsCoreLoaded() && !emu->HasDebugDraw())
+            return Err("this core has no Bartman debug drawing (needs core 1.116.0 or later)");
+        if (!emu->IsCoreLoaded())
+            return Err("no machine running");
+        if (args.value("clear", false))
+            emu->ClearDebugDraw();
+        bartdraw::Snapshot snap;
+        snap.generation = UINT32_MAX; // never the core's: always copy
+        if (emu->RefreshDebugDraw(snap) < 0)
+            return Err("the core's drawing list has another layout: rebuild the core");
+        json j = bartdraw::ToJson(snap, static_cast<int>(emu->GetWidth()),
+                                  static_cast<int>(emu->GetHeight()));
+        j["ok"] = true;
+        j["supportEnabled"] = emu->IsBartmanDebugSupportEnabled();
+        if (!emu->IsBartmanDebugSupportEnabled())
+            j["note"] = "Bartman debug support is off, so the gate the drawing calls go through "
+                        "is not installed: enable it (Preferences > General), then restart the "
+                        "program";
+        return j;
+    }
+
+    if (name == "reverse_step" || name == "reverse_continue" || name == "last_writer") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        const ReverseHooks& rev = m_host.reverse;
+        if (!rev.step || !rev.continueBack || !rev.lastWriter)
+            return Err("reverse execution is not available");
+        std::string why;
+        if (rev.available && !rev.available(why))
+            return Err(why);
+        std::vector<ProgramSymbol> symbols;
+        if (m_host.programSymbols)
+            symbols = m_host.programSymbols();
+        // Symbol and disassembly for a PC, the same form get_smc_report uses.
+        auto describe = [emu, &symbols](uint32_t pc) {
+            std::string out;
+            uint32_t offset = 0;
+            if (const ProgramSymbol* s = FindSymbolForAddress(symbols, pc, offset))
+                out = offset ? fmt::format("{}+${:X}", s->name, offset) : s->name;
+            char mnemo[128] = {0};
+            char hex[64] = {0};
+            uint32_t nextPc = 0;
+            if (emu->Disassemble(pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
+                std::string m(mnemo);
+                const size_t s = m.find_first_not_of(' ');
+                m = s == std::string::npos ? std::string() : m.substr(s);
+                out = out.empty() ? m : out + ": " + m;
+            }
+            return out;
+        };
+        // Where the machine is now.
+        auto here = [&]() {
+            AmigaEmulator::CpuState cpu{};
+            const uint32_t pc = emu->GetCpuState(cpu) ? cpu.pc : 0u;
+            json j{{"position", rev.position ? rev.position() : 0},
+                   {"pc", fmt::format("${:08X}", pc)},
+                   {"frame", emu->GetTotalFrameCount()}};
+            const std::string d = describe(pc);
+            if (!d.empty())
+                j["instruction"] = d;
+            return j;
+        };
+
+        if (name == "reverse_step") {
+            if (args.contains("count") && !args["count"].is_number_integer())
+                return Err("count must be an integer");
+            const int64_t count = args.value("count", int64_t{1});
+            if (count < 1 || count > 100'000'000)
+                return Err("count must be 1-100000000");
+            const std::string err = rev.step(static_cast<uint32_t>(count));
+            if (!err.empty())
+                return Err(err);
+            json j = here();
+            j["ok"] = true;
+            j["verified"] = rev.lastVerified && rev.lastVerified();
+            return j;
+        }
+        if (name == "reverse_continue") {
+            const std::string err = rev.continueBack();
+            if (!err.empty())
+                return Err(err);
+            json j = here();
+            j["ok"] = true;
+            j["verified"] = rev.lastVerified && rev.lastVerified();
+            return j;
+        }
+        // last_writer
+        uint32_t addr = 0;
+        if (!GetAddrArg(args, "address", addr))
+            return AddrArgError(args, "address");
+        if (args.contains("size") && !args["size"].is_number_integer())
+            return Err("size must be 1, 2 or 4");
+        const int size = args.value("size", 2);
+        if (size != 1 && size != 2 && size != 4)
+            return Err("size must be 1, 2 or 4");
+        if (args.contains("seek") && !args["seek"].is_boolean())
+            return Err("seek must be true or false");
+        const bool seek = args.value("seek", false);
+        TimeTravel::WriterResult r;
+        const std::string err = rev.lastWriter(addr, static_cast<uint32_t>(size), seek, r);
+        if (!err.empty())
+            return Err(err);
+        json j{{"ok", true},
+               {"found", r.found},
+               {"address", fmt::format("${:08X}", addr)},
+               {"size", size},
+               {"framesReplayed", r.frames},
+               {"searchedFrom", r.from},
+               {"searchedTo", r.searchedTo},
+               {"moved", r.moved},
+               {"now", here()}};
+        if (r.found) {
+            const WriteRecord& w = r.write;
+            json wj{{"position", w.pos},
+                    {"address", fmt::format("${:08X}", w.addr)},
+                    {"value", fmt::format("${:0{}X}", w.value,
+                                          w.size == 1   ? 2
+                                          : w.size == 4 ? 8
+                                                        : 4)},
+                    {"size", w.size},
+                    {"source", WriteSourceKey(w.source)}};
+            if (w.source == static_cast<uint8_t>(WriteSource::Cpu) ||
+                w.source == static_cast<uint8_t>(WriteSource::Exception)) {
+                wj["pc"] = fmt::format("${:08X}", w.pc);
+                const std::string d = describe(w.pc);
+                if (!d.empty())
+                    wj["instruction"] = d;
+            }
+            j["write"] = wj;
+        } else {
+            j["note"] = "nothing wrote the address in the history searched";
+        }
+        return j;
+    }
+
+    if (name == "get_smc_report") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (args.contains("enable") && !args["enable"].is_boolean())
+            return Err("enable must be true or false");
+        if (args.contains("limit") && !args["limit"].is_number_integer())
+            return Err("limit must be an integer");
+        if (emu->IsCoreLoaded() && !emu->HasSmc())
+            return Err("this core has no self-modifying code detector (needs core 1.115.0 or "
+                       "later)");
+        if (args.contains("enable"))
+            emu->SetSmc(args["enable"].get<bool>()); // kept and applied at load
+        if (args.value("clear", false))
+            emu->ClearSmc();
+        smc::Report rep;
+        if (!emu->GetSmc(rep))
+            return json{{"ok", true},
+                        {"on", emu->IsSmc()},
+                        {"note", "no core loaded yet: the setting applies when a machine starts"}};
+        std::vector<ProgramSymbol> symbols;
+        if (m_host.programSymbols)
+            symbols = m_host.programSymbols();
+        std::function<std::string(uint32_t)> describe = [emu, &symbols](uint32_t pc) {
+            std::string out;
+            uint32_t offset = 0;
+            if (const ProgramSymbol* s = FindSymbolForAddress(symbols, pc, offset))
+                out = offset ? fmt::format("{}+${:X}", s->name, offset) : s->name;
+            char mnemo[128] = {0};
+            char hex[64] = {0};
+            uint32_t nextPc = 0;
+            if (emu->Disassemble(pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
+                std::string m(mnemo);
+                const size_t s = m.find_first_not_of(' ');
+                m = s == std::string::npos ? std::string() : m.substr(s);
+                out = out.empty() ? m : out + ": " + m;
+            }
+            return out;
+        };
+        const size_t limit = static_cast<size_t>(std::clamp(args.value("limit", 50), 0, 256));
+        json j = smc::ToJson(rep, &describe, limit);
+        j["ok"] = true;
+        if (!rep.on && rep.entries.empty())
+            j["note"] = "the detector is off: call with enable:true, then run the program";
+        return j;
+    }
+
+    if (name == "get_memory_heatmap") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        if (!emu->IsGameLoaded())
+            return Err("emulator not running");
+        if (!emu->HasDmaDebug())
+            return Err("this core does not record DMA slots");
+        if (emu->GetDebugDma() == 0) {
+            emu->SetDebugDma(1);
+            return Err("DMA slot recording was off and is on from the next frame. Run at least "
+                       "one whole frame (step_frame, or back to your breakpoint) and ask again.");
+        }
+        for (const char* k : {"bucket", "limit"})
+            if (args.contains(k) && !args[k].is_number_integer())
+                return Err(fmt::format("{} must be an integer", k));
+
+        uint32_t chip = 0;
+        for (const auto& r : emu->GetMemoryRegions())
+            if (r.amigaAddr == 0)
+                chip = r.size;
+        uint32_t start = 0, end = chip;
+        if (args.contains("start") && !GetAddrArg(args, "start", start))
+            return AddrArgError(args, "start");
+        if (args.contains("end") && !GetAddrArg(args, "end", end))
+            return AddrArgError(args, "end");
+        if (end <= start)
+            return Err("end must be above start");
+        const uint32_t bucket =
+            static_cast<uint32_t>(std::clamp(args.value("bucket", 1024), 16, 1 << 20));
+        const int limit = std::clamp(args.value("limit", 256), 0, 4096);
+
+        const bool partial = emu->IsPartialFrame();
+        adm::AmigaEmulator::DmaSlotRecord* recs = nullptr;
+        int hc = 0, vc = 0;
+        const bool have =
+            partial ? emu->GetDmaRecordLive(&recs, hc, vc) : emu->GetDmaRecord(&recs, hc, vc);
+        if (!have || !recs || hc <= 0 || vc <= 0)
+            return Err("no DMA record yet - run a frame and ask again");
+        if (partial ? !emu->IsDmaRecordLiveFromFrameStart() : !emu->IsDmaRecordWholeFrame())
+            return Err("the DMA record does not cover the whole of the frame - recording was "
+                       "off for part of it. Run one more frame and ask again.");
+
+        const heat::Summary s = heat::BucketRecord(recs, hc, vc, start, end, bucket);
+        const auto agents = [](const std::array<uint32_t, heat::kAgentSlots>& n) {
+            json j = json::object();
+            for (int t = 0; t < heat::kAgentSlots; ++t)
+                if (n[t] && heat::AgentKey(t))
+                    j[heat::AgentKey(t)] = n[t];
+            return j;
+        };
+        json r{{"ok", true},
+               {"frameCount", emu->GetTotalFrameCount()},
+               {"partialFrame", partial},
+               {"start", fmt::format("${:06X}", start)},
+               {"end", fmt::format("${:06X}", end)},
+               {"bucket", s.bucketBytes},
+               {"reads", s.reads},
+               {"writes", s.writes},
+               {"readsByAgent", agents(s.readsByAgent)},
+               {"writesByAgent", agents(s.writesByAgent)},
+               {"bucketsTouched", s.buckets.size()}};
+        json list = json::array();
+        for (size_t i = 0; i < s.buckets.size() && static_cast<int>(i) < limit; ++i) {
+            const heat::Bucket& b = s.buckets[i];
+            list.push_back({{"addr", fmt::format("${:06X}", b.addr)},
+                            {"reads", b.reads},
+                            {"writes", b.writes},
+                            {"agents", agents(b.byAgent)}});
+        }
+        r["buckets"] = std::move(list);
+        if (static_cast<int>(s.buckets.size()) > limit)
+            r["truncated"] = true;
+        // The busiest few, whatever the limit cut.
+        std::vector<const heat::Bucket*> order;
+        for (const auto& b : s.buckets)
+            order.push_back(&b);
+        std::sort(order.begin(), order.end(), [](const heat::Bucket* a, const heat::Bucket* b) {
+            return a->reads + a->writes > b->reads + b->writes;
+        });
+        json hot = json::array();
+        for (size_t i = 0; i < order.size() && i < 8; ++i)
+            hot.push_back({{"addr", fmt::format("${:06X}", order[i]->addr)},
+                           {"accesses", order[i]->reads + order[i]->writes}});
+        r["hottest"] = std::move(hot);
+        if (s.readsByAgent[adm::AmigaEmulator::kDmaRecordCpu] == 0 &&
+            s.writesByAgent[adm::AmigaEmulator::kDmaRecordCpu] == 0)
+            r["note"] = "no CPU accesses: the record holds the CPU's chip accesses only when the "
+                        "CPU is cycle-exact";
         return r;
     }
 
@@ -3403,6 +5324,10 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
     if (name == "get_frame_history") {
         if (!m_host.getFrameHistory)
             return Err("frame history unavailable");
+        if (args.contains("record") && !args["record"].is_boolean())
+            return Err("record must be true or false");
+        if (args.contains("record") && m_host.frameHistoryRecord)
+            m_host.frameHistoryRecord(args["record"].get<bool>());
         const FrameHistoryStats st = m_host.getFrameHistory();
         json r;
         r["recording"] = st.recording;
@@ -3594,6 +5519,66 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
         return r;
     }
 
+    if (name == "get_cpu_waits") {
+        if (!requireEmu())
+            return Err("emulator not available");
+        for (const char* k : {"enable", "live", "lines", "spans"}) {
+            if (args.contains(k) && !args[k].is_boolean())
+                return Err(fmt::format("{} must be true or false", k));
+        }
+        if (emu->IsCoreLoaded() && !emu->HasCpuWaits())
+            return Err("CPU wait attribution needs core 1.113.0 or later");
+        if (args.contains("enable")) {
+            emu->SetCpuWaitCapture(args["enable"].get<bool>());
+            if (!args["enable"].get<bool>())
+                return json{{"ok", true}, {"capturing", false}};
+        }
+        if (!emu->IsCpuWaitCapture())
+            return Err("CPU wait capture is off; call with enable:true, then run a frame");
+        int topPcs = 20;
+        if (args.contains("topPcs")) {
+            if (!args["topPcs"].is_number_integer())
+                return Err("topPcs must be an integer");
+            topPcs = std::clamp(args["topPcs"].get<int>(), 0, 1024);
+        }
+        const bool live = args.value("live", false);
+        const auto rep = emu->GetCpuWaits(live, static_cast<size_t>(topPcs));
+        if (!rep) {
+            json j{{"ok", true},
+                   {"capturing", true},
+                   {"ready", false},
+                   {"note", live ? "nothing recorded this frame yet"
+                                 : "no whole frame yet: run the emulator a frame"}};
+            if (emu->IsCoreLoaded())
+                j["cycleExact"] = emu->IsCpuWaitCycleExact();
+            return j;
+        }
+        std::vector<ProgramSymbol> symbols;
+        if (m_host.programSymbols)
+            symbols = m_host.programSymbols();
+        std::function<std::string(uint32_t)> describe = [emu, &symbols](uint32_t pc) {
+            std::string out;
+            uint32_t offset = 0;
+            if (const ProgramSymbol* s = FindSymbolForAddress(symbols, pc, offset))
+                out = offset ? fmt::format("{}+${:X}", s->name, offset) : s->name;
+            char mnemo[128] = {0};
+            char hex[64] = {0};
+            uint32_t nextPc = 0;
+            if (emu->Disassemble(pc, mnemo, sizeof(mnemo), hex, sizeof(hex), nextPc)) {
+                std::string m(mnemo);
+                const size_t s = m.find_first_not_of(' ');
+                m = s == std::string::npos ? std::string() : m.substr(s);
+                out = out.empty() ? m : out + ": " + m;
+            }
+            return out;
+        };
+        CpuWaitJsonOptions opt;
+        opt.lines = args.value("lines", false);
+        opt.spans = args.value("spans", false);
+        json j = CpuWaitsToJson(*rep, opt, &describe);
+        j["cycleExact"] = emu->IsCpuWaitCycleExact();
+        return j;
+    }
     if (name == "get_dma_slots") {
         if (!requireEmu())
             return Err("emulator not available");
@@ -4329,6 +6314,22 @@ void McpToolHandler::BuildManifest()
             schema["required"] = required;
         tools.push_back({{"name", name}, {"description", desc}, {"inputSchema", schema}});
     };
+    // The input verbs' timing: atFrame / atSeconds land the input on a later frame.
+    auto timed = [](json properties) {
+        properties["atFrame"] = {
+            {"type", "integer"},
+            {"description", "apply at this absolute frame (frameCount) instead of now"}};
+        properties["atSeconds"] = {{"type", "number"},
+                                   {"description",
+                                    "apply at this much emulated time since frame 0 (seconds x the "
+                                    "machine's frame rate); not with atFrame"}};
+        return properties;
+    };
+    const std::string timedNote =
+        " atFrame or atSeconds schedules it for a later frame, so a script can lay out its "
+        "input up front and run the machine once; scheduled_input lists or cancels what is "
+        "queued. A frame already passed is refused; frame-counter rebases (start, load_state) "
+        "drop the queue.";
 
     tool("get_status",
          "Emulator status: core/game loaded, running/paused, model, versions, frame count, and — "
@@ -4342,6 +6343,78 @@ void McpToolHandler::BuildManifest()
          "compile-and-run, but NOT by reset_emulator, which keeps counting - so a frame number "
          "only identifies a moment together with `frameSession`, which advances on exactly those "
          "rebases. Save both if you intend to reuse a frame number as a run_until_frame target.");
+    tool("get_digest",
+         "Cheap fingerprints for test assertions: FNV-1a 64 digests of memory ranges "
+         "(`memory`, plus one `memoryDigest` over them all), of the whole picture (`frame`) and "
+         "of a rectangle of it (`region`, in screenshot's pixels). Compare a digest with one "
+         "taken earlier instead of fetching the bytes or the image.",
+         {{"memory",
+           {{"type", "array"},
+            {"items",
+             {{"type", "object"},
+              {"properties",
+               {{"addr", addrSchema()}, {"len", {{"type", "integer"}, {"description", "bytes"}}}}},
+              {"required", json::array({"addr", "len"})}}},
+            {"description", "ranges to digest (16 MB at most in all)"}}},
+          {"frame", {{"type", "boolean"}, {"description", "digest the whole picture"}}},
+          {"region",
+           {{"type", "object"},
+            {"properties",
+             {{"x", {{"type", "integer"}}},
+              {"y", {{"type", "integer"}}},
+              {"width", {{"type", "integer"}}},
+              {"height", {{"type", "integer"}}}}},
+            {"required", json::array({"x", "y", "width", "height"})},
+            {"description", "a rectangle of the picture to digest"}}}});
+    tool(
+        "subscribe_events",
+        "Choose what poll_events reports. Kinds: stop (the machine stopped: breakpoint, "
+        "pause, a run's target - with pc and beam), run (it started running), serial (a line "
+        "of serial / KPrintF output), media (a disk went into or out of DF0-DF3), reset (a "
+        "machine started or stopped), frame (every frameEvery frames, with the picture's "
+        "digest if digest:true), interrupt (the CPU took an interrupt: level, the Paula `causes` "
+        "pending at that level such as VERTB or COPER, INTREQ/INTENA, the interrupted pc, the "
+        "handler and the beam) and register (a custom register was written: name, value, cpu "
+        "or copper, the writer's pc and the beam), cd (a CD32 drive command completed: its "
+        "bytes, reply and the emulated time of each stage, as get_cd_trace gives it; a data "
+        "read arrives once its first sector is in) and bus (the CPU was given a bus error: "
+        "address, pc, read/write/fetch, size, beam, and whether inject_fault raised it). "
+        "Default: stop, run, serial, media and reset; \"all\" is every kind. Interrupt, "
+        "register, cd and bus events cover every frame run, warp and catch-up frames included, "
+        "each carrying its frame number; interrupt and register need core 1.123.0, cd and bus "
+        "1.132.0. "
+        "registers narrows register events to some registers, and registerLimit caps them per "
+        "frame (the rest are counted in a `dropped` event). The other kinds are sampled once "
+        "per host frame. kinds:[] unsubscribes.",
+        {{"kinds",
+          {{"type", json::array({"array", "string"})},
+           {"items", {{"type", "string"}}},
+           {"description", "kind names, or \"all\""}}},
+         {"frameEvery",
+          {{"type", "integer"}, {"description", "frame events every N frames (default 50)"}}},
+         {"digest",
+          {{"type", "boolean"}, {"description", "frame events carry the picture's digest"}}},
+         {"registers",
+          {{"type", "array"},
+           {"items", {{"type", json::array({"string", "integer"})}}},
+           {"description", "register events only for these: names (\"COLOR00\") or offsets "
+                           "(\"$180\", \"$DFF180\"); default every register"}}},
+         {"registerLimit",
+          {{"type", "integer"}, {"description", "register events per frame, 1-4096 (default 64)"}}},
+         {"interruptLevels",
+          {{"type", "array"},
+           {"items", {{"type", "integer"}}},
+           {"description", "interrupt events only for these levels, 1-7 (default all)"}}}});
+    tool("poll_events",
+         "The events subscribe_events asked for, after sequence number `since` (0 for "
+         "everything still held). Pass the reply's `next` as `since` on the next call. waitMs "
+         "holds the call until an event arrives (up to 60 s), so a loop of poll_events with "
+         "waitMs is a push channel. `missed` counts events that fell out of the 4096-event "
+         "queue unread.",
+         {{"since", {{"type", "integer"}, {"description", "last sequence number seen"}}},
+          {"max", {{"type", "integer"}, {"description", "events to return, 1-1000 (default 100)"}}},
+          {"waitMs",
+           {{"type", "integer"}, {"description", "wait this long for an event (default 0)"}}}});
     tool("get_registers", "68k CPU registers (D0-7, A0-7, PC, SR + decoded flags incl. IPL "
                           "and STOP), the instruction at PC, the configured `cpu` (model, fpu, "
                           "mmu, addressBits) and the three `stack` pointers with the one A7 "
@@ -4466,6 +6539,62 @@ void McpToolHandler::BuildManifest()
          {{"addr", addrSchema()}, {"value", addrSchema()}}, json::array({"addr", "value"}));
 
     tool("pause", "Pause the running emulator.");
+    tool("amiga_clipboard",
+         "The Amiga's clipboard (clipboard.device unit 0) as clipboard sharing sees it, and "
+         "putting text or a picture on it. Sharing is the Preferences > General setting; the "
+         "Amiga half runs from the UAE boot ROM once the Amiga has booted to DOS - Kickstart 2.0 "
+         "or later, or 1.x with DEVS:clipboard.device and a folder or hardfile mounted (core "
+         "1.134.9) - and "
+         "amigaReady says it has started. amigaText is the Amiga's last clip when it is text, "
+         "amigaPicture its size and depth when it is a picture (IFF ILBM); amigaWrites counts "
+         "the Amiga's clips. `text` or `picture` puts a clip there - before the Amiga side is "
+         "up it waits and is delivered when it is; delivered counts the clips the Amiga has "
+         "taken. Text crosses as ISO-8859-1 with LF line ends; a picture as an ILBM of as few "
+         "planes as hold its colours (24 past 256). The GUI also copies between this and the "
+         "host clipboard while sharing is on (pictures from the host on Windows only); this "
+         "tool does not touch the host clipboard.",
+         {{"text", {{"type", "string"}, {"description", "text to put on the Amiga's clipboard"}}},
+          {"picture",
+           {{"type", "string"},
+            {"description", "a picture file to put on the Amiga's clipboard: PNG, BMP, JPEG or "
+                            "GIF (encoded as an ILBM), or an IFF file (sent as it is)"}}},
+          {"savePicture",
+           {{"type", "string"},
+            {"description", "write the Amiga's last clip, a picture, to this file: the ILBM as "
+                            "it is for .iff/.ilbm/.lbm, otherwise a PNG"}}},
+          {"sharing",
+           {{"type", "boolean"},
+            {"description", "switch sharing on or off for this session; applies from the next "
+                            "machine start (the preference is not changed)"}}}});
+    tool("pcmcia",
+         "The PCMCIA slot of an A600 or A1200 (core 1.135.0): what card is in it, and putting "
+         "one in or taking it out while the machine runs, as on the real one. An SRAM card's "
+         "image is its memory (up to 4 MB; the Amiga's writes go back to the file when the card "
+         "comes out); a CompactFlash card's image is its whole disk (the Amiga reads it through "
+         "a driver such as compactflash.device). Kickstart takes a blank SRAM card in the slot "
+         "at power-on as Fast RAM, and reboots when that card comes out. memoryHidden: Fast RAM "
+         "at $600000 (the A600/A1200 presets' 8 MB board) covers an SRAM card's memory, as on "
+         "the real machine. A card stays in across resets and machine restarts until it is "
+         "ejected; putting one in over another takes the old one out a second before.",
+         {{"action",
+           {{"type", "string"},
+            {"enum", json::array({"status", "insert", "eject"})},
+            {"description", "status (default), insert or eject"}}},
+          {"kind",
+           {{"type", "string"},
+            {"enum", json::array({"sram", "cf"})},
+            {"description", "insert: sram (default) or cf"}}},
+          {"path", {{"type", "string"}, {"description", "insert: the card's image file"}}},
+          {"readOnly", {{"type", "boolean"}, {"description", "insert: write-protect the card"}}},
+          {"createBytes",
+           {{"type", "integer"},
+            {"description", "insert, sram: first create path as a blank card of this many "
+                            "bytes (at most 4194304), replacing any file there"}}}});
+    tool("freeze_cartridge",
+         "Press the freezer cartridge's button (HRTMon or an Action Replay): it stops the "
+         "program and enters the cartridge's monitor. Plug one in first with set_core_option "
+         "puae_cartridge (hrtmon or ar5, both built in, or file with puae_cartridge_file) and "
+         "restart the machine. A paused machine is resumed so the cartridge can take it.");
     tool("resume", "Resume (arm trace + un-pause) the emulator.");
     tool("step", "Step one or more instructions (step into).",
          {{"count",
@@ -4474,6 +6603,29 @@ void McpToolHandler::BuildManifest()
             {"maximum", 65536},
             {"description", "instruction count (default 1)"}}}});
     tool("step_over", "Step over the instruction at PC (over BSR/JSR).");
+    tool("step_out",
+         "Step out at CPU level: run until the subroutine the CPU is in returns, and stop at the "
+         "caller's next instruction. Needs no line table (step_source kind=finish is the "
+         "source-level one). The run ends at the first RTS/RTD/RTR/RTE that executes with A7 at "
+         "or above its value now, in the same supervisor state, so returns from callees and "
+         "interrupt handlers do not end it; an interrupt taken just after the return is run "
+         "through. With rom:true it instead runs until the PC leaves Kickstart ROM "
+         "($F80000-$FFFFFF) - the first instruction outside it, whether the caller or an "
+         "interrupt handler in RAM. Pauses a running machine first. Returns at once with the "
+         "machine running; a breakpoint inside the callee stops it there. With collect it waits "
+         "for the stop (60 s at most). Needs core 1.119.0 (rom: 1.118.0).",
+         {{"rom",
+           {{"type", "boolean"},
+            {"description", "run until the PC leaves Kickstart ROM instead (default false)"}}}});
+    tool("step_copper",
+         "Run until the Copper completes its next instruction (a MOVE written, a WAIT or SKIP "
+         "fetched), then pause. The Copper is held there, so the CPU finishing its own "
+         "instruction does not carry it on; the next run of any kind releases it. Returns the "
+         "instruction (addr, words, text, registerName), the beam position (vpos, hpos in colour "
+         "clocks) and the next instruction's address. Gives up after 3 frames when the Copper "
+         "runs nothing (Copper DMA off). Requires the machine paused. Each step also delays the "
+         "Copper by what was left of the CPU instruction it stopped in, so mid-line hpos values "
+         "drift later than a free-running Copper's; the next WAIT re-aligns it.");
     tool("step_source",
          "Source-level stepping by the sibling .elf's DWARF line table, as GDB does it. "
          "kind `next` (default) runs to the next line of this function, over calls; `step` "
@@ -4598,20 +6750,79 @@ void McpToolHandler::BuildManifest()
     tool("end_frame", "Complete the current partially-executed frame, stepping past any "
                       "breakpoints, and stop at the frame boundary. The emulator must be running "
                       "and paused. Returns the new frameCount.");
+    tool("run_until",
+         "Run until any of the conditions given holds, then pause, and say which one did "
+         "(`reason`). pc stops before the instruction at an address; pcOutside before the first "
+         "instruction outside [start, end) (an interrupt taken inside the range stops in its "
+         "handler); line when the beam reaches a scanline, or with hpos that many colour clocks "
+         "into it (the stop is the first instruction boundary after); frame at an absolute frame "
+         "number; "
+         "seconds after that much emulated time; stableFrames once that many pictures in a row "
+         "are identical, which is how you wait for a boot or a load to settle. pc and pcOutside "
+         "cannot be combined. A breakpoint, watchpoint or pause that gets there first ends the "
+         "run with reason \"break\"; maxFrames (default " +
+             std::to_string(kRunUntilDefaultMaxFrames) +
+             ") is the guard when nothing fires. Every condition that did not fire is disarmed. "
+             "The call returns when the run ends (or after timeoutMs, pausing the machine). "
+             "pc is checked on every instruction, so a pc run is slower than a free run.",
+         {{"pc", addrSchema()},
+          {"pcOutside",
+           {{"type", "object"},
+            {"properties", {{"start", addrSchema()}, {"end", addrSchema()}}},
+            {"required", json::array({"start", "end"})},
+            {"description", "stop before the first instruction outside [start, end)"}}},
+          {"line", {{"type", "integer"}, {"description", "scanline (vpos), 0-400"}}},
+          {"hpos",
+           {{"type", "integer"},
+            {"description", "colour clock within line (0-227); needs line and core 1.122.0"}}},
+          {"frame", {{"type", "integer"}, {"description", "absolute frame number to stop at"}}},
+          {"seconds", {{"type", "number"}, {"description", "emulated seconds to run"}}},
+          {"stableFrames",
+           {{"type", "integer"},
+            {"description", "stop once this many consecutive pictures are identical (2-3000)"}}},
+          {"maxFrames", {{"type", "integer"}, {"description", "give up after this many frames"}}},
+          {"turbo", {{"type", "boolean"}, {"description", "run in warp mode"}}},
+          {"timeoutMs",
+           {{"type", "integer"},
+            {"minimum", 1},
+            {"maximum", kMaxFrameWaitMs},
+            {"default", kDefaultFrameWaitMs},
+            {"description", "wall-clock limit: the machine is paused when it runs out"}}}});
+
+    tool("move_mouse_to",
+         "Steer the Amiga mouse pointer to a pixel of the picture, in the coordinates screenshot "
+         "returns. It feeds mouse counts and watches the pointer sprite (sprite 0, Intuition's "
+         "pointer) until the sprite's top-left corner is on the target, learning the speed and "
+         "acceleration as it goes. The pointer's hotspot is where the program puts it relative "
+         "to that corner (Workbench's arrow: its tip, at the corner). Works paused (it steps the "
+         "frames itself) or running. Positions are to a lores pixel; tolerance loosens that. "
+         "Returns where the pointer ended up; reached:false with a note when an edge or the "
+         "program stops it. Then click_mouse. With atFrame / atSeconds the steering starts at "
+         "that frame: running, the call waits for it; paused, it steps the frames there itself "
+         "(within timeoutMs).",
+         timed({{"x", {{"type", "integer"}, {"description", "picture x, as screenshot's pixels"}}},
+                {"y", {{"type", "integer"}, {"description", "picture y, as screenshot's pixels"}}},
+                {"tolerance",
+                 {{"type", "integer"},
+                  {"description", "lores pixels / lines it may be off by (default 0)"}}},
+                {"timeoutMs", {{"type", "integer"}, {"description", "default 10000"}}}}),
+         json::array({"x", "y"}));
+
     tool("click_mouse",
          "Click the Amiga mouse's left or right button for a configurable number of emulated "
          "frames. The mouse lives on the Amiga's port 0; if set_joystick has attached a "
          "joystick there (port:0), this no longer reaches the guest until the emulator is "
          "restarted. The injected button is independent of physical mouse capture and releases "
          "automatically after durationFrames (default 1, maximum 10000). This also works while "
-         "paused; use step_frame or resume to advance the click.",
-         {{"button", {{"type", "string"}, {"enum", json::array({"left", "right"})}}},
-          {"durationFrames",
-           {{"type", "integer"},
-            {"minimum", 1},
-            {"maximum", 10000},
-            {"default", 1},
-            {"description", "click duration in emulated frames"}}}},
+         "paused; use step_frame or resume to advance the click." +
+             timedNote,
+         timed({{"button", {{"type", "string"}, {"enum", json::array({"left", "right"})}}},
+                {"durationFrames",
+                 {{"type", "integer"},
+                  {"minimum", 1},
+                  {"maximum", 10000},
+                  {"default", 1},
+                  {"description", "click duration in emulated frames"}}}}),
          json::array({"button"}));
     tool("press_key",
          "Press an Amiga keyboard key for a number of emulated frames, then release it "
@@ -4629,21 +6840,23 @@ void McpToolHandler::BuildManifest()
          "the first has been released, with one frame of key-up between them. The reply carries "
          "`pressFrame` (when the key actually goes down), `releaseFrame`, and `queued`:true "
          "when it had to wait behind an earlier press. Nothing lands until frames advance: "
-         "run the machine to at least releaseFrame with resume, step_frame or run_until_frame.",
-         {{"key",
-           {{"type", json::array({"string", "integer"})},
-            {"description", "key name or RETROK code"}}},
-          {"durationFrames",
-           {{"type", "integer"},
-            {"minimum", 1},
-            {"maximum", 10000},
-            {"default", 2},
-            {"description", "hold duration in emulated frames"}}},
-          {"modifiers",
-           {{"type", "array"},
-            {"items", {{"type", "string"}}},
-            {"description", "modifier keys held for the same window: shift, ctrl, alt, lalt, "
-                            "ralt, amiga/meta (l/r variants accepted)"}}}},
+         "run the machine to at least releaseFrame with resume, step_frame or run_until_frame." +
+             timedNote,
+         timed({{"key",
+                 {{"type", json::array({"string", "integer"})},
+                  {"description", "key name or RETROK code"}}},
+                {"durationFrames",
+                 {{"type", "integer"},
+                  {"minimum", 1},
+                  {"maximum", 10000},
+                  {"default", 2},
+                  {"description", "hold duration in emulated frames"}}},
+                {"modifiers",
+                 {{"type", "array"},
+                  {"items", {{"type", "string"}}},
+                  {"description", "modifier keys, down the frame before the key and up with "
+                                  "it (so pressFrame is one frame after the call's frame): shift, "
+                                  "ctrl, alt, lalt, ralt, amiga/meta (l/r variants accepted)"}}}}),
          json::array({"key"}));
     tool("type_text",
          "Type an ASCII string on the Amiga keyboard. The whole string is queued up front as "
@@ -4651,16 +6864,51 @@ void McpToolHandler::BuildManifest()
          "resume until frameCount reaches the returned releaseFrame. Assumes a US keyboard "
          "layout (which is what the core's default translation uses). Supports printable ASCII "
          "plus newline (Return), tab and backspace; any unmappable character is rejected before "
-         "anything is queued.",
-         {{"text", {{"type", "string"}, {"description", "text to type (max 1024 chars)"}}},
-          {"framesPerKey",
-           {{"type", "integer"},
-            {"minimum", 2},
-            {"maximum", 1000},
-            {"default", 2},
-            {"description", "emulated frames per character; the key is held for all but the "
-                            "last frame so repeated characters register separately"}}}},
+         "anything is queued." +
+             timedNote + " Here it is the frame the first character goes down.",
+         timed({{"text", {{"type", "string"}, {"description", "text to type (max 1024 chars)"}}},
+                {"framesPerKey",
+                 {{"type", "integer"},
+                  {"minimum", 2},
+                  {"maximum", 1000},
+                  {"default", 2},
+                  {"description", "emulated frames per character; the key is held for all but "
+                                  "the last frame so repeated characters register separately. "
+                                  "A shifted character takes one frame more: Shift goes down "
+                                  "the frame before its key"}}}}),
          json::array({"text"}));
+    tool("configure_input",
+         "Read or change the host input configuration - what the keyboard joystick and each "
+         "game controller drive (Preferences > Input). With no arguments it only reports. The "
+         "reply's `config` is the whole configuration: keyboardJoystick {routing, keys}, "
+         "defaultPad and pads[<controller name>] {routing, bindings}, keyRemaps. routing is "
+         "{amigaPort: 1 joystick port | 0 mouse port | -1 none, autofire: Off|Fire 1|Fire 2|"
+         "Both, autofireFrames: 1-25 frames down then as many up}. keys maps a joystick "
+         "function (joystickFunctions) to a host key name as Dear ImGui names it (UpArrow, A, "
+         "F11, Keypad8); bindings maps a controller input (padInputs) to \"joy:<function>\", "
+         "\"key:<Amiga key name as press_key takes it>\" or \"\" for nothing; keyRemaps maps a "
+         "host key name to an Amiga key name, \"\" to switch the host key off. `config` is a "
+         "JSON merge patch over the current configuration, so name only what changes; null "
+         "removes an entry (a remap, a controller's own settings). A patch naming an unknown "
+         "function, input, key or field is refused whole, with each problem listed. hostHeld "
+         "lists the joystick functions the host is holding in each Amiga port now (not "
+         "set_joystick's injected ones). A source routed to port 0 takes the mouse's place "
+         "there once it is used; routing everything away gives the port back to the mouse. "
+         "portDevices {port0, port1} plugs a device into a port: Default (the routing decides), "
+         "or in port 1 only, Analog joystick (paddles; set_analog, or the controllers' sticks), "
+         "Light pen or Lightgun (set_lightpen, or the host mouse over the picture). "
+         "analogMouse {stick: Off|Left|Right|Both, deadzone: 0-50 in steps of 5, speed and "
+         "speedRight: 10-300 percent in steps of 10} moves the Amiga mouse with a controller's "
+         "sticks; the dead zone is the analog joystick's too.",
+         {{"config",
+           {{"type", "object"},
+            {"description", "merge patch over the current configuration (see above)"}}},
+          {"reset",
+           {{"type", "boolean"},
+            {"description", "start from the defaults (then apply config, if given)"}}},
+          {"persist",
+           {{"type", "boolean"},
+            {"description", "also save it to the preferences (default false: this session)"}}}});
     tool("set_joystick",
          "Set an emulated joystick's directions and fire buttons. Level-triggered: each named "
          "button stays held until you change it, unlike press_key's auto-release. Omitted "
@@ -4688,21 +6936,31 @@ void McpToolHandler::BuildManifest()
          "$BFE001.\n"
          "The reply echoes the hardware it drove - port, dataRegister (JOY0DAT|JOY1DAT), "
          "dataRegisterAddr, fireBit - plus `state`, the level of every button after the call, "
-         "so there is no need to dump registers to find out which port moved.",
-         {{"port",
-           {{"type", "integer"},
-            {"enum", json::array({0, 1})},
-            {"default", 1},
-            {"description", "Amiga port number: 1 = joystick port (JOY1DAT, PRA bit 7, "
-                            "default), 0 = mouse port (JOY0DAT, PRA bit 6, displaces the "
-                            "emulated mouse)"}}},
-          {"up", {{"type", "boolean"}}},
-          {"down", {{"type", "boolean"}}},
-          {"left", {{"type", "boolean"}}},
-          {"right", {{"type", "boolean"}}},
-          {"fire", {{"type", "boolean"}, {"description", "primary fire button"}}},
-          {"fire2", {{"type", "boolean"}, {"description", "second button"}}},
-          {"release", {{"type", "boolean"}, {"description", "release every button"}}}});
+         "so there is no need to dump registers to find out which port moved." +
+             timedNote +
+             " A scheduled change reports `atFrame` and the buttons it will set as `changes`; "
+             "`state` is still the level now.",
+         timed({{"port",
+                 {{"type", "integer"},
+                  {"enum", json::array({0, 1})},
+                  {"default", 1},
+                  {"description", "Amiga port number: 1 = joystick port (JOY1DAT, PRA bit 7, "
+                                  "default), 0 = mouse port (JOY0DAT, PRA bit 6, displaces the "
+                                  "emulated mouse)"}}},
+                {"up", {{"type", "boolean"}}},
+                {"down", {{"type", "boolean"}}},
+                {"left", {{"type", "boolean"}}},
+                {"right", {{"type", "boolean"}}},
+                {"fire", {{"type", "boolean"}, {"description", "primary fire button"}}},
+                {"fire2", {{"type", "boolean"}, {"description", "second button"}}},
+                {"release", {{"type", "boolean"}, {"description", "release every button"}}}}));
+    tool("scheduled_input",
+         "List the input still waiting for a later frame: key presses (press_key / type_text, "
+         "including ones queued behind a held key) and atFrame / atSeconds mouse clicks, "
+         "joystick, light pen and analog stick changes and mouse steering. clear:true drops all of "
+         "it (holds already down "
+         "are left to expire).",
+         {{"clear", {{"type", "boolean"}, {"description", "cancel everything listed"}}}});
     tool("save_state",
          "Snapshot the entire machine (CPU, chipset, RAM) under a name, so you can return to "
          "this moment later instead of re-booting. Snapshots are frame-granular: what is saved "
@@ -4746,6 +7004,16 @@ void McpToolHandler::BuildManifest()
          "from the core afterwards. To restore a snapshot and put a rebuilt program into it in "
          "one call, use load_binary.",
          {{"name", {{"type", "string"}}}}, json::array({"name"}));
+    tool("import_state",
+         "Restore a UAE state file (.uss: WinUAE, FS-UAE or PuAE) onto the running machine and "
+         "keep it as a persisted snapshot (default name: the file's stem) for load_state. The "
+         "state brings its own CPU, chipset and memory. Its Kickstart is the file it names when "
+         "that exists on this PC, else the ROM with the same CRC from the ROM folder, else the "
+         "running one stays; `notes` says which, and which disk images or host directories of "
+         "the PC that saved it are missing.",
+         {{"path", {{"type", "string"}, {"description", "the .uss file"}}},
+          {"name", {{"type", "string"}, {"description", "snapshot name to keep it under"}}}},
+         json::array({"path"}));
     tool("list_states", "List saved machine-state snapshots (name, size, frame, whether "
                         "persisted, core version, document, capture time), newest first.");
     tool("delete_state", "Delete a saved snapshot and its file.", {{"name", {{"type", "string"}}}},
@@ -4814,7 +7082,11 @@ void McpToolHandler::BuildManifest()
           {"location",
            {{"type", "string"},
             {"description", "file:line, symbol or symbol+offset (instead of addr)"}}},
-          {"register", {{"type", "string"}, {"description", "D0-D7, A0-A7, PC, SR, ..."}}},
+          {"register",
+           {{"type", "string"},
+            {"description", "D0-D7, A0-A7, PC, SR, ..., or memory: M$addr.W / [$addr].W (.B, "
+                            ".W or .L, a word when unsized; RAM and ROM only - a custom register "
+                            "never matches; core 1.119.0)"}}},
           {"operator",
            {{"type", "string"}, {"enum", json::array({"==", "!=", "<", ">", "<=", ">="})}}},
           {"value", addrSchema()},
@@ -4899,7 +7171,12 @@ void McpToolHandler::BuildManifest()
            {{"type", json::array({"integer", "string"})},
             {"description", "address pattern instead of a range: fire when some byte of the "
                             "access has (byte & addrMask) == (addr & addrMask). 0 watches every "
-                            "address - with oldValue + value that finds a lives counter"}}}},
+                            "address - with oldValue + value that finds a lives counter"}}},
+          {"pc",
+           {{"type", json::array({"integer", "string"})},
+            {"description", "fire only for accesses made by the instruction at this address "
+                            "(the writer). CPU accesses only: a Copper or DMA access never "
+                            "matches"}}}},
          json::array({"addr"}));
     tool("remove_watchpoint", "Remove a watchpoint by slot, or by the address it watches.",
          {{"addr", addrSchema()}, {"slot", {{"type", "integer"}}}});
@@ -5160,6 +7437,121 @@ void McpToolHandler::BuildManifest()
          {{"limit",
            {{"type", "integer"},
             {"description", "max blits returned, newest frame (default 64, max 2000, 0 = all)"}}}});
+
+    tool("get_chipset_report",
+         "Misused chipset registers, as UAE's access validator sees them: byte writes and reads, "
+         "reads of write-only registers (they read back bus noise), writes to read-only ones, "
+         "unused bits set, registers this chipset lacks, mirror addresses, DMA pointers beyond "
+         "chip RAM, odd-address word accesses, and invalid or word-sized CIA accesses. One "
+         "finding per (kind, register, instruction, CPU or Copper, direction), counted, with the "
+         "frames it was first and last seen, most frequent first; CPU findings carry the "
+         "symbol and disassembly. Pass enable:true once (it survives a restart), run the "
+         "program, ask again. The core keeps 256 findings; `dropped` counts the rest.",
+         {{"enable", {{"type", "boolean"}, {"description", "turn the checks on or off"}}},
+          {"clear", {{"type", "boolean"}, {"description", "forget the findings so far"}}},
+          {"limit",
+           {{"type", "integer"}, {"description", "most findings returned, 0-256 (default 50)"}}}});
+
+    tool("get_debug_overlay",
+         "What the running program drew with Bartman's vscode-amiga-debug helpers "
+         "(debug_rect, debug_filled_rect, debug_text) since its last debug_clear(): every "
+         "rectangle and text with its colour, in the program's units (hires pixels by "
+         "interlaced lines) and in framebuffer pixels. Peekaboo paints the same over the "
+         "emulator screen. Needs Bartman debug support on (the uaelib gate) and a program built "
+         "with Bartman's support header.",
+         {{"clear", {{"type", "boolean"}, {"description", "forget the drawing so far"}}}});
+
+    tool(
+        "reverse_step",
+        "Step the CPU back `count` instructions (default 1). Restores the newest frame-history "
+        "state before the target and replays forward with the recorded input until the core "
+        "stops before that instruction; the landing is checked against the core's ring of "
+        "recent PCs (`verified`; a target more than ~2M instructions back lands unverified). "
+        "Needs frame history recording (it does while MCP runs), and on a 68020 or later "
+        "core 1.129.0. "
+        "Breakpoints and watchpoints stay silent during the replay. Returns the position "
+        "(instructions executed), PC and instruction.",
+        {{"count", {{"type", "integer"}, {"description", "instructions to go back (default 1)"}}}});
+
+    tool("reverse_continue",
+         "Run the CPU backwards to the newest earlier instruction at an enabled PC breakpoint, "
+         "as far back as the PC ring and frame history reach. When no breakpoint is in reach the "
+         "machine stays where it is and the error says how far back was searched.",
+         json::object());
+
+    tool("last_writer",
+         "Who last wrote an address before now: replays frame history newest frame first with "
+         "the core's write log on, so a recent write costs one replayed frame. Finds the CPU "
+         "(with PC and instruction, or `exception` for an exception stack frame), the blitter and "
+         "disk DMA. With seek:true the machine is left just before the writing instruction "
+         "(then reverse_step / reverse_continue go further back); otherwise it is put back "
+         "where it was.",
+         {{"address", addrSchema()},
+          {"size", {{"type", "integer"}, {"description", "bytes watched: 1, 2 (default) or 4"}}},
+          {"seek",
+           {{"type", "boolean"},
+            {"description", "leave the machine before the writer (default false)"}}}},
+         json::array({"address"}));
+
+    tool("get_smc_report",
+         "Self-modifying code: writes that landed on code the CPU had already run (the CPU's, "
+         "the blitter's or disk DMA's - new code loaded over old shows up too), and CPU writes "
+         "onto the word right after the writing instruction, which a 68000 has already "
+         "prefetched and so runs unchanged. One finding per kind and writing instruction (per "
+         "64 KB for DMA), counted in words, with the address range and frames; CPU writers "
+         "carry the symbol and disassembly, and `inRom` marks system code (SetFunction, "
+         "LoadSeg). Code is tracked from the moment the detector is on: pass enable:true, then "
+         "run the program. It survives a restart; any reset forgets what ran.",
+         {{"enable", {{"type", "boolean"}, {"description", "turn the detector on or off"}}},
+          {"clear", {{"type", "boolean"}, {"description", "forget the findings so far"}}},
+          {"limit",
+           {{"type", "integer"}, {"description", "most findings returned, 0-256 (default 50)"}}}});
+
+    tool("get_memory_heatmap",
+         "Who touched chip RAM in the last frame, bucketed by address: reads and writes per "
+         "agent (cpu, copper, blitter, bitplane, sprite, disk, audio) for every bucket anything "
+         "touched, in address order, plus frame totals and the busiest buckets. Read from the "
+         "DMA record (one slot per colour clock), so it covers the chip bus only - the CPU's "
+         "accesses appear only when it runs cycle-exact - and turns DMA slot recording on if "
+         "it is off (run a frame, then ask again). Writes are the CPU's, the blitter's D channel "
+         "and disk DMA. Paused mid-frame it covers the frame so far. The Memory Map window's "
+         "Heatmap toggle draws the same thing over memory, fading across frames.",
+         {{"start", {{"type", "string"}, {"description", "first address (default 0)"}}},
+          {"end",
+           {{"type", "string"}, {"description", "end address, exclusive (default chip RAM size)"}}},
+          {"bucket",
+           {{"type", "integer"},
+            {"description", "bucket size in bytes, 16-1048576 (default 1024)"}}},
+          {"limit",
+           {{"type", "integer"}, {"description", "most buckets returned, 0-4096 (default 256)"}}}});
+
+    tool("get_blit_channels",
+         "What one blit of the current frame moved through each channel: the words A, B and C "
+         "read and D wrote, each with its chip address, laid out as a bitmap with that channel's "
+         "own modulo (the row's words + BLTxMOD; in line mode the modulo is the row stride). "
+         "Image rows use '#' for a set bit, '.' for a clear one and ' ' for a pixel the channel "
+         "never touched (the modulo gap). Sources come from the DMA record, so this turns DMA "
+         "slot recording on if it is off (then run a frame and ask again) and needs a "
+         "cycle-exact blitter - `sources` says \"noBlitterSlots\" otherwise. D comes from "
+         "destination capture when that is on, else from the DMA record. A blit that runs past "
+         "the end of the frame shows only its part in this frame. Pair with get_blitter_log, "
+         "whose order `index` follows.",
+         {{"index",
+           {{"type", "integer"},
+            {"description", "which blit of the frame, in start order (default 0; -1 = last)"}}},
+          {"channels",
+           {{"type", "string"}, {"description", "channels to return, e.g. \"AB\" (default ABCD)"}}},
+          {"bitmap",
+           {{"type", "boolean"}, {"description", "include the ASCII bitmap (default true)"}}},
+          {"maxRows",
+           {{"type", "integer"}, {"description", "bitmap rows returned, 1-512 (default 64)"}}},
+          {"maxWidth",
+           {{"type", "integer"},
+            {"description", "bitmap pixels per row returned, 16-1024 (default 128)"}}},
+          {"words",
+           {{"type", "integer"},
+            {"description", "also return the first N [addr, value] words per channel, 0-4096 "
+                            "(default 0)"}}}});
 
     // A place in the song, as every Exocet tool below takes one (core/ExocetQuery.h)
     auto exoPlace = [](json props) {
@@ -5471,8 +7863,13 @@ void McpToolHandler::BuildManifest()
          "rewind. Reports the recorded frame range, where the timeline is parked, memory used "
          "against its budget, the measured per-frame delta size and record cost, and how far "
          "back the budget reaches at that rate. Recording is armed only while a debugger window "
-         "is open, so `recording` false usually just means nothing is watching.",
-         {});
+         "is open, so `recording` false usually just means nothing is watching - or pass "
+         "record:true to record for this session with no window open (it starts with the next "
+         "frame; the saved preference is not changed). reverse_step, reverse_continue and "
+         "last_writer replay from it.",
+         {{"record",
+           {{"type", "boolean"},
+            {"description", "record frames for this session, window or no window"}}}});
 
     tool("rewind",
          "Step back through recorded frames and re-run the frame you land on. The re-run is the "
@@ -5565,10 +7962,30 @@ void McpToolHandler::BuildManifest()
                {{"type", json::array({"integer", "string"})},
                 {"description", "only writes of this value"}}},
               {"nth", {{"type", "integer"}, {"description", "the nth match (default 1)"}}}}}};
+        tool("get_cpu_waits",
+             "CPU wait attribution (core 1.113.0): for one frame, every colour clock the 68000 "
+             "spent waiting for the chip bus, charged to whoever held the slot (byOwner: "
+             "bitplane, blitter, blitterNasty = blitter with BLTPRI, copper, sprite, disk, audio, "
+             "refresh, strobe = a line's first refresh slot, which get_dma_slots counts as "
+             "refresh...), to the kind of access (byAccess: fetch, dataRead, write) and to the "
+             "waiting instruction (topPcs, with symbol and disassembly). waitPercentOfFrame is "
+             "the share of the frame's colour clocks lost. Pass enable:true once to start "
+             "collecting (it stays on; enable:false stops it), then run at least a frame. Reports "
+             "the last whole frame; live:true gives the frame so far, e.g. at a breakpoint. "
+             "lines:true adds per-line totals, spans:true the per-line runs [hstart, hend, owner] "
+             "in colour clocks. Cycle-exact CPU only (cycleExact says): otherwise the CPU never "
+             "waits and every count is 0.",
+             {{"enable", {{"type", "boolean"}, {"description", "start (true) or stop collecting"}}},
+              {"live", {{"type", "boolean"}, {"description", "the frame so far (default false)"}}},
+              {"topPcs",
+               {{"type", "integer"}, {"description", "stalled instructions to list (default 20)"}}},
+              {"lines", {{"type", "boolean"}, {"description", "include per-line totals"}}},
+              {"spans", {{"type", "boolean"}, {"description", "include per-line wait runs"}}}});
         tool("get_dma_slots",
              "Chip-bus slots by owner between two marks in one frame - how many colour-clock "
              "slots the copper, blitter, CPU, bitplane, sprite, disk and audio DMA and refresh "
-             "took, and how many nobody used (idle) - so \"how much did the blitter take from "
+             "took (refresh includes each line's strobe slot, which get_cpu_waits names "
+             "strobe), and how many nobody used (idle) - so \"how much did the blitter take from "
              "the plot\" is a number. A mark is a beam position {line, hpos} or a register "
              "write from the same frame's register log {reg, value, nth}: reg by name "
              "(\"COLOR00\") or offset (\"$1FE\", \"$DFF1FE\"), value to match only writes of "
@@ -5789,9 +8206,36 @@ void McpToolHandler::BuildManifest()
     tool("remove_disk_breakpoint", "Disarm the disk DMA breakpoint set by add_disk_breakpoint.");
 
     AppendMcpReToolManifest(tools);
+    McpProfileTools::AppendManifest(tools);
     AppendMcpRipToolManifest(tools);
-    AppendMcpUiToolManifest(tools);
+    if (m_host.hasWindows)
+        AppendMcpUiToolManifest(tools);
     AppendMcpConsoleToolManifest(tools);
+    AppendMcpPortDeviceToolManifest(tools);
+    AppendMcpWaveformToolManifest(tools);
+    AppendMcpFaultToolManifest(tools);
+    AppendMcpCdTraceToolManifest(tools);
+
+    // collect, on every run verb.
+    const json collectSchema{
+        {"type", "array"},
+        {"maxItems", 16},
+        {"items",
+         {{"anyOf",
+           json::array(
+               {{{"type", "string"}},
+                {{"type", "object"},
+                 {"properties", {{"tool", {{"type", "string"}}}, {"args", {{"type", "object"}}}}},
+                 {"required", json::array({"tool"})}}})}}},
+        {"description",
+         "inspection calls to evaluate where this stops, answered in `collected` in the same "
+         "reply: tool names (\"get_registers\") or {tool, args}. resume, step_over and step_out "
+         "wait for "
+         "the stop (60 s at most) when given this; run_until_frame waits as with wait:true"}};
+    for (auto& t : tools) {
+        if (CollectVerbs().count(t.value("name", std::string())) && t.contains("inputSchema"))
+            t["inputSchema"]["properties"]["collect"] = collectSchema;
+    }
 
     if (!PrivateFeatures()) {
         json shown = json::array();

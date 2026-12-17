@@ -115,6 +115,27 @@ TEST_F(CdMediaTest, ResolvesImagesDirectlyAndArchivesThroughTheCache)
     EXPECT_NE(error.find("not a disc image"), std::string::npos);
 }
 
+// Two archives with the same name in different folders are different discs. Sharing a cache
+// folder made each one re-extract over the other - and delete the folder the running disc
+// was reading from.
+TEST_F(CdMediaTest, SameNamedArchivesInDifferentFoldersGetTheirOwnCache)
+{
+    std::string error;
+    const auto a = Write(root / "GameA" / "Disc1.7z", 4096);
+    const auto b = Write(root / "GameB" / "Disc1.7z", 4096);
+    const auto first = CdImageResolver::Resolve(a, root / "cache", error);
+    const auto second = CdImageResolver::Resolve(b, root / "cache", error);
+    ASSERT_TRUE(first.has_value()) << error;
+    ASSERT_TRUE(second.has_value()) << error;
+    EXPECT_NE(first->extractDirectory, second->extractDirectory);
+
+    // A's finished extraction is not B's, even where the size and time would match.
+    Write(first->extractDirectory / "Disc1.cue", 300);
+    ASSERT_TRUE(CdImageResolver::WriteExtractionMarker(a, first->extractDirectory));
+    EXPECT_TRUE(CdImageResolver::HasValidExtractionMarker(a, first->extractDirectory));
+    EXPECT_FALSE(CdImageResolver::HasValidExtractionMarker(b, first->extractDirectory));
+}
+
 TEST_F(CdMediaTest, FindImagePrefersCueThenLargestIso)
 {
     const auto dir = root / "extracted";

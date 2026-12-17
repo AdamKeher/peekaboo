@@ -1,0 +1,222 @@
+PCMCIA cards inserted and ejected while the machine runs
+
+Upstream puts a card in the A600/A1200 slot only from the configuration: an expansion board
+marked inserted and a hardfile on its controller. This patch lets the host do it at any time:
+adm_pcmcia_insert(kind, path, readonly) with kind 1 for an SRAM card (the image is the card's
+memory, up to 4 MB) or 2 for an IDE card (CompactFlash; the image is the whole disk, with no
+geometry, so an RDB or a raw partition is passed through as it is). adm_pcmcia_eject() takes it
+out, and adm_pcmcia_get_state() reports the slot, including when an SRAM card's memory is not on
+the bus: an 8 MB Zorro II Fast RAM board at $200000 covers $600000, as it does on the real machine.
+
+The request is carried out at Gayle's next hsync, inside the emulation, as upstream's delayed
+reinsert is: a card change can make Gayle reset the machine or raise a bus error, which must not
+happen from the host between frames. Inserting over a card takes the old one out first and puts
+the new one in a second later, so card.resource sees the slot empty in between. An image that
+does not open leaves the slot empty and sets the error the state reports (initpcmcia reports a
+card either way). An eject closes the image, after flushing an SRAM card's writes, so the host can
+change or delete it.
+
+A reset frees every unit, the card with them (gayle_free_units). A card the host put in is queued
+to go back in, as a real card stays in its slot: across a reset and a cold restart of the machine
+alike, while the core stays loaded. A machine without a slot never serves the request, so the card
+waits for the next machine with one. Gayle's exit (the program's) forgets it.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by patches/series.txt.
+
+--- a/sources/src/gayle.c
++++ b/sources/src/gayle.c
+@@ -161,6 +161,21 @@
+ static int pcmcia_delayed_insert, pcmcia_delayed_insert_count;
+ static int external_card_int;
+ 
++/* ADM: a card the host inserts or ejects while the machine runs (adm_pcmcia_*, below). The
++   request is carried out at the next hsync, inside the emulation, as upstream's delayed
++   reinsert is: a card change can make Gayle reset the machine or raise a bus error. */
++#define ADM_PCMCIA_SRAM 1
++#define ADM_PCMCIA_IDE 2
++#define ADM_PCMCIA_OTHER 3
++static int adm_pcmcia_request; /* 0 none, 1 insert, 2 eject */
++static int adm_pcmcia_req_kind, adm_pcmcia_req_readonly;
++static TCHAR adm_pcmcia_req_path[MAX_DPATH];
++static int adm_pcmcia_insert_delay; /* hsyncs to wait after ejecting the old card */
++static int adm_pcmcia_kind, adm_pcmcia_readonly; /* the card the host put in, 0 = none */
++static TCHAR adm_pcmcia_path[MAX_DPATH];
++static int adm_pcmcia_error; /* the last insert's: 0 ok, 1 the image would not open */
++static void adm_pcmcia_service(void);
++
+ static int gayle_id_cnt;
+ static uae_u8 gayle_irq, gayle_int, gayle_cs, gayle_cs_mask, gayle_cfg;
+ static int ide_splitter;
+@@ -1908,6 +1923,16 @@
+ 
+ void gayle_free_units (void)
+ {
++	/* ADM: a reset frees the units and the card with them. A card the host put in goes back in
++	   at the next hsync, as a real card stays in its slot across a reset. */
++	if (adm_pcmcia_kind && !adm_pcmcia_request) {
++		_tcscpy(adm_pcmcia_req_path, adm_pcmcia_path);
++		adm_pcmcia_req_kind = adm_pcmcia_kind;
++		adm_pcmcia_req_readonly = adm_pcmcia_readonly;
++		adm_pcmcia_insert_delay = 0;
++		adm_pcmcia_request = 1;
++	}
++	adm_pcmcia_kind = 0;
+ 	for (int i = 0; i < TOTAL_IDE * 2; i++) {
+ 		remove_ide_unit(idedrive, i);
+ 	}
+@@ -2149,6 +2174,8 @@
+ 			pcmcia_delayed_insert = 0;
+ 		}
+ 	}
++	if (adm_pcmcia_request)
++		adm_pcmcia_service();
+ }
+ 
+ static void initide (void)
+@@ -2174,6 +2201,8 @@
+ {
+ 	stop_ide_thread(&gayle_its);
+ 	stop_ide_thread(&pcmcia_its);
++	adm_pcmcia_request = 0;
++	adm_pcmcia_kind = 0;
+ }
+ 
+ static void check_prefs_changed_gayle(void)
+@@ -2210,6 +2239,137 @@
+ 	gayle_map_pcmcia();
+ }
+ 
++/* ADM: take out whatever card is in the slot: one the host put in, or one the
++   configuration inserted (its board is marked out, as upstream's eject does). */
++static void adm_pcmcia_remove(void)
++{
++	if (pcmcia_eject2(&currprefs) < 0 && pcmcia_card)
++		freepcmcia(0);
++	/* Close the image, so the host can change or delete it once the card is out. */
++	if (pcmcia_disk) {
++		hdf_hd_close(pcmcia_disk);
++		xfree(pcmcia_disk);
++		pcmcia_disk = NULL;
++	}
++	gayle_map_pcmcia();
++	adm_pcmcia_kind = 0;
++	adm_pcmcia_path[0] = 0;
++}
++
++static void adm_pcmcia_service(void)
++{
++	if (adm_pcmcia_request == 2) {
++		adm_pcmcia_remove();
++		adm_pcmcia_insert_delay = 0;
++		adm_pcmcia_request = 0;
++		return;
++	}
++	if (pcmcia_card) {
++		/* A swap: the old card comes out now and the new one goes in a second later, so
++		   card.resource sees the slot empty before it sees the new card. */
++		adm_pcmcia_remove();
++		adm_pcmcia_insert_delay = 50 * MAXVPOS_PAL;
++		return;
++	}
++	if (adm_pcmcia_insert_delay > 0) {
++		adm_pcmcia_insert_delay--;
++		return;
++	}
++	adm_pcmcia_request = 0;
++
++	struct uaedev_config_info uci;
++	uci_set_defaults(&uci, true); /* no geometry: the image is the card, as it is */
++	uci.type = UAEDEV_HDF;
++	_tcscpy(uci.rootdir, adm_pcmcia_req_path);
++	uci.readonly = adm_pcmcia_req_readonly != 0;
++	int sram = adm_pcmcia_req_kind == ADM_PCMCIA_SRAM;
++	initpcmcia(adm_pcmcia_req_path, adm_pcmcia_req_readonly, sram ? PCMCIA_SRAM : PCMCIA_IDE, 1, &uci);
++
++	/* initpcmcia reports a card whether or not its image opened. */
++	bool opened = false;
++	if (pcmcia_card) {
++		if (sram)
++			opened = pcmcia_disk && pcmcia_disk->hfd.handle_valid && pcmcia_common_size > 0;
++		else
++			opened = idedrive[PCMCIA_IDE_ID * 2] && idedrive[PCMCIA_IDE_ID * 2]->hdhfd.hfd.handle_valid;
++	}
++	if (!opened) {
++		write_log(_T("PCMCIA: '%s' would not open\n"), adm_pcmcia_req_path);
++		adm_pcmcia_remove();
++		adm_pcmcia_error = 1;
++		return;
++	}
++	adm_pcmcia_kind = adm_pcmcia_req_kind;
++	adm_pcmcia_readonly = adm_pcmcia_req_readonly;
++	_tcscpy(adm_pcmcia_path, adm_pcmcia_req_path);
++	adm_pcmcia_error = 0;
++	write_log(_T("PCMCIA: '%s' inserted (%s%s)\n"), adm_pcmcia_path, sram ? _T("SRAM") : _T("IDE"),
++		adm_pcmcia_readonly ? _T(", read-only") : _T(""));
++}
++
++/* ADM: queue a card to go into the slot: kind 1 SRAM (the image is the card's memory, up to
++   4 MB), 2 IDE (a CompactFlash card; the image is the whole disk). 0 queued, -1 the machine
++   has no PCMCIA slot, -2 bad arguments. A card already in comes out first. */
++int adm_pcmcia_insert(int kind, const char *path, int readonly)
++{
++	if (!currprefs.cs_pcmcia)
++		return -1;
++	if ((kind != ADM_PCMCIA_SRAM && kind != ADM_PCMCIA_IDE) || !path || !path[0] ||
++		strlen(path) >= MAX_DPATH)
++		return -2;
++	_tcscpy(adm_pcmcia_req_path, path);
++	adm_pcmcia_req_kind = kind;
++	adm_pcmcia_req_readonly = readonly != 0;
++	adm_pcmcia_insert_delay = 0;
++	adm_pcmcia_request = 1;
++	return 0;
++}
++
++/* ADM: queue the card's removal. 0 queued, -1 no slot. */
++int adm_pcmcia_eject(void)
++{
++	if (!currprefs.cs_pcmcia)
++		return -1;
++	adm_pcmcia_request = 2;
++	return 0;
++}
++
++/* ADM: the slot. -1 no slot, 0 empty, 1 a card in. *kind: 1 SRAM, 2 IDE, 3 another card the
++   configuration put in. *pending: 1 an insert waits, 2 an eject waits. *flags: bit 0, the last
++   insert's image would not open; bit 1, an SRAM card's memory is not on the bus, because RAM or
++   a board is mapped at $600000 (an 8 MB Zorro II Fast RAM board covers it, on the real machine
++   as well). path: the image of a card the host put in. */
++int adm_pcmcia_get_state(int *kind, int *readonly, int *pending, int *flags, char *path, int pathsize)
++{
++	if (kind)
++		*kind = 0;
++	if (readonly)
++		*readonly = 0;
++	if (pending)
++		*pending = adm_pcmcia_request;
++	if (flags)
++		*flags = adm_pcmcia_error ? 1 : 0;
++	if (path && pathsize > 0)
++		path[0] = 0;
++	if (!currprefs.cs_pcmcia)
++		return -1;
++	if (!pcmcia_card)
++		return 0;
++	if (kind)
++		*kind = adm_pcmcia_kind ? adm_pcmcia_kind
++			: pcmcia_type == PCMCIA_SRAM ? ADM_PCMCIA_SRAM
++			: pcmcia_type == PCMCIA_IDE ? ADM_PCMCIA_IDE : ADM_PCMCIA_OTHER;
++	if (readonly)
++		*readonly = pcmcia_readonly;
++	if (flags && pcmcia_type == PCMCIA_SRAM && &get_mem_bank(PCMCIA_COMMON_START) != &gayle_common_bank)
++		*flags |= 2;
++	if (path && pathsize > 0 && adm_pcmcia_kind) {
++		strncpy(path, adm_pcmcia_path, pathsize - 1);
++		path[pathsize - 1] = 0;
++	}
++	return 1;
++}
++
+ uae_u8 *restore_gayle (uae_u8 *src)
+ {
+ 	changed_prefs.cs_ide = restore_u8 ();

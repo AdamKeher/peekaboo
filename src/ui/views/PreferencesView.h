@@ -10,13 +10,15 @@
 #include "../../core/HostPorts.h"
 #include "../../core/ScreenProfile.h"
 #include "SystemFilesFinder.h"
+#include "core/Cd32Fmv.h"
 #include "core/KickstartRoms.h"
 
 namespace adm {
 class AmigaEmulator;
 namespace core {
 class UserPreferences;
-}
+struct InputConfig;
+} // namespace core
 
 namespace ui {
 
@@ -39,6 +41,8 @@ public:
     void OpenAppearance();
     // Open() on the System Files tab: the ROM folder and finding the user's own ROMs.
     void OpenSystemFiles();
+    // Open() on the Input tab: joystick ports, autofire, controller bindings, key remaps.
+    void OpenInput();
     void Draw();
 
     void SetEmulator(AmigaEmulator* emu);
@@ -118,6 +122,18 @@ private:
     bool m_romScanSupported = false;
     bool m_romScanRan = false;
 
+    // The CD32 FMV module (core/Cd32Fmv.h) as the dialog holds it until Apply, and as the
+    // emulator had it when last looked at - so a change made elsewhere (the console's FMV) is
+    // picked up rather than overwritten by Apply.
+    core::Cd32FmvSettings m_fmvDraft;
+    core::Cd32FmvSettings m_fmvSeen;
+    // What the draft's ROM resolves to. Identifying reads files, so it is redone only when the
+    // ROM, the ROM folder or the scan changes (m_fmvLookupKey).
+    core::Cd32FmvRomLookup m_fmvLookup;
+    std::string m_fmvLookupKey;
+    const core::Cd32FmvRomLookup& Cd32FmvLookup();
+    void DrawCd32FmvSettings();
+
     void LoadSettings();
     void SyncExternalChanges();
     void ApplySettings();
@@ -133,6 +149,17 @@ private:
     void DrawAudioTab();
     void DrawFloppyTab();
     void DrawPortsTab();
+    void DrawInputTab(); // PreferencesInputTab.cpp
+
+    // Input tab: the highlighted joystick source ("#keyboard", "#default", or a controller's
+    // name), the highlighted key remap (a host key name), and a key being captured - for a
+    // keyboard-joystick function ("joy:<function>"), a new remap ("remap:"), or a remap's host
+    // key ("remap:<host key>").
+    bool m_selectInputTab = false;
+    std::string m_inputSource = "#keyboard";
+    std::string m_inputRemap;
+    std::string m_inputCapture;
+    void ApplyInputConfig(const core::InputConfig& cfg);
 
     // Ports tab: what the fields hold before Apply Port, and the host's serial devices.
     core::SerialPortTarget m_serialDraft;
@@ -149,6 +176,14 @@ private:
     // Draw a labelled checkbox backed by m_vars[key], for an option whose two values are the
     // core's "enabled"/"disabled". Returns true if the value changed.
     bool Checkbox(const char* label, const std::string& key);
+
+    // A picture offset (puae_horizontal_pos / puae_vertical_pos): an "Automatic" checkbox and,
+    // greyed while it is ticked, a slider over the core's range. 0 is the core's fixed default
+    // border. Returns true if the value changed.
+    bool PositionOffset(const char* label, const std::string& key, int lowest, int highest);
+
+    // The value the dialog holds for an option: m_vars, else the table's default.
+    std::string Current(const std::string& key) const;
 
     // Peekaboo's default for an option, from the shared table.
     static const char* OptionDefault(const std::string& key);

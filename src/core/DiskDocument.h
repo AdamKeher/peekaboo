@@ -90,6 +90,9 @@ struct DiskDocument
     std::string loadedIpfPath;    // non-empty = loaded from an IPF preservation image
     std::string loadedExtAdfPath; // non-empty = loaded from a UAE-1ADF extended-ADF image
     std::string loadedScpPath;    // non-empty = loaded from a SuperCard Pro flux image
+    std::string loadedFdiPath;    // non-empty = loaded from an FDI image (read-only here)
+    std::string loadedAdzPath;    // non-empty = a gzipped image (.adz); Save compresses it back
+    std::string loaded7zPath;     // non-empty = extracted from a 7-Zip archive; Save is Save As
     std::string loadedHdzPath; // non-empty = gunzipped from a .hdz hardfile; save goes to Save As
     // What the document's own write protection was before a running emulator took its hardfile
     // read-write. Set while that lock is held, so the user's choice comes back afterwards.

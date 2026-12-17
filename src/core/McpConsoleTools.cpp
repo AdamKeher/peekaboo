@@ -175,13 +175,15 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
          "the reset stay valid."},
         {"manage_hard_drives",
          {"HD"},
-         "List or configure DH0/DH1, each backed by a host directory or an .hdf/.hdz hardfile. "
-         "No arguments lists configured and effective drives. Grammar: HD MOUNT DH0|DH1 "
-         "<directory|hardfile> [RO|RW] [LABEL <name>] [PRI <n>] [CTRL UAE|IDE|A590|A2091|A4091] "
-         "[UNIT <n>] [GEOM AUTO|RDB|<sectors>/<surfaces>/<reserved>/<blocksize>] | HD SET DH0|DH1 "
-         "<same options> | HD UNMOUNT DH0|DH1 | HD INFO DH0|DH1|<hardfile> (RDB partition table) "
-         "| HD ROM [A590|A2091|A4091 <path>|CLEAR] (SCSI card boot ROM) | HD OPEN|REFRESH "
-         "DH0|DH1 | HD APPLY (cold restart with the configured drives; changes are pending until "
+         "List or configure the hard drives, DH0 to DH15, each backed by a host directory or an "
+         ".hdf/.hdz hardfile. No arguments lists configured and effective drives. Grammar: HD "
+         "MOUNT DHn <directory|hardfile> [RO|RW] [LABEL <name>] [PRI <n>] "
+         "[CTRL UAE|IDE|A590|A2091|A4091] [UNIT <n>] "
+         "[GEOM AUTO|RDB|<sectors>/<surfaces>/<reserved>/<blocksize>] (adds DHn when there is "
+         "none) | HD SET DHn <same options> | HD UNMOUNT DHn (switches it off, keeps its settings) "
+         "| HD REMOVE DHn (takes it out of the list) | HD INFO DHn|<hardfile> (RDB partition "
+         "table) | HD ROM [A590|A2091|A4091 <path>|CLEAR] (SCSI card boot ROM) | HD OPEN|REFRESH "
+         "DHn | HD APPLY (cold restart with the configured drives; changes are pending until "
          "then). A path ending .hdf/.hdz, or naming an existing file, mounts a hardfile. IDE needs "
          "an A600/A1200/A4000; A4091 needs an A4000. get_status reports hardDrives[]. PRI and UNIT "
          "are decimal."},
@@ -208,6 +210,17 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
          "it stops saying extracting. A CD32/CDTV (select_model) or a machine started with a disc "
          "takes it at once; any other machine takes it at the next power-on. 'EJECT' empties "
          "the drive. get_status reports cd."},
+        {"swap_disks",
+         {"SWAP"},
+         "The disk swapper: a list of disks for each floppy drive, for programs that ask for "
+         "disk 2. No arguments shows each drive's disk and list ('>' marks the list's disk in "
+         "the drive). Arguments: [DFn] then NEXT | PREV | <n> (insert the list's next, previous "
+         "or n-th disk; with no drive named, DF0 if it has a list, else the first that has one) "
+         "| SET <disk|.m3u>.. (the list becomes these, a playlist expanded; nothing is inserted, "
+         "use SWAP 1) | ADD <disk|.m3u>.. | CLEAR | INSERT <disk> (put any image in the drive, "
+         "list or not) | EJECT. Quote paths with spaces. A disk already open as a document goes "
+         "in as it is, so what the machine wrote to it is kept. In the app, Ctrl+F12 / "
+         "Ctrl+Shift+F12 step DF0's list, and ui_drop_files drops disks on a drive."},
         {"configure_machine",
          {"MACHINE"},
          "Show or change the chipset and MMU below the model preset. No arguments: each setting as "
@@ -240,6 +253,17 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
          "into the same audio output as Paula, so it shows in the core audio recording; the "
          "Amiga needs the card's driver or AHI to use it. Recording input is not connected. "
          "'APPLY' cold-restarts a running machine. get_status reports soundCard."},
+        {"manage_cd32_fmv",
+         {"FMV"},
+         "Show or change the CD32 Full Motion Video module, the cartridge that plays Video CDs "
+         "(MPEG-1) on a CD32; only a CD32 (select_model CD32) takes it. No arguments: on or off, "
+         "the module's ROM and what it was identified as (or why none was found), and whether the "
+         "running machine has the board (its ROM's address). 'ON'|'OFF' switch it for the next "
+         "power-on; 'ROM <path>' names the ROM file (quote a path with spaces), 'ROM AUTO' takes "
+         "the first CD32 FMV ROM in the Kickstart ROM folder, identified by content. The ROM is "
+         "not included: without one the CD32 starts without the module. An Action Replay "
+         "cartridge is not mapped while the module is in. 'APPLY' cold-restarts a running "
+         "machine. get_status reports cd32Fmv."},
         {"manage_network",
          {"NETWORK"},
          "Show or change networking; every setting applies at the next power-on. 'BSDSOCKET "

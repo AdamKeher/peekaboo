@@ -116,3 +116,4 @@
 // Help menu: the guides and the website
 #define ICON_FA_BOOK_OPEN "\xef\x94\x98" // U+f518
 #define ICON_FA_GLOBE     "\xef\x82\xac" // U+f0ac
+#define ICON_FA_SNOWFLAKE "\xef\x8b\x9c" // U+f2dc

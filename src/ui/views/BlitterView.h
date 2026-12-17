@@ -49,15 +49,29 @@ public:
     // populated from that blit's BLTCON0/BLTCON1.
     std::function<void(uint16_t bltcon0, uint16_t bltcon1)> m_onOpenMinterm;
 
-    // Destination-data capture state, mirrored from the emulator by
-    // Application::SyncBlitDestCapture. The control itself is in Debugger -> Display -> Blitter;
-    // this window only needs to know whether the Data column has anything to show.
-    void SetCaptureDestData(bool on) { m_captureDestData = on; }
+    // Destination-data capture state, mirrored from the emulator every frame by
+    // BlitOverlayController::SyncDestCapture. The control itself is in Debugger -> Display ->
+    // Blitter; this window only needs to know whether the Data column has anything to show.
+    // Capture coming on shows the column: it is declared DefaultHide while capture is off - and
+    // capture reads off at every start, until the core loads - and ImGui applies DefaultHide
+    // once, when it first makes the table, so nothing else would ever show the column again.
+    void SetCaptureDestData(bool on)
+    {
+        if (on && !m_captureDestData)
+            m_revealDataColumn = true;
+        m_captureDestData = on;
+    }
     bool IsCaptureDestData() const { return m_captureDestData; }
 
     // False when the loaded core predates the capture patch, which the stats bar explains
     // rather than leaving the empty column unaccounted for.
     void SetCaptureDestDataSupported(bool supported) { m_captureSupported = supported; }
+
+    // The Sources toggle: read what each blit's A, B and C channels fetched out of the core's
+    // DMA record (BlitProfiler::AttachChannelWords). Application keeps the record on while this
+    // is set and the window is open. Session-only.
+    bool IsCaptureSources() const { return m_captureSources; }
+    void SetCaptureSources(bool on) { m_captureSources = on; }
 
 private:
     adm::core::BlitProfiler* m_profiler = nullptr;
@@ -88,6 +102,8 @@ private:
     // backing the Data column's thumbnails and their tooltips.
     bool m_captureDestData = false;
     bool m_captureSupported = true;
+    bool m_captureSources = false;
+    bool m_revealDataColumn = false; // show the Data column on the next table draw
     BlitDestPreview m_destPreview;
 
     void DrawStatsBar(const adm::core::BlitProfiler::FrameStats& stats);

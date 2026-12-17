@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
+
+#include "CopperStepReport.h"
 
 namespace adm {
 class AmigaEmulator;
@@ -15,7 +18,7 @@ namespace adm::core {
 // steps, run-until-frame, and the once-per-host-frame advance with its stop handling.
 //
 // One implementation for the application's emulator window (ui::EmulatorView) and for
-// peekaboo-headless (headless::HeadlessMachine), which began as a hand-kept copy of the window's.
+// peekaboo-headless, which began with a hand-kept copy of the window's. core::Machine owns it.
 // What the two do differently goes through the hooks: the window releases the mouse when the
 // machine pauses, takes it back off the frame timeline before it runs, refuses turbo while a live
 // drive is attached, records a GIF frame after each advance and lets log-mode watchpoints and
@@ -81,9 +84,31 @@ public:
     void StepFrame();
     void EndFrame();
     void StepInstruction();
+    // A step for a person or an agent. On a CPU parked in STOP a trace step executes nothing
+    // (it burns a few colour clocks and stops again at the same PC), so this one runs until an
+    // interrupt wakes the CPU and stops on the handler's first instruction - asynchronously,
+    // as a step over a call does: true when it did that (the stop is reported on the debug
+    // break), false for an ordinary single-instruction step. The GDB stub and the source
+    // stepper keep StepInstruction: they expect every step to stop before returning.
+    bool StepInstructionOrWake();
+    // Whether the CPU is parked in STOP, waiting for an interrupt.
+    bool IsCpuStopped() const;
+    // Presses the freezer cartridge's button. The cartridge takes the machine over at the next
+    // instruction the CPU runs, so a paused machine is resumed. True with the cartridge's name in
+    // `message`; false with the reason.
+    bool FreezeCartridge(std::string& message);
     // True when the machine was resumed to run a subroutine call to its return (the stop is
     // reported later, on the debug break); false when it was a single instruction step.
     bool StepOver();
+    // Step out: runs until the subroutine the CPU is in returns, and stops at the caller's next
+    // instruction (core 1.119.0's "fu" trace: the first return instruction that executes with A7
+    // at or above today's, in the same supervisor state). Callees and interrupt handlers return
+    // below that A7 or on the other stack, so they do not end it. Like a step over of a call it
+    // runs asynchronously and is reported on the debug break. Empty on success, else why not.
+    std::string StepOut();
+    // Runs until the PC leaves Kickstart ROM ($F80000-$FFFFFF), for a stop that landed inside
+    // the OS: the first instruction outside it, whether a return or an interrupt handler in RAM.
+    std::string StepOutOfRom();
     // A debugger-driven run that ends at a trace the caller has just set: resumes like Play but
     // counts as a step-over run, and PauseForStep stops it again without reporting a break.
     bool ResumeForStep();
@@ -97,6 +122,16 @@ public:
     // Arms the core's one-shot debug trace, when the core has it: the instruction the machine
     // stopped on is stepped over instead of hitting its breakpoint again.
     void ArmTraceIfAble();
+    // Copper single-step: runs until the Copper completes its next instruction, where the core
+    // stops the machine and holds the Copper. A Copper that never executes (its DMA off, or
+    // stopped for the frame) would leave this running forever, so it gives up after
+    // kCopperStepMaxFrames frames, pauses, and ConsumeCopperStepGaveUp() says so once.
+    // False if the machine is not running and paused, or the core has no Copper step.
+    static constexpr uint64_t kCopperStepMaxFrames = 3;
+    bool StepCopper();
+    bool IsCopperStepPending() const { return m_copperStepDeadline.has_value(); }
+    // The last step that completed or gave up; seq 0 when there has been none.
+    const CopperStepReport& LastCopperStep() const { return m_lastCopperStep; }
 
     // --- The host's frame -------------------------------------------------------------------
     // At the start of every host frame, before Step(): a machine that was not advanced in the
@@ -121,6 +156,8 @@ private:
     bool m_runIsStepOver = false;
     bool m_lastStopWasBreak = false;
     std::optional<uint64_t> m_runUntilFrame;
+    std::optional<uint64_t> m_copperStepDeadline; // frame by which a Copper step gives up
+    CopperStepReport m_lastCopperStep;
     bool m_runUntilTurboAuto = false; // RunUntilFrame turned turbo on, so its end turns it off
     // Whether the last host frame advanced the machine. One that did not (paused, hidden)
     // restarts the emulator's frame clock, so resuming does not run the gap as catch-up.
@@ -152,12 +189,28 @@ template <typename Host> void WireRunControlHostHooks(Host& host, MachineRunCont
     host.stepInto = [run]() -> bool {
         if (!run)
             return false;
-        run->StepInstruction();
+        run->StepInstructionOrWake();
         return true;
     };
     host.stepOver = [run]() { return run && run->StepOver(); };
+    host.stepOut = [run]() -> std::string { return run ? run->StepOut() : "no machine"; };
+    host.stepOutOfRom = [run]() -> std::string { return run ? run->StepOutOfRom() : "no machine"; };
+    host.stepCopper = [run]() { return run && run->StepCopper(); };
+    host.lastCopperStep = [run]() { return run ? run->LastCopperStep() : CopperStepReport{}; };
     host.runUntilFrame = [run](uint64_t targetFrame, bool turbo) {
         return run && run->RunUntilFrame(targetFrame, turbo);
+    };
+    // Only McpHost has this one (run_until's timeout).
+    if constexpr (requires { host.cancelRunUntilFrame; })
+        host.cancelRunUntilFrame = [run]() {
+            if (run)
+                run->CancelRunUntilFrame();
+        };
+    host.freezeCartridge = [run](std::string& message) {
+        if (run)
+            return run->FreezeCartridge(message);
+        message = "no machine";
+        return false;
     };
 }
 

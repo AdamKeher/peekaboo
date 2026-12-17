@@ -1,0 +1,506 @@
+Clipboard sharing between the Amiga and the host (text)
+
+The Amiga half has always been in the boot ROM: filesys.asm's run_afterdos asks the native side
+(trap $FF38 mode 17) whether sharing is on and, if so, starts "UAE clipboard sharing", a process
+that hooks clipboard.device unit 0 and trades IFF FTXT clips with the native side through modes
+10-15. libretro-uae built none of the native half - clipboard.c is the UAE 0.8 stub, not even in
+the build, and misc.c answered every trap with nothing.
+
+- retrodep/adm_clipboard.c (new): WinUAE 5.3.1's od-win32/clipboard_win32.cpp with the Windows
+  clipboard taken out - the FTXT conversion, the signal/want-data handshake, the vsync pacing
+  and the 2 second unsafe period. Text only (WinUAE's ILBM <-> bitmap path is not ported). The
+  host gets what the Amiga copied and gives what the host copied through the exports below;
+  text crosses as ISO-8859-1 with LF line ends, CSI sequences stripped.
+- misc.c: its clipboard stubs go.
+- filesys.c (mode 17) and expansion.c (check_boot_rom): adm_clipboard_sharing turns sharing on
+  and maps the boot ROM the Amiga half runs from, as clipboard_sharing=true alone does not on a
+  machine with no host drive.
+- Exports adm_clipboard_set_sharing, adm_clipboard_get_status, adm_clipboard_set_host_text,
+  adm_clipboard_get_guest_text and adm_clipboard_get_delivered.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -164,6 +164,7 @@ SOURCES_C += \
+ 	$(RETRODEP)/mman.c \
+ 	$(RETRODEP)/parser.c \
+ 	$(RETRODEP)/adm_hostio.c \
++	$(RETRODEP)/adm_clipboard.c \
+ 	$(RETRODEP)/serial_host.c \
+ 	$(RETRODEP)/picasso_host.c \
+ 	$(RETRODEP)/machdep/support.c \
+--- /dev/null
++++ b/retrodep/adm_clipboard.c
+@@ -0,0 +1,381 @@
++/* PEEKaboo: clipboard sharing between the Amiga and the host.
++ *
++ * The Amiga half has always been in the boot ROM (filesys.asm, "UAE clipboard sharing"): once
++ * DOS is up, run_afterdos asks the native side (trap $FF38 mode 17) whether sharing is on, and
++ * if so starts a process that hooks clipboard.device unit 0. When an Amiga program writes the
++ * clipboard, the process reads the clip back and hands it to the native side (mode 11); every
++ * second or so the native side signals it (1 << 13) and it asks for anything waiting the other
++ * way (mode 12), which it then writes to unit 0. libretro-uae built none of the native half:
++ * clipboard.c is the UAE 0.8 stub and misc.c answered every trap with nothing.
++ *
++ * This is WinUAE 5.3.1's od-win32/clipboard_win32.cpp with the Windows clipboard taken out:
++ * the host reads what the Amiga copied (adm_clipboard_get_guest_text) and hands over what the
++ * host copied (adm_clipboard_set_host_text), and the frontend owns the real clipboard. Text
++ * only (IFF FTXT); WinUAE's ILBM <-> bitmap path is not ported. Text crosses as the Amiga's
++ * ISO-8859-1 bytes with LF line ends; the frontend converts.
++ */
++
++#include "sysconfig.h"
++#include "sysdeps.h"
++
++#include "options.h"
++#include "memory.h"
++#include "autoconf.h"
++#include "traps.h"
++#include "native2amiga_api.h"
++#include "clipboard.h"
++#include "misc.h"
++
++/* Read by filesys.c (mode 17) and expansion.c (check_boot_rom). Set by the host. */
++int adm_clipboard_sharing = 0;
++
++static uaecptr clipboard_data;
++static int vdelay, vdelay2;
++static int signaling, initialized;
++static uae_u8 *to_amiga;
++static uae_u32 to_amiga_size;
++static int to_amiga_phase;
++/* Text the host has asked to put on the Amiga's clipboard before the Amiga side was ready
++ * for it: delivered once amiga_clipboard_init runs. */
++static char *pending_host_text;
++
++/* The last text the Amiga put on its clipboard, and a count of how many times it has. */
++static char *guest_text;
++static uae_u32 guest_text_len;
++static uae_u32 guest_seq;
++static uae_u32 to_amiga_count;
++
++static uae_u32 to_amiga_start_cb(TrapContext *ctx, void *ud)
++{
++   (void)ud;
++   if (trap_get_long(ctx, clipboard_data) != 0)
++      return 0;
++   trap_put_long(ctx, clipboard_data, to_amiga_size);
++   uae_Signal(trap_get_long(ctx, clipboard_data + 8), 1 << 13);
++   to_amiga_phase = 2;
++   return 1;
++}
++
++static void to_amiga_start(void)
++{
++   to_amiga_phase = 0;
++   if (!initialized)
++      return;
++   if (!clipboard_data)
++      return;
++   to_amiga_phase = 1;
++}
++
++/* A FORM FTXT with one CHRS chunk, CRs dropped (as WinUAE's pctoamiga). */
++static void to_iff_text(const char *text)
++{
++   uae_u8 b[] = { 'F','O','R','M',0,0,0,0,'F','T','X','T','C','H','R','S',0,0,0,0 };
++   size_t len = strlen(text), i, n = 0;
++   uae_u32 size;
++   char *txt = (char*)malloc(len + 1);
++
++   if (!txt)
++      return;
++   for (i = 0; i < len; i++)
++      if (text[i] != 13)
++         txt[n++] = text[i];
++   txt[n] = 0;
++
++   free(to_amiga);
++   size = (uae_u32)(n + sizeof b + (n & 1) - 8);
++   b[4] = size >> 24;
++   b[5] = size >> 16;
++   b[6] = size >> 8;
++   b[7] = size >> 0;
++   size = (uae_u32)n;
++   b[16] = size >> 24;
++   b[17] = size >> 16;
++   b[18] = size >> 8;
++   b[19] = size >> 0;
++   to_amiga_size = (uae_u32)(sizeof b + n + (n & 1));
++   to_amiga = (uae_u8*)calloc(1, to_amiga_size);
++   if (to_amiga) {
++      memcpy(to_amiga, b, sizeof b);
++      memcpy(to_amiga + sizeof b, txt, n);
++      to_amiga_start();
++   } else {
++      to_amiga_size = 0;
++   }
++   free(txt);
++}
++
++/* Skips a CSI sequence's parameters, as WinUAE's parsecsi. */
++static int parsecsi(const char *txt, int off, int len)
++{
++   while (off < len) {
++      if ((unsigned char)txt[off] >= 0x40)
++         break;
++      off++;
++   }
++   return off;
++}
++
++static void set_guest_text(const char *txt, int len)
++{
++   /* Drop NULs and the console's CSI / ESC [ sequences (WinUAE's amigatopc, less the CRs). */
++   char *out = (char*)malloc((size_t)len + 1);
++   int i, j = 0;
++
++   if (!out)
++      return;
++   for (i = 0; i < len; i++) {
++      unsigned char c = (unsigned char)txt[i];
++      if (c == 0)
++         continue;
++      if (c == 0x9b) {
++         i = parsecsi(txt, i + 1, len);
++         continue;
++      } else if (c == 0x1b && i + 1 < len && txt[i + 1] == '[') {
++         i = parsecsi(txt, i + 2, len);
++         continue;
++      }
++      out[j++] = (char)c;
++   }
++   out[j] = 0;
++   free(guest_text);
++   guest_text = out;
++   guest_text_len = (uae_u32)j;
++   guest_seq++;
++}
++
++static void from_iff_text(const uae_u8 *addr, uae_u32 len)
++{
++   const uae_u8 *eaddr = addr + len;
++   char *txt = NULL;
++   int txtsize = 0;
++
++   if (memcmp("FTXT", addr + 8, 4))
++      return;
++   addr += 12;
++   while (addr + 8 <= eaddr) {
++      uae_u32 csize = ((uae_u32)addr[4] << 24) | ((uae_u32)addr[5] << 16) |
++                      ((uae_u32)addr[6] << 8) | addr[7];
++      if (addr + 8 + csize > eaddr)
++         break;
++      if (!memcmp(addr, "CHRS", 4) && csize) {
++         char *grown = (char*)realloc(txt, (size_t)txtsize + csize + 1);
++         if (!grown)
++            break;
++         txt = grown;
++         memcpy(txt + txtsize, addr + 8, csize);
++         txtsize += (int)csize;
++         txt[txtsize] = 0;
++      }
++      addr += 8 + csize + (csize & 1);
++   }
++   set_guest_text(txt ? txt : "", txtsize);
++   free(txt);
++}
++
++static void from_iff(TrapContext *ctx, uaecptr data, uae_u32 len)
++{
++   uae_u8 *buf;
++
++   if (len < 18)
++      return;
++   if (!trap_valid_address(ctx, data, len))
++      return;
++   buf = (uae_u8*)malloc((len + 3) & ~3);
++   if (!buf)
++      return;
++   trap_get_bytes(ctx, buf, data, (len + 3) & ~3);
++   if (!memcmp("FORM", buf, 4) && !memcmp("FTXT", buf + 8, 4))
++      from_iff_text(buf, len);
++   free(buf);
++}
++
++void clipboard_disable(bool disabled)
++{
++   (void)disabled;
++}
++
++void amiga_clipboard_die(TrapContext *ctx)
++{
++   (void)ctx;
++   signaling = 0;
++   write_log("clipboard not initialized\n");
++}
++
++void amiga_clipboard_init(TrapContext *ctx)
++{
++   (void)ctx;
++   signaling = 0;
++   write_log("clipboard initialized\n");
++   initialized = 1;
++   /* WinUAE reads the Windows clipboard here; the host's text was parked instead. */
++   if (pending_host_text) {
++      to_iff_text(pending_host_text);
++      free(pending_host_text);
++      pending_host_text = NULL;
++   }
++}
++
++void amiga_clipboard_task_start(TrapContext *ctx, uaecptr data)
++{
++   (void)ctx;
++   clipboard_data = data;
++   signaling = 1;
++   write_log("clipboard task init: %08x\n", clipboard_data);
++}
++
++uaecptr amiga_clipboard_proc_start(TrapContext *ctx)
++{
++   (void)ctx;
++   write_log("clipboard process init: %08x\n", clipboard_data);
++   signaling = 1;
++   return clipboard_data;
++}
++
++void amiga_clipboard_got_data(TrapContext *ctx, uaecptr data, uae_u32 size, uae_u32 actual)
++{
++   (void)size;
++   if (!initialized) {
++      write_log("clipboard: got_data() before initialized!?\n");
++      return;
++   }
++   from_iff(ctx, data, actual);
++}
++
++int amiga_clipboard_want_data(TrapContext *ctx)
++{
++   uae_u32 addr, size;
++
++   addr = trap_get_long(ctx, clipboard_data + 4);
++   size = trap_get_long(ctx, clipboard_data);
++   if (!initialized || size != to_amiga_size) {
++      free(to_amiga);
++      to_amiga = NULL;
++      to_amiga_size = 0;
++      return 0;
++   }
++   if (addr && size) {
++      trap_put_bytes(ctx, to_amiga, addr, size);
++      to_amiga_count++;
++   }
++   free(to_amiga);
++   to_amiga = NULL;
++   to_amiga_size = 0;
++   return 1;
++}
++
++static uae_u32 clipboard_vsync_cb(TrapContext *ctx, void *ud)
++{
++   uaecptr task = trap_get_long(ctx, clipboard_data + 8);
++   (void)ud;
++   if (task && native2amiga_isfree())
++      uae_Signal(task, 1 << 13);
++   return 0;
++}
++
++void clipboard_vsync(void)
++{
++   if (!filesys_heartbeat())
++      return;
++   if (!clipboard_data)
++      return;
++
++   if (signaling) {
++      vdelay--;
++      if (vdelay > 0)
++         return;
++      trap_callback(clipboard_vsync_cb, NULL);
++      vdelay = 50;
++   }
++
++   if (vdelay2 > 0)
++      vdelay2--;
++
++   if (to_amiga_phase == 1 && vdelay2 <= 0)
++      trap_callback(to_amiga_start_cb, NULL);
++}
++
++/* Force a 2 second delay before accepting new data (WinUAE). */
++void clipboard_unsafeperiod(void)
++{
++   vdelay2 = 100;
++   if (vdelay < 60)
++      vdelay = 60;
++}
++
++void clipboard_reset(void)
++{
++   clipboard_unsafeperiod();
++   clipboard_data = 0;
++   signaling = 0;
++   initialized = 0;
++   free(to_amiga);
++   to_amiga = NULL;
++   to_amiga_size = 0;
++   to_amiga_phase = 0;
++}
++
++/* --- host interface ---------------------------------------------------------------------- */
++
++/* Sharing on or off. The Amiga side asks once, as DOS comes up, and the boot ROM it runs from
++ * is mapped only when the machine starts: a change takes effect at the next start. */
++void adm_clipboard_set_sharing(int on)
++{
++   adm_clipboard_sharing = on ? 1 : 0;
++}
++
++/* Bit 0: sharing is on. Bit 1: the Amiga's clipboard process is running (it has asked for
++ * data at least once). Bit 2: host text is waiting to be delivered. */
++int adm_clipboard_get_status(void)
++{
++   int s = 0;
++   if (adm_clipboard_sharing)
++      s |= 1;
++   if (initialized && clipboard_data)
++      s |= 2;
++   if (to_amiga || pending_host_text)
++      s |= 4;
++   return s;
++}
++
++/* Puts text (ISO-8859-1, LF or CRLF line ends, NUL-terminated) on the Amiga's clipboard.
++ * Before the Amiga side is up it is kept and delivered when it is. Returns 1 if accepted,
++ * 0 while an earlier transfer is still on its way (try again later). */
++int adm_clipboard_set_host_text(const char *text)
++{
++   if (!text)
++      return 0;
++   if (!initialized || !clipboard_data) {
++      free(pending_host_text);
++      pending_host_text = (char*)malloc(strlen(text) + 1);
++      if (pending_host_text)
++         strcpy(pending_host_text, text);
++      return pending_host_text != NULL;
++   }
++   if (to_amiga)
++      return 0;
++   to_iff_text(text);
++   return 1;
++}
++
++/* Copies the last text the Amiga put on its clipboard into out (NUL-terminated, truncated to
++ * outlen - 1) and returns its full length, or -1 if there has been none. *seq counts the
++ * Amiga's clipboard writes, so a caller polling it sees each new one once. */
++int adm_clipboard_get_guest_text(char *out, int outlen, unsigned int *seq)
++{
++   if (seq)
++      *seq = guest_seq;
++   if (!guest_text)
++      return -1;
++   if (out && outlen > 0) {
++      int n = (int)guest_text_len < outlen - 1 ? (int)guest_text_len : outlen - 1;
++      memcpy(out, guest_text, (size_t)n);
++      out[n] = 0;
++   }
++   return (int)guest_text_len;
++}
++
++/* How many host texts the Amiga has taken (each one written to clipboard.device unit 0). */
++unsigned int adm_clipboard_get_delivered(void)
++{
++   return to_amiga_count;
++}
+--- a/sources/src/expansion.c
++++ b/sources/src/expansion.c
+@@ -2432,6 +2432,14 @@ static uaecptr check_boot_rom (struct uae_prefs *p, int *boot_rom_type)
+ 		*boot_rom_type = -1;
+ 		return b;
+ 	}
++	{
++		/* PEEKaboo: clipboard sharing runs from the boot rom (filesys.asm run_afterdos). */
++		extern int adm_clipboard_sharing;
++		if (adm_clipboard_sharing) {
++			*boot_rom_type = 1;
++			return b;
++		}
++	}
+ 	if (adm_force_boot_rom) {
+ 		/* ADM: install the boot rom (and thus the uaelib debug gate) unconditionally. */
+ 		*boot_rom_type = 1;
+--- a/sources/src/filesys.c
++++ b/sources/src/filesys.c
+@@ -9164,7 +9164,8 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
+ 		input_mousehack_mouseoffset(a2);
+ 	} else if (mode == 17) {
+ 		uae_u32 v = 0;
+-		if (currprefs.clipboard_sharing)
++		extern int adm_clipboard_sharing;
++		if (currprefs.clipboard_sharing || adm_clipboard_sharing)
+ 			v |= 1;
+ 		if (consolehook_activate())
+ 			v |= 2;
+--- a/sources/src/misc.c
++++ b/sources/src/misc.c
+@@ -297,44 +297,7 @@ void setmouseactive (int monid, int active)
+ {
+ }
+ 
+-// clipboard
+-static uaecptr clipboard_data;
+-static int signaling, initialized;
+-
+-void amiga_clipboard_die (TrapContext *ctx)
+-{
+-	signaling = 0;
+-	write_log ("clipboard not initialized\n");
+-}
+-
+-void amiga_clipboard_init (TrapContext *ctx)
+-{
+-	signaling = 0;
+-	write_log ("clipboard initialized\n");
+-	initialized = 1;
+-}
+-
+-void amiga_clipboard_task_start (TrapContext *ctx, uaecptr data)
+-{
+-	clipboard_data = data;
+-	signaling = 1;
+-	write_log ("clipboard task init: %08x\n", clipboard_data);
+-}
+-
+-uaecptr amiga_clipboard_proc_start (TrapContext *ctx)
+-{
+-	write_log ("clipboard process init: %08x\n", clipboard_data);
+-	signaling = 1;
+-	return clipboard_data;
+-}
+-
+-void amiga_clipboard_got_data (TrapContext *ctx, uaecptr data, uae_u32 size, uae_u32 actual)
+-{
+-	if (!initialized) {
+-		write_log ("clipboard: got_data() before initialized!?\n");
+-		return;
+-	}
+-}
++// clipboard: retrodep/adm_clipboard.c (PEEKaboo)
+ 
+ // win32
+ int get_guid_target (uae_u8 *out)
+@@ -1681,11 +1644,6 @@ int parallel_direct_read_data (uae_u8 *v) { return 0; }
+ #include <paraport/ParaPort.h>
+ #endif
+ 
+-void clipboard_vsync (void) {}
+-void clipboard_reset (void) {}
+-void clipboard_unsafeperiod (void) {}
+-
+-int amiga_clipboard_want_data(TrapContext *ctx) { return 0; }
+ 
+ void statusline_updated(int monid) {}
+ void statusline_render(int monid, uae_u8 *buf, int bpp, int pitch, int width, int height, uae_u32 *rc, uae_u32 *gc, uae_u32 *bc, uae_u32 *alpha) {}

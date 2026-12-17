@@ -8,12 +8,14 @@
 
 namespace adm::core {
 
-// A one-bitplane bitmap rebuilt from the words a blit actually wrote to chip RAM.
+// A one-bitplane bitmap rebuilt from the words a blit actually wrote to chip RAM (or, for a
+// source channel, read from it).
 //
 // The words come from the core's D-write capture (AmigaEmulator::BlitWord), each carrying
-// its own destination address. That is what makes this exact rather than a reconstruction:
-// descending blits, fill mode, masked edges and line-draw blits all place themselves,
-// because the layout below is derived from the addresses rather than from write order.
+// its own destination address, or from the DMA record's blitter slots. That is what makes this
+// exact rather than a reconstruction: descending blits, fill mode, masked edges and line-draw blits
+// all place themselves, because the layout below is derived from the addresses rather than from
+// write order.
 //
 // `pixels` is one byte per pixel, row-major, `width` x `height`:
 //   0 = the blit wrote this pixel and the bit is clear
@@ -46,21 +48,39 @@ inline constexpr int kMaxDestWords = 512; // 8192 pixels wide
 
 } // namespace detail
 
-// Rebuilds the destination bitmap from a blit's captured D writes. Returns an invalid
-// image when nothing was captured or the geometry does not describe a bitmap.
-inline BlitDestImage BuildBlitDestImage(const BlitRecord& rec, const AmigaEmulator::BlitWord* words,
-                                        size_t count)
+// The modulo the blitter adds to a channel's pointer at the end of each row: 'A', 'B', 'C' or
+// 'D' (anything else is taken as D).
+inline int16_t BlitChannelModulo(const BlitRecord& rec, char channel)
+{
+    switch (channel) {
+        case 'A':
+            return static_cast<int16_t>(rec.raw.bltamod);
+        case 'B':
+            return static_cast<int16_t>(rec.raw.bltbmod);
+        case 'C':
+            return static_cast<int16_t>(rec.raw.bltcmod);
+        default:
+            return static_cast<int16_t>(rec.raw.bltdmod);
+    }
+}
+
+// Rebuilds the bitmap one channel moved from the words it put on the bus, each with its own
+// address: the D writes, or the A/B/C reads the DMA record carries (BlitSources). The layout is
+// the channel's own - the row's words plus that channel's modulo - so a source read from a
+// wider bitmap or a mask lays out the way it sits in memory. Returns an invalid image when
+// nothing was captured or the geometry does not describe a bitmap.
+inline BlitDestImage BuildBlitChannelImage(const BlitRecord& rec, char channel,
+                                           const AmigaEmulator::BlitWord* words, size_t count)
 {
     BlitDestImage img;
     if (!words || count == 0)
         return img;
 
-    // Row stride. In area mode the blitter advances D by the row's words plus BLTDMOD; in
-    // line mode BLTDMOD *is* the bitplane's row stride, since a line blit writes at most one
-    // word per row.
-    int stride = rec.lineMode ? static_cast<int>(static_cast<int16_t>(rec.raw.bltdmod))
-                              : static_cast<int>(rec.wordsPerRow) * 2 +
-                                    static_cast<int>(static_cast<int16_t>(rec.raw.bltdmod));
+    // Row stride. In area mode the blitter advances the pointer by the row's words plus the
+    // channel's modulo; in line mode the modulo *is* the bitplane's row stride (C and D are
+    // set to the plane width), since a line blit touches at most one word per row.
+    const int mod = BlitChannelModulo(rec, channel);
+    int stride = rec.lineMode ? mod : static_cast<int>(rec.wordsPerRow) * 2 + mod;
 
     uint32_t minAddr = words[0].addr, maxAddr = words[0].addr;
     for (size_t i = 1; i < count; ++i) {
@@ -110,6 +130,13 @@ inline BlitDestImage BuildBlitDestImage(const BlitRecord& rec, const AmigaEmulat
 
     img.valid = true;
     return img;
+}
+
+// Rebuilds the destination bitmap from a blit's captured D writes.
+inline BlitDestImage BuildBlitDestImage(const BlitRecord& rec, const AmigaEmulator::BlitWord* words,
+                                        size_t count)
+{
+    return BuildBlitChannelImage(rec, 'D', words, count);
 }
 
 } // namespace adm::core

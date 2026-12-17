@@ -9,6 +9,8 @@
 // with the application. Needs the PuAE core next to the executable; boots whatever Kickstart the
 // emulation folder has, or AROS.
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -90,18 +92,150 @@ json RunFor(Client& c, uint64_t frames)
     return c.Tool("run_until_frame", {{"frame", now + frames}, {"wait", true}, {"turbo", true}});
 }
 
+// Saved states through both front ends, which share the machine's store and its restore: one
+// saved by the save_state tool is restored by the console's STATE LOAD, and the other way round.
+void ExerciseSavedStates(Client& c)
+{
+    // Somewhere in chip RAM nothing is using this early in a boot. The machine is paused
+    // throughout but for the frames run below.
+    const char* const addr = "00070000";
+    const auto peek = [&]() {
+        return c.Tool("read_memory", {{"addr", addr}, {"len", 4}}).value("hex", std::string("?"));
+    };
+    const auto poke = [&](const char* hex) {
+        return c.Tool("write_memory", {{"addr", addr}, {"hex", hex}}).value("ok", false);
+    };
+    const auto sameHex = [](std::string a, const char* b) {
+        std::erase(a, ' ');
+        std::transform(a.begin(), a.end(), a.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        return a == b;
+    };
+
+    // A state is the machine at the start of the current frame, so the marker has to be a
+    // frame old before it is in one.
+    Check(poke("C0DEF00D"), "write_memory");
+    const json aged = RunFor(c, 2);
+    Check(aged.value("reached", false), "two frames on", aged.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker survives two frames", peek());
+
+    const json saved = c.Tool("save_state", {{"name", "by-tool"}});
+    Check(saved.value("ok", false), "save_state", saved.dump());
+    const json consoleSave = c.Tool("exec_console", {{"cmd", "STATE SAVE by-console"}});
+    Check(consoleSave.dump().find("Saved snapshot 'by-console'") != std::string::npos, "STATE SAVE",
+          consoleSave.dump());
+
+    const json listed = c.Tool("list_states");
+    int known = 0;
+    for (const auto& s : listed.value("states", json::array())) {
+        const std::string name = s.value("name", "");
+        known += name == "by-tool" || name == "by-console";
+    }
+    Check(known == 2, "list_states has the tool's state and the console's", listed.dump());
+    const json consoleList = c.Tool("exec_console", {{"cmd", "STATE"}});
+    Check(consoleList.dump().find("by-tool") != std::string::npos,
+          "STATE lists the state the tool saved", consoleList.dump());
+
+    Check(poke("11223344"), "overwrite the marker");
+    const json consoleLoad = c.Tool("exec_console", {{"cmd", "STATE LOAD by-tool"}});
+    Check(consoleLoad.dump().find("Restored snapshot 'by-tool'") != std::string::npos,
+          "STATE LOAD restores the state the tool saved", consoleLoad.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker is back after STATE LOAD", peek());
+
+    Check(poke("11223344"), "overwrite the marker again");
+    const json loaded = c.Tool("load_state", {{"name", "by-console"}});
+    Check(loaded.value("ok", false), "load_state restores the state the console saved",
+          loaded.dump());
+    Check(sameHex(peek(), "C0DEF00D"), "the marker is back after load_state", peek());
+
+    const json missing = c.Tool("load_state", {{"name", "never-saved"}});
+    Check(missing.contains("error"), "load_state refuses a state that does not exist",
+          missing.dump());
+
+    // The machine still runs after a restore.
+    const json after = RunFor(c, 5);
+    Check(after.value("reached", false), "the machine runs on from a restored state", after.dump());
+
+    const json removed = c.Tool("delete_state", {{"name", "by-tool"}});
+    Check(removed.value("ok", false), "delete_state", removed.dump());
+    const json consoleDelete = c.Tool("exec_console", {{"cmd", "STATE DELETE by-console"}});
+    Check(consoleDelete.dump().find("Deleted snapshot 'by-console'") != std::string::npos,
+          "STATE DELETE", consoleDelete.dump());
+    Check(c.Tool("list_states").value("states", json::array()).empty(), "no states are left");
+}
+
+// A named state restored while the frame timeline holds a frame it re-ran (goto_frame) is the
+// machine from then on. Before core::Machine the load_state tool left the timeline holding that
+// frame, and the next run put it back over the restored machine (public PR #4).
+void ExerciseLoadStateAfterSeek(Client& c)
+{
+    const char* const addr = "00070010";
+    const auto peek = [&]() {
+        std::string hex =
+            c.Tool("read_memory", {{"addr", addr}, {"len", 4}}).value("hex", std::string("?"));
+        std::erase(hex, ' ');
+        std::transform(hex.begin(), hex.end(), hex.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        return hex;
+    };
+    const auto poke = [&](const char* hex) {
+        return c.Tool("write_memory", {{"addr", addr}, {"hex", hex}}).value("ok", false);
+    };
+
+    // Recording starts with the main loop's next pass, so the reply to this still says false.
+    c.Tool("get_frame_history", {{"record", true}});
+    // Frames for the timeline, the marker's long clear in all of them.
+    Check(poke("00000000"), "clear the marker");
+    const json clear = RunFor(c, 10);
+    Check(clear.value("reached", false), "ten recorded frames", clear.dump());
+    const json before = c.Tool("get_frame_history");
+    const uint64_t seekTo = before.value("newestFrame", uint64_t{0});
+    Check(!before.value("empty", true) && seekTo > before.value("oldestFrame", uint64_t{0}),
+          "the timeline holds frames", before.dump().substr(0, 300));
+
+    // The marker, a frame old, in a saved state.
+    Check(poke("C0DEF00D"), "write the marker");
+    const json aged = RunFor(c, 2);
+    Check(aged.value("reached", false), "two frames on", aged.dump());
+    const json saved = c.Tool("save_state", {{"name", "after-seek"}});
+    Check(saved.value("ok", false), "save_state", saved.dump());
+
+    // Back to a frame from before the marker: the timeline now holds the frame it re-ran.
+    const json seek = c.Tool("goto_frame", {{"frame", seekTo}});
+    Check(seek.value("ok", false), "goto_frame", seek.dump());
+    Check(peek() == "00000000", "the seek put the machine back before the marker", peek());
+
+    const json loaded = c.Tool("load_state", {{"name", "after-seek"}});
+    Check(loaded.value("ok", false), "load_state after the seek", loaded.dump());
+    Check(peek() == "C0DEF00D", "the marker is back after load_state", peek());
+    const json ran = RunFor(c, 3);
+    Check(ran.value("reached", false), "three frames on from the restored state", ran.dump());
+    Check(peek() == "C0DEF00D",
+          "the restored state holds once the machine runs (not the seek's frame)", peek());
+
+    c.Tool("delete_state", {{"name", "after-seek"}});
+    c.Tool("get_frame_history", {{"record", false}});
+}
+
 void Exercise(Client& c)
 {
     Check(c.Status("/tools", false) == 401, "GET /tools without the token is refused");
     const json tools = c.GetJson("/tools");
     bool hasShutdown = false;
     bool hasBreakpoints = false;
+    bool hasWindowTools = false;
     for (const auto& t : tools.is_array() ? tools : json::array()) {
         hasShutdown |= t.value("name", "") == "shutdown";
         hasBreakpoints |= t.value("name", "") == "add_breakpoint";
+        hasWindowTools |= t.value("name", "") == "list_windows";
     }
     Check(hasShutdown && hasBreakpoints, "the manifest lists shutdown and add_breakpoint",
           std::to_string(tools.is_array() ? tools.size() : 0) + " tools");
+    // Peekaboo's own windows are not here, and a tool that works on them says so.
+    Check(!hasWindowTools, "the manifest leaves out the window tools");
+    const json windows = c.Tool("list_windows");
+    Check(windows.value("error", std::string()).find("peekaboo-headless") != std::string::npos,
+          "a window tool says this program has no windows", windows.dump());
 
     const json start = c.Tool("start");
     Check(start.value("ok", false) && start.value("running", false), "start", start.dump());
@@ -159,6 +293,25 @@ void Exercise(Client& c)
 
     const json console = c.Tool("exec_console", {{"cmd", "r"}});
     Check(console.dump().find("PC") != std::string::npos, "exec_console runs a command");
+
+    // What the application kept in its windows, reached here through the same core code: the
+    // CPU profile, the logs, frame history and Paula.
+    const json trace = c.Tool("set_cpu_trace", {{"enabled", true}});
+    Check(trace.value("cpuTrace", false), "set_cpu_trace", trace.dump());
+    // Stepped, not run in turbo: turbo suppresses the trace.
+    c.Tool("step_frame", {{"count", 2}});
+    const json profile = c.Tool("get_profile", {{"view", "instructions"}, {"limit", 8}});
+    Check(profile.value("available", false) &&
+              !profile.value("instructions", json::array()).empty(),
+          "get_profile ranks the traced instructions", profile.dump().substr(0, 300));
+    c.Tool("set_cpu_trace", {{"enabled", false}});
+    for (const char* name : {"get_blitter_log", "get_disk_log", "get_frame_history",
+                             "get_paula_state", "get_checkpoints"}) {
+        const json r = c.Tool(name);
+        Check(!r.contains("error"), std::string(name) + " answers", r.dump().substr(0, 300));
+    }
+    ExerciseSavedStates(c);
+    ExerciseLoadStateAfterSeek(c);
 }
 
 } // namespace

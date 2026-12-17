@@ -2,7 +2,10 @@
 
 #include <string>
 
+#include <fmt/format.h>
+
 #include "AmigaEmulator.h"
+#include "McpAgentTools.h"
 
 namespace adm::core {
 
@@ -19,8 +22,29 @@ void MachineRunControl::NotifyWillRun()
 
 void MachineRunControl::NotifyPaused()
 {
+    // Paused by any other route while a Copper step was still waiting: disarm it, or the next
+    // run would stop on a Copper instruction nobody asked for.
+    if (m_copperStepDeadline) {
+        m_copperStepDeadline.reset();
+        if (m_emulator && IsRunning())
+            m_emulator->ArmCopperStep(false);
+    }
     if (onPaused)
         onPaused();
+}
+
+bool MachineRunControl::StepCopper()
+{
+    if (!(m_isPaused && IsRunning()) || !m_emulator->HasCopperStep())
+        return false;
+    NotifyWillRun();
+    m_emulator->ArmCopperStep(true);
+    m_copperStepDeadline = m_emulator->GetTotalFrameCount() + kCopperStepMaxFrames;
+    // Step over a breakpoint the CPU is sitting on, as any resume does.
+    m_emulator->ArmDebugTrace();
+    m_runIsStepOver = true; // a transient run, like step-over's run to return
+    m_isPaused = false;
+    return true;
 }
 
 void MachineRunControl::NotifyMachineRan()
@@ -199,6 +223,52 @@ void MachineRunControl::StepInstruction()
     }
 }
 
+bool MachineRunControl::IsCpuStopped() const
+{
+    core::CpuExtendedState ext;
+    return m_emulator && m_emulator->HasCpuExtState() && m_emulator->GetCpuExtState(ext) &&
+           ext.stopped;
+}
+
+bool MachineRunControl::FreezeCartridge(std::string& message)
+{
+    if (!m_emulator || !IsRunning()) {
+        message = "no machine is running";
+        return false;
+    }
+    if (!m_emulator->FreezeCartridge(&message))
+        return false;
+    message = m_emulator->GetCartridgeName();
+    if (m_isPaused)
+        TogglePause();
+    return true;
+}
+
+bool MachineRunControl::StepInstructionOrWake()
+{
+    if (!(m_isPaused && IsRunning()))
+        return false;
+    adm::AmigaEmulator::CpuState st{};
+    if (!IsCpuStopped() || !CoreVersionAtLeast(m_emulator->GetCoreVersion(), 1, 118) ||
+        !m_emulator->GetCpuState(st)) {
+        StepInstruction();
+        return false;
+    }
+    // 1540's "fx": run until the first instruction outside the STOP itself. Nothing executes
+    // until an interrupt (or a reset) ends the STOP, and the first instruction after that is
+    // the handler's - the stop lands before it runs.
+    NotifyWillRun();
+    std::string output;
+    if (!m_emulator->ExecuteDebugCommand(fmt::format("fx {:x} {:x}", st.pc, st.pc + 4), output)) {
+        StepInstruction();
+        return false;
+    }
+    m_emulator->ArmDebugTrace();
+    m_runIsStepOver = true; // a transient run to the wake-up, like a step over of a call
+    m_isPaused = false;
+    return true;
+}
+
 bool MachineRunControl::StepOver()
 {
     if (!(m_isPaused && IsRunning()))
@@ -237,6 +307,56 @@ bool MachineRunControl::StepOver()
     m_runIsStepOver = true; // transient run-to-return, not a sustained Play
     m_isPaused = false;
     return true;
+}
+
+std::string MachineRunControl::StepOut()
+{
+    if (!IsRunning())
+        return "the emulator is not running";
+    if (!m_isPaused)
+        return "pause the machine first";
+    if (!CoreVersionAtLeast(m_emulator->GetCoreVersion(), 1, 119))
+        return "step out needs core 1.119.0 or later";
+    adm::AmigaEmulator::CpuState st{};
+    if (!m_emulator->GetCpuState(st))
+        return "the CPU state is unavailable";
+    // A7 is the stack in use, the supervisor stack in supervisor mode: a return that pops this
+    // frame runs at this A7 or above, and in the same mode.
+    const bool supervisor = (st.sr & 0x2000) != 0;
+    NotifyWillRun();
+    std::string output;
+    if (!m_emulator->ExecuteDebugCommand(fmt::format("fu {:x} {}", st.a[7], supervisor ? 1 : 0),
+                                         output))
+        return "the step could not be armed";
+    m_emulator->ArmDebugTrace();
+    m_runIsStepOver = true; // a transient run to the return, like a step over of a call
+    m_isPaused = false;
+    return {};
+}
+
+std::string MachineRunControl::StepOutOfRom()
+{
+    if (!IsRunning())
+        return "the emulator is not running";
+    if (!m_isPaused)
+        return "pause the machine first";
+    if (!CoreVersionAtLeast(m_emulator->GetCoreVersion(), 1, 118))
+        return "running out of ROM needs core 1.118.0 or later";
+    adm::AmigaEmulator::CpuState st{};
+    if (!m_emulator->GetCpuState(st))
+        return "the CPU state is unavailable";
+    constexpr uint32_t kRomStart = 0xF80000, kRomEnd = 0x1000000;
+    if (st.pc < kRomStart || st.pc >= kRomEnd)
+        return fmt::format("the PC (${:08X}) is not in Kickstart ROM ($F80000-$FFFFFF)", st.pc);
+    NotifyWillRun();
+    std::string output;
+    // 1540's "fx": run until the PC leaves [start, end).
+    if (!m_emulator->ExecuteDebugCommand(fmt::format("fx {:x} {:x}", kRomStart, kRomEnd), output))
+        return "the run could not be armed";
+    m_emulator->ArmDebugTrace();
+    m_runIsStepOver = true;
+    m_isPaused = false;
+    return {};
 }
 
 bool MachineRunControl::ResumeForStep()
@@ -292,17 +412,37 @@ bool MachineRunControl::Step()
 void MachineRunControl::HandlePostStepStop()
 {
     bool breakPending = m_emulator->IsDebugBreakPending();
+    // A Copper step that landed on this break owns it, even if a log-mode watchpoint fired on
+    // the same one (the filter still runs, so that hit is still logged).
+    const bool copperStepLanded = m_copperStepDeadline && m_emulator->IsCopperHeld();
     // A log-mode watchpoint records its hit and keeps running: breaking on every access would
     // make a wide read watchpoint unusable. Re-arm the trace exactly as a manual resume does, so
     // the machine continues cleanly instead of stuttering on the break.
-    if (breakPending && debugBreakFilter && debugBreakFilter()) {
+    if (breakPending && debugBreakFilter && debugBreakFilter() && !copperStepLanded) {
         breakPending = false;
         ArmTraceIfAble();
     }
     const bool frameTargetHit =
         m_runUntilFrame && m_emulator->GetTotalFrameCount() >= *m_runUntilFrame;
-    if (!breakPending && !frameTargetHit)
+    const bool copperStepExpired = !breakPending && m_copperStepDeadline &&
+                                   m_emulator->GetTotalFrameCount() >= *m_copperStepDeadline;
+    if (!breakPending && !frameTargetHit && !copperStepExpired)
         return;
+
+    // Settle a Copper step before NotifyPaused() disarms it: either the core says the Copper
+    // completed an instruction, or the step ran out of frames.
+    if (m_copperStepDeadline) {
+        adm::AmigaEmulator::CopperStepHit hit;
+        if (m_emulator->ConsumeCopperStepHit(hit)) {
+            m_lastCopperStep = {
+                m_lastCopperStep.seq + 1, false, hit.ip, hit.ir0, hit.ir1, hit.vpos, hit.hpos};
+        } else if (copperStepExpired) {
+            const uint64_t seq = m_lastCopperStep.seq + 1;
+            m_lastCopperStep = CopperStepReport{};
+            m_lastCopperStep.seq = seq;
+            m_lastCopperStep.gaveUp = true;
+        }
+    }
 
     CancelRunUntilFrame();
     m_isPaused = true;

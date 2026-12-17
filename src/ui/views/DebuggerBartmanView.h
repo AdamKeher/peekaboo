@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <imgui.h>
+
 #include "../../core/AmigaEmulator.h"
 #include "AddressActions.h"
 
@@ -36,6 +38,11 @@ public:
     // the opt-in to user preferences.
     void SetOnSupportChanged(std::function<void(bool)> cb) { m_onSupportChanged = std::move(cb); }
 
+    // Paints what the program drew with Bartman's debug_rect(), debug_filled_rect() and
+    // debug_text() (core 1.116.0) over the emulator picture in [screenMin, screenMax]. Runs
+    // whether or not this window is open; the window's checkbox switches it off.
+    void DrawScreenOverlay(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax);
+
 private:
     using DebugResource = adm::AmigaEmulator::DebugResource;
 
@@ -62,6 +69,11 @@ private:
                       uint64_t emuFrame);
 
     void DrawAddress(const char* label, uint32_t addr, uint32_t size);
+    void DrawDrawingSection(adm::AmigaEmulator& emu);
+
+    // Debug drawing: shown on the emulator screen unless switched off here (session only).
+    bool m_showDrawing = true;
+    adm::core::bartdraw::Snapshot m_draw;
 
     EmulatorView* m_emulatorView;
     bool m_open = false;

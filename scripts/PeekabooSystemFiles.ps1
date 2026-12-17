@@ -1,11 +1,22 @@
 # Dot-sourced by package_peekaboo.ps1 (a public package) and export_public.ps1 (the public
 # source): neither may carry a copyrighted Amiga system file.
 
+# The files Peekaboo ships on purpose though their names say ROM, by SHA-1 - the bytes, so a
+# Kickstart renamed to one of these names is still caught. See assets/cartridges/README.md.
+$ShippedRomSha1 = @{
+    # assets/cartridges/action-replay-5.rom: Action Replay 5 v5.2.0, the built-in freezer cartridge
+    "43CCD1A54FE1A903366EEA040B77A5F72FA233AF" = "Action Replay 5"
+}
+
 # What a file is, if it is an Amiga system file: by name, then by content - a Kickstart's header
 # (plain or Amiga Forever's encrypted one) at a Kickstart's size, or an ADF whose volume is a
 # Workbench disk. $null for anything else.
 function Get-SystemFileKind([IO.FileInfo]$f) {
     $n = $f.Name.ToLowerInvariant()
+    if ($n.EndsWith(".rom") -and
+        $ShippedRomSha1.ContainsKey((Get-FileHash -Algorithm SHA1 -LiteralPath $f.FullName).Hash)) {
+        return $null
+    }
     if ($n.EndsWith(".key")) { return "a ROM key" }
     if ($n -match '\.(hdf|hdz|vhd)$') { return "a hardfile" }
     # The presets' names (kick34005.A500) and Amiga Forever's / TOSEC's .rom - not "Kickstart Disk

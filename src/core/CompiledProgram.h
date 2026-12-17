@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "ElfHunkMap.h"
@@ -10,9 +12,9 @@
 #include <map>
 #include <vector>
 
-namespace adm::ui {
-class EmulatorView;
-} // namespace adm::ui
+namespace adm {
+class AmigaEmulator;
+}
 
 namespace adm::core {
 
@@ -66,8 +68,20 @@ public:
     CompiledProgram(const CompiledProgram&) = delete;
     CompiledProgram& operator=(const CompiledProgram&) = delete;
 
-    /// Both are owned by Application and outlive this object; the view may be null.
-    void Init(ui::EmulatorView* emulatorView, PeekabooHttpServer* httpServer);
+    /// What this reaches the machine through. Any may be null: no machine, nothing to boot.
+    struct Ops
+    {
+        std::function<AmigaEmulator*()> emulator;
+        std::function<bool()> isRunning;
+        std::function<bool()> isPaused;
+        /// Boot an executable wrapped in a bootable ADF (RunViaBootableAdf).
+        std::function<bool(const std::vector<uint8_t>& exe, const std::string& name,
+                           std::string& error)>
+            runExecutable;
+    };
+
+    /// `httpServer` (the /api/status answer) may be null: peekaboo-headless has none.
+    void Init(Ops ops, PeekabooHttpServer* httpServer);
 
     /**
      * @brief Boot a compiled executable by wrapping it in a bootable ADF.
@@ -78,6 +92,19 @@ public:
 
     /// Parse the sibling .elf for @p programPath, replacing whatever was loaded before.
     void LoadDebugInfo(const std::string& programPath);
+
+    /**
+     * @brief The debug info a hunk executable carries itself - HUNK_SYMBOL labels and
+     *        HUNK_DEBUG "LINE" blocks (vasm -linedebug, vlink, SAS/C) - for a program with no
+     *        sibling .elf.
+     *
+     * `placed` puts each hunk where load_binary laid it out; empty, the seglist places them
+     * once the program runs. False, with the reason in `summary`, when the file has neither
+     * labels nor line blocks; nothing loaded before is touched then. On success `summary` says
+     * what was loaded.
+     */
+    bool LoadHunkDebugInfo(std::span<const uint8_t> exe, const std::vector<uint32_t>& placed,
+                           std::string& summary);
 
     /// Drop the parsed debug info. For when a manually booted disk replaces the target.
     void ClearDebugInfo();
@@ -166,7 +193,9 @@ public:
     }
 
 private:
-    ui::EmulatorView* m_emulatorView = nullptr;
+    AmigaEmulator* Emu() const { return m_ops.emulator ? m_ops.emulator() : nullptr; }
+
+    Ops m_ops;
     PeekabooHttpServer* m_httpServer = nullptr;
 
     // Debug metadata for a local compile-and-run target.

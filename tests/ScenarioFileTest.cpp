@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 
 #include "core/FrameInputCodec.h"
 #include "core/ScenarioFile.h"
@@ -23,6 +26,65 @@ FrameInput MakeInput(uint16_t seed)
     in.keyEvents.push_back({static_cast<uint16_t>(seed % 7), (seed & 1) != 0});
     in.keyEvents.push_back({static_cast<uint16_t>(seed % 11), (seed & 2) != 0});
     return in;
+}
+
+// MakeInput plus both ports' sticks and a light pen.
+FrameInput MakePortInput(uint16_t seed)
+{
+    FrameInput in = MakeInput(seed);
+    for (int port = 0; port < FrameInput::kAnalogPorts; ++port)
+        for (int axis = 0; axis < FrameInput::kAnalogAxes; ++axis)
+            in.analog[port][axis] =
+                static_cast<int16_t>((seed * 131 + port * 4 + axis) % 65535 - 32767);
+    in.pen = FrameInput::Pen{(seed % 100) / 99.0, 0.25 + (seed % 7) / 13.0, (seed & 4) == 0,
+                             (seed & 8) != 0};
+    return in;
+}
+
+// Version 1 of the record, written out by hand from the layout FrameInputCodec.h documents -
+// not through WriteFrameInput, which only writes the current version.
+void WriteVersion1(std::vector<uint8_t>& out, const FrameInput& in)
+{
+    auto put16 = [&out](uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v));
+        out.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto put32 = [&](uint32_t v) {
+        put16(static_cast<uint16_t>(v));
+        put16(static_cast<uint16_t>(v >> 16));
+    };
+    put16(in.joypad[0]);
+    put16(in.joypad[1]);
+    put16(static_cast<uint16_t>(in.mouseDeltaX));
+    put16(static_cast<uint16_t>(in.mouseDeltaY));
+    out.push_back(in.mouseButtons);
+    put32(static_cast<uint32_t>(in.keysDown.size()));
+    for (uint16_t k : in.keysDown)
+        put16(k);
+    put32(static_cast<uint32_t>(in.keyEvents.size()));
+    for (const auto& ev : in.keyEvents) {
+        put16(ev.key);
+        out.push_back(ev.down ? 1 : 0);
+    }
+}
+
+void PutChunk(std::vector<uint8_t>& out, const char* tag, const std::vector<uint8_t>& body)
+{
+    out.insert(out.end(), tag, tag + 4);
+    for (int i = 0; i < 8; ++i)
+        out.push_back(static_cast<uint8_t>(uint64_t(body.size()) >> (8 * i)));
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+std::filesystem::path SourceRoot()
+{
+    for (auto dir = std::filesystem::current_path(); !dir.empty(); dir = dir.parent_path()) {
+        if (std::filesystem::exists(dir / "tests" / "smoke" / "fixtures" / "boot-a500-pal.pkscn"))
+            return dir;
+        if (dir == dir.parent_path())
+            break;
+    }
+    return {};
 }
 
 bool SameInput(const FrameInput& a, const FrameInput& b)
@@ -81,9 +143,144 @@ TEST(FrameInputCodecTest, RoundTripsEveryField)
 
     ByteReader r(bytes.data(), bytes.size());
     FrameInput restored;
-    ASSERT_TRUE(ReadFrameInput(r, restored));
+    ASSERT_TRUE(ReadFrameInput(r, restored, kFrameInputVersion));
     EXPECT_EQ(r.Remaining(), 0u);
     EXPECT_TRUE(SameInput(original, restored));
+    EXPECT_TRUE(original == restored);
+}
+
+TEST(FrameInputCodecTest, RoundTripsTheSticksAndThePen)
+{
+    for (uint16_t seed : {1, 7, 12, 99, 1234, 65535}) {
+        SCOPED_TRACE(seed);
+        const FrameInput original = MakePortInput(seed);
+        std::vector<uint8_t> bytes;
+        WriteFrameInput(bytes, original);
+
+        ByteReader r(bytes.data(), bytes.size());
+        FrameInput restored;
+        ASSERT_TRUE(ReadFrameInput(r, restored, kFrameInputVersion));
+        EXPECT_EQ(r.Remaining(), 0u);
+        EXPECT_TRUE(original == restored);
+        ASSERT_TRUE(restored.pen.has_value());
+        // Bit for bit: a replayed pen has to land on the pixel the live one did.
+        EXPECT_EQ(restored.pen->u, original.pen->u);
+        EXPECT_EQ(restored.pen->v, original.pen->v);
+    }
+    // A stick with only one port deflected, and a pen with neither stick.
+    FrameInput oneStick;
+    oneStick.analog[1][2] = -32767;
+    FrameInput penOnly;
+    penOnly.pen = FrameInput::Pen{0.0, 1.0, false, true};
+    for (const FrameInput& original : {oneStick, penOnly}) {
+        std::vector<uint8_t> bytes;
+        WriteFrameInput(bytes, original);
+        ByteReader r(bytes.data(), bytes.size());
+        FrameInput restored;
+        ASSERT_TRUE(ReadFrameInput(r, restored, kFrameInputVersion));
+        EXPECT_TRUE(original == restored);
+    }
+}
+
+// Most frames have no stick deflected and no pen: they cost one byte over version 1.
+TEST(FrameInputCodecTest, AFrameWithoutSticksOrPenCostsOneByte)
+{
+    const FrameInput in = MakeInput(321);
+    std::vector<uint8_t> v1, v2;
+    WriteVersion1(v1, in);
+    WriteFrameInput(v2, in);
+    ASSERT_EQ(v2.size(), v1.size() + 1);
+    EXPECT_TRUE(std::equal(v1.begin(), v1.end(), v2.begin()));
+    EXPECT_EQ(v2.back(), 0);
+
+    FrameInput withPen = in;
+    withPen.pen = FrameInput::Pen{};
+    std::vector<uint8_t> v2Pen;
+    WriteFrameInput(v2Pen, withPen);
+    EXPECT_EQ(v2Pen.size(), v1.size() + 1 + 17);
+    FrameInput withStick = in;
+    withStick.analog[0][0] = 1;
+    std::vector<uint8_t> v2Stick;
+    WriteFrameInput(v2Stick, withStick);
+    EXPECT_EQ(v2Stick.size(), v1.size() + 1 + 16);
+}
+
+// What every recording made before the sticks and pen were recorded holds.
+TEST(FrameInputCodecTest, ReadsAVersion1Record)
+{
+    std::vector<uint8_t> bytes;
+    for (uint16_t seed : {3, 40, 999})
+        WriteVersion1(bytes, MakeInput(seed));
+
+    ByteReader r(bytes.data(), bytes.size());
+    for (uint16_t seed : {3, 40, 999}) {
+        SCOPED_TRACE(seed);
+        // Read into a frame that already holds sticks and a pen: version 1 says there were none.
+        FrameInput restored = MakePortInput(77);
+        ASSERT_TRUE(ReadFrameInput(r, restored, 1));
+        EXPECT_TRUE(restored == MakeInput(seed));
+        EXPECT_FALSE(restored.pen.has_value());
+        EXPECT_EQ(restored.analog[1][0], 0);
+    }
+    EXPECT_EQ(r.Remaining(), 0u);
+}
+
+TEST(FrameInputCodecTest, RejectsAVersionItDoesNotKnow)
+{
+    std::vector<uint8_t> bytes;
+    WriteFrameInput(bytes, MakeInput(8));
+    for (uint32_t version : {0u, kFrameInputVersion + 1, 0xFFFFFFFFu}) {
+        ByteReader r(bytes.data(), bytes.size());
+        FrameInput restored;
+        EXPECT_FALSE(ReadFrameInput(r, restored, version)) << version;
+    }
+}
+
+TEST(FrameInputCodecTest, RejectsUnknownFlagsAndAnImplausiblePen)
+{
+    const FrameInput base = MakeInput(11);
+    std::vector<uint8_t> v1;
+    WriteVersion1(v1, base);
+    const size_t flagsAt = v1.size();
+
+    auto reads = [](const std::vector<uint8_t>& bytes) {
+        ByteReader r(bytes.data(), bytes.size());
+        FrameInput restored;
+        return ReadFrameInput(r, restored, kFrameInputVersion);
+    };
+
+    FrameInput withPen = base;
+    withPen.pen = FrameInput::Pen{0.5, 0.5, true, true};
+    std::vector<uint8_t> good;
+    WriteFrameInput(good, withPen);
+    ASSERT_TRUE(reads(good));
+
+    // A flag bit this version does not know means bytes it cannot size.
+    std::vector<uint8_t> bytes = good;
+    bytes[flagsAt] |= 0x04;
+    EXPECT_FALSE(reads(bytes));
+    bytes = good;
+    bytes.back() |= 0x80; // the pen's own flags
+    EXPECT_FALSE(reads(bytes));
+
+    // u is the 8 bytes after the flags: not a number, past the edge, below it.
+    for (double u : {std::numeric_limits<double>::quiet_NaN(),
+                     std::numeric_limits<double>::infinity(), 1.5, -0.25}) {
+        SCOPED_TRACE(u);
+        FrameInput bad = withPen;
+        bad.pen->u = u;
+        std::vector<uint8_t> b;
+        WriteFrameInput(b, bad);
+        EXPECT_FALSE(reads(b));
+    }
+
+    // The flags promise axes that are not there.
+    FrameInput withStick = base;
+    withStick.analog[0][1] = 99;
+    std::vector<uint8_t> stick;
+    WriteFrameInput(stick, withStick);
+    stick.resize(stick.size() - 3);
+    EXPECT_FALSE(reads(stick));
 }
 
 TEST(FrameInputCodecTest, RoundTripsAnEmptyFrame)
@@ -94,8 +291,9 @@ TEST(FrameInputCodecTest, RoundTripsAnEmptyFrame)
 
     ByteReader r(bytes.data(), bytes.size());
     FrameInput restored;
-    ASSERT_TRUE(ReadFrameInput(r, restored));
+    ASSERT_TRUE(ReadFrameInput(r, restored, kFrameInputVersion));
     EXPECT_TRUE(SameInput(original, restored));
+    EXPECT_TRUE(original == restored);
 }
 
 TEST(FrameInputCodecTest, RejectsATruncatedRecord)
@@ -106,7 +304,7 @@ TEST(FrameInputCodecTest, RejectsATruncatedRecord)
 
     ByteReader r(bytes.data(), bytes.size());
     FrameInput restored;
-    EXPECT_FALSE(ReadFrameInput(r, restored));
+    EXPECT_FALSE(ReadFrameInput(r, restored, kFrameInputVersion));
 }
 
 // A corrupt count must not be believed: reserving on it is how a malformed file turns into
@@ -123,7 +321,7 @@ TEST(FrameInputCodecTest, RejectsAnImplausibleKeyCount)
 
     ByteReader r(bytes.data(), bytes.size());
     FrameInput restored;
-    EXPECT_FALSE(ReadFrameInput(r, restored));
+    EXPECT_FALSE(ReadFrameInput(r, restored, kFrameInputVersion));
 }
 
 TEST(ScenarioFileTest, RoundTripsManifestInputAndGolden)
@@ -354,6 +552,111 @@ TEST(ScenarioFileTest, MachineMatchRefusesADifferentMachine)
     otherMedia.media[0].name = "something_else.adf";
     EXPECT_FALSE(scn.MachineMatches(otherMedia, why));
     EXPECT_NE(why.find("something_else.adf"), std::string::npos) << why;
+}
+
+// A pen or a stick recorded in a port means nothing to a machine with something else there.
+TEST(ScenarioFileTest, MachineMatchRefusesADifferentPortDevice)
+{
+    ScenarioFile scn = MakeScenario(2, false);
+    scn.manifest.portDevices[1] = PortDevice::LightPen;
+    std::string why;
+
+    ScenarioManifest plain = scn.manifest;
+    plain.portDevices[1] = PortDevice::Default;
+    EXPECT_FALSE(scn.MachineMatches(plain, why));
+    EXPECT_NE(why.find("port 1"), std::string::npos) << why;
+    EXPECT_NE(why.find("Light pen"), std::string::npos) << why;
+
+    ScenarioManifest same = scn.manifest;
+    same.analogMouse.stick = AnalogMouseStick::Both; // not part of the match
+    EXPECT_TRUE(scn.MachineMatches(same, why)) << why;
+}
+
+// The ports' devices and the analog stick mouse go in the manifest, in configure_input's
+// spelling, and the sticks and pen in every frame's input.
+TEST(ScenarioFileTest, RoundTripsPortDevicesAndTheirInput)
+{
+    ScenarioFile original = MakeScenario(9, true);
+    original.manifest.portDevices[1] = PortDevice::LightGun;
+    original.manifest.analogMouse = {AnalogMouseStick::Right, 15, 150, 70};
+    for (size_t i = 0; i < original.input.size(); ++i)
+        if (i % 3 != 1)
+            original.input[i] = MakePortInput(static_cast<uint16_t>(i * 5 + 2));
+    const std::vector<uint8_t> bytes = original.Serialize();
+    ASSERT_GE(bytes.size(), 8u);
+    EXPECT_EQ(bytes[4], ScenarioFile::kVersion);
+
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_NE(text.find(R"("portDevices":{"port0":"Default","port1":"Lightgun"})"),
+              std::string::npos);
+
+    ScenarioFile restored;
+    std::string error;
+    ASSERT_TRUE(restored.Deserialize(bytes.data(), bytes.size(), error)) << error;
+    EXPECT_EQ(restored.manifest.portDevices[0], PortDevice::Default);
+    EXPECT_EQ(restored.manifest.portDevices[1], PortDevice::LightGun);
+    EXPECT_TRUE(restored.manifest.analogMouse == original.manifest.analogMouse);
+    ASSERT_EQ(restored.input.size(), original.input.size());
+    for (size_t i = 0; i < original.input.size(); ++i)
+        EXPECT_TRUE(restored.input[i] == original.input[i]) << "frame " << i;
+
+    // A machine with nothing plugged in writes no port keys at all.
+    const std::vector<uint8_t> plain = MakeScenario(2, false).Serialize();
+    const std::string plainText(plain.begin(), plain.end());
+    EXPECT_EQ(plainText.find("portDevices"), std::string::npos);
+    EXPECT_EQ(plainText.find("analogMouse"), std::string::npos);
+}
+
+// A version 1 file - INPT records without sticks or pen, a manifest without port devices -
+// loads, every frame's input as it was written.
+TEST(ScenarioFileTest, ReadsAVersion1File)
+{
+    std::vector<uint8_t> bytes = {'P', 'K', 'S', 'C', 1, 0, 0, 0};
+    const std::string manifest =
+        R"({"created":"2026-09-04T19:40:00Z","model":"a500","videoStandard":"PAL",)"
+        R"("videoResolution":"Hires","frameCount":5,"seed":"coldboot","media":[]})";
+    PutChunk(bytes, "MANI", std::vector<uint8_t>(manifest.begin(), manifest.end()));
+    std::vector<uint8_t> input;
+    for (uint16_t i = 0; i < 5; ++i)
+        WriteVersion1(input, MakeInput(static_cast<uint16_t>(i * 3 + 4)));
+    PutChunk(bytes, "INPT", input);
+
+    ScenarioFile scn;
+    std::string error;
+    ASSERT_TRUE(scn.Deserialize(bytes.data(), bytes.size(), error)) << error;
+    ASSERT_EQ(scn.input.size(), 5u);
+    for (uint16_t i = 0; i < 5; ++i)
+        EXPECT_TRUE(scn.input[i] == MakeInput(static_cast<uint16_t>(i * 3 + 4))) << i;
+    EXPECT_EQ(scn.manifest.portDevices[1], PortDevice::Default);
+    EXPECT_TRUE(scn.manifest.analogMouse == AnalogMouseConfig{});
+
+    // Read as version 2, the same records are one byte short each: refused, not misread.
+    bytes[4] = 2;
+    EXPECT_FALSE(scn.Deserialize(bytes.data(), bytes.size(), error));
+}
+
+// A scenario the version 1 writer made has to keep loading. The smoke suite's boot scenario was
+// one until its re-bless on core 1.134.9 wrote it as version 2; boot-a500-pal-v1.pkscn is that
+// version 1 file as it was, kept for this test only.
+TEST(ScenarioFileTest, TheCommittedVersion1FixtureStillLoads)
+{
+    const auto root = SourceRoot();
+    if (root.empty())
+        GTEST_SKIP() << "tests/smoke/fixtures not found from the working directory";
+    const auto path = root / "tests" / "smoke" / "fixtures" / "boot-a500-pal-v1.pkscn";
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in),
+                                     std::istreambuf_iterator<char>()};
+    ASSERT_GE(bytes.size(), 8u);
+    ASSERT_EQ(bytes[4], 1) << "boot-a500-pal-v1.pkscn must stay a version 1 file";
+
+    ScenarioFile scn;
+    std::string error;
+    ASSERT_TRUE(scn.Deserialize(bytes.data(), bytes.size(), error)) << error;
+    EXPECT_GT(scn.input.size(), 0u);
+    EXPECT_EQ(scn.golden.frames.size(), scn.input.size());
+    for (const FrameInput& frame : scn.input)
+        EXPECT_FALSE(frame.pen.has_value());
 }
 
 // The core version is recorded so a divergence can be explained, not so a replay can be

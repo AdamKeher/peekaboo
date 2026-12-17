@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "Constants.h"
+#include "CpuWaits.h"
 
 namespace adm::core::copraster {
 
@@ -145,6 +146,7 @@ void Build(const Input& in, const RasterFrameMap& map, const Palette& pal, const
 {
     out.copperCells = 0;
     out.dmaCells = 0;
+    out.cpuWaitCells = 0;
 
     if (!map.valid || map.rasterCC <= 0 || map.rasterLines <= 0) {
         out.width = 0;
@@ -260,6 +262,28 @@ void Build(const Input& in, const RasterFrameMap& map, const Palette& pal, const
                 const uint32_t col = Shade(pal.channel[type], ExtraShade(type, r->extra));
                 out.pixels[i] = BlendOver(out.pixels[i], col);
                 ++out.dmaCells;
+            }
+        }
+    }
+
+    // --- Pass B2: where the CPU waited for the bus. --------------------------------------------
+    // Opaque, in the colour of the channel that held the slot, so with the DMA layer off the
+    // frame shows nothing but the CPU's stalls and who caused each one.
+    if (opt.showCpuWaits && in.cpuWaitMap && in.cpuWaitStride > 0) {
+        const int lines = std::min(h, in.cpuWaitLines);
+        for (int line = 0; line < lines; ++line) {
+            const int cols = std::min({w, in.cpuWaitStride, out.LineCCAt(line)});
+            const uint8_t* row = &in.cpuWaitMap[static_cast<size_t>(line) * in.cpuWaitStride];
+            for (int cc = 0; cc < cols; ++cc) {
+                const uint8_t owner = row[cc];
+                if (owner == 0)
+                    continue;
+                const int type = cpuwait::OwnerDmaRecordType(owner);
+                const uint32_t col = (type > 0 && type < kDmaTypeMax) ? pal.channel[type] : 0;
+                const size_t i = idx(line, cc);
+                out.cells[i].cpuWaitOwner = owner;
+                out.pixels[i] = WithAlpha(col != 0 ? col : PackRGBA(255, 64, 64, 255), 255u);
+                ++out.cpuWaitCells;
             }
         }
     }

@@ -15,6 +15,7 @@ void FloppyDiskView::Open(Mode mode)
     m_isOpen = true;
     m_mode = mode;
     m_forceTabSelect = true;
+    m_writeSourceTime = -1.0; // resolve on the first frame drawn
 
     if (mode == Mode::Write) {
         // Refresh cached data
@@ -217,6 +218,15 @@ void FloppyDiskView::RefreshWriteSource()
         m_writeDocId = 0; // the pinned document is gone; follow the active one again
 }
 
+void FloppyDiskView::RefreshWriteSourceIfDue()
+{
+    const double now = ImGui::GetTime();
+    if (m_writeSourceTime >= 0.0 && now - m_writeSourceTime < 0.25)
+        return;
+    m_writeSourceTime = now;
+    RefreshWriteSource();
+}
+
 // The NDOS scan behind "Fast write" walks every block of the image, so it is pulled only when
 // the selection changes and once more immediately before a write - never per frame.
 void FloppyDiskView::RefreshWriteSelection()
@@ -231,9 +241,6 @@ void FloppyDiskView::RefreshWriteSelection()
 // clicking a tab and coming back.
 void FloppyDiskView::DrawImageSelector(bool busy)
 {
-    const std::vector<DiskDocumentInfo> docs =
-        m_onGetDocuments ? m_onGetDocuments() : std::vector<DiskDocumentInfo>{};
-
     std::string preview;
     if (m_writeDocId == 0) {
         preview = m_writeSource.name.empty()
@@ -246,6 +253,9 @@ void FloppyDiskView::DrawImageSelector(bool busy)
     ImGui::BeginDisabled(busy);
     ImGui::SetNextItemWidth(300);
     if (ImGui::BeginCombo("Image", preview.c_str())) {
+        // the list only while it is open: it is built from every open document (APP-13)
+        const std::vector<DiskDocumentInfo> docs =
+            m_onGetDocuments ? m_onGetDocuments() : std::vector<DiskDocumentInfo>{};
         // "Active document" stays at the top: it is the default, and it is the only entry that
         // keeps tracking the app rather than pinning one image.
         const bool followActive = (m_writeDocId == 0);
@@ -277,9 +287,9 @@ void FloppyDiskView::DrawImageSelector(bool busy)
 
 void FloppyDiskView::DrawWriteConfig(bool busy)
 {
-    // Re-resolved every frame rather than cached at Open(): with "Active document" selected this
+    // Re-resolved while drawn rather than cached at Open(): with "Active document" selected this
     // is what follows the app, and with a document pinned it is what notices a Save As.
-    RefreshWriteSource();
+    RefreshWriteSourceIfDue();
     DrawImageSelector(busy);
 
     ImGui::Text("Source:");
@@ -639,7 +649,7 @@ void FloppyDiskView::DrawReaderActionRow(core::GreaseweazelReader& reader, bool 
 void FloppyDiskView::DrawCompareConfig(bool busy)
 {
     // The Write tab's image selector: "the image I mean" is one choice, not one per tab.
-    RefreshWriteSource();
+    RefreshWriteSourceIfDue();
     DrawImageSelector(busy);
 
     ImGui::TextWrapped("Reads the disk in drive %s and compares every sector with the selected "

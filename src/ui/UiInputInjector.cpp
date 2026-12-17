@@ -5,6 +5,8 @@
 
 #include <imgui.h>
 
+#include "FileDrop.h"
+
 namespace adm::ui {
 
 using core::UiInputEvent;
@@ -126,6 +128,16 @@ void UiInputInjector::Apply()
             case UiInputEvent::Kind::Text:
                 io.AddInputCharactersUTF8(ev.text.c_str());
                 m_active.framesLeft = 1;
+                break;
+
+            case UiInputEvent::Kind::FileDrop:
+                // As GLFW does it: the cursor moves to the drop point, then the drop is posted,
+                // both before this frame's NewFrame, so the widget under the point sees it.
+                m_holdMouse = true;
+                m_mouseX = ev.x;
+                m_mouseY = ev.y;
+                io.AddMousePosEvent(ev.x, ev.y);
+                file_drop::Post(ev.paths);
                 break;
         }
         return;

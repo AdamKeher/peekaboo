@@ -6,8 +6,8 @@
 #include <fstream>
 #include <vector>
 
-#include "../ui/views/EmulatorHostHooks.h"
-#include "../ui/views/EmulatorView.h"
+#include <fmt/format.h>
+
 #include "AmigaEmulator.h"
 #include "ArMemoryAccess.h"
 #include "DebugFrame.h"
@@ -15,6 +15,8 @@
 #include "DebugLines.h"
 #include "DebugSymbols.h"
 #include "DebugVariables.h"
+#include "EmulatorMemoryAccess.h"
+#include "HunkDebugInfo.h"
 #include "Logger.h"
 #include "PeekabooHttpServer.h"
 #include "SegListResolver.h"
@@ -30,9 +32,9 @@ namespace {
 CompiledProgram::CompiledProgram() = default;
 CompiledProgram::~CompiledProgram() = default;
 
-void CompiledProgram::Init(ui::EmulatorView* emulatorView, PeekabooHttpServer* httpServer)
+void CompiledProgram::Init(Ops ops, PeekabooHttpServer* httpServer)
 {
-    m_emulatorView = emulatorView;
+    m_ops = std::move(ops);
     m_httpServer = httpServer;
 }
 
@@ -72,8 +74,8 @@ void CompiledProgram::PublishRunState()
     core::PeekabooRunState state;
     state.sectionMap = m_hunkMap.IsLoaded();
     state.droppedBreakpoints = m_droppedBreakpoints;
-    state.paused = m_emulatorView && m_emulatorView->IsPaused();
-    state.running = m_emulatorView && m_emulatorView->IsRunning();
+    state.paused = m_ops.isPaused && m_ops.isPaused();
+    state.running = m_ops.isRunning && m_ops.isRunning();
 
     // Walking the seglist costs a handful of emulated-memory reads, so only do it while someone
     // is waiting for the answer, and only every few frames. Once found it stays found: the
@@ -97,7 +99,8 @@ void CompiledProgram::PublishRunState()
     state.programLoaded = m_loaded;
     state.generation = m_generation;
     state.segments = m_loaded ? static_cast<int>(m_hunkMap.Sections().size()) : 0;
-    m_httpServer->PublishRunState(state);
+    if (m_httpServer)
+        m_httpServer->PublishRunState(state);
 }
 
 bool CompiledProgram::RelocateHunkMap(std::string& outError)
@@ -106,7 +109,7 @@ bool CompiledProgram::RelocateHunkMap(std::string& outError)
         outError = "no section map has been built";
         return false;
     }
-    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    auto* emu = Emu();
     if (!emu) {
         outError = "no emulator";
         return false;
@@ -117,7 +120,7 @@ bool CompiledProgram::RelocateHunkMap(std::string& outError)
     core::ArMemoryAccess mem;
     // Rebuilt per call — cheap, and staying fresh across bank reallocation (reset/model change)
     // is the point. Same pattern as McpToolHandler's RefreshMem.
-    ui::BuildEmulatorMemoryAccess(mem, emu);
+    BuildEmulatorMemoryAccess(mem, emu);
     auto readLong = [&mem](uint32_t addr, bool& ok) { return mem.ReadLong(addr, &ok); };
     auto readByte = [&mem](uint32_t addr, bool& ok) { return mem.ReadByte(addr, &ok); };
 
@@ -256,6 +259,43 @@ std::string CompiledProgram::PlaceGuestSection(int kind, int ordinal, uint32_t b
     return sections[index].name;
 }
 
+bool CompiledProgram::LoadHunkDebugInfo(std::span<const uint8_t> exe,
+                                        const std::vector<uint32_t>& placed, std::string& summary)
+{
+    core::HunkDebugInfo info;
+    if (!core::ReadHunkDebugInfo(exe, info, summary))
+        return false;
+    auto symbols = std::make_unique<core::DebugSymbols>();
+    auto lines = std::make_unique<core::DebugLines>();
+    std::vector<MappedSection> sections;
+    if (!core::BuildHunkDebugReaders(info, *symbols, *lines, sections)) {
+        summary = info.otherDebugBlocks
+                      ? fmt::format("no labels and no LINE or stabs debug info ({} debug "
+                                    "block(s) in another format)",
+                                    info.otherDebugBlocks)
+                      : "no labels and no LINE or stabs debug info";
+        return false;
+    }
+    summary = fmt::format("hunk debug info{}: {} line rows in {} file(s), {} label(s), {} hunk(s)",
+                          info.stabsBlocks ? " (stabs)" : "", lines->RowCount(),
+                          lines->Files().size(), symbols->AllSymbols().size(), sections.size());
+
+    ++m_debugEpoch;
+    // The symbol reader stays even when it is empty: the debugger views are only handed a
+    // context that has one.
+    m_debugSymbols = std::move(symbols);
+    m_debugLines = lines->IsLoaded() ? std::move(lines) : nullptr;
+    m_debugInline.reset();
+    m_debugFrame.reset();
+    m_debugVariables.reset();
+    m_hunkMap.SetSections(std::move(sections));
+    for (size_t i = 0; i < placed.size(); ++i)
+        m_hunkMap.Place(i, placed[i]);
+    if (!placed.empty())
+        m_awaitingLoad = false; // laid out by hand: no seglist is coming
+    return true;
+}
+
 void CompiledProgram::LoadDebugInfo(const std::string& programPath)
 {
     ++m_debugEpoch;
@@ -268,7 +308,17 @@ void CompiledProgram::LoadDebugInfo(const std::string& programPath)
 
     auto elfPath = core::DebugSymbols::FindSiblingElf(programPath);
     if (!elfPath) {
-        Logger::Info("Debugger: no unambiguous sibling ELF found for compile-and-run target");
+        // An assembler program built straight to a hunk executable has no .elf, but it may
+        // carry its own labels and LINE debug blocks.
+        std::ifstream in(std::filesystem::u8path(programPath), std::ios::binary);
+        const std::vector<uint8_t> exe((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+        std::string summary;
+        if (LoadHunkDebugInfo(exe, {}, summary))
+            Logger::Info("Debugger: {} from {}", summary, programPath);
+        else
+            Logger::Info("Debugger: no sibling ELF, and no hunk debug info in {} ({})", programPath,
+                         summary);
         return;
     }
 
@@ -341,8 +391,12 @@ bool CompiledProgram::RunViaBootableAdf(const std::string& programPath, std::str
         outError = "compiled executable does not begin with HUNK_HEADER";
         return false;
     }
-    return m_emulatorView->RunExecutable(
-        bytes, std::filesystem::path(programPath).filename().string(), outError);
+    if (!m_ops.runExecutable) {
+        outError = "nothing here can boot an executable";
+        return false;
+    }
+    return m_ops.runExecutable(bytes, std::filesystem::path(programPath).filename().string(),
+                               outError);
 }
 
 } // namespace adm::core

@@ -18,7 +18,7 @@ void DrawDisplayGeometry(ImDrawList* dl, ImVec2 screenMin, ImVec2 screenMax,
     const float loresToScreen = (screenMax.x - screenMin.x) / map.loresTexW;
     const float scanToScreen = (screenMax.y - screenMin.y) / map.scanTexH;
     auto amigaToScreen = [&](int hpix, int vscan) -> ImVec2 {
-        return {screenMin.x + static_cast<float>(hpix - map.hbase) * loresToScreen,
+        return {screenMin.x + (static_cast<float>(hpix) - map.HOrigin()) * loresToScreen,
                 screenMin.y + static_cast<float>(vscan - map.vbase) * scanToScreen};
     };
     const ImU32 white = IM_COL32(255, 255, 255, 230);

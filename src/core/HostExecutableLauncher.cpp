@@ -103,22 +103,11 @@ HostExecutableLauncher::Prepare(const std::filesystem::path& programPath,
     files.profile.transient = true;
     files.profile.minimalBootRom = true;
     files.profile.bootIntent = EmulatorBootIntent::Directory;
-    files.profile.mounts[0] = {HostMountBackingType::Directory,
-                               HostMountDevice::DH0,
-                               true,
-                               files.bootDirectory,
-                               "PeekabooBoot",
-                               false,
-                               0,
-                               HostMountSource::TransientBartman};
-    files.profile.mounts[1] = {HostMountBackingType::Directory,
-                               HostMountDevice::DH1,
-                               true,
-                               files.programDirectory,
-                               "PeekabooBuild",
-                               true,
-                               -128,
-                               HostMountSource::TransientBartman};
+    files.profile.mounts = {
+        {HostMountBackingType::Directory, HostMountDevice::DH0, true, files.bootDirectory,
+         "PeekabooBoot", false, 0, HostMountSource::TransientBartman},
+        {HostMountBackingType::Directory, HostMountDevice::DH1, true, files.programDirectory,
+         "PeekabooBuild", true, -128, HostMountSource::TransientBartman}};
 
     if (!WriteTextFile(files.startupSequencePath,
                        BuildStartupSequence(files.programPath.filename().string()), outError)) {

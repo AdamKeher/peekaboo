@@ -18,8 +18,12 @@ enum class HostMountBackingType { Directory, HardfileImage, Archive };
 // SCSI cards are Zorro boards that need their boot ROM supplied.
 enum class HardDriveController { Uae, IdeMainboard, ScsiA590A2091, ScsiA4091 };
 enum class HardfileGeometryMode { Auto, Rdb, Manual };
-enum class HostMountDevice { DH0 = 0, DH1 = 1 };
-// The three Transient sources are launches that override the saved DH0/DH1 for one run: a
+// A drive's AmigaDOS device, DH0 to DH15. The value is the number in the name, so any value
+// below kMaxHostMounts is a device; DH0 and DH1 are named because the launchers that boot from
+// a drive of their own use them.
+inline constexpr size_t kMaxHostMounts = 16;
+enum class HostMountDevice : uint8_t { DH0 = 0, DH1 = 1 };
+// The three Transient sources are launches that override the saved drives for one run: a
 // Bartman compile-and-run, a WHDLoad game, and Run on a hard-disk image document.
 enum class HostMountSource {
     Preferences,
@@ -87,7 +91,26 @@ struct HostDirectoryMount
     bool operator==(const HostDirectoryMount&) const = default;
 };
 
-// A volume a launch adds besides DH0/DH1, such as WHDLoad: and WHDSaves:.
+// The hard drives a machine has: any of DH0-DH15, each at most once, in device order. That
+// order is also the order the drives are written to the UAE configuration in.
+using HostMountList = std::vector<HostDirectoryMount>;
+
+// A drive with nothing chosen yet: off, labelled with its device name.
+HostDirectoryMount DefaultHostMount(HostMountDevice device);
+const HostDirectoryMount* FindHostMount(const HostMountList& mounts, HostMountDevice device);
+HostDirectoryMount* FindHostMount(HostMountList& mounts, HostMountDevice device);
+// The drive on `device`, added in device order with the defaults when the list has none.
+HostDirectoryMount& EnsureHostMount(HostMountList& mounts, HostMountDevice device);
+bool RemoveHostMount(HostMountList& mounts, HostMountDevice device);
+// The lowest DHn the list does not use; nullopt when all kMaxHostMounts are taken.
+std::optional<HostMountDevice> NextFreeHostMountDevice(const HostMountList& mounts);
+// Puts a list read from a file in device order, keeping the first of any device that appears
+// twice and dropping one that is out of range.
+void NormalizeHostMounts(HostMountList& mounts);
+// "DH3", "dh3:" -> DH3; anything else, or a number past DH15, is nullopt.
+std::optional<HostMountDevice> ParseHostMountDevice(const std::string& text);
+
+// A volume a launch adds besides the hard drives, such as WHDLoad: and WHDSaves:.
 struct ExtraVolume
 {
     std::string device;
@@ -103,9 +126,9 @@ struct EmulatorLaunchProfile
 {
     std::string modelId;
     std::optional<std::filesystem::path> baseUaeConfig;
-    std::array<HostDirectoryMount, 2> mounts;
+    HostMountList mounts;
     HardDriveControllerRoms controllerRoms;
-    // Mounted ahead of DH0/DH1 and after them, in this order (unit numbers follow it).
+    // Mounted ahead of the hard drives and after them, in this order (unit numbers follow it).
     std::vector<ExtraVolume> volumesBefore;
     std::vector<ExtraVolume> volumesAfter;
     EmulatorBootIntent bootIntent = EmulatorBootIntent::Default;
@@ -115,6 +138,9 @@ struct EmulatorLaunchProfile
     // The disc in CD0 at power-on (cdimage0=). A machine that is not a CD32 or CDTV also gets
     // scsi=true, the uaescsi.device path the core uses for a CD on other models.
     std::filesystem::path cdImage;
+    // The CD32 FMV module's ROM (core/Cd32Fmv.h); empty for no module. Only a CD32 takes it -
+    // on any other model it is not written.
+    std::filesystem::path cd32FmvRom;
 
     bool operator==(const EmulatorLaunchProfile&) const = default;
 };
@@ -142,9 +168,10 @@ public:
     // The hardfile2 geometry fields "sectors,surfaces,reserved,blocksize" for a mount.
     static std::optional<std::string> HardfileGeometryFields(const HostDirectoryMount& mount,
                                                              std::string& outError);
-    static bool ValidateControllerRoms(const std::array<HostDirectoryMount, 2>& mounts,
+    static bool ValidateControllerRoms(const HostMountList& mounts,
                                        const HardDriveControllerRoms& roms, std::string& outError);
-    static bool ValidateMounts(std::array<HostDirectoryMount, 2>& mounts, std::string& outError,
+    // Also puts the list in device order, and refuses one that names a device twice.
+    static bool ValidateMounts(HostMountList& mounts, std::string& outError,
                                bool testWritable = true);
     static std::optional<std::string> SerializeMount(const HostDirectoryMount& mount,
                                                      std::string& outError);
@@ -161,14 +188,21 @@ class HostMountService
 public:
     HostMountService();
 
+    // Adds the drive when the list has no `device`, otherwise replaces it.
     void SetConfiguredMount(HostMountDevice device, const HostDirectoryMount& mount);
-    void SetConfiguredMounts(const std::array<HostDirectoryMount, 2>& mounts);
+    void RemoveConfiguredMount(HostMountDevice device);
+    void SetConfiguredMounts(const HostMountList& mounts);
     void SetControllerRoms(const HardDriveControllerRoms& roms);
     const HardDriveControllerRoms& GetControllerRoms() const { return m_controllerRoms; }
-    const std::array<HostDirectoryMount, 2>& GetConfiguredMounts() const { return m_configured; }
-    const std::array<HostDirectoryMount, 2>& GetEffectiveMounts() const { return m_effective; }
-    const std::array<HostMountActivity, 2>& GetActivity() const { return m_activity; }
-    const std::array<bool, 2>& GetConfirmedMounts() const { return m_confirmed; }
+    const HostMountList& GetConfiguredMounts() const { return m_configured; }
+    const HostMountList& GetEffectiveMounts() const { return m_effective; }
+    // The running machine's drive on `device`, or nullptr when it has none.
+    const HostDirectoryMount* FindEffectiveMount(HostMountDevice device) const
+    {
+        return FindHostMount(m_effective, device);
+    }
+    // Indexed by device number.
+    const std::array<HostMountActivity, kMaxHostMounts>& GetActivity() const { return m_activity; }
 
     EmulatorLaunchProfile CreateConfiguredProfile(
         const std::optional<std::filesystem::path>& baseConfig = std::nullopt) const;
@@ -217,10 +251,10 @@ public:
     HostMountRuntimeState GetRuntimeState(HostMountDevice device) const;
 
 private:
-    std::array<HostDirectoryMount, 2> m_configured;
-    std::array<HostDirectoryMount, 2> m_effective;
-    std::array<HostMountActivity, 2> m_activity{};
-    std::array<bool, 2> m_confirmed{};
+    HostMountList m_configured;
+    HostMountList m_effective;
+    std::array<HostMountActivity, kMaxHostMounts> m_activity{};
+    std::array<bool, kMaxHostMounts> m_confirmed{};
     std::optional<EmulatorLaunchProfile> m_effectiveProfile;
     uint64_t m_effectiveGeneration = 0;
     HardDriveControllerRoms m_controllerRoms;

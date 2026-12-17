@@ -1,0 +1,3 @@
+# libretro-uae's fdi2raw and the shims it compiles against: kept in upstream's style.
+DisableFormat: true
+SortIncludes: Never

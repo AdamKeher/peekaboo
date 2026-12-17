@@ -89,6 +89,13 @@ static std::filesystem::path WriteBlankHardfile(const std::filesystem::path& pat
     return path;
 }
 
+// DH0 and DH1, switched off: the two drives these tests were written around.
+static adm::core::HostMountList TwoDrives()
+{
+    return {adm::core::DefaultHostMount(adm::core::HostMountDevice::DH0),
+            adm::core::DefaultHostMount(adm::core::HostMountDevice::DH1)};
+}
+
 static adm::core::HostDirectoryMount HardfileMount(adm::core::HostMountDevice device,
                                                    const std::filesystem::path& path)
 {
@@ -116,6 +123,7 @@ TEST_F(HostExecutableLauncherTest, BuildsBootableDh0AndReadOnlyNonBootableDh1)
     adm::core::EmulatorLaunchProfile profile;
     profile.transient = true;
     profile.minimalBootRom = true;
+    profile.mounts = TwoDrives();
     profile.mounts[0] = {adm::core::HostMountBackingType::Directory,
                          adm::core::HostMountDevice::DH0,
                          true,
@@ -203,7 +211,7 @@ TEST_F(HostExecutableLauncherTest, ReusesWorkspaceAcrossRepeatedCompileAndRunCyc
 TEST_F(HostExecutableLauncherTest, BuildsEveryDhCombinationAndTracksPendingState)
 {
     adm::core::HostMountService service;
-    auto mounts = service.GetConfiguredMounts();
+    auto mounts = TwoDrives();
     std::filesystem::create_directories(root / "dh0");
     std::filesystem::create_directories(root / "dh1");
     mounts[0].hostDirectory = root / "dh0";
@@ -230,7 +238,7 @@ TEST_F(HostExecutableLauncherTest, BuildsEveryDhCombinationAndTracksPendingState
 TEST_F(HostExecutableLauncherTest, RejectsDuplicateMountsAndInvalidPriority)
 {
     std::filesystem::create_directories(root / "shared");
-    std::array<adm::core::HostDirectoryMount, 2> mounts;
+    auto mounts = TwoDrives();
     for (int index = 0; index < 2; ++index) {
         mounts[index].device = static_cast<adm::core::HostMountDevice>(index);
         mounts[index].enabled = true;
@@ -251,13 +259,13 @@ TEST_F(HostExecutableLauncherTest, RejectsDuplicateMountsAndInvalidPriority)
     mounts[1] = mounts[0];
     mounts[1].enabled = true;
     EXPECT_FALSE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error));
-    EXPECT_NE(error.find("device assignment"), std::string::npos);
+    EXPECT_NE(error.find("DH0 is assigned twice"), std::string::npos) << error;
 }
 
 TEST_F(HostExecutableLauncherTest, TransientProfileDoesNotMutateSavedMounts)
 {
     adm::core::HostMountService service;
-    auto configured = service.GetConfiguredMounts();
+    auto configured = TwoDrives();
     configured[0].enabled = true;
     configured[0].hostDirectory = root / "saved";
     configured[0].volumeLabel = "Saved";
@@ -266,6 +274,7 @@ TEST_F(HostExecutableLauncherTest, TransientProfileDoesNotMutateSavedMounts)
 
     adm::core::EmulatorLaunchProfile transient;
     transient.transient = true;
+    transient.mounts = TwoDrives();
     transient.mounts[0] = configured[0];
     transient.mounts[0].hostDirectory = root / "bartman";
     transient.mounts[0].volumeLabel = "Bartman";
@@ -283,6 +292,7 @@ TEST_F(HostExecutableLauncherTest, MapsAndLatchesPerUnitActivity)
     std::ofstream(baseConfig) << "filesystem2=ro,BASE:Base:\"base\",-128\n";
 
     adm::core::HostMountService service;
+    service.SetConfiguredMounts(TwoDrives());
     auto profile = service.CreateConfiguredProfile(baseConfig);
     profile.mounts[0].enabled = true;
     profile.mounts[0].volumeLabel = "Work";
@@ -323,8 +333,9 @@ TEST_F(HostExecutableLauncherTest, MigratesMissingAndConflictingMountPreferences
 
     std::ofstream("user_prefs.json") << "{}";
     adm::core::UserPreferences legacy;
+    ASSERT_EQ(legacy.Get().hostDirectoryMounts.size(), 1u);
+    EXPECT_EQ(legacy.Get().hostDirectoryMounts[0].device, adm::core::HostMountDevice::DH0);
     EXPECT_FALSE(legacy.Get().hostDirectoryMounts[0].enabled);
-    EXPECT_FALSE(legacy.Get().hostDirectoryMounts[1].enabled);
     EXPECT_TRUE(legacy.Get().hardDriveGroupsOpen[0]);
     EXPECT_TRUE(legacy.Get().hardDriveGroupsOpen[1]);
 
@@ -342,7 +353,10 @@ TEST_F(HostExecutableLauncherTest, MigratesMissingAndConflictingMountPreferences
         {{"enabled", true}, {"directory", sharedPath}, {"label", "work"}}};
     std::ofstream("user_prefs.json", std::ios::trunc) << saved.dump();
 
+    // Entries without a "device" field are DH0 then DH1, as every file before DH2 wrote them.
     adm::core::UserPreferences migrated;
+    ASSERT_EQ(migrated.Get().hostDirectoryMounts.size(), 2u);
+    EXPECT_EQ(migrated.Get().hostDirectoryMounts[1].device, adm::core::HostMountDevice::DH1);
     EXPECT_TRUE(migrated.Get().hostDirectoryMounts[0].enabled);
     EXPECT_FALSE(migrated.Get().hostDirectoryMounts[1].enabled);
 }
@@ -367,10 +381,11 @@ TEST_F(HostExecutableLauncherTest, PreferencesRoundTripHardfileMountsAndRoms)
     {
         adm::core::UserPreferences prefs;
         auto mounts = prefs.Get().hostDirectoryMounts;
-        mounts[1] = HardfileMount(adm::core::HostMountDevice::DH1, image);
-        mounts[1].controller = adm::core::HardDriveController::IdeMainboard;
-        mounts[1].controllerUnit = 1;
-        mounts[1].geometry.mode = adm::core::HardfileGeometryMode::Rdb;
+        auto& dh1 = adm::core::EnsureHostMount(mounts, adm::core::HostMountDevice::DH1);
+        dh1 = HardfileMount(adm::core::HostMountDevice::DH1, image);
+        dh1.controller = adm::core::HardDriveController::IdeMainboard;
+        dh1.controllerUnit = 1;
+        dh1.geometry.mode = adm::core::HardfileGeometryMode::Rdb;
         prefs.SetHostDirectoryMounts(mounts);
         adm::core::HardDriveControllerRoms roms;
         roms.a4091 = root / "a4091.rom";
@@ -378,7 +393,10 @@ TEST_F(HostExecutableLauncherTest, PreferencesRoundTripHardfileMountsAndRoms)
     }
 
     adm::core::UserPreferences reloaded;
-    const auto& mount = reloaded.Get().hostDirectoryMounts[1];
+    const auto* reloadedDh1 = adm::core::FindHostMount(reloaded.Get().hostDirectoryMounts,
+                                                       adm::core::HostMountDevice::DH1);
+    ASSERT_NE(reloadedDh1, nullptr);
+    const auto& mount = *reloadedDh1;
     EXPECT_TRUE(mount.enabled);
     EXPECT_TRUE(mount.IsHardfile());
     EXPECT_EQ(mount.hardfilePath, std::filesystem::weakly_canonical(image));
@@ -390,7 +408,10 @@ TEST_F(HostExecutableLauncherTest, PreferencesRoundTripHardfileMountsAndRoms)
     // A hardfile that has since gone missing loads disabled rather than failing the next boot.
     std::filesystem::remove(image);
     adm::core::UserPreferences missing;
-    EXPECT_FALSE(missing.Get().hostDirectoryMounts[1].enabled);
+    const auto* missingDh1 = adm::core::FindHostMount(missing.Get().hostDirectoryMounts,
+                                                      adm::core::HostMountDevice::DH1);
+    ASSERT_NE(missingDh1, nullptr);
+    EXPECT_FALSE(missingDh1->enabled);
 }
 
 TEST_F(HostExecutableLauncherTest, RebasesRelativePathsWithoutModifyingBaseConfig)
@@ -526,6 +547,7 @@ TEST_F(HostExecutableLauncherTest, SerializesHardfilesWithControllerAndGeometry)
     const auto plainImage = WriteBlankHardfile(root / "images" / "plain.hdf");
 
     adm::core::EmulatorLaunchProfile profile;
+    profile.mounts = TwoDrives();
     profile.mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, rdbImage);
     profile.mounts[0].controller = adm::core::HardDriveController::IdeMainboard;
     profile.mounts[0].controllerUnit = 1;
@@ -572,6 +594,7 @@ TEST_F(HostExecutableLauncherTest, ScsiCardsNeedTheirRomAndEmitItOnce)
     std::ofstream(rom, std::ios::binary) << std::string(16384, '\0');
 
     adm::core::EmulatorLaunchProfile profile;
+    profile.mounts = TwoDrives();
     profile.mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, image);
     profile.mounts[0].controller = adm::core::HardDriveController::ScsiA590A2091;
     profile.mounts[0].controllerUnit = 3;
@@ -592,7 +615,7 @@ TEST_F(HostExecutableLauncherTest, ScsiCardsNeedTheirRomAndEmitItOnce)
 TEST_F(HostExecutableLauncherTest, ValidatesHardfileMounts)
 {
     const auto image = WriteBlankHardfile(root / "disk.hdf");
-    std::array<adm::core::HostDirectoryMount, 2> mounts;
+    auto mounts = TwoDrives();
     mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, root / "missing.hdf");
     mounts[1].device = adm::core::HostMountDevice::DH1;
     std::string error;
@@ -638,7 +661,7 @@ TEST_F(HostExecutableLauncherTest, ValidatesHardfileMounts)
 TEST_F(HostExecutableLauncherTest, CompressedHardfilesAreForcedReadOnly)
 {
     const auto image = WriteBlankHardfile(root / "disk.hdz");
-    std::array<adm::core::HostDirectoryMount, 2> mounts;
+    auto mounts = TwoDrives();
     mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, image);
     mounts[0].geometry.mode = adm::core::HardfileGeometryMode::Rdb;
     mounts[1].device = adm::core::HostMountDevice::DH1;
@@ -679,6 +702,7 @@ TEST_F(HostExecutableLauncherTest, OnlyUaeUnitsWaitForGuestConfirmation)
 
     adm::core::HostMountService service;
     adm::core::EmulatorLaunchProfile profile;
+    profile.mounts = TwoDrives();
     profile.mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, image);
     profile.mounts[0].controller = adm::core::HardDriveController::IdeMainboard;
     profile.mounts[1].device = adm::core::HostMountDevice::DH1;
@@ -707,7 +731,7 @@ TEST_F(HostExecutableLauncherTest, ControllerRomChangeIsPendingOnlyWhenACardIsIn
     service.SetControllerRoms(roms);
 
     auto profile = service.CreateConfiguredProfile();
-    profile.mounts[0] = HardfileMount(adm::core::HostMountDevice::DH0, image);
+    profile.mounts = {HardfileMount(adm::core::HostMountDevice::DH0, image)};
     service.SetConfiguredMounts(profile.mounts);
     profile = service.CreateConfiguredProfile();
     service.MarkEffective(profile);
@@ -725,6 +749,246 @@ TEST_F(HostExecutableLauncherTest, ControllerRomChangeIsPendingOnlyWhenACardIsIn
     roms.a590A2091 = root / "third.rom";
     service.SetControllerRoms(roms);
     EXPECT_TRUE(service.HasPendingRestart());
+}
+
+// ---------------------------------------------------------------------------
+// More than two drives: DH0-DH15, added and removed
+// ---------------------------------------------------------------------------
+
+TEST_F(HostExecutableLauncherTest, DriveListsStayInDeviceOrder)
+{
+    using adm::core::HostMountDevice;
+    EXPECT_EQ(adm::core::ParseHostMountDevice("DH0"), HostMountDevice::DH0);
+    EXPECT_EQ(adm::core::ParseHostMountDevice("dh15:"), HostMountDevice{15});
+    EXPECT_EQ(adm::core::ParseHostMountDevice(" DH7 "), HostMountDevice{7});
+    EXPECT_FALSE(adm::core::ParseHostMountDevice("DH16").has_value());
+    EXPECT_FALSE(adm::core::ParseHostMountDevice("DH01").has_value());
+    EXPECT_FALSE(adm::core::ParseHostMountDevice("DF0").has_value());
+    EXPECT_FALSE(adm::core::ParseHostMountDevice("DH").has_value());
+    EXPECT_STREQ(adm::core::HostMountDeviceName(HostMountDevice{12}), "DH12");
+
+    adm::core::HostMountList mounts;
+    EXPECT_EQ(adm::core::NextFreeHostMountDevice(mounts), HostMountDevice::DH0);
+    adm::core::EnsureHostMount(mounts, HostMountDevice{3});
+    adm::core::EnsureHostMount(mounts, HostMountDevice::DH0);
+    adm::core::EnsureHostMount(mounts, HostMountDevice{1}).volumeLabel = "Work";
+    ASSERT_EQ(mounts.size(), 3u);
+    EXPECT_EQ(mounts[0].device, HostMountDevice::DH0);
+    EXPECT_EQ(mounts[1].device, HostMountDevice{1});
+    EXPECT_EQ(mounts[2].device, HostMountDevice{3});
+    EXPECT_EQ(mounts[2].volumeLabel, "DH3"); // a new drive is labelled with its device
+    EXPECT_FALSE(mounts[2].enabled);
+    // Asking again finds the one there, it does not add a second.
+    EXPECT_EQ(adm::core::EnsureHostMount(mounts, HostMountDevice{1}).volumeLabel, "Work");
+    EXPECT_EQ(mounts.size(), 3u);
+    EXPECT_EQ(adm::core::NextFreeHostMountDevice(mounts), HostMountDevice{2});
+
+    EXPECT_TRUE(adm::core::RemoveHostMount(mounts, HostMountDevice{1}));
+    EXPECT_FALSE(adm::core::RemoveHostMount(mounts, HostMountDevice{1}));
+    EXPECT_EQ(adm::core::NextFreeHostMountDevice(mounts), HostMountDevice{1});
+
+    for (size_t n = 0; n < adm::core::kMaxHostMounts; ++n)
+        adm::core::EnsureHostMount(mounts, static_cast<HostMountDevice>(n));
+    EXPECT_EQ(mounts.size(), adm::core::kMaxHostMounts);
+    EXPECT_FALSE(adm::core::NextFreeHostMountDevice(mounts).has_value());
+
+    // A list read from a file: out of order, one device twice. The first of a pair is kept.
+    adm::core::HostMountList read = {adm::core::DefaultHostMount(HostMountDevice{4}),
+                                     adm::core::DefaultHostMount(HostMountDevice{2}),
+                                     adm::core::DefaultHostMount(HostMountDevice{4})};
+    read[0].volumeLabel = "First";
+    adm::core::NormalizeHostMounts(read);
+    ASSERT_EQ(read.size(), 2u);
+    EXPECT_EQ(read[0].device, HostMountDevice{2});
+    EXPECT_EQ(read[1].volumeLabel, "First");
+}
+
+TEST_F(HostExecutableLauncherTest, BuildsMoreThanTwoDrivesAndMapsEachUnit)
+{
+    using adm::core::HostMountDevice;
+    std::filesystem::create_directories(root / "system");
+    std::filesystem::create_directories(root / "games");
+    const auto image = WriteBlankHardfile(root / "work.hdf", 2048, true);
+
+    adm::core::HostMountService service;
+    adm::core::HostMountList mounts;
+    // Configured out of order, with a gap: DH7, DH0, DH2.
+    mounts.push_back(HardfileMount(HostMountDevice{7}, image));
+    mounts.back().bootPriority = -128;
+    auto& system = mounts.emplace_back(adm::core::DefaultHostMount(HostMountDevice::DH0));
+    system.enabled = true;
+    system.hostDirectory = root / "system";
+    system.volumeLabel = "System";
+    auto& games = mounts.emplace_back(adm::core::DefaultHostMount(HostMountDevice{2}));
+    games.enabled = true;
+    games.hostDirectory = root / "games";
+    games.volumeLabel = "Games";
+    service.SetConfiguredMounts(mounts);
+    ASSERT_EQ(service.GetConfiguredMounts().size(), 3u);
+    EXPECT_EQ(service.GetConfiguredMounts()[0].device, HostMountDevice::DH0);
+    EXPECT_EQ(service.GetConfiguredMounts()[2].device, HostMountDevice{7});
+
+    auto profile = service.CreateConfiguredProfile();
+    std::string error;
+    const auto config = adm::core::UaeConfigBuilder::Build(profile, error);
+    ASSERT_TRUE(config.has_value()) << error;
+    const auto dh0 = config->find("filesystem2=ro,DH0:System:");
+    const auto dh2 = config->find("filesystem2=ro,DH2:Games:");
+    const auto dh7 = config->find("hardfile2=rw,DH7:\"");
+    ASSERT_NE(dh0, std::string::npos) << *config;
+    ASSERT_NE(dh2, std::string::npos) << *config;
+    ASSERT_NE(dh7, std::string::npos) << *config;
+    EXPECT_LT(dh0, dh2);
+    EXPECT_LT(dh2, dh7);
+
+    // Unit numbers follow the config: 0, 1, 2 are DH0, DH2, DH7.
+    service.MarkEffective(profile);
+    EXPECT_FALSE(service.HasPendingRestart());
+    EXPECT_EQ(service.DeviceForUnit(0), HostMountDevice::DH0);
+    EXPECT_EQ(service.DeviceForUnit(1), HostMountDevice{2});
+    EXPECT_EQ(service.DeviceForUnit(2), HostMountDevice{7});
+    service.RecordActivity(2, 2, 4);
+    EXPECT_EQ(service.GetActivity()[7].writes, 4u);
+    EXPECT_EQ(service.ConsumeActivity(HostMountDevice{7}), 2);
+
+    service.ConfirmActiveUnits({0, 1, 2});
+    EXPECT_EQ(service.GetRuntimeState(HostMountDevice{2}),
+              adm::core::HostMountRuntimeState::Confirmed);
+    EXPECT_EQ(service.GetRuntimeState(HostMountDevice{3}),
+              adm::core::HostMountRuntimeState::Disabled);
+    const auto* effective = service.FindEffectiveMount(HostMountDevice{2});
+    ASSERT_NE(effective, nullptr);
+    EXPECT_EQ(effective->volumeLabel, "Games");
+    EXPECT_EQ(service.FindEffectiveMount(HostMountDevice{1}), nullptr);
+}
+
+TEST_F(HostExecutableLauncherTest, ValidatesEveryPairOfDrives)
+{
+    using adm::core::HostMountDevice;
+    std::filesystem::create_directories(root / "shared");
+    adm::core::HostMountList mounts;
+    for (const int number : {0, 3, 9}) {
+        auto& mount = mounts.emplace_back(adm::core::DefaultHostMount(HostMountDevice(number)));
+        mount.enabled = true;
+        mount.hostDirectory = root / ("dir" + std::to_string(number));
+        std::filesystem::create_directories(mount.hostDirectory);
+    }
+    std::string error;
+    EXPECT_TRUE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error)) << error;
+
+    // The clash is between the second and third drive, not DH0 and DH1.
+    mounts[2].hostDirectory = mounts[1].hostDirectory;
+    EXPECT_FALSE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error));
+    EXPECT_NE(error.find("DH3 and DH9"), std::string::npos) << error;
+
+    mounts[2].hostDirectory = root / "dir9";
+    mounts[2].volumeLabel = "dh3";
+    EXPECT_FALSE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error));
+    EXPECT_NE(error.find("volume label"), std::string::npos) << error;
+    mounts[2].volumeLabel = "DH9";
+
+    // Two SCSI drives on one ID clash; on different IDs they are fine.
+    const auto first = WriteBlankHardfile(root / "a.hdf");
+    const auto second = WriteBlankHardfile(root / "b.hdf");
+    mounts[1] = HardfileMount(HostMountDevice{3}, first);
+    mounts[1].controller = adm::core::HardDriveController::ScsiA590A2091;
+    mounts[1].controllerUnit = 4;
+    mounts[2] = HardfileMount(HostMountDevice{9}, second);
+    mounts[2].controller = adm::core::HardDriveController::ScsiA590A2091;
+    mounts[2].controllerUnit = 4;
+    EXPECT_FALSE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error));
+    EXPECT_NE(error.find("DH3 and DH9 are both on"), std::string::npos) << error;
+    mounts[2].controllerUnit = 5;
+    EXPECT_TRUE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error)) << error;
+
+    // UAE's own device numbers its units itself, so any number of drives may sit on it.
+    mounts[1].controller = adm::core::HardDriveController::Uae;
+    mounts[1].controllerUnit = 0;
+    mounts[2].controller = adm::core::HardDriveController::Uae;
+    mounts[2].controllerUnit = 0;
+    EXPECT_TRUE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error)) << error;
+
+    mounts.push_back(adm::core::DefaultHostMount(HostMountDevice{16}));
+    EXPECT_FALSE(adm::core::UaeConfigBuilder::ValidateMounts(mounts, error));
+    EXPECT_NE(error.find("DH15"), std::string::npos) << error;
+}
+
+TEST_F(HostExecutableLauncherTest, AddingOrRemovingADriveThatIsOffNeedsNoRestart)
+{
+    using adm::core::HostMountDevice;
+    std::filesystem::create_directories(root / "work");
+    adm::core::HostMountService service;
+    auto mounts = TwoDrives();
+    mounts[0].enabled = true;
+    mounts[0].hostDirectory = root / "work";
+    service.SetConfiguredMounts(mounts);
+    service.MarkEffective(service.CreateConfiguredProfile());
+    EXPECT_FALSE(service.HasPendingRestart());
+
+    // A new drive starts switched off: nothing in the machine changes.
+    auto added = service.GetConfiguredMounts();
+    adm::core::EnsureHostMount(added, HostMountDevice{2});
+    service.SetConfiguredMounts(added);
+    ASSERT_EQ(service.GetConfiguredMounts().size(), 3u);
+    EXPECT_FALSE(service.HasPendingRestart());
+    service.RemoveConfiguredMount(HostMountDevice::DH1);
+    EXPECT_FALSE(service.HasPendingRestart());
+
+    // Removing the drive the machine is using does.
+    service.RemoveConfiguredMount(HostMountDevice::DH0);
+    EXPECT_TRUE(service.HasPendingRestart());
+    EXPECT_EQ(service.GetRuntimeState(HostMountDevice::DH0),
+              adm::core::HostMountRuntimeState::PendingRestart);
+    ASSERT_EQ(service.GetConfiguredMounts().size(), 1u);
+    EXPECT_EQ(service.GetConfiguredMounts()[0].device, HostMountDevice{2});
+}
+
+TEST_F(HostExecutableLauncherTest, PreferencesKeepEveryDriveAndAnEmptyList)
+{
+    struct CurrentPathGuard
+    {
+        std::filesystem::path original = std::filesystem::current_path();
+        std::filesystem::path profile = adm::core::GetLaunchOptions().profileDir;
+        ~CurrentPathGuard()
+        {
+            std::filesystem::current_path(original);
+            adm::core::GetLaunchOptions().profileDir = profile;
+        }
+    } guard;
+    std::filesystem::current_path(root);
+    adm::core::GetLaunchOptions().profileDir.clear(); // user_prefs.json in `root`
+    std::ofstream("user_prefs.json") << "{}";
+
+    using adm::core::HostMountDevice;
+    std::filesystem::create_directories(root / "three");
+    std::filesystem::create_directories(root / "twelve");
+    {
+        adm::core::UserPreferences prefs;
+        adm::core::HostMountList mounts;
+        auto& three = adm::core::EnsureHostMount(mounts, HostMountDevice{3});
+        three.enabled = true;
+        three.hostDirectory = root / "three";
+        three.volumeLabel = "Three";
+        auto& twelve = adm::core::EnsureHostMount(mounts, HostMountDevice{12});
+        twelve.enabled = true;
+        twelve.hostDirectory = root / "twelve";
+        twelve.volumeLabel = "Twelve";
+        prefs.SetHostDirectoryMounts(mounts);
+    }
+    {
+        adm::core::UserPreferences reloaded;
+        const auto& mounts = reloaded.Get().hostDirectoryMounts;
+        ASSERT_EQ(mounts.size(), 2u);
+        EXPECT_EQ(mounts[0].device, HostMountDevice{3});
+        EXPECT_EQ(mounts[0].volumeLabel, "Three");
+        EXPECT_TRUE(mounts[0].enabled);
+        EXPECT_EQ(mounts[1].device, HostMountDevice{12});
+        EXPECT_TRUE(mounts[1].enabled);
+        reloaded.SetHostDirectoryMounts({});
+    }
+    // Every drive removed stays removed: an empty list is not the default DH0.
+    adm::core::UserPreferences empty;
+    EXPECT_TRUE(empty.Get().hostDirectoryMounts.empty());
 }
 
 } // namespace

@@ -94,6 +94,109 @@ DebuggerBartmanView::~DebuggerBartmanView()
     }
 }
 
+void DebuggerBartmanView::DrawDrawingSection(adm::AmigaEmulator& emu)
+{
+    namespace bd = adm::core::bartdraw;
+    const bool supported = emu.HasDebugDraw();
+    if (supported)
+        emu.RefreshDebugDraw(m_draw);
+    int rects = 0, texts = 0;
+    for (const auto& c : m_draw.cmds)
+        (c.cmd == bd::Text ? texts : rects)++;
+    ImGui::BeginDisabled(!supported);
+    ImGui::Checkbox("Show debug drawing", &m_showDrawing);
+    ImGui::SameLine();
+    if (!supported)
+        ImGui::TextDisabled("needs core 1.116.0 or later");
+    else if (m_draw.dropped)
+        ImGui::TextDisabled("%d rect%s, %d text%s, %u more did not fit", rects,
+                            rects == 1 ? "" : "s", texts, texts == 1 ? "" : "s", m_draw.dropped);
+    else
+        ImGui::TextDisabled("%d rect%s, %d text%s", rects, rects == 1 ? "" : "s", texts,
+                            texts == 1 ? "" : "s");
+    if (!m_draw.cmds.empty() && ImGui::TreeNode("Drawing")) {
+        constexpr ImGuiTableFlags kFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
+        const float h = ImGui::GetTextLineHeightWithSpacing() *
+                        (std::min<float>(static_cast<float>(m_draw.cmds.size()), 8.0f) + 1.5f);
+        if (ImGui::BeginTable("##bartdraw", 5, kFlags, ImVec2(0, h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Kind");
+            ImGui::TableSetupColumn("From");
+            ImGui::TableSetupColumn("To");
+            ImGui::TableSetupColumn("Colour");
+            ImGui::TableSetupColumn("Text", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clip;
+            clip.Begin(static_cast<int>(m_draw.cmds.size()));
+            while (clip.Step()) {
+                for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                    const bd::RawCmd& c = m_draw.cmds[static_cast<size_t>(i)];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(c.cmd == bd::Text         ? "Text"
+                                           : c.cmd == bd::FilledRect ? "Filled rect"
+                                                                     : "Rect");
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%d, %d", c.x0, c.y0);
+                    ImGui::TableNextColumn();
+                    if (c.cmd != bd::Text)
+                        ImGui::Text("%d, %d", c.x1, c.y1);
+                    ImGui::TableNextColumn();
+                    const ImVec4 col((c.rgb >> 16 & 0xFF) / 255.0f, (c.rgb >> 8 & 0xFF) / 255.0f,
+                                     (c.rgb & 0xFF) / 255.0f, 1.0f);
+                    ImGui::PushID(i);
+                    ImGui::ColorButton("##c", col, ImGuiColorEditFlags_NoTooltip,
+                                       ImVec2(ImGui::GetFontSize(), ImGui::GetFontSize()));
+                    ImGui::PopID();
+                    ImGui::SameLine();
+                    ImGui::Text("#%06X", c.rgb & 0xFFFFFFu);
+                    ImGui::TableNextColumn();
+                    if (c.cmd == bd::Text)
+                        ImGui::TextUnformatted(c.text, c.text + strnlen(c.text, sizeof c.text));
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TreePop();
+    }
+    ImGui::EndDisabled();
+}
+
+void DebuggerBartmanView::DrawScreenOverlay(ImDrawList* dl, ImVec2 mn, ImVec2 mx)
+{
+    namespace bd = adm::core::bartdraw;
+    if (!m_showDrawing || !m_emulatorView)
+        return;
+    auto* emu = m_emulatorView->GetEmulator();
+    if (!emu || !emu->IsCoreLoaded() || !emu->IsGameLoaded() || emu->RefreshDebugDraw(m_draw) < 0)
+        return;
+    const int fw = static_cast<int>(emu->GetWidth());
+    const int fh = static_cast<int>(emu->GetHeight());
+    if (m_draw.cmds.empty() || fw <= 0 || fh <= 0)
+        return;
+    // Bartman units -> framebuffer pixels -> screen.
+    const bd::Scale sc = bd::ScaleFor(fw, fh);
+    const float kx = (mx.x - mn.x) / static_cast<float>(fw) * sc.x;
+    const float ky = (mx.y - mn.y) / static_cast<float>(fh) * sc.y;
+    const auto at = [&](int x, int y) { return ImVec2(mn.x + x * kx, mn.y + y * ky); };
+    const float line = std::max(1.0f, std::min(kx, ky));
+    const float textSize = std::max(9.0f, bd::kTextUnits * ky);
+    dl->PushClipRect(mn, mx, true);
+    for (const bd::RawCmd& c : m_draw.cmds) {
+        const ImU32 col = IM_COL32(c.rgb >> 16 & 0xFF, c.rgb >> 8 & 0xFF, c.rgb & 0xFF, 255);
+        if (c.cmd == bd::Text) {
+            dl->AddText(ImGui::GetFont(), textSize, at(c.x0, c.y0), col, c.text,
+                        c.text + strnlen(c.text, sizeof c.text));
+        } else if (c.cmd == bd::FilledRect) {
+            dl->AddRectFilled(at(c.x0, c.y0), at(c.x1, c.y1), col);
+        } else if (c.cmd == bd::Rect) {
+            dl->AddRect(at(c.x0, c.y0), at(c.x1, c.y1), col, 0.0f, 0, line);
+        }
+    }
+    dl->PopClipRect();
+}
+
 void DebuggerBartmanView::Clear()
 {
     m_selBitmapAddr = 0;
@@ -315,6 +418,8 @@ void DebuggerBartmanView::Draw()
                                "by the loaded core (rebuild required).");
         }
     }
+
+    DrawDrawingSection(*emu);
 
     ImGui::Separator();
 

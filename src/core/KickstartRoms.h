@@ -18,6 +18,8 @@ inline constexpr uint32_t kRomTypeKickCd32 = 0x00000200;
 inline constexpr uint32_t kRomTypeExtCd32 = 0x00000400;
 inline constexpr uint32_t kRomTypeExtCdtv = 0x00000800;
 inline constexpr uint32_t kRomTypeCd32 = 0x20000000;
+// ROMTYPE_CD32CART: the CD32 Full Motion Video module's ROM (core/Cd32Fmv.h).
+inline constexpr uint32_t kRomTypeCd32Cart = 0x00008000;
 inline constexpr uint32_t kRomTypeAllKick = kRomTypeKick | kRomTypeKickCd32 | kRomTypeCd32;
 inline constexpr uint32_t kRomTypeAllExt = kRomTypeExtCd32 | kRomTypeExtCdtv;
 
@@ -45,9 +47,12 @@ struct RomIdentity
 
     bool IsKickstart() const { return (type & kRomTypeAllKick) != 0; }
     bool IsExtended() const { return (type & kRomTypeAllExt) != 0; }
+    // The CD32 FMV module's ROM: neither a Kickstart nor an extended ROM.
+    bool IsCd32Fmv() const { return (type & kRomTypeCd32Cart) != 0; }
     // What to show in a list: the database's name, or the filename when it is unknown to it.
     std::string DisplayName() const;
-    // "Kickstart 1.3 (rev 34.5)" or empty when the ROM is not in the database.
+    // "Kickstart 1.3 (rev 34.5)", "CD32 FMV module (rev 40.30)", or empty when the ROM is not in
+    // the database.
     std::string VersionLabel() const;
     // "256 KB, CRC 5F93FF4D, A500/A1000/A2000" - the detail line under the name.
     std::string DetailLine() const;

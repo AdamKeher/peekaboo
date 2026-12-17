@@ -6,13 +6,13 @@
 #include <fstream>
 #include "../../core/AmigaCustom.h"
 #include "../../core/AmigaEmulator.h"
+#include "../../core/BreakpointModel.h"
 #include "../../core/CopperDisassembler.h"
 #include "../AddressLink.h"
 #include "../FontRoles.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
 #include "../TableLayout.h"
-#include "BreakpointsView.h"
 #include "EmulatorView.h"
 #include "RegisterDocRenderer.h"
 #include "TurboSuppressedPlaceholder.h"
@@ -895,10 +895,10 @@ void DebuggerCopperView::DrawCopperBreakpointGutter(uint32_t addr, int rowId)
     ImGui::PopID();
 
     bool has = false;
-    if (m_breakpointsView) {
+    if (m_breakpoints) {
         if (clicked)
-            m_breakpointsView->ToggleCopperBreakpointAt(addr);
-        has = m_breakpointsView->GetCopperBreakpointStatus(addr).first;
+            m_breakpoints->ToggleCopperBreakpointAt(addr);
+        has = m_breakpoints->GetCopperBreakpointStatus(addr).first;
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -906,10 +906,10 @@ void DebuggerCopperView::DrawCopperBreakpointGutter(uint32_t addr, int rowId)
     const float r = h * 0.32f;
     if (has)
         dl->AddCircleFilled(c, r, IM_COL32(230, 70, 70, 255));
-    else if (hovered && m_breakpointsView)
+    else if (hovered && m_breakpoints)
         dl->AddCircle(c, r, IM_COL32(230, 70, 70, 150), 0, 1.5f);
 
-    if (hovered && m_breakpointsView) {
+    if (hovered && m_breakpoints) {
         if (has)
             ImGui::SetTooltip("Copper breakpoint — click to remove");
         else
@@ -994,6 +994,41 @@ void DebuggerCopperView::DrawContent()
         ImGui::PopStyleColor();
     if (!hasTrace && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Run the emulator to capture copper trace data");
+
+    // Copper single-step: run to the Copper's next instruction and pause there.
+    {
+        const bool running = m_emulatorView && m_emulatorView->IsRunning();
+        const bool paused = running && m_emulatorView->IsPaused();
+        const bool able = paused && m_emulatorView->GetEmulator() &&
+                          m_emulatorView->GetEmulator()->HasCopperStep();
+        ImGui::SameLine(0, 16);
+        ImGui::BeginDisabled(!able);
+        if (ImGui::Button(ICON_FA_FORWARD_STEP " Step")) {
+            m_emulatorView->GetRunControl().StepCopper();
+            m_mode = Mode::Live;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (!running)
+                ImGui::SetTooltip("Emulator must be running to step the Copper");
+            else if (!paused)
+                ImGui::SetTooltip("Emulator must be paused to step the Copper");
+            else if (!able)
+                ImGui::SetTooltip("Copper stepping needs core 1.112.0 or later");
+            else
+                ImGui::SetTooltip("Run until the Copper completes its next instruction");
+        }
+        if (running) {
+            const auto& step = m_emulatorView->GetRunControl().LastCopperStep();
+            if (step.seq != 0) {
+                ImGui::SameLine();
+                if (step.gaveUp)
+                    ImGui::TextDisabled("no Copper activity in 3 frames");
+                else
+                    ImGui::TextDisabled("$%08X  line %u  cck $%02X", step.ip, step.vpos, step.hpos);
+            }
+        }
+    }
 
     if (traceActive && hasTrace) {
         int total = static_cast<int>(m_formattedLog.size());
@@ -1152,6 +1187,51 @@ void DebuggerCopperView::DrawLiveMode()
         return nullptr;
     };
 
+    // A Copper step that has just landed: show the list it landed in. Kickstart and most demos
+    // jump from COP1's list into another one, so the step is often not in the list on show.
+    // Prefer the source already selected, then COP1, then COP2; else list from the step itself.
+    if (regsValid && m_emulatorView->IsPaused()) {
+        const auto& step = m_emulatorView->GetRunControl().LastCopperStep();
+        if (step.seq != m_followedCopperStepSeq) {
+            m_followedCopperStepSeq = step.seq;
+            if (!step.gaveUp) {
+                const uint32_t ip = step.ip & 0x00FFFFFFu;
+                auto listHolds = [&](uint32_t start) {
+                    uint32_t a = start & 0x00FFFFFEu;
+                    const auto* r = findRegion(a);
+                    for (int i = 0; r && r->hostPtr && i < 4096; ++i, a += 4) {
+                        if (a + 3 >= r->amigaAddr + r->size)
+                            return false;
+                        if (a == ip)
+                            return true;
+                        const uint8_t* p = r->hostPtr + (a - r->amigaAddr);
+                        const uint16_t w1 = static_cast<uint16_t>((p[0] << 8) | p[1]);
+                        const uint16_t w2 = static_cast<uint16_t>((p[2] << 8) | p[3]);
+                        if ((w1 == 0xFFFF && w2 == 0xFFFE) ||
+                            ((w1 & 1) == 0 && ((w1 & 0x1FE) == 0x88 || (w1 & 0x1FE) == 0x8A)))
+                            return false; // end of list, or a jump out of it
+                    }
+                    return false;
+                };
+                const uint32_t customAddr = strtoul(m_copperCustomAddrStr, nullptr, 16);
+                const uint32_t current = m_copperListSource == 0   ? cop1Addr
+                                         : m_copperListSource == 1 ? cop2Addr
+                                                                   : customAddr;
+                if (!listHolds(current)) {
+                    if (listHolds(cop1Addr)) {
+                        m_copperListSource = 0;
+                    } else if (listHolds(cop2Addr)) {
+                        m_copperListSource = 1;
+                    } else {
+                        m_copperListSource = 2;
+                        snprintf(m_copperCustomAddrStr, sizeof(m_copperCustomAddrStr), "%06X", ip);
+                    }
+                }
+                m_scrollToCopperStep = true;
+            }
+        }
+    }
+
     ImGui::BeginDisabled(!running);
     ImGui::Text("Copperlist Source:");
     ImGui::SameLine();
@@ -1233,6 +1313,14 @@ void DebuggerCopperView::DrawLiveMode()
     }
     const auto& liveRows = m_liveRows;
 
+    // The instruction the last Copper step stopped on, while the machine is still paused there.
+    uint32_t steppedAddr = UINT32_MAX;
+    if (running && m_emulatorView->IsPaused()) {
+        const auto& step = m_emulatorView->GetRunControl().LastCopperStep();
+        if (step.seq != 0 && !step.gaveUp && m_emulatorView->GetEmulator()->IsCopperHeld())
+            steppedAddr = step.ip & 0x00FFFFFFu;
+    }
+
     ImGui::BeginDisabled(!regsValid);
     ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit |
@@ -1248,8 +1336,19 @@ void DebuggerCopperView::DrawLiveMode()
         ImGui::TableSetupColumn("Details", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
+        int steppedRow = -1;
+        if (steppedAddr != UINT32_MAX && m_scrollToCopperStep) {
+            for (int i = 0; i < static_cast<int>(liveRows.size()); ++i) {
+                if (liveRows[i].addr == steppedAddr) {
+                    steppedRow = i;
+                    break;
+                }
+            }
+        }
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(liveRows.size()));
+        if (steppedRow >= 0)
+            clipper.IncludeItemByIndex(steppedRow);
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                 const auto& row = liveRows[i];
@@ -1280,6 +1379,12 @@ void DebuggerCopperView::DrawLiveMode()
                     !isSelected && !docName.empty() && docName == m_selectedDocName;
                 if (inSelectedGroup)
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(60, 85, 75, 110));
+                if (row.addr == steppedAddr)
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(200, 160, 40, 90));
+                if (i == steppedRow) {
+                    ImGui::SetScrollHereY(0.3f);
+                    m_scrollToCopperStep = false;
+                }
                 char selectableId[64];
                 snprintf(selectableId, sizeof(selectableId), "##liverow_%X_%d", row.addr, i);
 

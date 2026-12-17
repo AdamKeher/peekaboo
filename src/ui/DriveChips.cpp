@@ -85,10 +85,12 @@ void DrawSevenSegment(ImDrawList* dl, ImVec2 pos, float height, int value, ImU32
 }
 
 int DrawDriveChips(const char* id, const std::vector<DriveChip>& chips, int selected,
-                   ChipIndicatorClick* outClick)
+                   ChipIndicatorClick* outClick, int* outHovered)
 {
     if (outClick)
         *outClick = ChipIndicatorClick{};
+    if (outHovered)
+        *outHovered = -1;
     if (chips.empty())
         return -1;
 
@@ -202,6 +204,9 @@ int DrawDriveChips(const char* id, const std::vector<DriveChip>& chips, int sele
         const bool hovered = ImGui::IsItemHovered();
         if (ImGui::IsItemClicked() && i != selected)
             clicked = i;
+        if (outHovered && (hoveredIndicator >= 0 ||
+                           ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)))
+            *outHovered = i;
 
         // Frame. The selected chip is filled like an active tab; hover gets a lighter fill.
         // An indicator under the cursor counts as hovering the chip, so the fill does not

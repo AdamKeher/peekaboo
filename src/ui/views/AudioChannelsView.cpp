@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <string>
 
+#include "../../core/PaulaState.h"
 #include "../AddressLink.h"
 #include "../DmaColors.h"
 #include "../HyperlinkText.h"
@@ -755,44 +756,17 @@ void AudioChannelsView::DrawStatusBar()
 
 core::PaulaStateSnapshot AudioChannelsView::BuildSnapshot() const
 {
-    core::PaulaStateSnapshot snap;
     auto* emu = Emulator();
     if (!emu)
+        return {};
+    // The registers' half is core::BuildPaulaState, which peekaboo-headless answers with too;
+    // this window adds its mute/solo and its scopes' figures.
+    core::PaulaStateSnapshot snap =
+        core::BuildPaulaState(*emu, m_emulatorView && m_emulatorView->IsMuted(), m_channelMask);
+    if (!snap.available)
         return snap;
-
-    core::Custom regs{};
-    if (!emu->GetCustomRegisters(regs))
-        return snap;
-
-    snap.available = true;
-    snap.traceAvailable = emu->HasAudioDebug();
-    snap.masterDmaOn = (regs.dmaconr & kDmaconDmaEn) != 0;
-    // What decides what is heard, not only what this window chose: a held silence (--silent)
-    // keeps the host muted and the core's mask at 0 whatever the window says.
-    snap.hostMuted = (m_emulatorView && m_emulatorView->IsMuted()) || emu->IsForceSilent();
-    snap.channelMask = emu->IsForceSilent() ? emu->GetAudioChannelMask() : m_channelMask;
-
-    const auto fs = emu->GetAudioFilterState();
-    snap.ledFilterOn = fs.ledFilterOn;
-    snap.filterModel = fs.model;
-
     for (int ch = 0; ch < kChannels; ++ch) {
         auto& c = snap.channels[ch];
-        const auto& a = regs.aud[ch];
-        c.index = ch;
-        c.lc = core::DecodeAmigaPtr(a.ac_ptr);
-        c.len = a.ac_len;
-        c.per = a.ac_per;
-        c.vol = PaulaVolume(a.ac_vol);
-        c.hz = core::PaulaPeriodToHz(c.per);
-        c.note = core::PaulaPeriodToNote(c.per);
-        c.dmaOn = snap.masterDmaOn && (regs.dmaconr & (1u << ch)) != 0;
-        c.audible = (snap.channelMask & (1u << ch)) != 0;
-        const uint16_t intBit = static_cast<uint16_t>(kIntAud0 << ch);
-        c.intPending = (regs.intreq & intBit) != 0;
-        c.intEnabled = (regs.intena & intBit) != 0;
-        c.attachVolume = (regs.adkcon & (kAdkconAttachVol0 << ch)) != 0;
-        c.attachPeriod = (regs.adkcon & (kAdkconAttachPer0 << ch)) != 0;
         c.sampleCount = m_scopes[ch].lastFrameCount;
         c.peak = m_scopes[ch].framePeak;
         c.rms = m_scopes[ch].frameRms;

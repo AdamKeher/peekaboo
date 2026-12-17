@@ -3,8 +3,12 @@
 
 #include "AsmHighlighter.h"
 #include "BitplaneDecoder.h"
+#include "BreakpointCommand.h"
+#include "Catches.h"
 #include "Constants.h"
 #include "EmulatorOptions.h"
+#include "GuruDecode.h"
+#include "McpAgentTools.h"
 #include "MemoryAnnotations.h"
 #include "MemoryLocks.h"
 #include "MemwatchSource.h"
@@ -767,6 +771,16 @@ void ArCommandInterpreter::OnDebugBreak()
     if (m_host.consumeKprintfHit)
         kprintfHit = m_host.consumeKprintfHit();
 
+    // Copper step: the run-control keeps the last result; report each one once.
+    std::optional<CopperStepReport> copperStep;
+    if (m_host.lastCopperStep) {
+        const CopperStepReport r = m_host.lastCopperStep();
+        if (r.seq > m_copperStepSeqSeen) {
+            m_copperStepSeqSeen = r.seq;
+            copperStep = r;
+        }
+    }
+
     ArCpuState st;
     if (!m_host.getCpuState || !m_host.getCpuState(st))
         return;
@@ -782,6 +796,21 @@ void ArCommandInterpreter::OnDebugBreak()
     }
     if (beamHit) {
         Emit("*** BEAM POSITION REACHED ***", ArColor::Highlight);
+    }
+    if (copperStep) {
+        if (copperStep->gaveUp) {
+            Emit("*** COPPER STEP: the Copper executed nothing in 3 frames (DMA off?) ***",
+                 ArColor::Highlight);
+        } else {
+            const std::string text = m_host.disasmCopperIns
+                                         ? m_host.disasmCopperIns(copperStep->ir0, copperStep->ir1)
+                                         : std::string();
+            Emit(fmt::format(
+                     "*** COPPER STEP ${:08X}: {:04X} {:04X}  {}  (line ${:03X}, cck ${:02X}) ***",
+                     copperStep->ip, copperStep->ir0, copperStep->ir1, text, copperStep->vpos,
+                     copperStep->hpos),
+                 ArColor::Highlight);
+        }
     }
     if (diskHit) {
         Emit(fmt::format("*** DISK DMA {} df{}: cyl {} side {} -> ${:06X} ({} bytes) ***",
@@ -884,6 +913,8 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "S")       CmdStep(args, false);
     else if (cmd == "ST")      CmdStep(args, false);
     else if (cmd == "TR")      CmdStep(args, true);
+    else if (cmd == "OUT")     CmdStepOut(false);
+    else if (cmd == "OUTROM")  CmdStepOut(true);
     else if (cmd == "TA")      CmdTraceUntil(args);
     else if (cmd == "BS")      CmdBreakSet(args);
     else if (cmd == "BD")      CmdBreakDelete(args);
@@ -925,6 +956,13 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "EB")      CmdExceptionBreak(args);
     else if (cmd == "BL")      CmdBeamBreak(args);
     else if (cmd == "BC")      CmdCopperBreak(args);
+    else if (cmd == "CSTEP")   CmdCopperStep(args);
+    else if (cmd == "CPUWAIT") CmdCpuWait(args);
+    else if (cmd == "CHIPCHECK") CmdChipCheck(args);
+    else if (cmd == "SMC") CmdSmc(args);
+    else if (cmd == "FAULT") CmdFault(args);
+    else if (cmd == "CDTRACE") CmdCdTrace(args);
+    else if (cmd == "PCMCIA") CmdPcmcia(args);
     else if (cmd == "PR" || cmd == "PROTECT") CmdProtect(args);
     else if (cmd == "TS")      CmdTrainerStart(args);
     else if (cmd == "T")       CmdTrainerContinue(args);
@@ -943,17 +981,20 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "XFD")   CmdXfd(args);
     else if (cmd == "RIP")   CmdRip(args);
     else if (cmd == "RESET") CmdReset(args);
+    else if (cmd == "FREEZE") CmdFreeze(args);
     else if (cmd == "DOCS")  CmdDocs(args);
     else if (cmd == "HD")    CmdHardDrives(args);
     else if (cmd == "MODEL") CmdModel(args);
     else if (cmd == "WHD" || cmd == "WHDLOAD") CmdWhdload(args);
     else if (cmd == "CD") CmdCd(args);
+    else if (cmd == "SWAP") CmdSwap(args);
     else if (cmd == "MACHINE") CmdMachine(args);
     else if (cmd == "SERIAL") CmdSerial(args);
     else if (cmd == "PARALLEL") CmdParallel(args);
     else if (cmd == "MIDI") CmdMidi(args);
     else if (cmd == "NETWORK") CmdNetwork(args);
     else if (cmd == "SOUNDCARD") CmdSoundCard(args);
+    else if (cmd == "FMV") CmdCd32Fmv(args);
     else if (cmd == "CLOSE") CmdCloseDoc(args);
     else if (cmd == "?")       { if (args.empty()) CmdHelp(args); else CmdCalc(args); }
     else if (cmd == "HELP" || cmd == "H") CmdHelp(args);
@@ -964,6 +1005,12 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "HISTORY" || cmd == "HIST") CmdHistory(args);
     else if (cmd == "REWIND" || cmd == "RW") CmdRewind(args);
     else if (cmd == "GOTO") CmdGoto(args);
+    else if (cmd == "RSTEP") CmdReverseStep(args);
+    else if (cmd == "CATCHALERT") CmdCatchAlert(args);
+    else if (cmd == "CATCHTASK") CmdCatchTask(args);
+    else if (cmd == "GURU") CmdGuru(args);
+    else if (cmd == "RRUN") CmdReverseRun(args);
+    else if (cmd == "WRITER") CmdWriter(args);
     else if (cmd == "DIFF") CmdFrameDiff(args);
     else if (cmd == "LOOP") CmdLoop(args);
     else if (cmd == "RT")      CmdReadTrack(args);
@@ -987,6 +1034,7 @@ void ArCommandInterpreter::HandleCommand(const std::string& line)
     else if (cmd == "REGLOG" || cmd == "REGS") CmdRegLog(args);
     else if (cmd == "AUDIO" || cmd == "AUD") CmdAudioStats(args);
     else if (cmd == "AUDREC") CmdAudioRecord(args);
+    else if (cmd == "WAVE" || cmd == "WAVEFORM") CmdWaveform(args);
     else if (cmd == "SCEN" || cmd == "SCENARIO") CmdScenario(args);
     else if (cmd == "PAULA") CmdPaulaState(args);
     else if (cmd == "DSKLOG") CmdDiskLog(args);
@@ -2390,22 +2438,21 @@ void ArCommandInterpreter::CmdState(const std::string& args)
                 return;
             }
         }
-        std::string warning;
-        const std::string error = m_host.saveState(name, persist, warning);
-        if (!error.empty()) {
-            Error("Error: " + error);
+        const StateOpResult saved = m_host.saveState(name, persist);
+        if (!saved.ok) {
+            Error("Error: " + saved.error);
             return;
         }
         Info(fmt::format("Saved snapshot '{}'{}.", name, persist ? " to disk" : ""));
-        if (!warning.empty())
-            Error("Warning: " + warning);
+        if (!saved.warning.empty())
+            Error("Warning: " + saved.warning);
         StateChanged();
         return;
     }
 
-    const std::string error = m_host.loadState(name);
-    if (!error.empty()) {
-        Error("Error: " + error);
+    const StateOpResult restored = m_host.loadState(name);
+    if (!restored.ok) {
+        Error("Error: " + restored.error);
         return;
     }
     Info(fmt::format("Restored snapshot '{}'.", name));
@@ -2552,9 +2599,37 @@ void ArCommandInterpreter::CmdStep(const std::string& args, bool over)
     for (int i = 0; i < n; ++i) {
         if (!step())
             break;
+        // A CPU parked in STOP is not stepped but run until an interrupt wakes it; the stop
+        // is reported by OnDebugBreak() when it lands.
+        if (m_host.isPaused && !m_host.isPaused()) {
+            StateChanged();
+            Info("The CPU is stopped (STOP): running until an interrupt wakes it...");
+            return;
+        }
     }
     StateChanged();
     EmitDisasmAtPc();
+}
+
+void ArCommandInterpreter::CmdStepOut(bool rom)
+{
+    if (!RequireRunning())
+        return;
+    auto& fn = rom ? m_host.stepOutOfRom : m_host.stepOut;
+    if (!fn) {
+        Error("Error: step out unavailable");
+        return;
+    }
+    if (m_host.isPaused && !m_host.isPaused() && m_host.pause)
+        m_host.pause();
+    // Runs asynchronously, like a step over of a call: OnDebugBreak() reports where it stopped.
+    const std::string err = fn();
+    StateChanged();
+    if (!err.empty()) {
+        Error("Error: " + err);
+        return;
+    }
+    Info(rom ? "Running out of ROM..." : "Stepping out...");
 }
 
 void ArCommandInterpreter::CmdTraceUntil(const std::string& args)
@@ -2611,8 +2686,8 @@ void ArCommandInterpreter::CmdTraceUntil(const std::string& args)
 
 void ArCommandInterpreter::CmdBreakSet(const std::string& args)
 {
-    static const char* kUsage = "Usage: BS <addr|symbol(+off)|file:line> [IF <reg> <op> <val> "
-                                "[mask]] [N <count>] [ONESHOT]";
+    static const char* kUsage = "Usage: BS <addr|symbol(+off)|file:line> [IF <reg|M$addr.W> <op> "
+                                "<val> [mask]] [N <count>] [ONESHOT]";
     auto tokens = Tokenize(args);
     // "BS CLEAR" is what people reach for; it is BDA.
     if (tokens.size() == 1 && (tokens[0] == "CLEAR" || tokens[0] == "clear")) {
@@ -2701,6 +2776,21 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
         }
     }
 
+    if (condEnabled) {
+        // A register, or memory: M$addr.W / [$addr].W (core 1.119.0).
+        const auto operand = NormalizeConditionOperand(reg);
+        if (!operand) {
+            Error("Error: bad condition operand '" + reg +
+                  "' (a register, or M$addr.W / [$addr].W)");
+            return;
+        }
+        reg = *operand;
+        if (IsMemoryConditionOperand(reg) && m_host.getCoreVersion &&
+            !CoreVersionAtLeast(m_host.getCoreVersion(), 1, 119)) {
+            Error("Error: memory in a condition needs core 1.119.0 or later");
+            return;
+        }
+    }
     const bool smart = condEnabled || ignore > 0 || oneShot;
     if (smart && !m_host.addSmartBreakpoint) {
         Error("Error: conditional breakpoints unavailable");
@@ -3087,6 +3177,12 @@ void ArCommandInterpreter::CmdWatchSet(const std::string& args)
                 spec.cond.addrMask = *v;
             } else if (kw == "LOG") {
                 spec.logOnly = true;
+            } else if (kw == "PC") {
+                auto v = number("PC");
+                if (!v)
+                    return;
+                spec.cond.pcEnabled = true;
+                spec.cond.pc = *v;
             } else {
                 Error(kUsage);
                 return;
@@ -5194,8 +5290,7 @@ void ArCommandInterpreter::CmdBeamBreak(const std::string& args)
     }
     m_host.armBeamBreak(static_cast<int>(*vp), hpos);
     if (hpos >= 0)
-        Info(fmt::format("Beam break armed at scanline {} (hpos {} best-effort) - resume to run.",
-                         *vp, hpos));
+        Info(fmt::format("Beam break armed at scanline {}, hpos {} - resume to run.", *vp, hpos));
     else
         Info(fmt::format("Beam break armed at scanline {} - resume to run.", *vp));
     StateChanged();
@@ -5216,6 +5311,575 @@ void ArCommandInterpreter::CmdCopperBreak(const std::string& args)
     m_host.toggleCopperBreakpoint(*addr);
     Info(fmt::format("Toggled Copper breakpoint at ${:08X}", *addr));
     StateChanged();
+}
+
+void ArCommandInterpreter::CmdCopperStep(const std::string&)
+{
+    if (!m_host.stepCopper) {
+        Error("Error: Copper stepping needs core 1.112.0 or later");
+        return;
+    }
+    if (!(m_host.isRunning && m_host.isRunning()) || !(m_host.isPaused && m_host.isPaused())) {
+        Error("Error: pause the emulator first");
+        return;
+    }
+    if (!m_host.stepCopper()) {
+        Error("Error: the Copper step could not start");
+        return;
+    }
+    // The stop arrives as a debug break; OnDebugBreak() prints what the Copper did.
+    StateChanged();
+}
+
+void ArCommandInterpreter::CmdChipCheck(const std::string& args)
+{
+    if (!m_host.setChipChecks || !m_host.getChipChecks || !m_host.chipChecksOn) {
+        Error("Error: chipset checks need core 1.114.0 or later");
+        return;
+    }
+    auto tokens = Tokenize(args);
+    std::string sub = tokens.empty() ? std::string() : tokens[0];
+    std::transform(sub.begin(), sub.end(), sub.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (sub == "ON" || sub == "OFF") {
+        const bool on = sub == "ON";
+        if (!m_host.setChipChecks(on)) {
+            Error("Error: chipset checks need core 1.114.0 or later");
+            return;
+        }
+        Info(on ? "Chipset checks on: every misused register access is counted. CHIPCHECK "
+                  "lists them."
+                : "Chipset checks off (findings kept; CHIPCHECK CLEAR forgets them).");
+        return;
+    }
+    if (sub == "CLEAR") {
+        if (m_host.clearChipChecks)
+            m_host.clearChipChecks();
+        Info("Chipset check findings cleared.");
+        return;
+    }
+    if (!sub.empty()) {
+        Error("Usage: CHIPCHECK (ON|OFF|CLEAR)");
+        return;
+    }
+    const std::optional<chipcheck::Report> rep = m_host.getChipChecks();
+    if (!rep) {
+        Error("No chipset check report: is a machine running on core 1.114.0 or later?");
+        return;
+    }
+    std::vector<chipcheck::RawEntry> list = rep->entries;
+    chipcheck::SortByCount(list);
+    uint64_t accesses = 0;
+    for (const auto& e : list)
+        accesses += e.count;
+    Emit(fmt::format("Chipset checks {}: {} finding{}, {} access{}{}", rep->on ? "on" : "off",
+                     list.size(), list.size() == 1 ? "" : "s", accesses, accesses == 1 ? "" : "es",
+                     rep->dropped ? fmt::format(", {} more did not fit", rep->dropped) : ""));
+    if (!rep->on && list.empty()) {
+        Emit("  CHIPCHECK ON, then run the program.");
+        return;
+    }
+    const chipcheck::RegNameFn name = [this](uint16_t reg) {
+        return m_host.customRegName ? m_host.customRegName(reg) : std::string();
+    };
+    for (const auto& e : list) {
+        std::string where =
+            e.source ? fmt::format("COP {:08X}", e.pc) : fmt::format("PC  {:08X}", e.pc);
+        if (!e.source && m_host.disassembleOne) {
+            Disassembler::Line dl;
+            if (m_host.disassembleOne(e.pc, dl))
+                where += "  " + dl.mnemonic;
+        }
+        ArLine line(fmt::format("  {:>7}x  {:<28}  {}", e.count, chipcheck::KindTitle(e.kind),
+                                chipcheck::Describe(e, name)));
+        line.Span(0, 10, ArColor::Highlight);
+        Emit(line);
+        ArLine at(fmt::format("            {}  {}", where, chipcheck::FramesLabel(e)));
+        at.Span(12, 12, ArColor::Address);
+        Emit(at);
+    }
+}
+
+// FAULT — fault injection (core/FaultInjection.h, core 1.131.2)
+//
+//   FAULT [LIST]
+//   FAULT BUS <start> <end | +length> [letters R W X]     addresses hex, like BL's
+//   FAULT DISK <CORRUPT|NOSYNC|DROPWRITE> <rate> [DF<n>] [CYL <a>[-<b>]] [SIDE <0|1>]
+//   FAULT SEED <n>                                         decimal
+//   FAULT CLEAR [BUS | DISK | B<n> | D<n>]
+//
+// A rate is a percentage ("5", "0.5%") or a fraction ("1/200"); cylinders and sides are
+// decimal. Adding or removing a rule sets that kind's rules again, which restarts its hit counts
+// (and, for the floppy, the generator from the seed).
+void ArCommandInterpreter::CmdFault(const std::string& args)
+{
+    static constexpr const char* kUsage =
+        "Usage: FAULT [LIST] | FAULT BUS <start> <end|+len> [RWX] | FAULT DISK "
+        "<CORRUPT|NOSYNC|DROPWRITE> <rate%> [DFn] [CYL a[-b]] [SIDE s] | FAULT SEED <n> | "
+        "FAULT CLEAR [BUS|DISK|Bn|Dn]";
+    if (!m_host.faultStatus || !m_host.setBusFaults || !m_host.setDiskFaults) {
+        Error("Error: fault injection unavailable");
+        return;
+    }
+    const FaultStatus status = m_host.faultStatus();
+    if (!status.supported) {
+        Error("Error: the loaded core has no fault injection (PuAE 1.131.2 or later)");
+        return;
+    }
+    const auto tokens = Tokenize(args);
+    const std::string verb = tokens.empty() ? "LIST" : ToUpper(tokens[0]);
+    auto list = [this](const FaultStatus& s) {
+        if (s.bus.empty() && s.disk.empty()) {
+            Info("No faults armed");
+        }
+        for (size_t i = 0; i < s.bus.size(); ++i)
+            Info(fmt::format("B{}  bus error: {}", i + 1, DescribeBusFault(s.bus[i])));
+        for (size_t i = 0; i < s.disk.size(); ++i)
+            Info(fmt::format("D{}  floppy: {}", i + 1, DescribeDiskFault(s.disk[i])));
+        if (!s.disk.empty())
+            Info(fmt::format("Seed {}", s.seed));
+        if (!s.bus.empty())
+            Info(DescribeLastBusFault(s.last));
+    };
+    std::string error;
+    if (verb == "LIST") {
+        list(status);
+        return;
+    }
+    if (verb == "BUS") {
+        if (tokens.size() < 3 || tokens.size() > 4) {
+            Error(kUsage);
+            return;
+        }
+        const auto start = ParseNumber(tokens[1]);
+        std::optional<uint32_t> end;
+        if (!tokens[2].empty() && tokens[2][0] == '+') {
+            const auto len = ParseNumber(tokens[2].substr(1));
+            if (start && len && *len && static_cast<uint64_t>(*start) + *len <= 0x100000000ull)
+                end = *start + *len;
+        } else {
+            const auto last = ParseNumber(tokens[2]);
+            if (start && last && *last >= *start && *last != 0xFFFFFFFFu)
+                end = *last + 1; // the console gives the last byte, as MS's ranges do
+        }
+        if (!start || !end) {
+            Error("Error: FAULT BUS <start> <last byte> or <start> +<length>, hex");
+            return;
+        }
+        BusFaultRule rule;
+        rule.start = *start;
+        rule.end = *end;
+        if (tokens.size() == 4 && !ParseFaultAccess(tokens[3], rule.access)) {
+            Error("Error: the accesses are letters R (read), W (write), X (fetch)");
+            return;
+        }
+        auto rules = status.bus;
+        rules.push_back(rule);
+        if (!m_host.setBusFaults(rules, error)) {
+            Error("Error: " + error);
+            return;
+        }
+        Info(fmt::format("B{} armed: {}", rules.size(), DescribeBusFault(rule)));
+        return;
+    }
+    if (verb == "DISK") {
+        DiskFaultRule rule;
+        if (tokens.size() < 3 || !LookupDiskFaultKind(tokens[1], rule.kind) ||
+            !ParseFaultRate(tokens[2], rule.ratePpm)) {
+            Error("Error: FAULT DISK <CORRUPT|NOSYNC|DROPWRITE> <rate%> [DFn] [CYL a[-b]] "
+                  "[SIDE s]");
+            return;
+        }
+        for (size_t i = 3; i < tokens.size(); ++i) {
+            const std::string t = ToUpper(tokens[i]);
+            const bool hasNext = i + 1 < tokens.size();
+            auto decimal = [](const std::string& s, int& out) {
+                if (s.empty() || s.size() > 4)
+                    return false;
+                for (char c : s)
+                    if (c < '0' || c > '9')
+                        return false;
+                out = std::stoi(s);
+                return true;
+            };
+            if (t.size() == 3 && t.rfind("DF", 0) == 0 && t[2] >= '0' && t[2] <= '3') {
+                rule.drive = t[2] - '0';
+            } else if (t == "CYL" && hasNext) {
+                const std::string r = tokens[++i];
+                const auto dash = r.find('-');
+                int lo = 0, hi = 0;
+                if (dash == std::string::npos) {
+                    if (!decimal(r, lo)) {
+                        Error("Error: CYL <first>[-<last>], decimal");
+                        return;
+                    }
+                    hi = lo;
+                } else if (!decimal(r.substr(0, dash), lo) ||
+                           (dash + 1 < r.size() && !decimal(r.substr(dash + 1), hi)) ||
+                           (dash + 1 < r.size() && hi < lo)) {
+                    Error("Error: CYL <first>[-<last>], decimal");
+                    return;
+                } else if (dash + 1 == r.size()) {
+                    hi = -1;
+                }
+                rule.cylLo = lo;
+                rule.cylHi = hi;
+            } else if (t == "SIDE" && hasNext && (tokens[i + 1] == "0" || tokens[i + 1] == "1")) {
+                rule.side = tokens[++i][0] - '0';
+            } else {
+                Error(kUsage);
+                return;
+            }
+        }
+        auto rules = status.disk;
+        rules.push_back(rule);
+        if (!m_host.setDiskFaults(rules, status.seed, error)) {
+            Error("Error: " + error);
+            return;
+        }
+        Info(fmt::format("D{} armed: {} (seed {})", rules.size(), DescribeDiskFault(rule),
+                         status.seed));
+        return;
+    }
+    if (verb == "SEED") {
+        uint64_t seed = 0;
+        bool ok = tokens.size() == 2 && !tokens[1].empty() && tokens[1].size() <= 20;
+        for (size_t i = 0; ok && i < tokens[1].size(); ++i)
+            ok = tokens[1][i] >= '0' && tokens[1][i] <= '9';
+        if (ok)
+            seed = std::strtoull(tokens[1].c_str(), nullptr, 10);
+        if (!ok || !m_host.setDiskFaults(status.disk, seed, error)) {
+            Error(ok ? "Error: " + error : "Error: FAULT SEED <n>, decimal");
+            return;
+        }
+        Info(fmt::format("Seed {}: the floppy faults start over from it", seed));
+        return;
+    }
+    if (verb == "CLEAR") {
+        const std::string what = tokens.size() > 1 ? ToUpper(tokens[1]) : "ALL";
+        auto bus = status.bus;
+        auto disk = status.disk;
+        if (what == "ALL") {
+            bus.clear();
+            disk.clear();
+        } else if (what == "BUS") {
+            bus.clear();
+        } else if (what == "DISK") {
+            disk.clear();
+        } else if (what.size() >= 2 && (what[0] == 'B' || what[0] == 'D') &&
+                   what.find_first_not_of("0123456789", 1) == std::string::npos) {
+            const size_t n = std::strtoul(what.c_str() + 1, nullptr, 10);
+            const size_t count = what[0] == 'B' ? bus.size() : disk.size();
+            if (n < 1 || n > count) {
+                Error(fmt::format("Error: no fault {}", what));
+                return;
+            }
+            if (what[0] == 'B')
+                bus.erase(bus.begin() + static_cast<long>(n - 1));
+            else
+                disk.erase(disk.begin() + static_cast<long>(n - 1));
+        } else {
+            Error(kUsage);
+            return;
+        }
+        if ((bus.size() != status.bus.size() && !m_host.setBusFaults(bus, error)) ||
+            (disk.size() != status.disk.size() &&
+             !m_host.setDiskFaults(disk, status.seed, error))) {
+            Error("Error: " + error);
+            return;
+        }
+        list(m_host.faultStatus());
+        return;
+    }
+    Error(kUsage);
+}
+
+// CDTRACE - the CD32's Akiko commands with their emulated times (core/CdTrace.h, core 1.132.0)
+//
+//   CDTRACE [n]     the last n records (default 20, the core keeps 64)
+//   CDTRACE CLEAR
+void ArCommandInterpreter::CmdCdTrace(const std::string& args)
+{
+    static constexpr const char* kUsage = "Usage: CDTRACE [n] | CDTRACE CLEAR";
+    if (!m_host.cdTrace || !m_host.clearCdTrace) {
+        Error("Error: the CD trace is unavailable");
+        return;
+    }
+    const auto tokens = Tokenize(args);
+    if (tokens.size() > 1) {
+        Error(kUsage);
+        return;
+    }
+    size_t count = 20;
+    if (!tokens.empty()) {
+        const std::string verb = ToUpper(tokens[0]);
+        if (verb == "CLEAR") {
+            if (!m_host.cdTrace()) {
+                Error("Error: the loaded core has no CD trace (PuAE 1.132.0 or later)");
+                return;
+            }
+            m_host.clearCdTrace();
+            Info("CD trace cleared");
+            return;
+        }
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(tokens[0].c_str(), &end, 10);
+        if (!end || *end || n < 1 || n > 64) {
+            Error("Error: CDTRACE <n>: 1 to 64 records");
+            return;
+        }
+        count = n;
+    }
+    const auto records = m_host.cdTrace();
+    if (!records) {
+        Error("Error: the loaded core has no CD trace (PuAE 1.132.0 or later)");
+        return;
+    }
+    if (records->empty()) {
+        Info("No CD commands traced (a CD32's Akiko drive; CDTV commands are not traced)");
+        return;
+    }
+    const double hz = m_host.colourClockHz ? m_host.colourClockHz() : kCckHzPal;
+    const size_t first = records->size() > count ? records->size() - count : 0;
+    Info("  seq name         frame   beam    [command] times from acceptance -> [reply]");
+    for (size_t i = first; i < records->size(); ++i)
+        Info(FormatCdTraceLine((*records)[i], hz));
+}
+
+// PCMCIA - the A600/A1200 card slot while the machine runs (core 1.135.0)
+//   PCMCIA                      the slot
+//   PCMCIA SRAM <image> [RO]    an SRAM card (the image is its memory, up to 4 MB)
+//   PCMCIA CF <image> [RO]      a CompactFlash card (the image is its disk)
+//   PCMCIA EJECT
+void ArCommandInterpreter::CmdPcmcia(const std::string& args)
+{
+    static constexpr const char* kUsage =
+        "Usage: PCMCIA | PCMCIA SRAM <image> [RO] | PCMCIA CF <image> [RO] | PCMCIA EJECT";
+    if (!m_host.pcmciaStatus || !m_host.pcmciaInsert || !m_host.pcmciaEject) {
+        Error("Error: the PCMCIA slot is unavailable");
+        return;
+    }
+    const auto tokens = Tokenize(args);
+    if (!tokens.empty()) {
+        const std::string verb = ToUpper(tokens[0]);
+        std::string error;
+        if (verb == "EJECT" && tokens.size() == 1) {
+            if (!m_host.pcmciaEject(error))
+                Error("Error: " + error);
+            else
+                Info("Card coming out");
+            return;
+        }
+        const bool sram = verb == "SRAM";
+        if ((sram || verb == "CF") && (tokens.size() == 2 || tokens.size() == 3)) {
+            bool readOnly = false;
+            if (tokens.size() == 3) {
+                if (ToUpper(tokens[2]) != "RO") {
+                    Error(kUsage);
+                    return;
+                }
+                readOnly = true;
+            }
+            const auto kind = sram ? PcmciaCardKind::Sram : PcmciaCardKind::CompactFlash;
+            if (!m_host.pcmciaInsert(kind, tokens[1], readOnly, error))
+                Error("Error: " + error);
+            else
+                Info(std::string(PcmciaCardKindName(kind)) + " card going in" +
+                     (readOnly ? ", write-protected" : ""));
+            return;
+        }
+        Error(kUsage);
+        return;
+    }
+    const auto s = m_host.pcmciaStatus();
+    if (!s.hasSlot) {
+        Info("No PCMCIA slot (no machine, or not an A600 or A1200)");
+        return;
+    }
+    const auto image = s.image.u8string();
+    Info(std::string("Card:    ") + PcmciaCardKindName(s.kind) +
+         (s.kind != PcmciaCardKind::None && s.readOnly ? ", write-protected" : ""));
+    Info("Image:   " +
+         (image.empty() ? std::string("-") : std::string(image.begin(), image.end())));
+    Info(std::string("Slot:    ") + (s.insertPending                  ? "card going in"
+                                     : s.ejectPending                 ? "card coming out"
+                                     : s.kind == PcmciaCardKind::None ? "empty"
+                                                                      : "card in"));
+    if (s.memoryHidden)
+        Info("Fast RAM at $600000 hides the card's memory");
+    if (s.lastInsertFailed)
+        Error("The last card's image would not open");
+}
+
+void ArCommandInterpreter::CmdSmc(const std::string& args)
+{
+    if (!m_host.setSmc || !m_host.getSmc) {
+        Error("Error: the self-modifying code detector needs core 1.115.0 or later");
+        return;
+    }
+    auto tokens = Tokenize(args);
+    std::string sub = tokens.empty() ? std::string() : tokens[0];
+    std::transform(sub.begin(), sub.end(), sub.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (sub == "ON" || sub == "OFF") {
+        const bool on = sub == "ON";
+        if (!m_host.setSmc(on)) {
+            Error("Error: the self-modifying code detector needs core 1.115.0 or later");
+            return;
+        }
+        Info(on ? "Self-modifying code detector on: code is tracked from now on, so run the "
+                  "program from here. SMC lists what it finds."
+                : "Self-modifying code detector off (findings kept; SMC CLEAR forgets them).");
+        return;
+    }
+    if (sub == "CLEAR") {
+        if (m_host.clearSmc)
+            m_host.clearSmc();
+        Info("Self-modifying code findings cleared.");
+        return;
+    }
+    if (!sub.empty()) {
+        Error("Usage: SMC (ON|OFF|CLEAR)");
+        return;
+    }
+    const std::optional<smc::Report> rep = m_host.getSmc();
+    if (!rep) {
+        Error("No report: is a machine running on core 1.115.0 or later?");
+        return;
+    }
+    std::vector<smc::RawEntry> list = rep->entries;
+    smc::SortByCount(list);
+    uint64_t words = 0;
+    for (const auto& e : list)
+        words += e.count;
+    Emit(fmt::format("Self-modifying code {}: {} finding{}, {} word{} overwritten, {} words of "
+                     "code tracked{}",
+                     rep->on ? "on" : "off", list.size(), list.size() == 1 ? "" : "s", words,
+                     words == 1 ? "" : "s", rep->codeWords,
+                     rep->dropped ? fmt::format(", {} more did not fit", rep->dropped) : ""));
+    if (!rep->on && list.empty()) {
+        Emit("  SMC ON, then run the program.");
+        return;
+    }
+    for (const auto& e : list) {
+        ArLine line(
+            fmt::format("  {:>7}w  {:<29}  {}", e.count, smc::KindTitle(e.kind), smc::Describe(e)));
+        line.Span(0, 10, ArColor::Highlight);
+        Emit(line);
+        std::string where;
+        if (e.source == smc::Cpu) {
+            where = fmt::format("PC  {:08X}", e.pc);
+            Disassembler::Line dl;
+            if (m_host.disassembleOne && m_host.disassembleOne(e.pc, dl))
+                where += "  " + dl.mnemonic;
+        } else {
+            where = smc::SourceName(e.source);
+        }
+        ArLine at(fmt::format("            {}  {}", where, smc::FramesLabel(e)));
+        if (e.source == smc::Cpu)
+            at.Span(12, 12, ArColor::Address);
+        Emit(at);
+    }
+}
+
+void ArCommandInterpreter::CmdCpuWait(const std::string& args)
+{
+    if (!m_host.setCpuWaits || !m_host.getCpuWaits || !m_host.cpuWaitsOn) {
+        Error("Error: CPU wait attribution needs core 1.113.0 or later");
+        return;
+    }
+    auto tokens = Tokenize(args);
+    std::string sub = tokens.empty() ? std::string() : tokens[0];
+    std::transform(sub.begin(), sub.end(), sub.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    const bool cycleExact = !m_host.cpuWaitsCycleExact || m_host.cpuWaitsCycleExact();
+    if (sub == "ON" || sub == "OFF") {
+        const bool on = sub == "ON";
+        if (!m_host.setCpuWaits(on)) {
+            Error("Error: CPU wait attribution needs core 1.113.0 or later");
+            return;
+        }
+        if (!on) {
+            Info("CPU wait capture off.");
+            return;
+        }
+        Info("CPU wait capture on: CPUWAIT reports the last whole frame, CPUWAIT LIVE the "
+             "frame so far.");
+        if (!cycleExact)
+            Emit("The CPU is not cycle-exact, so it never waits for the bus and nothing is "
+                 "charged. Pick a cycle-exact model (the A500 presets are).",
+                 ArColor::Highlight);
+        return;
+    }
+    if (!sub.empty() && sub != "LIVE") {
+        Error("Usage: CPUWAIT (ON|OFF|LIVE)");
+        return;
+    }
+    if (!m_host.cpuWaitsOn()) {
+        Error("CPU wait capture is off: CPUWAIT ON, then run a frame");
+        return;
+    }
+    const bool live = sub == "LIVE";
+    const std::optional<CpuWaitReport> rep = m_host.getCpuWaits(live, 10);
+    if (!rep) {
+        Info(live ? "Nothing recorded this frame yet." : "No whole frame yet: run a frame.");
+        return;
+    }
+    const CpuWaitReport& r = *rep;
+    auto pct = [](double part, double whole) { return whole > 0 ? 100.0 * part / whole : 0.0; };
+    Emit(fmt::format("CPU waits, {} {} ({} lines): {} cck waited, {:.1f}% of the frame",
+                     r.complete ? "frame" : "frame so far,", r.frame, r.lines, r.waitCck,
+                     100.0 * r.WaitShareOfFrame()),
+         ArColor::Highlight);
+    Emit(fmt::format("  {} of {} CPU chip accesses waited ({:.1f}%)", r.waited, r.accesses,
+                     pct(r.waited, r.accesses)));
+    if (!cycleExact)
+        Emit("  The CPU is not cycle-exact: it never waits for the bus in this mode.");
+    if (r.waitCck == 0)
+        return;
+
+    std::vector<std::pair<uint32_t, int>> owners;
+    for (int c = 1; c < cpuwait::kOwners; ++c) {
+        if (r.ownerCck[c] != 0)
+            owners.push_back({r.ownerCck[c], c});
+    }
+    std::sort(owners.begin(), owners.end(), std::greater<>());
+    std::string byOwner = "  By owner: ";
+    for (const auto& [cck, code] : owners)
+        byOwner += fmt::format(" {} {} ({:.1f}%)", cpuwait::OwnerName(static_cast<uint8_t>(code)),
+                               cck, pct(cck, r.waitCck));
+    Emit(byOwner);
+    Emit(fmt::format("  By access:  fetch {}  read {}  write {}", r.fetchCck, r.dataReadCck,
+                     r.writeCck));
+
+    std::vector<std::pair<uint16_t, uint32_t>> lines;
+    for (uint32_t i = 0; i < r.lineCck.size(); ++i) {
+        if (r.lineCck[i] != 0)
+            lines.push_back({r.lineCck[i], i});
+    }
+    std::sort(lines.begin(), lines.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    std::string busiest = "  Busiest lines:";
+    for (size_t i = 0; i < lines.size() && i < 6; ++i)
+        busiest += fmt::format("  ${:03X} {}", lines[i].second, lines[i].first);
+    Emit(busiest);
+
+    Emit("  Most stalled instructions:");
+    for (const auto& p : r.topPcs) {
+        std::string text;
+        Disassembler::Line dl;
+        if (m_host.disassembleOne && m_host.disassembleOne(p.pc, dl))
+            text = dl.mnemonic;
+        std::string full = fmt::format("    {:08X}  {:6} cck {:5.1f}%  {}", p.pc, p.cck,
+                                       pct(p.cck, r.waitCck), text);
+        ArLine line(full);
+        line.Span(4, 8, ArColor::Address);
+        Emit(line);
+    }
+    if (r.pcOtherCck != 0)
+        Emit(fmt::format("    (another {} cck at instructions the core could not track)",
+                         r.pcOtherCck));
 }
 
 void ArCommandInterpreter::CmdLoad(const std::string& args)
@@ -5404,6 +6068,23 @@ void ArCommandInterpreter::CmdReset(const std::string&)
     StateChanged();
 }
 
+void ArCommandInterpreter::CmdFreeze(const std::string&)
+{
+    if (!RequireRunning())
+        return;
+    if (!m_host.freezeCartridge) {
+        Error("Error: freeze unavailable");
+        return;
+    }
+    std::string message;
+    if (!m_host.freezeCartridge(message)) {
+        Error("Error: " + message);
+        return;
+    }
+    Info("Frozen: " + message + " has the machine.");
+    StateChanged();
+}
+
 namespace {
 
 std::string DescribeHardDrive(const HostDirectoryMount& mount)
@@ -5442,30 +6123,34 @@ void ArCommandInterpreter::CmdHardDrives(const std::string& args)
         return;
     }
 
-    const auto parseDevice = [](const std::string& token) -> std::optional<HostMountDevice> {
-        const std::string upper = ToUpper(token);
-        if (upper == "DH0" || upper == "DH0:")
-            return HostMountDevice::DH0;
-        if (upper == "DH1" || upper == "DH1:")
-            return HostMountDevice::DH1;
-        return std::nullopt;
-    };
+    const auto parseDevice = [](const std::string& token) { return ParseHostMountDevice(token); };
+    const std::string deviceRange = fmt::format("DH0-DH{}", kMaxHostMounts - 1);
     const auto tokens = Tokenize(args);
     if (tokens.empty()) {
         const auto configured = m_host.getConfiguredHostMounts();
         const auto effective = m_host.getEffectiveHostMounts();
         EmitTableHead("Hard drives (configured / effective)");
-        for (size_t i = 0; i < configured.size(); ++i) {
-            const bool pending = configured[i] != effective[i];
-            Emit(fmt::format("  {}  C: {}", HostMountDeviceName(configured[i].device),
-                             DescribeHardDrive(configured[i])));
-            Emit(fmt::format("       E: {}{}", DescribeHardDrive(effective[i]),
+        if (configured.empty() && effective.empty())
+            Emit("  none - HD MOUNT DHn <directory|hardfile> adds one");
+        // Every device either side has: a drive just added, or just removed, still shows.
+        for (size_t number = 0; number < kMaxHostMounts; ++number) {
+            const auto device = static_cast<HostMountDevice>(number);
+            const auto* c = FindHostMount(configured, device);
+            const auto* e = FindHostMount(effective, device);
+            if (!c && !e)
+                continue;
+            const bool cOn = c && c->enabled;
+            const bool eOn = e && e->enabled;
+            const bool pending = cOn != eOn || (cOn && *c != *e);
+            Emit(fmt::format("  {:<4}  C: {}", HostMountDeviceName(device),
+                             c ? DescribeHardDrive(*c) : std::string("removed")));
+            Emit(fmt::format("        E: {}{}", e ? DescribeHardDrive(*e) : std::string("off"),
                              pending ? "  [restart pending]" : ""));
-            if (configured[i].enabled && configured[i].IsHardfile() && m_host.getModelId) {
+            if (cOn && c->IsHardfile() && m_host.getModelId) {
                 const std::string reason = UaeConfigBuilder::ControllerUnavailableReason(
-                    configured[i].controller, m_host.getModelId());
+                    c->controller, m_host.getModelId());
                 if (!reason.empty())
-                    Emit(fmt::format("       ! {}", reason));
+                    Emit(fmt::format("        ! {}", reason));
             }
         }
         if (m_host.getHardDriveControllerRoms) {
@@ -5530,12 +6215,14 @@ void ArCommandInterpreter::CmdHardDrives(const std::string& args)
 
     if (action == "INFO") {
         if (tokens.size() != 2) {
-            Error("Usage: HD INFO DH0|DH1|<hardfile>");
+            Error("Usage: HD INFO DHn|<hardfile>");
             return;
         }
         std::filesystem::path path;
         if (const auto device = parseDevice(tokens[1])) {
-            const auto mount = m_host.getConfiguredHostMounts()[static_cast<size_t>(*device)];
+            const auto mounts = m_host.getConfiguredHostMounts();
+            const auto* found = FindHostMount(mounts, *device);
+            const auto mount = found ? *found : DefaultHostMount(*device);
             if (!mount.IsHardfile() || mount.hardfilePath.empty()) {
                 Error(fmt::format("Error: {} is not set to a hardfile",
                                   HostMountDeviceName(*device)));
@@ -5591,12 +6278,12 @@ void ArCommandInterpreter::CmdHardDrives(const std::string& args)
     }
 
     if (tokens.size() < 2) {
-        Error("Usage: HD MOUNT|UNMOUNT|SET|INFO|OPEN|REFRESH DH0|DH1 ... | HD ROM | HD APPLY");
+        Error("Usage: HD MOUNT|UNMOUNT|REMOVE|SET|INFO|OPEN|REFRESH DHn ... | HD ROM | HD APPLY");
         return;
     }
     const auto device = parseDevice(tokens[1]);
     if (!device) {
-        Error("Error: device must be DH0 or DH1");
+        Error("Error: device must be one of " + deviceRange);
         return;
     }
 
@@ -5614,19 +6301,46 @@ void ArCommandInterpreter::CmdHardDrives(const std::string& args)
         Error("Error: hard-drive configuration is read-only");
         return;
     }
-    auto mounts = m_host.getConfiguredHostMounts();
-    HostDirectoryMount mount = mounts[static_cast<size_t>(*device)];
+    const auto mounts = m_host.getConfiguredHostMounts();
+    const auto* existing = FindHostMount(mounts, *device);
+
+    if (action == "REMOVE") {
+        if (tokens.size() != 2) {
+            Error("Usage: HD REMOVE DHn");
+            return;
+        }
+        if (!existing) {
+            Error(fmt::format("Error: there is no {}", HostMountDeviceName(*device)));
+            return;
+        }
+        std::string error;
+        if (!m_host.removeHostMount || !m_host.removeHostMount(*device, error)) {
+            Error("Error: " + (error.empty() ? std::string("HD REMOVE unavailable") : error));
+            return;
+        }
+        Info(fmt::format("{} removed{}.", HostMountDeviceName(*device),
+                         existing->enabled ? "; use HD APPLY to restart" : ""));
+        StateChanged();
+        return;
+    }
+    // MOUNT adds a drive the list does not have; UNMOUNT and SET change one it does.
+    if (!existing && action != "MOUNT") {
+        Error(fmt::format("Error: there is no {}; HD MOUNT {} <directory|hardfile> adds it",
+                          HostMountDeviceName(*device), HostMountDeviceName(*device)));
+        return;
+    }
+    HostDirectoryMount mount = existing ? *existing : DefaultHostMount(*device);
     mount.device = *device;
 
     if (action == "UNMOUNT") {
         if (tokens.size() != 2) {
-            Error("Usage: HD UNMOUNT DH0|DH1");
+            Error("Usage: HD UNMOUNT DHn");
             return;
         }
         mount.enabled = false;
     } else if (action == "MOUNT") {
         if (tokens.size() < 3) {
-            Error("Usage: HD MOUNT DH0|DH1 <directory|hardfile> [RO|RW] [LABEL <name>] [PRI <n>] "
+            Error("Usage: HD MOUNT DHn <directory|hardfile> [RO|RW] [LABEL <name>] [PRI <n>] "
                   "[CTRL UAE|IDE|A590|A2091|A4091] [UNIT <n>] [GEOM AUTO|RDB|<s>/<h>/<r>/<b>]");
             return;
         }
@@ -5641,13 +6355,13 @@ void ArCommandInterpreter::CmdHardDrives(const std::string& args)
         if (mount.volumeLabel.empty())
             mount.volumeLabel = HostMountDeviceName(*device);
     } else if (action != "SET") {
-        Error("Usage: HD MOUNT|UNMOUNT|SET|INFO|OPEN|REFRESH|ROM|APPLY");
+        Error("Usage: HD MOUNT|UNMOUNT|REMOVE|SET|INFO|OPEN|REFRESH|ROM|APPLY");
         return;
     }
 
     size_t option = action == "MOUNT" ? 3 : 2;
     if (action == "SET" && option >= tokens.size()) {
-        Error("Usage: HD SET DH0|DH1 RO|RW|LABEL <name>|PRI <n>|CTRL <c>|UNIT <n>|GEOM <g>");
+        Error("Usage: HD SET DHn RO|RW|LABEL <name>|PRI <n>|CTRL <c>|UNIT <n>|GEOM <g>");
         return;
     }
     const auto parseInt = [&](const std::string& text, int lo, int hi) -> std::optional<int> {
@@ -5930,6 +6644,141 @@ void ArCommandInterpreter::CmdCd(const std::string& args)
         return;
     }
     Error("Usage: CD | CD INSERT <image.cue|ccd|mds|nrg|chd|iso|7z|zip> | CD EJECT");
+}
+
+void ArCommandInterpreter::CmdSwap(const std::string& args)
+{
+    const ArHost::FloppyHooks* hooks = m_host.floppy.get();
+    if (!hooks || !hooks->drives || !hooks->setList || !hooks->clearList || !hooks->swapTo ||
+        !hooks->insert || !hooks->eject) {
+        Error("Error: floppy drives unavailable");
+        return;
+    }
+    const auto fileName = [](const std::string& path) {
+        const std::u8string u = std::filesystem::u8path(path).filename().u8string();
+        return std::string(u.begin(), u.end());
+    };
+    const char* usage = "Usage: SWAP [DFn] [NEXT|PREV|<n>|SET <disk|m3u>..|ADD <disk|m3u>..|"
+                        "CLEAR|INSERT <disk>|EJECT]";
+
+    auto tokens = Tokenize(args);
+    int drive = -1;
+    if (!tokens.empty()) {
+        std::string t = ToUpper(tokens[0]);
+        if (!t.empty() && t.back() == ':')
+            t.pop_back();
+        if (t.size() == 3 && t.compare(0, 2, "DF") == 0 && t[2] >= '0' && t[2] <= '3') {
+            drive = t[2] - '0';
+            tokens.erase(tokens.begin());
+        }
+    }
+    const auto drives = hooks->drives();
+    if (drives.size() < 4) {
+        Error("Error: floppy drives unavailable");
+        return;
+    }
+
+    if (tokens.empty()) {
+        for (int d = 0; d < 4; ++d) {
+            if (drive >= 0 && d != drive)
+                continue;
+            const auto& dr = drives[static_cast<size_t>(d)];
+            std::string head = fmt::format("DF{}  ", d);
+            if (!dr.enabled)
+                head += "off";
+            else
+                head += dr.inDrive.empty() ? std::string("empty") : dr.inDrive;
+            if (dr.disks.empty())
+                head += "  (no list)";
+            Emit(head);
+            for (size_t i = 0; i < dr.disks.size(); ++i)
+                Emit(fmt::format("  {} {:>2}  {}", static_cast<int>(i) == dr.current ? '>' : ' ',
+                                 i + 1, fileName(dr.disks[i])));
+        }
+        return;
+    }
+
+    const std::string verb = ToUpper(tokens[0]);
+    const bool isNumber =
+        std::all_of(verb.begin(), verb.end(), [](unsigned char c) { return std::isdigit(c); });
+    std::string error;
+
+    if (verb == "NEXT" || verb == "PREV" || verb == "PREVIOUS" || isNumber) {
+        if (tokens.size() != 1) {
+            Error(usage);
+            return;
+        }
+        // No drive named: DF0 when it has a list, else the first drive that has one.
+        int d = drive;
+        for (int k = 0; d < 0 && k < 4; ++k)
+            if (!drives[static_cast<size_t>(k)].disks.empty())
+                d = k;
+        if (d < 0)
+            d = 0;
+        const auto& dr = drives[static_cast<size_t>(d)];
+        const int n = static_cast<int>(dr.disks.size());
+        if (n == 0) {
+            Error(fmt::format(
+                "Error: DF{} has no disk swapper list (SWAP DF{} SET <disk> <disk>..)", d, d));
+            return;
+        }
+        int index = 0;
+        if (isNumber) {
+            index = std::atoi(verb.c_str()) - 1;
+        } else {
+            const int delta = verb == "NEXT" ? 1 : -1;
+            index = dr.current < 0 ? (delta > 0 ? 0 : n - 1) : ((dr.current + delta) % n + n) % n;
+        }
+        if (!hooks->swapTo(d, index, error)) {
+            Error("Error: " + error);
+            return;
+        }
+        Info(fmt::format("DF{}: disk {} of {} - {}", d, index + 1, n,
+                         fileName(dr.disks[static_cast<size_t>(index)])));
+        StateChanged();
+        return;
+    }
+
+    const int d = drive >= 0 ? drive : 0;
+    if (verb == "SET" || verb == "ADD") {
+        if (tokens.size() < 2) {
+            Error(usage);
+            return;
+        }
+        const std::vector<std::string> paths(tokens.begin() + 1, tokens.end());
+        if (!hooks->setList(d, paths, verb == "ADD", error)) {
+            Error("Error: " + error);
+            return;
+        }
+        const auto after = hooks->drives()[static_cast<size_t>(d)];
+        Info(fmt::format("DF{} has {} disk(s) in its list{}.", d, after.disks.size(),
+                         after.current >= 0
+                             ? fmt::format("; disk {} is in the drive", after.current + 1)
+                             : std::string("; SWAP DF") + std::to_string(d) +
+                                   " 1 inserts the first"));
+        return;
+    }
+    if (verb == "CLEAR" && tokens.size() == 1) {
+        hooks->clearList(d);
+        Info(fmt::format("DF{}'s disk swapper list is cleared.", d));
+        return;
+    }
+    if (verb == "INSERT" && tokens.size() == 2) {
+        if (!hooks->insert(d, tokens[1], error)) {
+            Error("Error: " + error);
+            return;
+        }
+        Info(fmt::format("DF{}: {} inserted.", d, fileName(tokens[1])));
+        StateChanged();
+        return;
+    }
+    if (verb == "EJECT" && tokens.size() == 1) {
+        hooks->eject(d);
+        Info(fmt::format("DF{} ejected.", d));
+        StateChanged();
+        return;
+    }
+    Error(usage);
 }
 
 void ArCommandInterpreter::CmdMachine(const std::string& args)
@@ -6337,6 +7186,74 @@ void ArCommandInterpreter::CmdSoundCard(const std::string& args)
           "SOUNDCARD APPLY");
 }
 
+void ArCommandInterpreter::CmdCd32Fmv(const std::string& args)
+{
+    if (!m_host.getCd32Fmv || !m_host.setCd32Fmv) {
+        Error("Error: the CD32 FMV module is unavailable here");
+        return;
+    }
+    const auto utf8 = [](const std::filesystem::path& path) {
+        const auto value = path.generic_u8string(); // one kind of slash, as the ROM folder joins
+        return std::string(reinterpret_cast<const char*>(value.data()), value.size());
+    };
+    auto info = m_host.getCd32Fmv();
+    const auto tokens = Tokenize(args);
+    if (tokens.empty()) {
+        EmitTableHead("CD32 FMV module (FMV ON|OFF, FMV ROM <path>|AUTO, then FMV APPLY)");
+        Emit(std::string("  Module:  ") + (info.settings.enabled ? "on" : "off"));
+        Emit("  ROM:     " + (info.settings.rom.empty() ? std::string("automatic (the ROM folder)")
+                                                        : utf8(info.settings.rom)));
+        if (info.lookup.rom)
+            Emit(fmt::format("           {}, {} - {}", info.lookup.rom->DisplayName(),
+                             info.lookup.rom->DetailLine(), utf8(info.lookup.rom->path)));
+        else
+            Emit("           ! " + info.lookup.problem);
+        if (!TakesCd32Fmv(info.modelId))
+            Emit("  Machine: " + (info.modelId.empty() ? std::string("-") : info.modelId) +
+                 " takes no FMV module; only a CD32 does");
+        Emit(info.romAddress
+                 ? fmt::format("  Running: in the machine, its ROM at ${:06X}", *info.romAddress)
+                 : std::string("  Running: not in the machine"));
+        return;
+    }
+    const std::string verb = ToUpper(tokens[0]);
+    if (tokens.size() == 1 && (verb == "ON" || verb == "OFF")) {
+        info.settings.enabled = verb == "ON";
+        m_host.setCd32Fmv(info.settings);
+        Info(std::string("CD32 FMV module ") + (info.settings.enabled ? "on" : "off") +
+             "; it takes effect at the CD32's next power-on (FMV APPLY restarts now).");
+        if (info.settings.enabled && !info.lookup.rom)
+            Emit("  ! " + info.lookup.problem, ArColor::Error);
+        StateChanged();
+        return;
+    }
+    if (tokens.size() == 2 && verb == "ROM") {
+        const bool automatic = ToUpper(tokens[1]) == "AUTO";
+        info.settings.rom =
+            automatic ? std::filesystem::path() : std::filesystem::u8path(tokens[1]);
+        m_host.setCd32Fmv(info.settings);
+        const auto now = m_host.getCd32Fmv();
+        if (now.lookup.rom)
+            Info("CD32 FMV ROM: " + now.lookup.rom->DisplayName() + " - " +
+                 utf8(now.lookup.rom->path) + ".");
+        else
+            Error("Set, but " + now.lookup.problem + ".");
+        StateChanged();
+        return;
+    }
+    if (tokens.size() == 1 && verb == "APPLY") {
+        std::string error;
+        if (!m_host.restartMachine || !m_host.restartMachine(error)) {
+            Error("Error: " + (error.empty() ? std::string("could not restart") : error));
+            return;
+        }
+        Info("Machine restarted with the CD32 FMV setting.");
+        StateChanged();
+        return;
+    }
+    Error("Usage: FMV | FMV ON|OFF | FMV ROM <path>|AUTO | FMV APPLY");
+}
+
 void ArCommandInterpreter::CmdDocs(const std::string& args)
 {
     if (!m_host.getOpenDocuments) {
@@ -6459,11 +7376,16 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("CALL (<n>)", "Heuristic call chain from BSR/JSR return addresses");
     section("PROFILING (needs CPU trace; symbols from a sibling .elf)");
     entry("TRACE (ON|OFF)", "Show/toggle CPU instruction trace (required for profiling)");
+    entry("TRACE SAVE (JSON) <file> (<frame>)",
+          "Write the trace history, an instruction a line with its registers (JSON: JSON lines)");
     entry("COV <file>:<line> [frame]",
           "Did a source line run? Shows every stretch of code it produced and how often each "
           "executed - the question a breakpoint cannot answer on optimised code");
+    entry("COV LCOV <file> (<frame>)", "Every source line's hits from the trace history, as lcov");
     entry("PROFILE (<view>) (<n>)",
           "Profiler snapshot; view = FUNC|INSTR|FLAT|FLAME (default FUNC)");
+    entry("PROFILE EXPORT (SPEEDSCOPE|CHROME) <file>",
+          "The last traced frame's call stacks for speedscope or chrome://tracing / Perfetto");
     entry("CALLSTACK / CS (LIVE|TRACE)",
           "Call stack: LIVE unwinds the halted CPU (DWARF, no trace needed), TRACE "
           "reconstructs it at the frame-scrubber playhead. Defaults to LIVE when paused");
@@ -6523,6 +7445,10 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("AUDREC (CORE|DEVICE|BOTH) <file.wav> [secs]",
           "Record audio: CORE = what PuAE synthesised, DEVICE = what you hear");
     entry("AUDREC STOP", "Stop audio recording and close the WAV files");
+    entry("WAVE START (NOW|PC <a>|BEAM <v> (<h>)) (FRAMES n) (CLOCKS n) (FROM f) <f.vcd>",
+          "VCD waveform of the chip bus per colour clock for GTKWave: beam, bus owner, address, "
+          "data, CPU, Copper, blitter, audio, CIA, IPL. Default NOW, 1 frame");
+    entry("WAVE STOP / WAVE (STATUS)", "End the capture and close the file / where it is");
     entry("SCEN REC <file.pkscn> [COLD] [notes]",
           "Record this session - input plus a restorable seed - to a scenario file");
     entry("SCEN STOP", "Finish the recording and write the file");
@@ -6544,6 +7470,8 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("G (<addr>) / X", "Resume/start emulator (optionally at address)");
     entry("S/ST (<steps>)", "Step into (trace) — shows next instruction");
     entry("TR (<steps>)", "Step over subroutines");
+    entry("OUT", "Step out: run until this subroutine returns to its caller");
+    entry("OUTROM", "Run until the PC leaves Kickstart ROM ($F80000-$FFFFFF)");
     entry("SF (<n>)", "Step n frames (default 1) — emulator must be paused");
     entry("RUNTO <frame> (T)", "Run until emulator reaches decimal frame # then pause (T = turbo)");
     entry("EF", "End frame: finish the current mid-execution frame (skips breakpoints)");
@@ -6552,11 +7480,13 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("START", "Start the emulator with the effective ADF/directory profile");
     entry("STOP", "Stop the running emulator");
     entry("RESET", "Reset the running emulator session");
+    entry("FREEZE", "Press the freezer cartridge's button (HRTMon / Action Replay)");
     entry("TURBO/WARP (<ON|OFF>)", "Toggle/set turbo (warp) mode");
     entry("TRB / FB", "Toggle break on bootblock entry (address-agnostic)");
     section("BREAKPOINTS");
     entry("BS/BD <addr>", "Set/delete breakpoint");
     entry("BS .. IF <r> <op> <v>", "Conditional breakpoint, e.g. BS $400 IF D0 == 5");
+    entry("BS .. IF M$a.W <op> <v>", "Memory in the condition, e.g. IF [$C00002].W == $4000");
     entry("BS .. N <n> / ONESHOT", "Ignore n hits / remove after first hit");
     entry("B / BDA", "List / delete all breakpoints");
     entry("BK (<text>) / BKS <text>", "List / set break on KPrintF debug output text");
@@ -6567,9 +7497,25 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("BDSK <READ|WRITE|ANY> [k=v]",
           "Break on disk DMA; track=/cyl=/side=/sector=/addr=$lo-$hi (BDSK OFF to clear)");
     entry("BC <addr>", "Toggle break on Copper instruction at addr");
+    entry("CSTEP", "Step one Copper instruction (the Copper holds there until the next run)");
+    entry("CPUWAIT (ON|OFF|LIVE)", "Who made the CPU wait for the bus, where, and at which PCs");
+    entry("CHIPCHECK (ON|OFF|CLEAR)",
+          "Misused chipset registers: byte writes, write-only reads...");
+    entry("SMC (ON|OFF|CLEAR)", "Writes onto code that ran: self-modifying code, prefetch traps");
+    entry("FAULT (LIST)", "Fault injection: the bus error ranges and floppy faults armed");
+    entry("FAULT BUS <start> <end|+len> (R|W|X..)",
+          "CPU reads/writes/fetches there raise a bus error (default RW)");
+    entry("FAULT DISK <CORRUPT|NOSYNC|DROPWRITE> <rate%> (DFn) (CYL a(-b)) (SIDE s)",
+          "Seeded floppy faults on disk DMA: a bit flipped, a sync missed, a write lost");
+    entry("FAULT SEED <n> / FAULT CLEAR (BUS|DISK|Bn|Dn)",
+          "Reseed the floppy faults (decimal) / remove faults");
+    entry("CDTRACE (n) / CDTRACE CLEAR",
+          "CD32 drive commands: accepted, run, replied, first sector, emulated times");
+    entry("PCMCIA (SRAM|CF <image> (RO)) / PCMCIA EJECT",
+          "The A600/A1200 card slot: show it / put a card in / take it out");
     entry("MS/MD <addr>", "Set/delete memory write watchpoint");
     entry("MS <addr> [opts]", "LEN n, R/W/RW/X, SRC CPU|COP|BLT.., VAL v, OLD v, CHANGED,");
-    entry("", "SIZE B|W|L, VMASK m, AMASK m (address pattern), LOG");
+    entry("", "SIZE B|W|L, VMASK m, AMASK m (address pattern), PC a (writer), LOG");
     entry("MW / MDA", "List / delete all watchpoints");
     entry("TRAIN <from> <to> [B|W|L]", "Break on any write turning <from> into <to> (lives!)");
     entry("TRAIN IGNORE/CLEAR/OFF", "Skip the address just hit / forget skips / remove");
@@ -6613,18 +7559,27 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("XFD SLAVES (<text>)", "List the packers xfd-native knows");
     entry("RIP <s> <e> / DISK / FILE <path>", "prowiz: find music modules and crunched data");
     entry("RIP SAVE <n> <host file> (MOD) / PLAY <n>", "Save or play a find (MOD: the conversion)");
-    entry("HD (MOUNT|UNMOUNT|SET|INFO|OPEN|REFRESH|ROM|APPLY)",
-          "List or configure DH0:/DH1: - host directories or .hdf/.hdz hardfiles");
-    entry("HD MOUNT DH0 <dir|hdf> (RO|RW) (PRI n) (LABEL s)",
-          "Hardfile options: CTRL UAE|IDE|A590|A2091|A4091, UNIT n, GEOM AUTO|RDB|s/h/r/b");
-    entry("HD INFO DH0|DH1|<hdf>", "Show a hardfile's RDB partition table and geometry");
+    entry("HD (MOUNT|UNMOUNT|REMOVE|SET|INFO|OPEN|REFRESH|ROM|APPLY)",
+          "List or configure DH0:-DH15: - host directories or .hdf/.hdz hardfiles");
+    entry(
+        "HD MOUNT DHn <dir|hdf> (RO|RW) (PRI n) (LABEL s)",
+        "Adds DHn if new. Hardfile: CTRL UAE|IDE|A590|A2091|A4091, UNIT n, GEOM AUTO|RDB|s/h/r/b");
+    entry("HD REMOVE DHn",
+          "Take a drive out of the machine's list (HD UNMOUNT only switches it off)");
+    entry("HD INFO DHn|<hdf>", "Show a hardfile's RDB partition table and geometry");
     entry("HD ROM (A590|A2091|A4091 <path>|CLEAR)", "Boot ROM for a SCSI card");
     entry("MODEL (<id>)", "List machine presets, or select one (restarts a running machine)");
     entry("WHD (<lha|dir|slave>|OFF)", "Boot a WHDLoad install on DH0, show status, or end it");
     entry("CD (INSERT <image|7z>|EJECT)", "Show CD0, or change its disc (archives are extracted)");
+    entry("SWAP (DFn) (NEXT|PREV|<n>)", "Show the disk swapper lists, or insert a list's disk");
+    entry("SWAP (DFn) SET|ADD <disk|m3u>..", "Make or extend a drive's list (Ctrl+F12 steps it)");
+    entry("SWAP (DFn) CLEAR|INSERT <disk>|EJECT",
+          "Drop the list; put any image in, or take it out");
     entry("SERIAL (LISTEN [host:]port|CONNECT host:port|<device>|<TCP://..>|OFF)",
           "Show the serial port, or connect it to TCP or a host serial device");
     entry("PARALLEL (<file>|OFF)", "Show the parallel port, or capture its output to a file");
+    entry("FMV (ON|OFF|ROM <path>|ROM AUTO|APPLY)",
+          "The CD32 FMV module: Video CDs on a CD32 (needs its ROM)");
     entry("SOUNDCARD (OFF|TOCCATA|PRELUDE|PRELUDE1200|UAESND|UAESNDZ3|APPLY)",
           "Show or change the expansion sound card beside Paula");
     entry("NETWORK (BSDSOCKET ON|OFF|A2065 OFF|NAT|OPEN|UAENET ON|OFF|APPLY)",
@@ -6648,16 +7603,24 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("REWIND / RW [n]",
           "Step back n recorded frames (decimal, default 1) and re-run that frame");
     entry("GOTO <frame>", "Seek to a recorded frame (decimal) and re-run it");
+    entry("RSTEP [n]", "Step back n instructions (decimal, default 1)");
+    entry("CATCHALERT [OFF]", "Stop on a Guru Meditation (exec Alert), with the number decoded");
+    entry("CATCHTASK <name>", "Stop when the named task is switched in (waits for AddTask)");
+    entry("CATCHTASK [OFF [id]]", "List the task catches, or remove one or all");
+    entry("GURU [code]", "Decode an alert number; none: the one recorded before the last reset");
+    entry("RRUN", "Run back to the newest earlier hit of an enabled PC breakpoint");
+    entry("WRITER <addr> [B|W|L] [STAY]",
+          "Go back to the last write to addr (word default); STAY reports and stays put");
     entry("DIFF <a> <b>", "RAM addresses that differ between two recorded frames (decimal)");
     entry("LOOP <a> <b> | OFF", "Replay a recorded frame range on repeat");
     entry("LOOP (PLAY|PAUSE|STEP <n>|SPEED <x>|DIR (FWD|REV|PP))",
           "Transport for the replay: run/hold it, step frames, set rate or direction");
     entry("STATE (LIST|SAVE|LOAD|DELETE <name>)",
           "Machine snapshots: LIST (or no args) lists them; SAVE ... PERSIST writes to disk");
-    section("DISK (DF0:, 160 TRACKS, 1760 SECTORS, 880KB)");
+    section("DISK (DF0:, 160 TRACKS; DD 1760 SECTORS/880KB, HD 3520/1760KB)");
     entry("RT <trk> (<n> <addr>)", "Read n tracks (0-!159) into memory; alloc buffer if no addr");
-    entry("RS <sec> (<n> <addr>)", "Read n sectors (0-!1759) into memory");
-    entry("RB <off> (<n> <addr>)", "Read n bytes at ADF byte offset (0-!901119)");
+    entry("RS <sec> (<n> <addr>)", "Read n sectors (DD 0-!1759, HD 0-!3519) into memory");
+    entry("RB <off> (<n> <addr>)", "Read n bytes at ADF byte offset (DD 0-!901119, HD 0-!1802239)");
     entry("WT <trk> <n> <addr>", "Write n tracks to disk from addr (T<t>/S<s> for buf refs)");
     entry("WDS <sec> <n> <addr>", "Write n sectors to disk from addr");
     entry("WDB <off> <n> <addr>", "Write n bytes to disk at ADF byte offset");
@@ -6897,6 +7860,120 @@ void ArCommandInterpreter::CmdRewind(const std::string& args)
         Info(fmt::format("Frame {}", m_host.frameHistoryInfo().position));
 }
 
+// --- Reverse execution (core 1.117.0) ---------------------------------------------------------
+
+void ArCommandInterpreter::ReportReversePosition()
+{
+    const ReverseHooks& r = *m_host.reverse;
+    const uint64_t pos = r.position ? r.position() : 0;
+    const bool verified = r.lastVerified && r.lastVerified();
+    Info(fmt::format("Instruction {}{}", pos,
+                     verified ? "" : "  (older than the PC ring, so not verified)"));
+    EmitDisasmAtPc();
+}
+
+void ArCommandInterpreter::CmdReverseStep(const std::string& args)
+{
+    if (!m_host.reverse || !m_host.reverse->step) {
+        Error("Error: reverse execution needs core 1.117.0 or later");
+        return;
+    }
+    uint32_t count = 1;
+    const std::string t = Trim(args);
+    if (!t.empty()) {
+        auto n = ParseFrameNumber(t);
+        if (!n || *n == 0 || *n > 0xFFFFFFFFull) {
+            Error("Usage: RSTEP [n]   (instructions, decimal)");
+            return;
+        }
+        count = static_cast<uint32_t>(*n);
+    }
+    const std::string err = m_host.reverse->step(count);
+    if (!err.empty()) {
+        Error(fmt::format("Error: {}", err));
+        return;
+    }
+    ReportReversePosition();
+}
+
+void ArCommandInterpreter::CmdReverseRun(const std::string& args)
+{
+    (void)args;
+    if (!m_host.reverse || !m_host.reverse->continueBack) {
+        Error("Error: reverse execution needs core 1.117.0 or later");
+        return;
+    }
+    const std::string err = m_host.reverse->continueBack();
+    if (!err.empty()) {
+        Error(fmt::format("Error: {}", err));
+        return;
+    }
+    ReportReversePosition();
+}
+
+void ArCommandInterpreter::CmdWriter(const std::string& args)
+{
+    if (!m_host.reverse || !m_host.reverse->lastWriter) {
+        Error("Error: reverse execution needs core 1.117.0 or later");
+        return;
+    }
+    const auto tokens = Tokenize(args);
+    if (tokens.empty()) {
+        Error("Usage: WRITER <addr> [B|W|L] [STAY]");
+        return;
+    }
+    auto addr = ParseNumber(tokens[0]);
+    if (!addr) {
+        Error(fmt::format("Error: bad address '{}'", tokens[0]));
+        return;
+    }
+    uint32_t size = 2;
+    bool seek = true;
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        const std::string t = ToUpper(tokens[i]);
+        if (t == "B")
+            size = 1;
+        else if (t == "W")
+            size = 2;
+        else if (t == "L")
+            size = 4;
+        else if (t == "STAY")
+            seek = false;
+        else {
+            Error("Usage: WRITER <addr> [B|W|L] [STAY]");
+            return;
+        }
+    }
+    TimeTravel::WriterResult r;
+    const std::string err = m_host.reverse->lastWriter(*addr, size, seek, r);
+    if (!err.empty()) {
+        Error(fmt::format("Error: {}", err));
+        return;
+    }
+    if (!r.found) {
+        Info(fmt::format("Nothing wrote ${:08X} in the {} frames searched (back to instruction {})",
+                         *addr, r.frames, r.searchedTo));
+        return;
+    }
+    const WriteRecord& w = r.write;
+    const int digits = w.size == 1 ? 2 : w.size == 4 ? 8 : 4;
+    const std::string value = fmt::format("${:0{}X}", w.value, digits);
+    if (w.source == static_cast<uint8_t>(WriteSource::Cpu) ||
+        w.source == static_cast<uint8_t>(WriteSource::Exception)) {
+        Info(fmt::format(
+            "${:08X} last written {} by {} at ${:08X}, instruction {} ({} frame{} back)", w.addr,
+            value,
+            w.source == static_cast<uint8_t>(WriteSource::Cpu) ? "the CPU" : "exception entry",
+            w.pc, w.pos, r.frames, r.frames == 1 ? "" : "s"));
+    } else {
+        Info(fmt::format(
+            "${:08X} last written {} by {} DMA during instruction {} ({} frame{} back)", w.addr,
+            value, WriteSourceName(w.source), w.pos, r.frames, r.frames == 1 ? "" : "s"));
+    }
+    if (r.moved)
+        ReportReversePosition();
+}
+
 void ArCommandInterpreter::CmdGoto(const std::string& args)
 {
     if (!m_host.frameHistorySeek) {
@@ -7098,6 +8175,114 @@ void ArCommandInterpreter::CmdVersion(const std::string&)
 // ---------------------------------------------------------------------------
 // Exec / system structure commands (EXECBASE, LIBRARIES, TASKS, ...)
 // ---------------------------------------------------------------------------
+
+void ArCommandInterpreter::CmdCatchAlert(const std::string& args)
+{
+    Catches* catches = m_host.catches ? m_host.catches() : nullptr;
+    if (!catches) {
+        Error("Error: catches unavailable");
+        return;
+    }
+    const std::string a = ToUpper(Trim(args));
+    if (a == "OFF") {
+        catches->CatchAlert(false);
+        Info("No longer catching Alert");
+        StateChanged();
+        return;
+    }
+    if (!a.empty()) {
+        Error("Usage: CATCHALERT [OFF]");
+        return;
+    }
+    if (!RequireRunning())
+        return;
+    if (auto err = catches->CatchAlert(true); !err.empty()) {
+        Error("Error: " + err);
+        return;
+    }
+    Info(fmt::format("Catching exec Alert() at ${:08X}", catches->AlertPc()));
+    StateChanged();
+}
+
+void ArCommandInterpreter::CmdCatchTask(const std::string& args)
+{
+    Catches* catches = m_host.catches ? m_host.catches() : nullptr;
+    if (!catches) {
+        Error("Error: catches unavailable");
+        return;
+    }
+    std::string a = Trim(args);
+    if (a.size() >= 2 && a.front() == '"' && a.back() == '"')
+        a = a.substr(1, a.size() - 2);
+    const std::string upper = ToUpper(a);
+    if (upper == "OFF" || upper.rfind("OFF ", 0) == 0) {
+        const std::string rest = Trim(a.substr(3));
+        if (rest.empty()) {
+            catches->ClearTasks();
+            Info("Task catches cleared");
+        } else if (!catches->RemoveTask(std::atoi(rest.c_str()))) {
+            Error("Error: no task catch " + rest);
+            return;
+        } else {
+            Info("Task catch " + rest + " removed");
+        }
+        StateChanged();
+        return;
+    }
+    if (a.empty()) {
+        if (catches->AlertArmed())
+            Info(fmt::format("Alert: caught at ${:08X}, {} hit(s)", catches->AlertPc(),
+                             catches->AlertHits()));
+        if (catches->Tasks().empty()) {
+            Info("No task catches");
+            return;
+        }
+        for (const auto& t : catches->Tasks())
+            Info(t.task ? fmt::format("{:>3}  \"{}\" ${:08X}, switched in {} time(s)", t.id, t.name,
+                                      t.task, t.switches)
+                        : fmt::format("{:>3}  \"{}\" waiting for AddTask", t.id, t.name));
+        return;
+    }
+    if (!RequireRunning())
+        return;
+    int id = 0;
+    if (auto err = catches->CatchTask(a, &id); !err.empty()) {
+        Error("Error: " + err);
+        return;
+    }
+    const auto& t = catches->Tasks().back();
+    Info(t.task ? fmt::format("Catch {}: \"{}\" at ${:08X}", id, t.name, t.task)
+                : fmt::format("Catch {}: \"{}\" does not exist yet - waiting for AddTask", id,
+                              t.name));
+    StateChanged();
+}
+
+void ArCommandInterpreter::CmdGuru(const std::string& args)
+{
+    const std::string a = Trim(args);
+    uint32_t code = 0;
+    if (!a.empty()) {
+        const auto v = ParseNumber(a);
+        if (!v) {
+            Error("Usage: GURU [code]");
+            return;
+        }
+        code = *v;
+    } else {
+        // exec keeps the last alert across a reset: 'HELP' at $0 and the number at $100.
+        if (!RequireRunning())
+            return;
+        bool ok0 = false, ok1 = false;
+        const uint32_t help = m_mem->ReadLong(0, &ok0);
+        code = m_mem->ReadLong(0x100, &ok1);
+        if (!ok0 || !ok1 || help != 0x48454C50u) {
+            Info("No alert recorded (no 'HELP' at $0)");
+            return;
+        }
+    }
+    const auto d = guru::Decode(code);
+    Info(d.Summary());
+}
 
 exec::Readers ArCommandInterpreter::ExecReaders() const
 {
@@ -7706,11 +8891,23 @@ std::optional<uint32_t> ArCommandInterpreter::ParseDiskAddr(const std::string& t
             return std::nullopt;
         }
         if (type == 'T')
-            return m_diskBufAddr + *n * static_cast<uint32_t>(kDiskTrackBytes);
+            return m_diskBufAddr + *n * static_cast<uint32_t>(InsertedDiskGeometry().TrackBytes());
         else
             return m_diskBufAddr + *n * static_cast<uint32_t>(kDiskSectorBytes);
     }
     return ParseNumber(token);
+}
+
+ArCommandInterpreter::DiskGeometry ArCommandInterpreter::InsertedDiskGeometry() const
+{
+    DiskGeometry g;
+    if (!m_host.readDiskTrack)
+        return g;
+    uint8_t track[kDiskMaxTrackBytes];
+    const int got = m_host.readDiskTrack(0, 0, track, kDiskMaxTrackBytes);
+    if (got >= kDiskMaxTrackBytes)
+        g.trackSectors = kDiskMaxTrackSectors;
+    return g;
 }
 
 uint32_t ArCommandInterpreter::AllocateDiskBuffer(size_t size) const
@@ -7736,27 +8933,29 @@ bool ArCommandInterpreter::DiskReadRange(uint32_t diskByteOffset, uint32_t numBy
         Error("Error: disk read not available");
         return false;
     }
-    if (diskByteOffset + numBytes > kDiskTotalBytes) {
+    const DiskGeometry geometry = InsertedDiskGeometry();
+    const int trackBytes = geometry.TrackBytes();
+    if (diskByteOffset + numBytes > geometry.TotalBytes()) {
         Error("Error: range exceeds disk size");
         return false;
     }
 
-    uint8_t trackBuf[kDiskTrackBytes];
+    uint8_t trackBuf[kDiskMaxTrackBytes];
     uint32_t remaining = numBytes;
     uint32_t diskPos = diskByteOffset;
     uint32_t destPos = amigaDest;
 
     while (remaining > 0) {
-        int track = static_cast<int>(diskPos / kDiskTrackBytes);
-        int trackOff = static_cast<int>(diskPos % kDiskTrackBytes);
+        int track = static_cast<int>(diskPos / static_cast<uint32_t>(trackBytes));
+        int trackOff = static_cast<int>(diskPos % static_cast<uint32_t>(trackBytes));
 
-        int r = m_host.readDiskTrack(0, track, trackBuf, kDiskTrackBytes);
+        int r = m_host.readDiskTrack(0, track, trackBuf, trackBytes);
         if (r < 0) {
             Error(fmt::format("Error: track {} read failed", track));
             return false;
         }
 
-        uint32_t canRead = std::min(static_cast<uint32_t>(kDiskTrackBytes - trackOff), remaining);
+        uint32_t canRead = std::min(static_cast<uint32_t>(trackBytes - trackOff), remaining);
         std::string err;
         if (!m_mem->Write(destPos, trackBuf + trackOff, canRead, err)) {
             Error("Error: " + err);
@@ -7778,7 +8977,7 @@ bool ArCommandInterpreter::DiskWriteRange(uint32_t diskByteOffset, uint32_t numB
         Error("Error: disk write not available");
         return false;
     }
-    if (diskByteOffset + numBytes > kDiskTotalBytes) {
+    if (diskByteOffset + numBytes > InsertedDiskGeometry().TotalBytes()) {
         Error("Error: range exceeds disk size");
         return false;
     }
@@ -7843,7 +9042,8 @@ void ArCommandInterpreter::CmdReadTrack(const std::string& args)
         }
     }
 
-    size_t totalBytes = numTracks * static_cast<size_t>(kDiskTrackBytes);
+    const int trackBytes = InsertedDiskGeometry().TrackBytes();
+    size_t totalBytes = numTracks * static_cast<size_t>(trackBytes);
     if (!destAddr) {
         uint32_t buf = AllocateDiskBuffer(totalBytes);
         if (!buf) {
@@ -7854,7 +9054,7 @@ void ArCommandInterpreter::CmdReadTrack(const std::string& args)
         m_diskBufAddr = buf;
     }
 
-    uint32_t diskOffset = *startTrack * static_cast<uint32_t>(kDiskTrackBytes);
+    uint32_t diskOffset = *startTrack * static_cast<uint32_t>(trackBytes);
     if (!DiskReadRange(diskOffset, static_cast<uint32_t>(totalBytes), *destAddr))
         return;
 
@@ -7879,9 +9079,10 @@ void ArCommandInterpreter::CmdReadSectors(const std::string& args)
         return;
     }
 
+    const uint32_t diskSectors = static_cast<uint32_t>(InsertedDiskGeometry().NumSectors());
     auto startSector = ParseNumber(tokens[0]);
-    if (!startSector || *startSector >= static_cast<uint32_t>(kDiskNumSectors)) {
-        Error("Error: bad sector (0-!1759)");
+    if (!startSector || *startSector >= diskSectors) {
+        Error(fmt::format("Error: bad sector (0-!{})", diskSectors - 1));
         return;
     }
 
@@ -7894,8 +9095,8 @@ void ArCommandInterpreter::CmdReadSectors(const std::string& args)
         }
         numSectors = *n;
     }
-    if (*startSector + numSectors > static_cast<uint32_t>(kDiskNumSectors)) {
-        Error("Error: sector range exceeds disk (0-!1759)");
+    if (*startSector + numSectors > diskSectors) {
+        Error(fmt::format("Error: sector range exceeds disk (0-!{})", diskSectors - 1));
         return;
     }
 
@@ -7944,9 +9145,10 @@ void ArCommandInterpreter::CmdReadBytes(const std::string& args)
         return;
     }
 
+    const uint32_t diskBytes = InsertedDiskGeometry().TotalBytes();
     auto startOffset = ParseNumber(tokens[0]);
-    if (!startOffset || *startOffset >= kDiskTotalBytes) {
-        Error("Error: bad offset (0-!901119)");
+    if (!startOffset || *startOffset >= diskBytes) {
+        Error(fmt::format("Error: bad offset (0-!{})", diskBytes - 1));
         return;
     }
 
@@ -7959,8 +9161,8 @@ void ArCommandInterpreter::CmdReadBytes(const std::string& args)
         }
         numBytes = *n;
     }
-    if (*startOffset + numBytes > kDiskTotalBytes) {
-        Error("Error: range exceeds disk size (0-!901119)");
+    if (*startOffset + numBytes > diskBytes) {
+        Error(fmt::format("Error: range exceeds disk size (0-!{})", diskBytes - 1));
         return;
     }
 
@@ -8030,8 +9232,9 @@ void ArCommandInterpreter::CmdWriteTrack(const std::string& args)
         return;
     }
 
-    uint32_t diskOffset = *startTrack * static_cast<uint32_t>(kDiskTrackBytes);
-    uint32_t numBytes = *numTracks * static_cast<uint32_t>(kDiskTrackBytes);
+    const uint32_t trackBytes = static_cast<uint32_t>(InsertedDiskGeometry().TrackBytes());
+    uint32_t diskOffset = *startTrack * trackBytes;
+    uint32_t numBytes = *numTracks * trackBytes;
     if (!DiskWriteRange(diskOffset, numBytes, *srcAddr))
         return;
 
@@ -8054,9 +9257,10 @@ void ArCommandInterpreter::CmdWriteSectors(const std::string& args)
         return;
     }
 
+    const uint32_t diskSectors = static_cast<uint32_t>(InsertedDiskGeometry().NumSectors());
     auto startSector = ParseNumber(tokens[0]);
-    if (!startSector || *startSector >= static_cast<uint32_t>(kDiskNumSectors)) {
-        Error("Error: bad sector (0-!1759)");
+    if (!startSector || *startSector >= diskSectors) {
+        Error(fmt::format("Error: bad sector (0-!{})", diskSectors - 1));
         return;
     }
     auto numSectors = ParseNumber(tokens[1]);
@@ -8064,8 +9268,8 @@ void ArCommandInterpreter::CmdWriteSectors(const std::string& args)
         Error("Error: bad count");
         return;
     }
-    if (*startSector + *numSectors > static_cast<uint32_t>(kDiskNumSectors)) {
-        Error("Error: sector range exceeds disk (0-!1759)");
+    if (*startSector + *numSectors > diskSectors) {
+        Error(fmt::format("Error: sector range exceeds disk (0-!{})", diskSectors - 1));
         return;
     }
 
@@ -8099,9 +9303,10 @@ void ArCommandInterpreter::CmdWriteBytes(const std::string& args)
         return;
     }
 
+    const uint32_t diskBytes = InsertedDiskGeometry().TotalBytes();
     auto startOffset = ParseNumber(tokens[0]);
-    if (!startOffset || *startOffset >= kDiskTotalBytes) {
-        Error("Error: bad offset (0-!901119)");
+    if (!startOffset || *startOffset >= diskBytes) {
+        Error(fmt::format("Error: bad offset (0-!{})", diskBytes - 1));
         return;
     }
     auto numBytes = ParseNumber(tokens[1]);
@@ -8109,7 +9314,7 @@ void ArCommandInterpreter::CmdWriteBytes(const std::string& args)
         Error("Error: bad count");
         return;
     }
-    if (*startOffset + *numBytes > kDiskTotalBytes) {
+    if (*startOffset + *numBytes > diskBytes) {
         Error("Error: range exceeds disk size");
         return;
     }
@@ -8512,6 +9717,29 @@ void ArCommandInterpreter::CmdCall(const std::string& args)
 // PROFILE / CALLSTACK — live source-level profiler snapshot from the debugger
 // ---------------------------------------------------------------------------
 
+void ArCommandInterpreter::RunExport(const std::string& kind, const std::string& path,
+                                     uint64_t frame)
+{
+    if (!m_host.exportProfile) {
+        Error("Error: export unavailable");
+        return;
+    }
+    const nlohmann::json r = m_host.exportProfile(kind, path, frame);
+    if (r.contains("error")) {
+        Error("Error: " + r["error"].get<std::string>());
+        return;
+    }
+    const std::string where = r.value("path", path);
+    if (kind == "lcov")
+        Info(fmt::format("lcov: {} of {} lines ran, in {} files -> {}", r.value("hit", 0ull),
+                         r.value("lines", 0ull), r.value("files", 0ull), where));
+    else if (kind == "speedscope" || kind == "chrome")
+        Info(fmt::format("{}: {} calls of frame {} -> {}", kind, r.value("calls", 0ull),
+                         r.value("frame", 0ull), where));
+    else
+        Info(fmt::format("Trace: {} instructions -> {}", r.value("instructions", 0ull), where));
+}
+
 void ArCommandInterpreter::CmdProfile(const std::string& args)
 {
     if (!m_host.getProfile) {
@@ -8522,6 +9750,24 @@ void ArCommandInterpreter::CmdProfile(const std::string& args)
     ProfileView view = ProfileView::Functions;
     int limit = 20;
     auto tokens = Tokenize(args);
+    if (!tokens.empty() && ToUpper(tokens[0]) == "EXPORT") {
+        // PROFILE EXPORT [SPEEDSCOPE|CHROME] <file>
+        std::string kind = "speedscope";
+        size_t at = 1;
+        if (tokens.size() > 2) {
+            const std::string k = ToUpper(tokens[1]);
+            if (k == "CHROME" || k == "SPEEDSCOPE") {
+                kind = k == "CHROME" ? "chrome" : "speedscope";
+                at = 2;
+            }
+        }
+        if (tokens.size() != at + 1) {
+            Error("Usage: PROFILE EXPORT [SPEEDSCOPE|CHROME] <file>");
+            return;
+        }
+        RunExport(kind, tokens[at], 0);
+        return;
+    }
     size_t idx = 0;
     if (idx < tokens.size() && !ParseNumber(tokens[idx])) {
         if (!ParseProfileView(tokens[idx], view)) {
@@ -9079,6 +10325,118 @@ void ArCommandInterpreter::CmdAudioRecord(const std::string& args)
         Info(r.message);
     else
         Error("Error: " + r.message);
+}
+
+// ---------------------------------------------------------------------------
+// WAVE — VCD waveform export (core/WaveformCapture.h)
+//
+//   WAVE START [NOW | PC <addr> | BEAM <line> [hpos]] [FRAMES n] [CLOCKS n] [FROM n] <file.vcd>
+//   WAVE STOP
+//   WAVE [STATUS]
+//
+// Addresses and beam positions are hex like BL's (!100 for decimal); frame and clock counts are
+// decimal, like every frame number the console shows.
+void ArCommandInterpreter::CmdWaveform(const std::string& args)
+{
+    static constexpr const char* kUsage =
+        "Usage: WAVE START [NOW | PC <addr> | BEAM <line> [hpos]] [FRAMES n] [CLOCKS n] "
+        "[FROM frame] <file.vcd>  |  WAVE STOP  |  WAVE STATUS";
+    if (!m_host.waveformStart || !m_host.waveformStop || !m_host.waveformStatus) {
+        Error("Error: waveform capture unavailable");
+        return;
+    }
+    const auto tokens = Tokenize(args);
+    const std::string verb = tokens.empty() ? "STATUS" : ToUpper(tokens[0]);
+    auto print = [this](const WaveformStatus& s) {
+        bool first = true;
+        for (const auto& line : DescribeWaveformStatus(s)) {
+            Info((first ? "Waveform " : "  ") + line);
+            first = false;
+        }
+    };
+    if (verb == "STATUS") {
+        print(m_host.waveformStatus());
+        return;
+    }
+    if (verb == "STOP") {
+        const WaveformStatus before = m_host.waveformStatus();
+        if (before.state != WaveState::Armed && before.state != WaveState::Recording) {
+            Error("Error: no waveform capture is running");
+            return;
+        }
+        print(m_host.waveformStop());
+        return;
+    }
+    if (verb != "START") {
+        Error(kUsage);
+        return;
+    }
+
+    WaveformOptions o;
+    bool sawFrames = false;
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        const std::string t = ToUpper(tokens[i]);
+        const bool hasNext = i + 1 < tokens.size();
+        if (t == "NOW") {
+            o.trigger = WaveTrigger::Now;
+        } else if (t == "PC" && hasNext) {
+            const auto a = ParseNumber(tokens[++i]);
+            if (!a) {
+                Error("Error: PC needs an address");
+                return;
+            }
+            o.trigger = WaveTrigger::Pc;
+            o.pc = *a;
+        } else if (t == "BEAM" && hasNext) {
+            const auto v = ParseNumber(tokens[++i]);
+            if (!v) {
+                Error("Error: BEAM needs a scanline (hex; !100 for decimal)");
+                return;
+            }
+            o.trigger = WaveTrigger::Beam;
+            o.line = static_cast<int>(*v);
+            o.hpos = 0;
+            // An hpos may follow, as long as something (the file) is left after it.
+            if (i + 2 < tokens.size()) {
+                if (const auto h = ParseNumber(tokens[i + 1])) {
+                    o.hpos = static_cast<int>(*h);
+                    ++i;
+                }
+            }
+        } else if ((t == "FRAMES" || t == "CLOCKS" || t == "FROM") && hasNext) {
+            const auto n = ParseFrameNumber(tokens[++i]);
+            if (!n) {
+                Error("Error: " + t + " needs a decimal count");
+                return;
+            }
+            if (t == "FRAMES") {
+                o.frames = *n;
+                sawFrames = true;
+            } else if (t == "CLOCKS") {
+                o.clocks = *n;
+            } else {
+                o.fromFrame = *n;
+            }
+        } else if (o.path.empty() && i + 1 == tokens.size()) {
+            o.path = tokens[i];
+        } else {
+            Error(kUsage);
+            return;
+        }
+    }
+    if (o.clocks && !sawFrames)
+        o.frames = 0; // CLOCKS alone: that many colour clocks, however many frames they span
+    if (o.path.empty()) {
+        Error("Error: WAVE START needs the .vcd file to write");
+        return;
+    }
+    std::string error;
+    if (!m_host.waveformStart(o, error)) {
+        Error("Error: " + error);
+        return;
+    }
+    print(m_host.waveformStatus());
+    Info("  Resume the machine to record; WAVE STATUS shows how far it got.");
 }
 
 // ---------------------------------------------------------------------------
@@ -9660,9 +11018,22 @@ void ArCommandInterpreter::CmdCoverage(const std::string& args)
     }
     auto tokens = Tokenize(args);
     if (tokens.empty()) {
-        Info("Usage: COV <file>:<line> [frame]");
+        Info("Usage: COV <file>:<line> [frame] | COV LCOV <file> [frame]");
         Info("  e.g. COV crass_vector.c:830        every recorded frame");
         Info("       COV crass_vector.c:830 3085   just that frame");
+        Info("       COV LCOV cover.info            every line, as an lcov tracefile");
+        return;
+    }
+    if (ToUpper(tokens[0]) == "LCOV") {
+        uint64_t frame = 0;
+        if (tokens.size() < 2 || tokens.size() > 3 ||
+            (tokens.size() == 3 && !ParseNumber(tokens[2]))) {
+            Error("Usage: COV LCOV <file> [frame]");
+            return;
+        }
+        if (tokens.size() == 3)
+            frame = *ParseNumber(tokens[2]);
+        RunExport("lcov", tokens[1], frame);
         return;
     }
 
@@ -9758,9 +11129,34 @@ void ArCommandInterpreter::CmdTrace(const std::string& args)
     if (tokens.empty()) {
         Info(fmt::format("CPU trace is {}", m_host.isCpuTrace() ? "ON" : "OFF"));
         Info("Usage: TRACE ON | OFF  (records every instruction; feeds PROFILE / CALLSTACK)");
+        Info("       TRACE SAVE [JSON] <file> [frame]  (the trace history, one a line)");
         return;
     }
     const std::string a = ToUpper(tokens[0]);
+    if (a == "SAVE") {
+        size_t at = 1;
+        bool json = false;
+        if (tokens.size() > at && ToUpper(tokens[at]) == "JSON") {
+            json = true;
+            ++at;
+        }
+        uint64_t frame = 0;
+        const size_t left = tokens.size() > at ? tokens.size() - at : 0;
+        if (left < 1 || left > 2 || (left == 2 && !ParseNumber(tokens[at + 1]))) {
+            Error("Usage: TRACE SAVE [JSON] <file> [frame]");
+            return;
+        }
+        if (left == 2)
+            frame = *ParseNumber(tokens[at + 1]);
+        // The history is what is written; turn it on rather than leave the user to find it.
+        if (m_host.isTraceHistory && !m_host.isTraceHistory() && m_host.setTraceHistory) {
+            m_host.setTraceHistory(true);
+            Info("CPU trace history was off; it is on now. Run, then save again.");
+            return;
+        }
+        RunExport(json ? "trace-jsonl" : "trace", tokens[at], frame);
+        return;
+    }
     if (a == "ON" || a == "1" || a == "ENABLE") {
         m_host.setCpuTrace(true);
         Info("CPU trace enabled - run a frame, then PROFILE / CALLSTACK.");

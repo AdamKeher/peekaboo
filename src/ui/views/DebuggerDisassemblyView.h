@@ -29,12 +29,11 @@ class UserPreferences;
 namespace adm::ui {
 
 class EmulatorView;
-class BreakpointsView;
 
 class DebuggerDisassemblyView
 {
 public:
-    DebuggerDisassemblyView(EmulatorView* emulatorView, BreakpointsView* breakpointsView,
+    DebuggerDisassemblyView(EmulatorView* emulatorView, core::BreakpointModel* breakpoints,
                             core::MemoryAnnotations* annotations);
 
     void Draw();
@@ -59,7 +58,8 @@ public:
     // group per-PC cycles by function. Pass syms=nullptr to disable. Called each
     // frame by DebuggerView; cheap when unchanged.
     void SetFunctionSymbols(const adm::core::DebugSymbols* syms, const adm::core::DebugLines* lines,
-                            std::vector<adm::core::AmigaSegment> segments);
+                            std::vector<adm::core::AmigaSegment> segments,
+                            adm::core::ProgramPcToLink toLink = {});
 
     // Supply the preference store so the interleaved-source settings (toggle, density,
     // search roots) can be read at startup and written back when the user changes them.
@@ -137,7 +137,7 @@ private:
     enum class Mode { Live, Trace };
 
     EmulatorView* m_emulatorView;
-    BreakpointsView* m_breakpointsView;
+    core::BreakpointModel* m_breakpoints;
     const AddressActionContext* m_addrCtx = nullptr;
     adm::core::MemoryAnnotations* m_annotations = nullptr;
     adm::core::Disassembler m_disassembler;
@@ -290,6 +290,9 @@ private:
     const adm::core::DebugSymbols* m_debugSymbols = nullptr;
     const adm::core::DebugLines* m_debugLines = nullptr; // DWARF line info (optional)
     std::vector<adm::core::AmigaSegment> m_segments;     // running program's seglist
+    // The program's placement (placed sections, else the seglist's code hunk): what the function
+    // view resolves through unless a manual base is set.
+    adm::core::ProgramPcToLink m_toLink;
     bool m_groupByFunction = false;
     std::vector<adm::core::FunctionStats> m_funcRows; // sorted copy for the table
     uint32_t m_funcProfilerVersion = UINT32_MAX;

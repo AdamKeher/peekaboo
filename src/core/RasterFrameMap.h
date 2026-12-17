@@ -114,8 +114,7 @@ struct RasterFrameMap
 
         // One colour clock is two lores pixels, and the picture sits under the beam clocks that
         // drew it - Denise's lag later (see imageLeftCC above).
-        m.imageLeftCC = static_cast<float>(smap.hbase) * 0.5f +
-                        static_cast<float>(constants::beam::DeniseLagCCK);
+        m.imageLeftCC = smap.HOrigin() * 0.5f + static_cast<float>(constants::beam::DeniseLagCCK);
         m.imageWidthCC = smap.loresTexW * 0.5f;
         m.imageTopLine = static_cast<float>(smap.vbase);
         m.imageHeightLines = smap.scanTexH;

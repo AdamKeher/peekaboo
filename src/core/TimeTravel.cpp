@@ -1,218 +1,248 @@
 #include "TimeTravel.h"
 
-#include <algorithm>
-#include <cstdio>
+#include <fmt/format.h>
 
 namespace adm::core {
 
 namespace {
 
-// Ordering on positions: earlier frame first, then earlier instruction within it.
-bool Before(const TimePosition& a, const TimePosition& b)
+// Replaying history must not trip a breakpoint, log a watchpoint or trace an instruction a
+// second time; quiet for exactly as long as an operation drives the machine.
+class QuietScope
 {
-    if (a.frame != b.frame)
-        return a.frame < b.frame;
-    return a.index < b.index;
-}
+public:
+    explicit QuietScope(const std::function<void(bool)>& set) : m_set(set)
+    {
+        if (m_set)
+            m_set(true);
+    }
+    ~QuietScope()
+    {
+        if (m_set)
+            m_set(false);
+    }
+    QuietScope(const QuietScope&) = delete;
+    QuietScope& operator=(const QuietScope&) = delete;
+
+private:
+    const std::function<void(bool)>& m_set;
+};
 
 } // namespace
 
-void TimeTravel::SetCheckpointStride(uint32_t instructions)
+const char* WriteSourceName(uint8_t source)
 {
-    m_stride = instructions == 0 ? 1u : instructions;
+    switch (static_cast<WriteSource>(source)) {
+        case WriteSource::Cpu:
+            return "CPU";
+        case WriteSource::Blitter:
+            return "blitter";
+        case WriteSource::Disk:
+            return "disk";
+        case WriteSource::Exception:
+            return "exception entry";
+    }
+    return "?";
 }
 
-void TimeTravel::Clear() { m_checkpoints.clear(); }
-
-TimeTravel::Reach TimeTravel::Reachable() const
+const char* WriteSourceKey(uint8_t source)
 {
-    Reach reach;
-    if (!m_deps.recordedRange || !m_deps.restoreFrame || !m_deps.replayInstructions) {
-        reach.hint = "reverse execution needs frame history and instruction stepping";
-        return reach;
+    switch (static_cast<WriteSource>(source)) {
+        case WriteSource::Cpu:
+            return "cpu";
+        case WriteSource::Blitter:
+            return "blitter";
+        case WriteSource::Disk:
+            return "disk";
+        case WriteSource::Exception:
+            return "exception";
     }
-    if (!m_deps.recordedRange(reach.oldestFrame, reach.newestFrame)) {
-        reach.hint = "no frames are recorded yet; enable frame history";
-        return reach;
-    }
-    reach.available = true;
-    return reach;
+    return "unknown";
 }
 
-void TimeTravel::RememberCheckpoint(const TimePosition& at)
+bool TimeTravel::Ready(std::string& error) const
 {
-    if (!m_deps.saveState)
-        return;
-    // One per position; re-seeking the same place should not grow the ladder.
-    for (const Checkpoint& cp : m_checkpoints) {
-        if (cp.at.frame == at.frame && cp.at.index == at.index)
-            return;
+    if (!m_deps.position || !m_deps.restoreBefore || !m_deps.runToward || !m_deps.currentPc) {
+        error = "reverse execution is not available";
+        return false;
     }
-    Checkpoint cp;
-    cp.at = at;
-    cp.state = m_deps.saveState();
-    if (cp.state.empty())
-        return;
-    m_checkpoints.push_back(std::move(cp));
-    std::sort(m_checkpoints.begin(), m_checkpoints.end(),
-              [](const Checkpoint& a, const Checkpoint& b) { return Before(a.at, b.at); });
-    // Evict the oldest: stepping back tends to walk backwards from the newest position, so the
-    // most recent checkpoints are the ones about to be needed again.
-    while (m_checkpoints.size() > m_maxCheckpoints)
-        m_checkpoints.erase(m_checkpoints.begin());
+    return true;
 }
 
-bool TimeTravel::RestoreNearest(const TimePosition& target, TimePosition& landedAt,
-                                std::string& outError)
+bool TimeTravel::RunTo(uint64_t target, uint32_t maxFrames, uint32_t& frames, std::string& error)
 {
-    // Prefer an intra-frame checkpoint at or before the target: replaying from one costs a few
-    // hundred instructions instead of a whole frame.
-    const Checkpoint* best = nullptr;
-    for (const Checkpoint& cp : m_checkpoints) {
-        if (Before(cp.at, target) || (cp.at.frame == target.frame && cp.at.index == target.index)) {
-            if (!best || Before(best->at, cp.at))
-                best = &cp;
+    for (;;) {
+        const int r = m_deps.runToward(target, error);
+        ++frames;
+        if (r < 0)
+            return false;
+        if (r > 0)
+            return true;
+        if (m_deps.position() > target) {
+            error = fmt::format("the replay ran past instruction {} without stopping", target);
+            return false;
+        }
+        if (frames >= maxFrames) {
+            error =
+                fmt::format("instruction {} was not reached in {} replayed frames", target, frames);
+            return false;
         }
     }
-    if (best && m_deps.loadState && m_deps.loadState(best->state)) {
-        landedAt = best->at;
+}
+
+bool TimeTravel::SeekQuiet(uint64_t target, std::string& error)
+{
+    m_lastVerified = false;
+    if (m_deps.position() == target) {
+        m_lastVerified = true;
         return true;
     }
+    uint64_t landed = 0;
+    if (!m_deps.restoreBefore(target, landed, error))
+        return false;
+    // Always at least one run, even when the restore point is the target: the core applies a
+    // restored state inside its next run, so until one happens the machine is not there yet.
+    uint32_t frames = 0;
+    if (!RunTo(target, m_maxReplayFrames, frames, error))
+        return false;
 
-    if (!m_deps.restoreFrame) {
-        outError = "no way to restore a frame";
+    const uint64_t now = m_deps.position();
+    if (now != target) {
+        error = fmt::format("the replay stopped at instruction {}, not {}", now, target);
         return false;
     }
-    if (!m_deps.restoreFrame(target.frame)) {
-        outError = "frame " + std::to_string(target.frame) +
-                   " is no longer in the recorded "
-                   "history";
-        return false;
+    uint32_t want = 0;
+    if (m_deps.recordedPc && m_deps.recordedPc(target, want)) {
+        const uint32_t pc = m_deps.currentPc();
+        if (pc != want) {
+            error = fmt::format("the replay diverged from history: instruction {} is at ${:06X} "
+                                "now, but the machine was at ${:06X} there",
+                                target, pc, want);
+            return false;
+        }
+        m_lastVerified = true;
     }
-    landedAt = TimePosition{target.frame, 0, 0};
     return true;
 }
 
-bool TimeTravel::SeekTo(const TimePosition& target, std::string& outError)
+bool TimeTravel::SeekTo(uint64_t target, std::string& error)
 {
-    if (!m_deps.replayInstructions) {
-        outError = "no way to replay instructions";
+    if (!Ready(error))
+        return false;
+    QuietScope quiet(m_deps.setQuiet);
+    return SeekQuiet(target, error);
+}
+
+bool TimeTravel::StepBack(uint32_t count, std::string& error)
+{
+    if (!Ready(error))
+        return false;
+    const uint64_t pos = m_deps.position();
+    if (count == 0)
+        return true;
+    if (count > pos) {
+        error = fmt::format("there are only {} instructions behind this point", pos);
         return false;
     }
+    return SeekTo(pos - count, error);
+}
 
-    TimePosition at{};
-    if (!RestoreNearest(target, at, outError))
+bool TimeTravel::ReverseContinue(const std::vector<uint32_t>& pcs, std::string& error)
+{
+    if (!Ready(error))
         return false;
-
-    if (at.frame != target.frame) {
-        outError = "landed in frame " + std::to_string(at.frame) + " while seeking frame " +
-                   std::to_string(target.frame);
-        return false;
-    }
-    if (at.index > target.index) {
-        outError = "overshot: restored at instruction " + std::to_string(at.index) +
-                   " but wanted " + std::to_string(target.index);
+    if (pcs.empty()) {
+        error = "no breakpoints are set to run back to";
         return false;
     }
-
-    // Replay forward, dropping a checkpoint every stride so the next step back is cheap.
-    while (at.index < target.index) {
-        const uint32_t remaining = target.index - at.index;
-        const uint32_t chunk = std::min(remaining, m_stride);
-        if (!m_deps.replayInstructions(chunk)) {
-            outError = "replay failed after " + std::to_string(at.index) + " instructions";
-            return false;
+    if (!m_deps.findPc || !m_deps.oldestPosition) {
+        error = "reverse execution is not available";
+        return false;
+    }
+    const uint64_t from = m_deps.position();
+    uint64_t oldest = 0;
+    if (!m_deps.oldestPosition(oldest) || oldest >= from) {
+        error = "there is no recorded history behind this point";
+        return false;
+    }
+    uint64_t found = 0, covered = from;
+    if (!m_deps.findPc(from, oldest, pcs, found, covered)) {
+        if (covered > oldest) {
+            error = fmt::format("no breakpoint was reached in the last {} instructions - as far "
+                                "back as the PC ring reaches",
+                                from - covered);
+        } else {
+            error = fmt::format("no breakpoint was reached in the {} instructions of recorded "
+                                "history",
+                                from - oldest);
         }
-        at.index += chunk;
-        if (at.index < target.index)
-            RememberCheckpoint(at);
+        return false;
     }
+    return SeekTo(found, error);
+}
 
-    // Verify rather than assume. A savestate does not carry the host filesystem or in-flight
-    // disk DMA, so a replay can legitimately diverge; presenting that as history would be a
-    // lie, and a silently wrong machine state is far worse than a refusal.
-    if (m_deps.currentPc && m_deps.recordedPc) {
-        uint32_t expected = 0;
-        if (m_deps.recordedPc(target.frame, target.index, expected)) {
-            const uint32_t actual = m_deps.currentPc();
-            if (actual != expected) {
-                char buf[160];
-                std::snprintf(buf, sizeof(buf),
-                              "replay diverged: expected PC $%08X at frame %llu instruction %u, "
-                              "got $%08X. Execution is not reproducible from this savestate.",
-                              expected, static_cast<unsigned long long>(target.frame), target.index,
-                              actual);
-                outError = buf;
-                return false;
+bool TimeTravel::LastWriter(uint32_t addr, uint32_t size, bool seek, WriterResult& out,
+                            std::string& error)
+{
+    out = {};
+    if (!Ready(error))
+        return false;
+    if (!m_deps.setWriteWatch || !m_deps.takeWrites) {
+        error = "this core cannot log writes";
+        return false;
+    }
+    if (size == 0)
+        size = 1;
+    QuietScope quiet(m_deps.setQuiet);
+    out.from = m_deps.position();
+    out.searchedTo = out.from;
+
+    // Newest interval first: [restore point before `end`, end), then the one before that, so
+    // a recent write is found after one replayed frame and the cost grows only with its age.
+    std::string failure;
+    uint64_t end = out.from;
+    while (end > 0 && out.frames < m_maxSearchFrames) {
+        uint64_t landed = 0;
+        std::string why;
+        if (!m_deps.restoreBefore(end - 1, landed, why))
+            break; // history goes no further back
+        m_deps.setWriteWatch(addr, addr + size);
+        uint32_t frames = 0;
+        if (!RunTo(end, m_maxReplayFrames, frames, why)) {
+            failure = why;
+            break;
+        }
+        out.frames += frames;
+        out.searchedTo = landed;
+        // Everything logged happened in this replay, after the restore and before `end`.
+        const std::vector<WriteRecord> writes = m_deps.takeWrites();
+        for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+            if (it->pos < end) {
+                out.write = *it;
+                out.found = true;
+                break;
             }
         }
+        if (out.found)
+            break;
+        end = landed;
     }
+    m_deps.setWriteWatch(0, 0);
 
-    RememberCheckpoint(at);
-    return true;
-}
-
-bool TimeTravel::StepBack(TimePosition& io, std::string& outError)
-{
-    TimePosition target = io;
-    if (target.index > 0) {
-        target.index -= 1;
-    } else {
-        // Crossing a frame boundary backwards: land at the end of the previous frame. The
-        // instruction count for it is unknown here, so the caller supplies it via recordedPc
-        // probing -- walk back to the last index the trace still knows about.
-        if (target.frame == 0) {
-            outError = "already at the start of recorded history";
-            return false;
-        }
-        uint64_t oldest = 0, newest = 0;
-        if (m_deps.recordedRange && m_deps.recordedRange(oldest, newest) &&
-            target.frame - 1 < oldest) {
-            outError = "no more reverse history";
-            return false;
-        }
-        target.frame -= 1;
-        target.index = 0;
-        uint32_t count = 0;
-        if (m_deps.frameInstructionCount && m_deps.frameInstructionCount(target.frame, count) &&
-            count > 0) {
-            target.index = count - 1; // the last instruction of that frame
-        } else {
-            outError = "the trace does not cover frame " + std::to_string(target.frame) +
-                       ", so there is no instruction to step back to";
-            return false;
-        }
-    }
-
-    if (!SeekTo(target, outError))
-        return false;
-    if (m_deps.currentPc)
-        target.pc = m_deps.currentPc();
-    io = target;
-    return true;
-}
-
-bool TimeTravel::ReverseContinue(const std::vector<uint32_t>& breakpoints, TimePosition& io,
-                                 std::string& outError)
-{
-    if (breakpoints.empty()) {
-        outError = "no breakpoints to reverse-continue to";
+    // Leave the machine where asked: before the writer, or back where it started.
+    const uint64_t dest = out.found && seek ? out.write.pos : out.from;
+    std::string back;
+    if (!SeekQuiet(dest, back)) {
+        error = failure.empty() ? back : failure + "; " + back;
+        error = "the search could not put the machine back: " + error;
         return false;
     }
-    // Bounded so a miss cannot spin forever; the caller reports "no more history" on false.
-    constexpr int kMaxSteps = 2'000'000;
-    TimePosition cursor = io;
-    for (int i = 0; i < kMaxSteps; ++i) {
-        if (!StepBack(cursor, outError))
-            return false;
-        const uint32_t pc = cursor.pc;
-        if (std::find(breakpoints.begin(), breakpoints.end(), pc) != breakpoints.end()) {
-            io = cursor;
-            return true;
-        }
+    out.moved = out.found && seek;
+    if (!failure.empty()) {
+        error = failure;
+        return false;
     }
-    outError = "reverse-continue gave up after " + std::to_string(kMaxSteps) + " instructions";
-    return false;
+    return true;
 }
 
 } // namespace adm::core

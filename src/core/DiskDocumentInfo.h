@@ -19,7 +19,7 @@ struct DiskDocumentInfo
     bool isActive;
     bool isLoadedInEmulator;
     int mountedOnDrive = -1;      // drive index (0-3) if mounted, -1 if not
-    bool isHardDiskImage = false; // .hdf/.hdz: belongs on DH0/DH1, never in a floppy drive
+    bool isHardDiskImage = false; // .hdf/.hdz: belongs on a hard drive, never in a floppy drive
 };
 
 } // namespace ui

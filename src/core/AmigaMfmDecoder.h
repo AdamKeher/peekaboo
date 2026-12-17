@@ -67,8 +67,11 @@ public:
      * @brief Decode all standard Amiga sectors found in an MFM bitstream.
      * @param mfm Pointer to the MFM track buffer (8 cells per byte, MSB first).
      * @param mfmLenBytes Length of the MFM buffer in bytes.
+     * @param sectorsPerTrack Sector numbers 0..sectorsPerTrack-1 are kept, the rest dropped;
+     *        a track is standard when all of them decode. 11 on a DD track, 22 on an HD one.
      */
-    static Track DecodeTrack(const uint8_t* mfm, size_t mfmLenBytes);
+    static Track DecodeTrack(const uint8_t* mfm, size_t mfmLenBytes,
+                             int sectorsPerTrack = kSectorsPerTrack);
 
     /**
      * @brief Encode a standard 11-sector AmigaDOS track to an MFM buffer.

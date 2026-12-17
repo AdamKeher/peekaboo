@@ -1136,12 +1136,12 @@ void FileListView::Draw(const adm::core::DiskInfo& diskInfo, bool hasUnsavedChan
                             ImGui::Separator();
 
                             // Rename
-                            if (ImGui::MenuItem("Rename", nullptr, false, CanRename())) {
+                            if (ImGui::MenuItem("Rename", "F2", false, CanRename())) {
                                 TriggerRename();
                             }
 
                             // Delete
-                            if (ImGui::MenuItem("Delete", nullptr, false, CanDelete())) {
+                            if (ImGui::MenuItem("Delete", "Del", false, CanDelete())) {
                                 TriggerDelete();
                             }
 
@@ -1855,7 +1855,7 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
             }
             ImGui::Separator();
             ImGui::BeginDisabled(!CanRename());
-            if (ImGui::MenuItem("Rename")) {
+            if (ImGui::MenuItem("Rename", "F2")) {
                 m_openRenamePopup = true;
                 m_renameOldName = node.name;
                 m_renameParentSector = node.parentSector;
@@ -1865,7 +1865,7 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
                 m_renameError.clear();
             }
             ImGui::EndDisabled();
-            if (ImGui::MenuItem("Delete", nullptr, false, CanDelete())) {
+            if (ImGui::MenuItem("Delete", "Del", false, CanDelete())) {
                 TriggerDelete();
             }
             ImGui::Separator();
@@ -2069,7 +2069,7 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
             }
             ImGui::Separator();
             ImGui::BeginDisabled(node.isDeleted || !CanRename());
-            if (ImGui::MenuItem("Rename")) {
+            if (ImGui::MenuItem("Rename", "F2")) {
                 m_openRenamePopup = true;
                 m_renameOldName = node.name;
                 m_renameParentSector = node.parentSector;
@@ -2081,7 +2081,7 @@ void FileListView::DrawRecursive(const adm::core::FileNode& node, bool contextCh
             ImGui::EndDisabled();
 
             ImGui::BeginDisabled(node.isDeleted || !m_capabilities.deleteEntries);
-            if (ImGui::MenuItem("Delete", nullptr, false, CanDelete())) {
+            if (ImGui::MenuItem("Delete", "Del", false, CanDelete())) {
                 TriggerDelete();
             }
             ImGui::EndDisabled();

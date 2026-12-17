@@ -1,0 +1,178 @@
+Freezer cartridge: a core option to plug one in, and its freeze button as an export
+
+ar.c (Action Replay 1/2/3, AR1200, HRTMon and Super IV) is compiled in (ACTION_REPLAY and
+ACTION_REPLAY_HRTMON in retrodep/sysconfig.h, hrtmon.rom.c built), but nothing in the libretro
+port put a cartridge in the machine or pressed its button.
+
+- libretro-core.c: puae_cartridge (disabled, hrtmon, file) and puae_cartridge_file (a path the
+  frontend sets; "none", the default, for no image - a libretro option needs a value). adm_machine_overrides_config() - the one place every launch path runs,
+  the .uae one included - writes cart_internal=hrtmon (cfgfile.c names the built-in ROM
+  ":HRTMON" itself, without cart_file's path handling) or cart_file=<path>. memory_reset maps
+  the cartridge at power-on, so a change needs a restart.
+- ar.c hrtmon_load(): getromdatabypath() only searches the scanned ROM list, which nothing fills
+  in this port, so ":HRTMon" went to read_rom_name() as a file name and the built-in cartridge
+  never loaded. It is resolved by its id (63) instead.
+- adm_freeze_cartridge(): action_replay_freeze(), what WinUAE's freeze key (AKS_FREEZEBUTTON)
+  calls; the cartridge takes over at the next instruction boundary. 1 when it did.
+- adm_get_cartridge() / ar.c adm_cartridge_kind(): what is mapped - 0 none, 1-3 Action Replay
+  1-3, 4 HRTMon, 5 AR1200, 6 Super IV.
+
+Applies to libretro-uae 2b0ed42fe565fb997a0627aaa8f44e0948b527f8 in the order given by
+patches/series.txt.
+
+--- a/libretro/libretro-core.c
++++ b/libretro/libretro-core.c
+@@ -1046,6 +1046,38 @@ static void retro_set_core_options()
+          },
+          "0"
+       },
++#ifdef ACTION_REPLAY
++      /* PEEKaboo: a freezer cartridge. The built-in HRTMon needs no ROM; "file" takes an
++         Action Replay 1/2/3, AR1200, HRTMon or Super IV image from puae_cartridge_file. */
++      {
++         "puae_cartridge",
++         "System > Freezer Cartridge",
++         "Freezer Cartridge",
++         "A freezer cartridge: the freeze button stops the machine and enters its monitor. HRTMon is built in; an Action Replay needs its ROM image (puae_cartridge_file).\nCore restart required.",
++         NULL,
++         "system",
++         {
++            { "disabled", NULL },
++            { "hrtmon", "HRTMon (built-in)" },
++            { "file", "ROM image file" },
++            { NULL, NULL },
++         },
++         "disabled"
++      },
++      {
++         "puae_cartridge_file",
++         "System > Freezer Cartridge ROM",
++         "Freezer Cartridge ROM",
++         "Path of the cartridge ROM image when Freezer Cartridge is \"ROM image file\"; \"none\" for no image. Set by the frontend.\nCore restart required.",
++         NULL,
++         "system",
++         {
++            { "none", NULL },
++            { NULL, NULL },
++         },
++         "none"
++      },
++#endif
+       {
+          /* Zorro II tops out at 8M of board space and needs a 24-bit machine; Zorro III is
+             what an 020+ with a 32-bit address space wants, and the only way to get more
+@@ -3656,6 +3688,9 @@ static char opt_adm_a2065[16]              = "disabled";
+ static bool opt_adm_sana2                  = false;
+ /* disabled, or the expansion board name of the sound card: toccata, prelude, ... */
+ static char opt_adm_sound_board[16]        = "disabled";
++/* disabled, hrtmon or file: the freezer cartridge, and the ROM image "file" uses. */
++static char opt_adm_cartridge[16]          = "disabled";
++static char opt_adm_cartridge_file[RETRO_PATH_MAX] = "";
+ 
+ /* The mmu_model value for `cpu`, or -1 to leave the core's own choice. */
+ static int adm_mmu_model_for(int cpu, bool *ec)
+@@ -4393,6 +4428,15 @@ static void update_variables(void)
+       opt_adm_sana2 = !strcmp(var.value, "enabled");
+    GET_VAR("sound_board")
+       strlcpy(opt_adm_sound_board, var.value, sizeof(opt_adm_sound_board));
++   GET_VAR("cartridge")
++      strlcpy(opt_adm_cartridge, var.value, sizeof(opt_adm_cartridge));
++   GET_VAR("cartridge_file")
++   {
++      if (strcmp(var.value, "none"))
++         strlcpy(opt_adm_cartridge_file, var.value, sizeof(opt_adm_cartridge_file));
++      else
++         opt_adm_cartridge_file[0] = '\0';
++   }
+ 
+    GET_VAR("cpu_throttle")
+    {
+@@ -7205,6 +7249,13 @@ static void adm_machine_overrides_config(void)
+    /* A sound card is an expansion board like the A2065: enabled by its _rom_file row. */
+    if (strcmp(opt_adm_sound_board, "disabled"))
+       retro_config_append("%s_rom_file=:ENABLED\n", opt_adm_sound_board);
++   /* The cartridge is mapped at power-on (memory_reset -> hrtmon_load / action_replay_load)
++    * from cartfile. cart_internal=hrtmon names the built-in HRTMon as ":HRTMON" itself, without
++    * cart_file's path handling. */
++   if (!strcmp(opt_adm_cartridge, "hrtmon"))
++      retro_config_append("cart_internal=hrtmon\n");
++   else if (!strcmp(opt_adm_cartridge, "file") && opt_adm_cartridge_file[0])
++      retro_config_append("cart_file=%s\n", opt_adm_cartridge_file);
+ 
+    /* The RTG board, for the reason given at GET_VAR("gfxcard_size"): this is the only place
+     * that runs on every launch path, including the .uae config file one that Peekaboo boots
+@@ -10923,6 +10974,31 @@ void adm_record_irq(int level, uae_u32 from, uae_u32 handler, uae_u16 sr) {
+     adm_irq_pos++;
+ }
+ 
++/* PEEKaboo: the freezer cartridge's button, as WinUAE's freeze key (AKS_FREEZEBUTTON). The
++ * cartridge takes the machine over at the next instruction boundary. 1 when a cartridge took
++ * it, 0 when there is none or it is already active. */
++RETRO_API int adm_freeze_cartridge(void)
++{
++#ifdef ACTION_REPLAY
++   extern int action_replay_freeze(void);
++   return action_replay_freeze();
++#else
++   return 0;
++#endif
++}
++
++/* What is plugged in: 0 none, 1-3 Action Replay 1-3, 4 HRTMon, 5 Action Replay 1200,
++ * 6 Super IV. */
++RETRO_API int adm_get_cartridge(void)
++{
++#ifdef ACTION_REPLAY
++   extern int adm_cartridge_kind(void);
++   return adm_cartridge_kind();
++#else
++   return 0;
++#endif
++}
++
+ RETRO_API int adm_get_irq_events_since(uint32_t since, void* buf, int maxCount,
+                                        uint32_t* pos_out, uint32_t* lost) {
+     return adm_ring_copy_since(adm_irq_events, ADM_MAX_IRQ_EVENTS, adm_irq_pos,
+--- a/sources/src/ar.c
++++ b/sources/src/ar.c
+@@ -1716,6 +1716,23 @@ int action_replay_load (void)
+ 	return armodel;
+ }
+ 
++#ifdef __LIBRETRO__
++/* PEEKaboo: which cartridge is mapped - see adm_get_cartridge in libretro-core.c. */
++int adm_cartridge_kind (void)
++{
++	if (hrtmemory) {
++		if (cart_type == CART_AR1200)
++			return 5;
++		if (cart_type == CART_SUPER4)
++			return 6;
++		return 4;
++	}
++	if (armemory_rom)
++		return armodel >= 1 && armodel <= 3 ? armodel : 1;
++	return 0;
++}
++#endif
++
+ void action_replay_init (int activate)
+ {
+ 	if (!armemory_rom)
+@@ -1804,6 +1821,16 @@ int hrtmon_load (void)
+ 	cart_type = CART_AR;
+ 	hrtmem_start = 0xa10000;
+ 	rd = getromdatabypath(currprefs.cartfile);
++#ifdef __LIBRETRO__
++	/* PEEKaboo: getromdatabypath() searches the scanned ROM list, and nothing scans ROMs into it
++	 * here, so the built-in HRTMon's ":HRTMon" (cart_internal=hrtmon) went to read_rom_name() as
++	 * a file name and failed. Resolve the built-in one by its id. */
++	if (!rd && currprefs.cartfile[0] == ':') {
++		struct romdata *internal = getromdatabyid (63);
++		if (internal && internal->configname && !_tcscmp (currprefs.cartfile + 1, internal->configname))
++			rd = internal;
++	}
++#endif
+ 	if (rd) {
+ 		if (rd->id == 63)
+ 			isinternal = 1;

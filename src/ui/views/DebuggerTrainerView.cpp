@@ -6,7 +6,7 @@
 
 #include <fmt/format.h>
 #include <imgui.h>
-#include <nfd.h>
+#include "../../core/FileDialogs.h"
 
 #include "../IconsFontAwesome6.h"
 
@@ -198,7 +198,7 @@ void DebuggerTrainerView::DrawToolbar()
     if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open...")) {
         nfdchar_t* outPath = nullptr;
         nfdfilteritem_t filters[2] = {{"Peekaboo trainer", "json"}, {"RetroArch cheats", "cht"}};
-        const nfdresult_t r = NFD_OpenDialog(&outPath, filters, 2, nullptr);
+        const nfdresult_t r = core::NfdOpenDialog(&outPath, filters, 2, nullptr);
         ImGui::GetIO().ClearInputKeys(); // the dialog blocks and can swallow key-up events
         if (r == NFD_OKAY && outPath) {
             const std::string path(outPath);
@@ -239,7 +239,8 @@ void DebuggerTrainerView::DrawToolbar()
     if (ImGui::Button(ICON_FA_FLOPPY_DISK " Save As...")) {
         nfdchar_t* outPath = nullptr;
         nfdfilteritem_t filters[1] = {{"Peekaboo trainer", "json"}};
-        if (NFD_SaveDialog(&outPath, filters, 1, nullptr, "trainer.json") == NFD_OKAY && outPath) {
+        if (core::NfdSaveDialog(&outPath, filters, 1, nullptr, "trainer.json") == NFD_OKAY &&
+            outPath) {
             const std::string path(outPath);
             NFD_FreePath(outPath);
             TrainerDoc doc;

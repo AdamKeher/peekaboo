@@ -70,15 +70,30 @@ bool EmulatorStateStore::IsValidName(const std::string& name)
     });
 }
 
+int EmulatorStateStore::SlotOf(const std::string& name)
+{
+    for (int i = 1; i <= kSlotCount; ++i)
+        if (name == SlotName(i))
+            return i;
+    return 0;
+}
+
 std::filesystem::path EmulatorStateStore::FilePath(const std::string& name) const
 {
     return m_directory / (name + ".pkst");
 }
 
+std::filesystem::path EmulatorStateStore::ThumbnailPath(const std::string& name) const
+{
+    return m_directory / (name + ".png");
+}
+
 bool EmulatorStateStore::Save(const std::string& name, std::vector<uint8_t> data, uint64_t frame,
                               const std::string& coreVersion, const std::string& document,
-                              bool persist, std::string& outError)
+                              bool persist, std::string& outError,
+                              std::vector<uint8_t> thumbnailPng)
 {
+    ++m_generation;
     Entry entry;
     entry.info.name = name;
     entry.info.bytes = data.size();
@@ -89,6 +104,8 @@ bool EmulatorStateStore::Save(const std::string& name, std::vector<uint8_t> data
     entry.info.persisted = persist;
     entry.data = std::move(data);
     entry.dataLoaded = true;
+    entry.info.hasThumbnail = !thumbnailPng.empty();
+    entry.thumbnail = std::move(thumbnailPng);
 
     // Keep the in-memory copy regardless of what the disk does, so a read-only or full
     // volume costs you persistence but not the snapshot itself.
@@ -101,6 +118,7 @@ bool EmulatorStateStore::Save(const std::string& name, std::vector<uint8_t> data
         if (wasPersisted) {
             std::error_code ec;
             std::filesystem::remove(FilePath(name), ec);
+            std::filesystem::remove(ThumbnailPath(name), ec);
         }
         return true;
     }
@@ -135,10 +153,42 @@ bool EmulatorStateStore::Save(const std::string& name, std::vector<uint8_t> data
         m_entries[name].info.persisted = false;
         return false;
     }
+    os.close();
+
+    // The picture is a convenience: failing to write it costs the browser its preview, not
+    // the snapshot. An old picture of an earlier save under this name must not survive.
+    const auto& png = m_entries[name].thumbnail;
+    if (png.empty()) {
+        std::filesystem::remove(ThumbnailPath(name), ec);
+    } else {
+        std::ofstream ps(ThumbnailPath(name), std::ios::binary | std::ios::trunc);
+        ps.write(reinterpret_cast<const char*>(png.data()),
+                 static_cast<std::streamsize>(png.size()));
+        if (!ps)
+            Logger::Warn("State store: could not write {}", ThumbnailPath(name).string());
+    }
     return true;
 }
 
-bool EmulatorStateStore::ReadFile(const std::string& name, Entry& out) const
+std::optional<std::vector<uint8_t>> EmulatorStateStore::Thumbnail(const std::string& name)
+{
+    if (!m_scanned)
+        ScanDirectory();
+    auto it = m_entries.find(name);
+    if (it == m_entries.end() || !it->second.info.hasThumbnail)
+        return std::nullopt;
+    if (it->second.thumbnail.empty() && it->second.info.persisted) {
+        std::ifstream is(ThumbnailPath(name), std::ios::binary);
+        if (is)
+            it->second.thumbnail.assign(std::istreambuf_iterator<char>(is),
+                                        std::istreambuf_iterator<char>());
+    }
+    if (it->second.thumbnail.empty())
+        return std::nullopt;
+    return it->second.thumbnail;
+}
+
+bool EmulatorStateStore::ReadFile(const std::string& name, Entry& out, bool headerOnly) const
 {
     std::ifstream is(FilePath(name), std::ios::binary);
     if (!is)
@@ -170,6 +220,16 @@ bool EmulatorStateStore::ReadFile(const std::string& name, Entry& out) const
     out.info.bytes = meta.value("bytes", size_t{0});
     out.info.persisted = true;
 
+    if (headerOnly) {
+        // The payload is the rest of the file.
+        const std::streamoff start = is.tellg();
+        is.seekg(0, std::ios::end);
+        const std::streamoff end = is.tellg();
+        if (start >= 0 && end >= start)
+            out.info.bytes = static_cast<size_t>(end - start);
+        out.dataLoaded = false;
+        return true;
+    }
     out.data.assign(std::istreambuf_iterator<char>(is), std::istreambuf_iterator<char>());
     out.dataLoaded = true;
     out.info.bytes = out.data.size();
@@ -194,12 +254,13 @@ void EmulatorStateStore::ScanDirectory()
 
         // Read the header only: the payload is pulled in on demand by Load().
         Entry entry;
-        if (!ReadFile(name, entry)) {
+        if (!ReadFile(name, entry, true)) {
             Logger::Warn("State store: ignoring malformed snapshot '{}'", de.path().string());
             continue;
         }
-        entry.data.clear();
-        entry.dataLoaded = false;
+        // Its own error code: a missing picture sets one, and `ec` ends the directory walk.
+        std::error_code pictureEc;
+        entry.info.hasThumbnail = std::filesystem::is_regular_file(ThumbnailPath(name), pictureEc);
         m_entries[name] = std::move(entry);
     }
 }
@@ -256,8 +317,10 @@ bool EmulatorStateStore::Remove(const std::string& name)
     if (it == m_entries.end())
         return false;
     m_entries.erase(it);
+    ++m_generation;
     std::error_code ec;
     std::filesystem::remove(FilePath(name), ec);
+    std::filesystem::remove(ThumbnailPath(name), ec);
     return true;
 }
 

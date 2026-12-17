@@ -13,13 +13,73 @@
 // value1 == pc directly), but their presence keeps the greedy positional parser from swallowing
 // the N/H tokens. The count/chain are read with readint() (decimal); value1/mask are readhex().
 
+#include <cctype>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <fmt/format.h>
 
 namespace adm::core {
+
+// The left side of a breakpoint condition as UAE's "fo" takes it: a register name, upper-cased,
+// or memory (core 1.119.0) in its canonical form "M<8 hex digits>.<B|W|L>". Memory is accepted
+// as M<hex>, M$<hex>, [<hex>] or [$<hex>], each with an optional .B, .W or .L - a word when
+// unsized, the 68000's default size. nullopt for a memory operand that does not parse.
+inline std::optional<std::string> NormalizeConditionOperand(const std::string& text)
+{
+    std::string t;
+    for (char c : text)
+        if (!std::isspace(static_cast<unsigned char>(c)))
+            t.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    if (t.empty())
+        return std::nullopt;
+    const bool bracket = t[0] == '[';
+    const bool mprefix = t[0] == 'M' && t.size() > 1 &&
+                         (t[1] == '$' || std::isxdigit(static_cast<unsigned char>(t[1])) != 0);
+    if (!bracket && !mprefix)
+        return t; // a register: UAE's parser judges the name
+    size_t i = 1;
+    if (i < t.size() && t[i] == '$')
+        ++i;
+    uint32_t addr = 0;
+    size_t digits = 0;
+    while (i < t.size() && std::isxdigit(static_cast<unsigned char>(t[i]))) {
+        if (++digits > 8)
+            return std::nullopt;
+        const char c = t[i++];
+        addr = (addr << 4) | static_cast<uint32_t>(c >= 'A' ? c - 'A' + 10 : c - '0');
+    }
+    if (digits == 0)
+        return std::nullopt;
+    if (bracket) {
+        if (i >= t.size() || t[i] != ']')
+            return std::nullopt;
+        ++i;
+    }
+    char size = 'W';
+    if (i < t.size()) {
+        if (t[i] != '.' || i + 2 != t.size() ||
+            (t[i + 1] != 'B' && t[i + 1] != 'W' && t[i + 1] != 'L'))
+            return std::nullopt;
+        size = t[i + 1];
+    }
+    return fmt::format("M{:08X}.{}", addr, size);
+}
+
+// True for NormalizeConditionOperand's memory form.
+inline bool IsMemoryConditionOperand(const std::string& canonical)
+{
+    return canonical.size() == 11 && canonical[0] == 'M' && canonical[9] == '.';
+}
+
+// The compare width of a canonical memory operand as a mask: FF, FFFF or FFFFFFFF.
+inline uint32_t MemoryOperandWidthMask(const std::string& canonical)
+{
+    const char s = canonical.empty() ? 'L' : canonical.back();
+    return s == 'B' ? 0xFFu : (s == 'W' ? 0xFFFFu : 0xFFFFFFFFu);
+}
 
 // Build the bpnode command(s) for a conditional and/or counted PC breakpoint.
 //
@@ -47,6 +107,10 @@ BuildSmartBreakpointAddCommands(const std::string& addr8, int bpSlot, bool condE
         return cmds; // plain breakpoint: caller uses "f <addr>"
 
     if (condEnabled && condSlot >= 0) {
+        // A memory operand with no mask of its own compares its own width, so a signed
+        // compare reads a word as a word.
+        if (IsMemoryConditionOperand(condReg) && condMask == 0xFFFFFFFFu)
+            condMask = MemoryOperandWidthMask(condReg);
         // fo <condSlot> <reg> <oper> <value> <mask>
         cmds.push_back(
             fmt::format("fo {} {} {} {:X} {:X}", condSlot, condReg, condOper, condValue, condMask));

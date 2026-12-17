@@ -254,6 +254,14 @@ bool DebugSymbols::LoadFromElf(std::span<const uint8_t> data)
     return !m_functions.empty() || !m_all.empty();
 }
 
+void DebugSymbols::LoadLabels(std::vector<ElfSymbol> labels)
+{
+    Clear();
+    m_all = std::move(labels);
+    std::stable_sort(m_all.begin(), m_all.end(),
+                     [](const ElfSymbol& a, const ElfSymbol& b) { return a.address < b.address; });
+}
+
 void DebugSymbols::Clear()
 {
     m_functions.clear();

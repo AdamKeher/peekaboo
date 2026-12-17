@@ -4,6 +4,12 @@
 
 namespace adm::core {
 
+// A sprite shows one lores pixel to the right of the bitplane pixel with the same horizontal
+// value (the HRM puts a sprite at the left edge of a $81 display window at HSTART $80), and the
+// map below is the bitplane one. Measured on Workbench 1.3's pointer: HSTART 359 draws its tip
+// at picture x 1004 with hbase 109, scale 4. Add it to an HSTART before mapping.
+inline constexpr int kSpriteHLead = 1;
+
 // Maps Amiga hardware coordinates (lores pixels horizontally, scanlines vertically) to
 // normalized [0,1] coordinates within the displayed emulator texture, accounting for the
 // frame's resolution and the cropping/offsets baked into the UAE frame buffer.
@@ -19,11 +25,17 @@ struct AmigaScreenMap
     int vbase = 0;           // Amiga scanline that maps to the texture's top edge
     float loresTexW = 0.0f;  // texture width in lores pixels
     float scanTexH = 0.0f;   // texture height in scanlines
+    // How far into lores pixel hbase the texture starts: 0, or a fraction when a crop or a
+    // centred picture begins on an odd pixel of a hires or super-hires frame.
+    float hbaseFrac = 0.0f;
     bool valid = false;
+
+    // hbase exactly. Anything drawn over the picture maps through this (ToU does).
+    float HOrigin() const { return static_cast<float>(hbase) + hbaseFrac; }
 
     float ToU(float hpixLores) const
     {
-        return (loresTexW > 0.0f) ? (hpixLores - static_cast<float>(hbase)) / loresTexW : 0.0f;
+        return (loresTexW > 0.0f) ? (hpixLores - HOrigin()) / loresTexW : 0.0f;
     }
     float ToV(float vscan) const
     {
@@ -46,8 +58,10 @@ struct AmigaScreenMap
         m.scanTexH = static_cast<float>(texH) / m.vScale;
 
         // hbase/vbase: the Amiga coordinate that maps to the texture's top-left corner.
-        // cropX/cropY are in native (hires) pixels, so divide by scale.
-        m.hbase = static_cast<int>((geom.cropX + geom.visibleLeftBorder) / m.loresScale);
+        // cropX/cropY are in native (frame) pixels, so divide by scale.
+        const float origin = static_cast<float>(geom.cropX + geom.visibleLeftBorder) / m.loresScale;
+        m.hbase = static_cast<int>(origin);
+        m.hbaseFrac = origin - static_cast<float>(m.hbase);
         m.vbase = geom.frameYAdjust + static_cast<int>(geom.cropY / m.vScale);
         m.valid = true;
         return m;

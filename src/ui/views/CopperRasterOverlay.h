@@ -48,6 +48,11 @@ public:
     const adm::core::copraster::Cell* CellAt(ImVec2 pos, ImVec2 rasterMin, ImVec2 rasterMax,
                                              int& outCC, int& outLine) const;
 
+    /// Where raster row `line` is on screen, top and bottom. False when there is no raster.
+    bool LineSpan(int line, ImVec2 rasterMin, ImVec2 rasterMax, float& outTop,
+                  float& outBottom) const;
+    int Lines() const { return m_result.height; }
+
     adm::core::copraster::Options& MutableOptions() { return m_options; }
     const adm::core::copraster::Options& GetOptions() const { return m_options; }
 

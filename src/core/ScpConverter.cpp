@@ -30,6 +30,14 @@ constexpr uint32_t kBaseNsPerTick = 25;
 constexpr int kClockCentreNs = 2000;
 constexpr int kClockMaxAdjPercent = 10;
 
+// What one revolution may clock out. A real one is 200 ms at 300 rpm, ~100,000 cells at the
+// PLL's 2 us; flux is a file's say-so, and an interval of 0xFFFF ticks at the coarsest
+// resolution is 0.4 s of empty cells, so a few hundred such entries made gigabytes of MFM.
+constexpr size_t kMaxBitsPerRevolution = 250000;
+// The longest single interval clocked: longer would be all zeros past the cap anyway, and this
+// keeps the PLL's nanosecond sums inside an int.
+constexpr uint64_t kMaxFluxNs = uint64_t{kMaxBitsPerRevolution} * kClockCentreNs;
+
 uint32_t Le32(const uint8_t* p)
 {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
@@ -147,15 +155,17 @@ public:
     void ClockRevolution(const RevSpan& span, std::vector<uint8_t>& bits)
     {
         const uint8_t* p = m_data.data() + span.offset;
-        uint32_t pending = 0; // accumulated ticks across 0x0000 overflow entries
+        uint64_t pending = 0; // accumulated ticks across 0x0000 overflow entries
+        m_bitLimit = m_bitCount + kMaxBitsPerRevolution;
 
-        for (size_t i = 0; i < span.count; ++i) {
+        for (size_t i = 0; i < span.count && m_bitCount < m_bitLimit; ++i) {
             const uint16_t t = Be16(p + i * 2);
             if (t == 0) {
                 pending += 0x10000u; // overflow marker: no reversal in this window
                 continue;
             }
-            EmitBitsForFlux(static_cast<int>((pending + t) * m_nsPerTick), bits);
+            const uint64_t ns = std::min((pending + t) * m_nsPerTick, kMaxFluxNs);
+            EmitBitsForFlux(static_cast<int>(ns), bits);
             pending = 0;
         }
     }
@@ -170,6 +180,10 @@ private:
         m_clockedZeros = 0;
 
         while (m_flux >= m_clock / 2) {
+            if (m_bitCount >= m_bitLimit) {
+                m_flux = 0;
+                return;
+            }
             m_flux -= m_clock;
 
             if (m_flux >= m_clock / 2) {
@@ -213,6 +227,7 @@ private:
     int m_flux = 0;
     unsigned m_clockedZeros = 0;
     size_t m_bitCount = 0;
+    size_t m_bitLimit = 0;
 };
 
 } // namespace

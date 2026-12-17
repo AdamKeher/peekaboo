@@ -161,9 +161,13 @@ public:
     std::vector<uint8_t> Serialize() const;
     bool Deserialize(const uint8_t* data, size_t size, size_t expectedBlobSize);
 
-    // Stream format identity, so a caller can reject an old file before parsing it.
+    // Stream format identity, so a caller can reject an old file before parsing it. The
+    // version is the per-frame input's (FrameInputCodec): 1 wrote no analog sticks or light
+    // pen, 2 does. Deserialize reads every version from kOldestSerialVersion up; Serialize
+    // writes kSerialVersion.
     static constexpr uint32_t kSerialMagic = 0x48464B50; // "PKFH"
-    static constexpr uint32_t kSerialVersion = 1;
+    static constexpr uint32_t kSerialVersion = 2;
+    static constexpr uint32_t kOldestSerialVersion = 1;
 
 private:
     // One recorded frame. A keyframe carries the whole blob; every other entry carries a
