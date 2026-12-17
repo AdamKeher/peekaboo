@@ -253,7 +253,8 @@ void DebugSession::ServiceStopOnEntry()
         m_machine->Breakpoints().OnDebugBreak();
     if (m_reportStop)
         m_reportStop();
-    m_gdbServer->NotifyStopped(core::GdbPacketHandler::StopReason::Trap);
+    if (m_gdbServer)
+        m_gdbServer->NotifyStopped(core::GdbPacketHandler::StopReason::Trap);
 }
 
 bool DebugSession::PrepareTimeTravel(std::string& outError)

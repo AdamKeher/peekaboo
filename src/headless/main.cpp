@@ -208,7 +208,7 @@ adm::core::McpHost MakeMcpHost(HeadlessHost* headless, HeadlessConsole* console,
     host.annotations = &stores->annotations;
 
     // Execution control and breakpoints, shared with the console's host.
-    adm::headless::WireHeadlessHostHooks(host, headless);
+    adm::headless::WireHeadlessHostHooks(host, *headless);
     auto* bps = &machine->Breakpoints();
     // The full watchpoint API and its log, as the application wires them.
     adm::core::WireWatchpointHostHooks(host, bps);

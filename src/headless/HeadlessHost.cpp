@@ -88,7 +88,7 @@ bool HeadlessHost::Start()
 {
     std::string error;
     if (!m_machine.EnsureCoreLoaded(error))
-        return false;
+        return false; // the machine has logged why
 
     // A preset whose Kickstart is not in the ROM folder still boots - on the core's free AROS
     // replacement. The application says so above the picture (MissingKickstartNotice); here
@@ -111,7 +111,12 @@ bool HeadlessHost::Start()
         request.bytes = m_documentData;
         request.ext = m_documentExt;
     }
-    return m_machine.Boot(request, error);
+    if (!m_machine.Boot(request, error)) {
+        // The callers - the console's and the tools' "run" - have nowhere to show why.
+        adm::core::Logger::Error("Emulator: not started{}{}", error.empty() ? "" : ": ", error);
+        return false;
+    }
+    return true;
 }
 
 bool HeadlessHost::Step()

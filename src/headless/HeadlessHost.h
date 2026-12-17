@@ -50,9 +50,9 @@ private:
 // Fills the execution-control and breakpoint hooks that the console's ArHost and the MCP
 // server's McpHost share, through the core templates the application uses, and the ones that
 // start, stop and frame-step this machine.
-template <typename Host> void WireHeadlessHostHooks(Host& host, HeadlessHost* headless)
+template <typename Host> void WireHeadlessHostHooks(Host& host, HeadlessHost& headless)
 {
-    core::Machine* machine = &headless->Machine();
+    core::Machine* machine = &headless.Machine();
     core::WireMachineHostHooks(host, machine);
 
     host.stepFrame = [machine]() { machine->Run().StepFrame(); };
@@ -60,7 +60,7 @@ template <typename Host> void WireHeadlessHostHooks(Host& host, HeadlessHost* he
     host.getFrameCount = [machine]() -> uint64_t {
         return machine->Emulator().GetTotalFrameCount();
     };
-    host.startEmulator = [headless]() { headless->Start(); };
+    host.startEmulator = [&headless]() { headless.Start(); };
     host.stopEmulator = [machine]() {
         if (machine->IsRunning())
             machine->Stop();

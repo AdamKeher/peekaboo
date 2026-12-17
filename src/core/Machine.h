@@ -115,9 +115,9 @@ public:
     StateOpResult SaveState(const std::string& name, bool persist);
     // Puts the state called `name` back under the running machine. A state from another core
     // build or another document is refused, and a refusal disturbs nothing. Otherwise the
-    // listeners hear OnWillRestoreState, the machine is overwritten, the breakpoints are marked
-    // to be re-read from the core (the restore may have replaced its tables) and the listeners
-    // hear OnStateRestored. The run state is left alone: a paused machine stays paused.
+    // machine is overwritten, the breakpoints are marked to be re-read from the core (the
+    // restore may have replaced its tables) and the listeners hear OnStateRestored. The run
+    // state is left alone: a paused machine stays paused.
     StateOpResult LoadState(const std::string& name);
     // What is mounted, as the host knows it: recorded with a saved state, and a restore onto
     // anything else is refused. Like Run().isUserMuted it has one owner, the host. Unset, or
@@ -153,6 +153,10 @@ private:
     bool FilterDebugBreak();
     bool BuiltinBreakFilter();
 
+    // Shared with the Subscriptions handed out, which may outlive this machine. First, so it is
+    // destroyed last: the run control's hooks and the emulator's frame-complete slot hold it by
+    // raw pointer.
+    std::shared_ptr<Registry> m_registry;
     std::unique_ptr<adm::AmigaEmulator> m_emulator;
     // After m_emulator, which it is given; the breakpoints after the run control, likewise.
     MachineRunControl m_run;
@@ -160,8 +164,6 @@ private:
     DosBreakpoints m_dosBreakpoints;
     EmulatorStateStore m_states;
     std::function<std::string()> m_documentPath;
-    // Shared with the Subscriptions handed out, which may outlive this machine.
-    std::shared_ptr<Registry> m_registry;
 };
 
 // Fills the execution-control, breakpoint and saved-state hooks that the console's ArHost and

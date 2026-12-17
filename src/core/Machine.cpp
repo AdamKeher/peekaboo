@@ -145,9 +145,8 @@ struct Machine::Registry
 };
 
 Machine::Machine(std::filesystem::path stateDirectory)
-    : m_emulator(std::make_unique<adm::AmigaEmulator>()), m_run(m_emulator.get()),
-      m_breakpoints(&m_run), m_states(std::move(stateDirectory)),
-      m_registry(std::make_shared<Registry>())
+    : m_registry(std::make_shared<Registry>()), m_emulator(std::make_unique<adm::AmigaEmulator>()),
+      m_run(m_emulator.get()), m_breakpoints(&m_run), m_states(std::move(stateDirectory))
 {
     try {
         std::filesystem::path emuPath = std::filesystem::canonical("./emulation");
@@ -228,6 +227,7 @@ bool Machine::EnsureCoreLoaded(std::string& outError)
     }
     if (!m_emulator->LoadCore(corePath)) {
         outError = "failed to load the bundled PuAE core";
+        Logger::Error("Emulator: {}", outError);
         return false;
     }
     return true;
@@ -235,6 +235,7 @@ bool Machine::EnsureCoreLoaded(std::string& outError)
 
 bool Machine::Boot(const BootRequest& request, std::string& outError)
 {
+    outError.clear(); // whatever the caller's string held is not this start's error
     if (request.kind == BootRequest::Kind::MountProfile && !request.profile) {
         outError = "no launch profile to start from";
         return false;
@@ -332,9 +333,7 @@ StateOpResult Machine::SaveState(const std::string& name, bool persist)
 StateOpResult Machine::LoadState(const std::string& name)
 {
     const std::string document = m_documentPath ? m_documentPath() : std::string{};
-    StateOpResult r = LoadEmulatorState(*m_emulator, m_states, name, document, [this]() {
-        m_registry->Notify([](auto& l) { l.OnWillRestoreState(); });
-    });
+    StateOpResult r = LoadEmulatorState(*m_emulator, m_states, name, document);
     if (!r.ok)
         return r;
     // The restore may have replaced the core's breakpoint and watchpoint tables.

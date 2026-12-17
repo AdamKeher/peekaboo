@@ -6903,11 +6903,15 @@ bool Application::RestorePeekSession(core::PeekSession& session)
                 }
             }
         }
+        // Through the machine, as PowerOn() below is: the core is verified, the breakpoints and
+        // everything else keyed to the old machine hear of the new one. Like PowerOn(), it
+        // leaves the pause, a pending run-until-frame and turbo as they are.
         std::string error;
-        auto* emulator = m_emulatorView->GetEmulator();
-        if (!m_emulatorView->IsCoreLoaded())
-            emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
-        booted = emulator->StartHostMountProfile(profile, error);
+        core::BootRequest request;
+        request.kind = core::BootRequest::Kind::MountProfile;
+        request.profile = profile;
+        request.freshRunState = false;
+        booted = m_machine->Boot(request, error);
         if (booted)
             m_emulatorView->FlushPendingDisks();
         else if (!error.empty())
@@ -7362,11 +7366,9 @@ void Application::ResetEmulator()
 {
     if (!m_emulatorView || !m_emulatorView->IsRunning())
         return;
+    // The machine's memory map is rebuilt by the reset; the debugger's windows hear of the new
+    // machine themselves (DebuggerView::OnNewMachine) and re-read their regions.
     m_emulatorView->Reset();
-    // The machine's memory map is rebuilt by the reset, so the debugger's cached regions are
-    // stale - the toolbar's Reset button does the same.
-    if (m_debuggerView)
-        m_debuggerView->MarkMemoryRegionsDirty();
 }
 
 void Application::EjectEmulatorDisk()
@@ -8361,7 +8363,6 @@ void Application::RenderToolbar(float dpi_scale)
     ImGui::BeginDisabled(!emuRunning);
     if (ImGui::Button(ICON_FA_ARROW_ROTATE_RIGHT "##Reset", btnSize)) {
         m_emulatorView->Reset();
-        m_debuggerView->MarkMemoryRegionsDirty();
     }
     ImGui::SetItemTooltip("Reset Emulator");
     ImGui::EndDisabled();

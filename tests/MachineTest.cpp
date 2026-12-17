@@ -34,7 +34,6 @@ struct Recorder : MachineListener
     }
     void OnDebugBreak() override { events.push_back(name + ":break"); }
     void OnBreakSwallowed() override { events.push_back(name + ":swallowed"); }
-    void OnWillRestoreState() override { events.push_back(name + ":willRestore"); }
     void OnStateRestored() override { events.push_back(name + ":restored"); }
 
     std::string name;

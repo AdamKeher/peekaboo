@@ -109,7 +109,7 @@ void HeadlessConsole::BuildInterpreter()
 
     // Execution control and breakpoints, shared with the MCP host; and the hooks that reach
     // nothing but the emulator, shared with the application's console window.
-    WireHeadlessHostHooks(host, headless);
+    WireHeadlessHostHooks(host, *headless);
     core::WireArEmulatorHooks(host, emulator);
     core::WireArBreakpointHooks(host, &machine->Breakpoints(), emulator);
     // A console command can change the core's breakpoints behind the model's back ("f", "w"):

@@ -28,8 +28,8 @@ using core::ParseHexAddress;
 using core::BreakpointModel;
 using HitInfo = BreakpointModel::HitInfo;
 
-BreakpointsView::BreakpointsView(EmulatorView* emulatorView)
-    : m_model(emulatorView->GetMachine().Breakpoints()), m_emulatorView(emulatorView)
+BreakpointsView::BreakpointsView(EmulatorView& emulatorView)
+    : m_model(emulatorView.GetMachine().Breakpoints()), m_emulatorView(emulatorView)
 {
     m_model.SetOnEntriesChanged(
         [this](BreakpointModel::EntriesChange change) { OnEntriesChanged(change); });
@@ -118,14 +118,14 @@ void BreakpointsView::Draw()
 void BreakpointsView::DrawBreakpointList()
 {
     const auto& entries = m_model.GetEntries();
-    const bool emuRunning = m_emulatorView && m_emulatorView->IsRunning();
+    const bool emuRunning = m_emulatorView.IsRunning();
     const bool hasSelection =
         m_selectedRow >= 0 && m_selectedRow < static_cast<int>(entries.size());
 
     std::string currentPcStr;
-    if (emuRunning && m_emulatorView->IsPaused()) {
+    if (emuRunning && m_emulatorView.IsPaused()) {
         adm::AmigaEmulator::CpuState cpuState;
-        if (m_emulatorView->GetEmulator()->GetCpuState(cpuState)) {
+        if (m_emulatorView.GetEmulator()->GetCpuState(cpuState)) {
             currentPcStr = FormatAddr8(cpuState.pc);
         }
     }
@@ -283,6 +283,10 @@ void BreakpointsView::DrawBreakpointList()
         const ImU32 colEnabled = IM_COL32(210, 50, 50, 255);
         const ImU32 colDisabled = IM_COL32(210, 50, 50, 180);
 
+        // A row asked to be removed is removed after the loop: `e` below is a reference into
+        // the model's entries, and erasing one mid-row leaves it pointing at the next entry,
+        // or past the end.
+        int removeRow = -1;
         for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
             const auto& e = entries[static_cast<size_t>(i)];
             const bool rowSelected = (m_selectedRow == i);
@@ -316,7 +320,7 @@ void BreakpointsView::DrawBreakpointList()
                 if (ImGui::MenuItem(e.enabled ? "Disable" : "Enable"))
                     m_model.ExecuteToggle(i);
                 if (ImGui::MenuItem("Remove"))
-                    m_model.ExecuteRemove(i);
+                    removeRow = i;
                 if (ImGui::MenuItem("Reset Hits"))
                     m_model.ResetHits(e.address);
                 if (ImGui::MenuItem("Forget Ignored Addresses", nullptr, false,
@@ -335,7 +339,7 @@ void BreakpointsView::DrawBreakpointList()
             if (ImGui::InvisibleButton("##toggle", btnSize))
                 m_model.ExecuteToggle(i);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                m_model.ExecuteRemove(i);
+                removeRow = i;
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(e.enabled ? "Enabled" : "Disabled");
 
@@ -525,6 +529,8 @@ void BreakpointsView::DrawBreakpointList()
 
             ImGui::PopID();
         }
+        if (removeRow >= 0)
+            m_model.ExecuteRemove(removeRow);
 
         ImGui::EndTable();
     }
@@ -637,9 +643,9 @@ void BreakpointsView::DrawAddPopup()
 
             // Conditions judged against each access (core 1.108.0). Greyed on an older core
             // rather than hidden, so it is clear they exist and what they need.
-            auto* addEmu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-            const bool extAvailable = !(m_emulatorView && m_emulatorView->IsRunning()) ||
-                                      (addEmu && addEmu->HasMemwatchExt());
+            auto* addEmu = m_emulatorView.GetEmulator();
+            const bool extAvailable =
+                !m_emulatorView.IsRunning() || (addEmu && addEmu->HasMemwatchExt());
             ImGui::BeginDisabled(!extAvailable);
             ImGui::Checkbox("Only when old value =", &m_addOldEnabled);
             ImGui::SameLine();
@@ -930,8 +936,8 @@ void BreakpointsView::DrawAddPopup()
 
 void BreakpointsView::DrawExceptionAndBeamSection()
 {
-    const bool emuRunning = m_emulatorView && m_emulatorView->IsRunning();
-    auto* emu = emuRunning ? m_emulatorView->GetEmulator() : nullptr;
+    const bool emuRunning = m_emulatorView.IsRunning();
+    auto* emu = emuRunning ? m_emulatorView.GetEmulator() : nullptr;
     const bool excAvail = emu && emu->HasExceptionBreak();
     const bool beamAvail = emu && emu->HasBeamBreak();
 
@@ -1142,17 +1148,15 @@ void BreakpointsView::DrawKprintfSection()
         store->ResetHits();
 
     // Most recent match across all rules — this is the line that stopped execution.
-    if (m_emulatorView) {
-        if (auto* emu = m_emulatorView->GetEmulator()) {
-            core::KprintfHit hit;
-            if (emu->GetLastKprintfHit(hit)) {
-                ImGui::Separator();
-                ImGui::TextColored(ImVec4(0.9f, 0.75f, 0.35f, 1.0f), "Last match: %s",
-                                   hit.line.c_str());
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Matched rule: \"%s\" (%s)", hit.text.c_str(),
-                                      core::KprintfBreakpoints::MatchName(hit.match));
-            }
+    if (auto* emu = m_emulatorView.GetEmulator()) {
+        core::KprintfHit hit;
+        if (emu->GetLastKprintfHit(hit)) {
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.9f, 0.75f, 0.35f, 1.0f), "Last match: %s",
+                               hit.line.c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Matched rule: \"%s\" (%s)", hit.text.c_str(),
+                                  core::KprintfBreakpoints::MatchName(hit.match));
         }
     }
 }

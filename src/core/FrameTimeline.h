@@ -81,10 +81,15 @@ public:
         if (!IsReplayInProgress())
             ReleaseMachine();
     }
-    // A named state puts the machine somewhere the timeline knows nothing about, so it cannot
-    // go on replaying onto it. Released before the restore, not after: the release hands the
-    // recorded frame back to the machine, and that must not land on top of the restored state.
-    void OnWillRestoreState() override { ReleaseMachine(); }
+    // A named state has put the machine somewhere the timeline knows nothing about, so it
+    // cannot go on replaying onto it. Not ReleaseMachine(): that hands the recorded frame back,
+    // and here there is nothing to hand back - the restored state is the machine now, and a
+    // re-run still marked as held would be loaded over it the next time the machine ran.
+    void OnStateRestored() override
+    {
+        ClearMachineHoldsReplayedFrame();
+        ClearLoop();
+    }
 
     FrameTimeline(const FrameTimeline&) = delete;
     FrameTimeline& operator=(const FrameTimeline&) = delete;
@@ -199,7 +204,8 @@ public:
     /// one frame would destroy everything ahead of it.
     bool IsReplayInProgress() const { return m_replayInProgress; }
 
-    /// The machine no longer holds a re-run frame - it ran this one live.
+    /// The machine no longer holds a re-run frame - it ran this one live, or a saved state was
+    /// loaded over it.
     void ClearMachineHoldsReplayedFrame() { m_machineHoldsReplayedFrame = false; }
 
     /**

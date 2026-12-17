@@ -50,7 +50,7 @@ DebuggerView::DebuggerView(EmulatorView* emulatorView)
       m_checkpointsView(std::make_unique<DebuggerCheckpointsView>()),
       m_annotations(std::make_unique<core::MemoryAnnotations>()),
       m_locks(std::make_unique<core::MemoryLocks>()),
-      m_breakpointsView(std::make_unique<BreakpointsView>(emulatorView)),
+      m_breakpointsView(std::make_unique<BreakpointsView>(*emulatorView)),
       m_consoleView(std::make_unique<ARConsoleView>(emulatorView, &m_breakpointsView->Model(),
                                                     m_annotations.get(), m_locks.get())),
       m_disasmView(std::make_unique<DebuggerDisassemblyView>(

@@ -122,6 +122,10 @@ EmulatorView::EmulatorView(core::Machine& machine)
 
 EmulatorView::~EmulatorView()
 {
+    // The machine outlives this window. What was registered comes off with its Subscription;
+    // the mute hook is a plain slot on the run control and has to be cleared by hand, or the
+    // next ApplyTurbo() asks a window that is gone.
+    m_run.isUserMuted = nullptr;
     // The extraction thread calls into the core; it has to finish before the emulator goes.
     if (m_cdExtraction && m_cdExtraction->worker.joinable())
         m_cdExtraction->worker.join();
@@ -697,10 +701,8 @@ bool EmulatorView::StartHostMountProfile(const core::EmulatorLaunchProfile& prof
 bool EmulatorView::LaunchWhdload(const std::filesystem::path& input, std::string& outError)
 {
     outError.clear();
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     const auto source = core::WhdloadLaunch::Resolve(input, outError);
     if (!source)
         return false;
@@ -751,10 +753,8 @@ bool EmulatorView::LaunchWhdload(const std::filesystem::path& input, std::string
 bool EmulatorView::RunHardfile(const std::filesystem::path& image, std::string& outError)
 {
     outError.clear();
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     std::error_code ec;
     if (image.empty() || !std::filesystem::is_regular_file(image, ec)) {
         outError = "the hardfile is not on disk: " + PathToUtf8(image);
@@ -1207,10 +1207,8 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
         return true;
     }
 
-    if (!IsCoreLoaded() && !m_emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath())) {
-        outError = "failed to load the bundled PuAE core";
+    if (!m_machine.EnsureCoreLoaded(outError))
         return false;
-    }
     if (!m_emulator->HasArchiveExtraction()) {
         outError = "this PuAE core cannot extract archives (needs core 1.84.0 or later)";
         return false;
@@ -2686,9 +2684,10 @@ void EmulatorView::Draw()
 
     // Window was closed via the X button — unload the core
     if (wasOpen && !m_isOpen) {
-        if (IsCoreLoaded()) {
-            m_emulator->UnloadCore();
-        }
+        // Through Stop(), as the toolbar's Stop does: a pending run-until-frame goes with the
+        // machine, and a GIF being recorded is closed before its framebuffer disappears.
+        if (IsCoreLoaded())
+            Stop();
         m_run.ClearPause();
         ReleaseMouse();
 
@@ -4470,7 +4469,7 @@ void EmulatorView::DrawPowerLed()
     const bool hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemClicked()) {
         if (running) {
-            m_emulator->UnloadCore();
+            Stop();
         } else {
             PowerOn();
         }

@@ -60,8 +60,7 @@ StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
 }
 
 StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
-                                const std::string& name, const std::string& document,
-                                const std::function<void()>& beforeApply)
+                                const std::string& name, const std::string& document)
 {
     if (auto err = CheckPreconditions(emu, name); !err.empty())
         return Fail(std::move(err));
@@ -80,8 +79,6 @@ StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
         return Fail("snapshot was taken with '" + info.document + "' mounted, this is '" +
                     document + "'");
 
-    if (beforeApply)
-        beforeApply();
     if (!emu.LoadState(*data))
         return Fail("core rejected the snapshot (size mismatch or incompatible state)");
 

@@ -19,7 +19,7 @@ class EmulatorView;
 class BreakpointsView
 {
 public:
-    explicit BreakpointsView(EmulatorView* emulatorView);
+    explicit BreakpointsView(EmulatorView& emulatorView);
     ~BreakpointsView();
 
     // The breakpoints this window draws: the machine's.
@@ -56,7 +56,7 @@ private:
     void DrawExceptionAndBeamSection(); // CPU-exception checkboxes + raster (beam) break controls
     void DrawKprintfSection();          // break-on-KPrintF-text rules
 
-    EmulatorView* m_emulatorView = nullptr;
+    EmulatorView& m_emulatorView;
 
     bool m_open = false;
     bool m_requestFocus = false;
