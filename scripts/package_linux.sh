@@ -5,7 +5,8 @@
 # Everything in a package except the programs is platform-independent - the data folders, the
 # workspaces, the sanitised preferences, the TOSEC database, the extras - and is put together on
 # Windows by scripts/package_peekaboo.ps1 -Public. So this takes that zip and removes its Windows
-# programs: peekaboo.exe, the three MinGW runtime DLLs, emulation/puae_libretro.dll and the
+# programs: peekaboo.exe, peekaboo-headless.exe, the three MinGW runtime DLLs,
+# emulation/puae_libretro.dll and the
 # Windows xfd-native and prowiz. In their place it puts the Linux peekaboo, peekaboo-headless,
 # emulation/puae_libretro.so and tools/, and writes a Linux README. The downloads hold the same
 # data.
@@ -116,8 +117,9 @@ unzip -q "$win_zip" -d "$work"
 stage="$work/$pkg"
 mv "$work/$win_name" "$stage"
 
-# The Windows programs out.
-rm -f "$stage/peekaboo.exe" "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
+# The Windows programs out. (A package from before 0.9.5 has no peekaboo-headless.exe.)
+rm -f "$stage/peekaboo.exe" "$stage/peekaboo-headless.exe" \
+      "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
       "$stage/libwinpthread-1.dll" "$stage/emulation/puae_libretro.dll" \
       "$stage/tools/xfdnative.exe" "$stage/tools/prowiz.exe"
 left=$(cd "$stage" && find . -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)

@@ -12,7 +12,8 @@ name: Linux build
 #
 # - A published release: builds its tag and attaches Peekaboo-<version>-linux-x86_64.tar.gz to
 #   it. The release must carry the Windows ...-public.zip (gh release create uploads it first).
-# - Run by hand with a tag: the same, for a release that is already out.
+# - Run by hand with a tag: the same, for a release that is already out. With a ref as well,
+#   that source is built instead of the tag's; it must carry the tag's version.
 # - A push to a ci/ branch: a test build against the latest release's Windows package, kept as
 #   a workflow artifact.
 on:
@@ -23,6 +24,9 @@ on:
       tag:
         description: Release tag to build and attach the Linux archive to (e.g. v0.9.4)
         required: true
+      ref:
+        description: Source to build, if not the tag's (a release whose tag cannot build its download)
+        required: false
   push:
     branches: ["ci/**"]
 
@@ -51,7 +55,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || '' }}
+          ref: ${{ inputs.ref || inputs.tag || '' }}
 
       - name: The release matches the source
         if: env.TAG != ''
@@ -100,7 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || '' }}
+          ref: ${{ inputs.ref || inputs.tag || '' }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -146,7 +150,7 @@ jobs:
       # the programs need to run.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || '' }}
+          ref: ${{ inputs.ref || inputs.tag || '' }}
 
       - uses: actions/download-artifact@v8
         with:

@@ -4,8 +4,8 @@
 # Everything in a package except the program is platform-independent - the data folders, the
 # workspaces, the sanitised preferences, the TOSEC database, the extras - and is put together on
 # Windows by scripts/package_peekaboo.ps1 -Public from a real build's settings. So this takes that
-# zip, removes its five Windows files (peekaboo.exe, the three MinGW runtime DLLs and
-# emulation/puae_libretro.dll), puts the macOS peekaboo, peekaboo-headless and
+# zip, removes its six Windows files (peekaboo.exe, peekaboo-headless.exe, the three MinGW
+# runtime DLLs and emulation/puae_libretro.dll), puts the macOS peekaboo, peekaboo-headless and
 # emulation/puae_libretro.dylib in their place and writes a macOS README. The two downloads hold
 # the same data.
 #
@@ -61,8 +61,10 @@ ditto -x -k "$win_zip" "$work"
 stage="$work/$pkg"
 mv "$work/$win_name" "$stage"
 
-# The Windows program out, the macOS one in.
-rm -f "$stage/peekaboo.exe" "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
+# The Windows programs out, the macOS ones in. (A package from before 0.9.5 has no
+# peekaboo-headless.exe.)
+rm -f "$stage/peekaboo.exe" "$stage/peekaboo-headless.exe" \
+      "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
       "$stage/libwinpthread-1.dll" "$stage/emulation/puae_libretro.dll"
 # xfd-native and prowiz: the Windows builds out; the macOS ones cmake put beside the macOS
 # peekaboo in its own tools/ (cmake/RipToolsBundle.cmake) in. Without those, no tools/ at all.
