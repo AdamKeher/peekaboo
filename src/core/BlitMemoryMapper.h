@@ -86,7 +86,7 @@ inline void EmitMemRun(uint32_t addr, uint32_t nbytes, BlitMemChannel ch, const 
 inline uint32_t NormalizeChannelStart(uint32_t ptr, uint16_t modulo, const BlitRecord& rec)
 {
     if (rec.raw.bltcon1 & 0x0002) {
-        const uint32_t rowStep = static_cast<uint32_t>(rec.wordsPerRow) * 2u + modulo;
+        const uint32_t rowStep = BlitRowStep(rec.wordsPerRow, modulo);
         ptr -= static_cast<uint32_t>(rec.rows - 1) * rowStep;
         ptr -= static_cast<uint32_t>(rec.wordsPerRow) * 2u - 2u;
     }
@@ -98,7 +98,7 @@ inline void EmitChannel(uint32_t ptr, uint16_t modulo, BlitMemChannel ch, const 
 {
     const uint32_t start = NormalizeChannelStart(ptr, modulo, rec);
     const uint32_t runBytes = static_cast<uint32_t>(rec.wordsPerRow) * 2u;
-    const uint32_t rowStep = runBytes + modulo;
+    const uint32_t rowStep = BlitRowStep(rec.wordsPerRow, modulo);
     for (int r = 0; r < rec.rows && out.size() < cap; ++r)
         EmitMemRun(start + static_cast<uint32_t>(r) * rowStep, runBytes, ch, g, out, cap);
 }
@@ -106,7 +106,9 @@ inline void EmitChannel(uint32_t ptr, uint16_t modulo, BlitMemChannel ch, const 
 } // namespace detail
 
 // Maps a blit's destination (and any active A/B/C source channels) onto the Memory Map grid,
-// returning highlight rectangles in texture pixel space. Pure function — unit-testable.
+// returning highlight rectangles in texture pixel space. A line draw maps C and D only: its A
+// pointer holds the slope's error term and its pattern comes from BLTBDAT, so neither A nor B is
+// memory it reads. Pure function — unit-testable.
 inline std::vector<BlitMemRect> MapBlitToMemoryGrid(const BlitRecord& rec,
                                                     const MemoryGridLayout& g)
 {
@@ -116,10 +118,10 @@ inline std::vector<BlitMemRect> MapBlitToMemoryGrid(const BlitRecord& rec,
 
     constexpr size_t kCap = 8192; // bound output for pathological full-screen blits
 
-    if (rec.useA)
+    if (rec.useA && !rec.lineMode)
         detail::EmitChannel(rec.raw.bltapt, rec.raw.bltamod, BlitMemChannel::SourceA, rec, g, rects,
                             kCap);
-    if (rec.useB)
+    if (rec.useB && !rec.lineMode)
         detail::EmitChannel(rec.raw.bltbpt, rec.raw.bltbmod, BlitMemChannel::SourceB, rec, g, rects,
                             kCap);
     if (rec.useC)

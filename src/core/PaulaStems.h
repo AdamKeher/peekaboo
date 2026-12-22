@@ -56,9 +56,11 @@ private:
 /**
  * @brief The four voices, each to its own mono WAV: <prefix>_ch0.wav .. <prefix>_ch3.wav.
  *
- * Kept on the core's audio clock rather than the colour clock: every frame is samplesPerFrame
- * long (rate / 50 on PAL, as the core's own output is, though a PAL frame lasts 1/49.92 s) and a
- * sample sits at its fraction of the frame's colour clocks. So the stems line up with a WAV of
+ * Kept on the core's audio clock: PuAE's is not the colour clock, so there every frame is
+ * samplesPerFrame long (rate / 50 on PAL, as its own output is, though a PAL frame lasts
+ * 1/49.92 s). The WinUAE core mixes on the colour clock, so given colourClockHz a frame is its
+ * own colour clocks' worth (a long frame, an interlaced one, a VPOSW write's). Either way a
+ * sample sits at its fraction of the frame's colour clocks, and the stems line up with a WAV of
  * the core's mix sample for sample, however long the run.
  */
 class PaulaStemRecorder
@@ -72,7 +74,7 @@ public:
     };
 
     bool Open(const std::filesystem::path& prefix, uint32_t rate, double samplesPerFrame,
-              std::string& error);
+              std::string& error, double colourClockHz = 0.0);
     // One frame: each voice's samples, and the colour clocks the frame began and ended on.
     void AddFrame(const std::array<std::vector<Event>, 4>& voices, uint32_t frameStart,
                   uint32_t frameEnd);
@@ -87,8 +89,26 @@ private:
     std::vector<std::string> m_paths;
     std::vector<int16_t> m_scratch;
     double m_samplesPerFrame = 882.0;
+    double m_samplesPerClock = 0.0; // rate / colourClockHz; 0: PuAE's fixed frames
     double m_base = 0.0;
     bool m_open = false;
 };
+
+// The samples a frame of the core's mix, which the stems have to keep to. The core mixes on the
+// colour clock: rate / the frame rate (44100 / 49.92 = 883.4 on PAL) for a frame of the usual
+// length, and StemsColourClockHz's clock for each frame as it comes. With no frame rate yet, a
+// PAL frame at rate / 50. (PuAE mixed rate / 50 a PAL frame whatever its real length; that
+// clock went with it at the phase 5 cutover.)
+inline double StemsSamplesPerFrame(uint32_t rate, double frameRate)
+{
+    return frameRate > 0.0 ? rate / frameRate : rate / 50.0;
+}
+
+// The colour clock the stems keep to (PaulaStemRecorder::Open's colourClockHz): the NTSC one
+// above 55 frames a second, else PAL's.
+inline double StemsColourClockHz(double frameRate)
+{
+    return frameRate > 55.0 ? 3579545.0 : 3546895.0;
+}
 
 } // namespace adm::core

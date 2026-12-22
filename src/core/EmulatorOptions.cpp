@@ -238,8 +238,8 @@ constexpr std::array kSoundBoard{Value{"disabled", "None"},
                                  Value{"uaesnd_z3", "UAESND Zorro III"}};
 
 // Core 1.124.0: a freezer cartridge; "file" plugs in the image named by puae_cartridge_file.
-// "ar5" is Peekaboo's, not the core's: the ROM shipped in assets/cartridges, which the core is
-// handed as "file" (AmigaEmulator::AnswerCoreVariable).
+// "ar5" is Peekaboo's, not the core's: the ROM shipped in assets/cartridges, which the machine's
+// .uae lines name as the cartridge's image (AmigaEmulator::NativeMachineText).
 constexpr std::array kCartridge{Value{"disabled", "None"}, Value{"hrtmon", "HRTMon (built-in)"},
                                 Value{"ar5", "Action Replay 5 (built-in)"},
                                 Value{"file", "ROM image file"}};

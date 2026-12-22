@@ -40,7 +40,7 @@ void FrameTimeline::SetPaused(bool paused)
 
 bool FrameTimeline::DebuggerOpen() const { return m_ops.debuggerOpen && m_ops.debuggerOpen(); }
 
-bool FrameTimeline::McpRunning() const { return m_ops.mcpRunning && m_ops.mcpRunning(); }
+bool FrameTimeline::McpClient() const { return m_ops.mcpClient && m_ops.mcpClient(); }
 
 FrameTimeline::Settings FrameTimeline::CurrentSettings() const
 {
@@ -100,16 +100,22 @@ void FrameTimeline::UpdateSettings()
     // one, which is the exact failure this whole mechanism exists to prevent. So it is armed
     // whenever an ask is plausible rather than only when one has happened:
     //
-    //   - a debugger window is open, i.e. there is a human here who can save a state. This
-    //     also covers the timeline recording, which asks once per frame: `arm` above cannot
-    //     be true unless a debugger window is open, so it adds no term of its own;
-    //   - the MCP server is up, i.e. an agent can call save_state at any moment without
-    //     any UI being open at all - this is how the emulator is usually driven under test;
+    //   - the timeline is recording (`arm`), which asks once per frame. A human's recording
+    //     needs a debugger window open, but an agent's (get_frame_history record:true) runs
+    //     with none, and with no call in for as long as the agent likes: unarmed under it,
+    //     the recorder's next ask would store a mid-field state and the reverse ring, which
+    //     goes off with the capture, would lose its history;
+    //   - a debugger window is open, i.e. there is a human here who can save a state;
+    //   - an agent is connected over MCP (a call in flight, or one lately), i.e. it can call
+    //     save_state at any moment without any UI being open at all - this is how the
+    //     emulator is usually driven under test. The server being up is not enough: it is
+    //     on by default, and a state each frame for nobody was a fifth of the emulator
+    //     thread in turbo (perf-pass-2026-12.md). The bridge calls in as it attaches;
     //   - something has already asked once, which is the best predictor that it will again.
     //
     // What is left paying nothing is a plain run with no debugger, no timeline and nobody able
     // to reach in.
-    emu->SetStateCaptureEnabled(DebuggerOpen() || McpRunning() ||
+    emu->SetStateCaptureEnabled(arm || DebuggerOpen() || McpClient() ||
                                 emu->RestorableStateWasRequested());
 
     if (arm != m_history.IsEnabled()) {
@@ -752,7 +758,7 @@ void FrameTimeline::AdvancePlayback()
     // times the transport's own speed. The emulator's speed multiplier deliberately does not
     // come into it - turbo is about running live, and while the timeline drives the machine
     // the machine is paused.
-    double fps = emu->GetTargetFps();
+    double fps = emu->GetRefreshHz();
     if (!(fps > 1.0))
         fps = 50.0;
     const double frameDuration = 1.0 / (fps * (m_speed > 0.0 ? m_speed : 1.0));
@@ -760,31 +766,54 @@ void FrameTimeline::AdvancePlayback()
     const auto now = std::chrono::steady_clock::now();
     if (m_loopLastTick.time_since_epoch().count() == 0)
         m_loopLastTick = now;
-    m_loopAccum += std::chrono::duration<double>(now - m_loopLastTick).count();
+    const double elapsed = std::chrono::duration<double>(now - m_loopLastTick).count();
+    m_loopAccum += elapsed;
     m_loopLastTick = now;
-    // At most one replayed frame per redraw - a replay costs a state restore plus a full
-    // frame re-run, so working off a backlog would only fall further behind. A host that
-    // cannot keep up plays back slow; it never skips frames, because the frame it skipped
-    // would be the one worth seeing.
-    if (m_loopAccum > 2.0 * frameDuration)
-        m_loopAccum = 2.0 * frameDuration;
     if (m_loopAccum < frameDuration)
         return;
-    m_loopAccum -= frameDuration;
+    // At most one replayed frame per redraw, as a rule - a replay can cost a state restore plus
+    // a full frame re-run, so working off a backlog would only fall further behind. A host that
+    // cannot keep up plays back slow; it never skips frames, because the frame it skipped would
+    // be the one worth seeing.
+    //
+    // Not when playing forward at real speed or faster (IsPlayingContinuously): there the sound
+    // card takes the machine's frame rate whatever the redraws manage. A replay plus the
+    // debugger's windows took a redraw just past a PAL frame on tvfyb (21.3 ms against 20.0),
+    // so one frame per redraw played 47 frames a second and the sound card ran dry about once a
+    // second. A redraw that owes two frames runs both: almost always a plain step forward
+    // rather than a restore, and only the first one's picture goes unshown.
+    //
+    // Except after a stall - a redraw more than two frames late, which is what each lap's state
+    // restore costs (~75 ms on tvfyb). The sound card has already run dry over it and been topped
+    // up with silence, so working the stall off only queued audio past the cushion, to be cut
+    // back out of the frames that followed.
+    int frames = 1;
+    if (IsPlayingContinuously()) {
+        if (elapsed > 2.0 * frameDuration)
+            m_loopAccum = frameDuration;
+        else if (m_loopAccum >= 2.0 * frameDuration)
+            frames = 2;
+    }
+    m_loopAccum -= frames * frameDuration;
+    // At most one more frame stays owed: a long stall (a lap's state restore) is not worked off
+    // as a burst.
+    if (m_loopAccum > frameDuration)
+        m_loopAccum = frameDuration;
 
-    // Which way playback is travelling. The step buttons pass their own direction; this is
-    // the only place the play mode turns into one.
-    const bool backwards =
-        m_mode == PlayMode::Reverse || (m_mode == PlayMode::PingPong && m_pingPongBackwards);
-    const std::string err = Move(backwards ? -1 : 1);
-    if (!err.empty()) {
-        // Stop rather than retry every redraw: whatever failed will fail again, and a
-        // transport that says it is playing while standing still is the worst of both. The
-        // reason is surfaced instead of dropped, because a silent stall is what makes this
-        // feel haunted rather than broken.
-        m_playing = false;
-        m_stopReason = err;
-        Logger::Info("Timeline playback stopped: {}", err);
+    for (int i = 0; i < frames; ++i) {
+        // The step buttons pass their own direction; this is the only place the play mode
+        // turns into one.
+        const std::string err = Move(PlayingBackwards() ? -1 : 1);
+        if (!err.empty()) {
+            // Stop rather than retry every redraw: whatever failed will fail again, and a
+            // transport that says it is playing while standing still is the worst of both. The
+            // reason is surfaced instead of dropped, because a silent stall is what makes this
+            // feel haunted rather than broken.
+            m_playing = false;
+            m_stopReason = err;
+            Logger::Info("Timeline playback stopped: {}", err);
+            return;
+        }
     }
 }
 

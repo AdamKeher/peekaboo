@@ -148,12 +148,13 @@ bool EmulatorStateStore::Save(const std::string& name, std::vector<uint8_t> data
     os.write(metaText.data(), static_cast<std::streamsize>(metaText.size()));
     os.write(reinterpret_cast<const char*>(m_entries[name].data.data()),
              static_cast<std::streamsize>(m_entries[name].data.size()));
+    // close() writes the buffer's last bytes, where a full disk or a share gone shows (EMU-14).
+    os.close();
     if (!os) {
         outError = "write failed for " + FilePath(name).string();
         m_entries[name].info.persisted = false;
         return false;
     }
-    os.close();
 
     // The picture is a convenience: failing to write it costs the browser its preview, not
     // the snapshot. An old picture of an earlier save under this name must not survive.

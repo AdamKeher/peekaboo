@@ -105,6 +105,9 @@ public:
     DocumentCapabilities GetCapabilities() const;
 
     uint64_t RequestRefresh();
+    // Takes a background scan that has finished. True when a background scan has changed the
+    // listing (its entries, or its error) since the last call that said so: a rescan that finds
+    // the folder as it was is no change. RefreshNow's callers rebuild for themselves.
     bool ApplyPendingRefresh();
     bool RefreshNow(std::string& outError);
     const HostDirectoryScan& GetScan() const { return m_scan; }
@@ -132,6 +135,8 @@ public:
 
 private:
     static HostDirectoryScan ScanDirectory(const std::filesystem::path& root, uint64_t generation);
+    // Takes the background scan if it has finished (a newer one replaces m_scan); true if it had
+    bool TakeFinishedScan();
     bool RequireWritable(std::string& outError) const;
     std::optional<std::filesystem::path> ResolveForCreate(const DocumentEntryId& parent,
                                                           const std::string& name,
@@ -147,6 +152,7 @@ private:
     std::atomic<uint64_t> m_requestedGeneration{0};
     std::future<HostDirectoryScan> m_pendingScan;
     HostDirectoryScan m_scan;
+    bool m_listingChanged = false; // a background scan changed the listing; not reported yet
 };
 
 } // namespace adm::core

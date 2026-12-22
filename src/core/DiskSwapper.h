@@ -56,7 +56,8 @@ public:
     /// files in natural file-name order (a file manager hands them over in click order). A
     /// playlist inside a playlist is skipped.
     /// An .m3u's disks: one a line, `#` lines skipped, an optional `|label` cut off, relative
-    /// paths resolved against `dir`.
+    /// paths resolved against `dir`. Text that is not UTF-8 is read as Windows-1252 (an .m3u
+    /// saved as ANSI); the disks come back in UTF-8.
     [[nodiscard]] static std::vector<std::string> ParseM3u(std::string_view text,
                                                            const std::filesystem::path& dir);
     [[nodiscard]] static std::vector<std::string>

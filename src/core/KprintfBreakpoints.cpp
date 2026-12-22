@@ -5,6 +5,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "JsonRead.h"
+#include "Logger.h"
+
 namespace adm::core {
 
 namespace {
@@ -216,17 +219,37 @@ void KprintfBreakpoints::Import(const nlohmann::json& j)
     Clear();
     if (!j.is_array())
         return;
+    // The rules come from a .peek file: a rule with a wrongly typed field is skipped, where
+    // value() threw out of the session restore (DBG-03). An absent key keeps its default.
+    const auto read = [](const nlohmann::json& node, const char* key, auto& out) {
+        const auto it = node.find(key);
+        return it == node.end() || jsonread::Get(*it, out);
+    };
+    size_t skipped = 0;
     for (const auto& node : j) {
-        if (!node.is_object())
+        if (!node.is_object()) {
+            ++skipped;
             continue;
-        const std::string text = node.value("text", std::string{});
-        const KprintfMatch match = ParseMatch(node.value("match", std::string("contains")))
-                                       .value_or(KprintfMatch::Contains);
-        const bool caseSensitive = node.value("caseSensitive", false);
-        const int id = Add(text, match, caseSensitive, node.value("oneShot", false));
-        if (id != 0 && !node.value("enabled", true))
+        }
+        std::string text;
+        std::string matchName = "contains";
+        bool caseSensitive = false;
+        bool oneShot = false;
+        bool enabled = true;
+        if (!read(node, "text", text) || !read(node, "match", matchName) ||
+            !read(node, "caseSensitive", caseSensitive) || !read(node, "oneShot", oneShot) ||
+            !read(node, "enabled", enabled)) {
+            ++skipped;
+            continue;
+        }
+        const KprintfMatch match = ParseMatch(matchName).value_or(KprintfMatch::Contains);
+        const int id = Add(text, match, caseSensitive, oneShot);
+        if (id != 0 && !enabled)
             SetEnabled(id, false);
     }
+    if (skipped > 0)
+        Logger::Warn("KPrintF breakpoints: skipped {} rule{} with a wrongly typed field", skipped,
+                     skipped == 1 ? "" : "s");
 }
 
 } // namespace adm::core

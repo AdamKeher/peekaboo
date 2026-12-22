@@ -8,7 +8,7 @@
 
 namespace adm::core {
 
-// Fault injection (next-ten #3, core 1.131.2, patches/adm_fault.inc and patch 1680).
+// Fault injection (next-ten #3; the fork's od-peekaboo/fault.cpp).
 //
 // Bus errors: a CPU access to an address range - a data read, a data write, an instruction
 // fetch, as chosen - raises the CPU's bus error, as a missing or faulting device on the bus

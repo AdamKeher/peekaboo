@@ -10,6 +10,8 @@
 
 #include "AmigaEmulator.h"
 #include "KickstartRoms.h"
+#include "Latin1Text.h"
+#include "PathUtf8.h"
 
 namespace adm::core {
 
@@ -112,6 +114,18 @@ StateOpResult SaveEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
     return r;
 }
 
+bool IsPuaeState(const std::vector<uint8_t>& blob)
+{
+    return blob.size() >= 4 && blob[0] == 'A' && blob[1] == 'S' && blob[2] == 'F' && blob[3] == ' ';
+}
+
+bool IsPuaeCoreVersion(const std::string& coreVersion) { return coreVersion.rfind("1.", 0) == 0; }
+
+// Not "the PuAE core": CoreWords would make that "the core" in an MCP reply.
+const char* const kPuaeStateRefusal =
+    " was saved by PuAE, the emulator core Peekaboo used before WinUAE: the WinUAE core "
+    "can't load it";
+
 StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
                                 const std::string& name, const std::string& document)
 {
@@ -126,6 +140,9 @@ StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
     // A snapshot is only meaningful for the core build and disk it was taken on; refusing
     // here gives a readable error instead of an unexplainably broken machine.
     const std::string coreVersion = emu.GetCoreVersion();
+    if (!IsPuaeCoreVersion(coreVersion) &&
+        (IsPuaeCoreVersion(info.coreVersion) || IsPuaeState(*data)))
+        return Fail("snapshot '" + name + "'" + kPuaeStateRefusal);
     if (!info.coreVersion.empty() && !coreVersion.empty() && info.coreVersion != coreVersion)
         return Fail("snapshot was taken on core " + info.coreVersion + ", this is " + coreVersion);
     if (!info.document.empty() && !document.empty() && info.document != document)
@@ -167,7 +184,7 @@ UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
         r.error = std::move(err);
         return r;
     }
-    const std::string fileName = reinterpret_cast<const char*>(file.u8string().c_str());
+    const std::string fileName = PathToUtf8(file);
     std::ifstream in(file, std::ios::binary);
     if (!in) {
         r.error = "cannot read " + fileName;
@@ -182,20 +199,31 @@ UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
         return r;
     }
     r.uss = *info;
+    // An older UAE wrote the state's text in its ANSI code page: the notes show what is not UTF-8
+    // read as Latin-1, so they are UTF-8 whatever the state holds.
+    const auto shown = [](const std::string& text) {
+        return IsUtf8(text) ? text : Latin1ToUtf8(text);
+    };
     if (!info->emulator.empty())
-        r.notes.push_back(fmt::format("written by {} {}", info->emulator, info->version));
+        r.notes.push_back(
+            fmt::format("written by {} {}", shown(info->emulator), shown(info->version)));
 
-    // The ROM paths are the saving PC's. The core takes a path that exists; otherwise the same
-    // ROM by CRC from this ROM folder goes in its place.
+    // The state's paths are the saving PC's. One that is not UTF-8 is one that is not on this PC
+    // (EMU-10).
+    const auto onThisPc = [](const std::string& path) {
+        std::error_code ec;
+        const auto local = PathFromUtf8(path);
+        return local && std::filesystem::is_regular_file(*local, ec);
+    };
+    // The core takes a ROM path that exists; otherwise the same ROM by CRC from this ROM folder
+    // goes in its place.
     std::optional<std::vector<RomIdentity>> roms;
-    const auto romDir = std::filesystem::u8path(emu.GetSystemDirectory());
+    const auto romDir = PathFromUtf8(emu.GetSystemDirectory()).value_or(std::filesystem::path{});
     const auto resolve = [&](const UssRom& rom) -> std::string {
-        const std::string label = !rom.name.empty() ? rom.name
+        const std::string label = !rom.name.empty() ? shown(rom.name)
                                   : rom.type == 0   ? std::string("Kickstart")
                                                     : std::string("extended ROM");
-        std::error_code ec;
-        if (!rom.path.empty() &&
-            std::filesystem::is_regular_file(std::filesystem::u8path(rom.path), ec)) {
+        if (!rom.path.empty() && onThisPc(rom.path)) {
             r.notes.push_back(fmt::format("{} (CRC {:08X}): {}", label, rom.crc32, rom.path));
             return {};
         }
@@ -203,7 +231,7 @@ UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
             roms = KickstartRoms::Scan(emu, romDir);
         for (const auto& id : *roms) {
             if (rom.crc32 != 0 && id.crc32 == rom.crc32) {
-                const std::string local = reinterpret_cast<const char*>(id.path.u8string().c_str());
+                const std::string local = PathToUtf8(id.path);
                 r.notes.push_back(fmt::format("{} (CRC {:08X}): {}, from the ROM folder", label,
                                               rom.crc32, local));
                 return local;
@@ -220,13 +248,12 @@ UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
         const std::string& disk = info->disks[d];
         if (disk.empty())
             continue;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(std::filesystem::u8path(disk), ec))
+        if (onThisPc(disk))
             r.notes.push_back(fmt::format("DF{}: {}", d, disk));
         else
             r.notes.push_back(fmt::format("DF{}: {} is not on this PC: the drive is empty, and a "
                                           "program that loads from it will not find it",
-                                          d, disk));
+                                          d, shown(disk)));
     }
     if (info->hasFilesystems)
         r.notes.push_back("the state mounts directories or hardfiles of the PC that saved it");

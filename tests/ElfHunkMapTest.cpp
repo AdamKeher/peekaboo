@@ -330,3 +330,41 @@ TEST(ElfHunkMapTest, UnrelocatedMapAnswersNothingRatherThanGuessing)
     EXPECT_TRUE(map.QOffsetsReply().empty());
     EXPECT_FALSE(map.ToRuntime(0x100).has_value());
 }
+
+// attach_symbols places the sections it finds one by one: with only .text placed, the other two
+// have no runtime address. gdb's add-symbol-file would put a section given as 0 at 0, and every
+// global in it would read wrong with no warning, so the unplaced ones are left out or marked.
+TEST(ElfHunkMapTest, PartialPlacementNamesOnlyPlacedSections)
+{
+    ElfHunkMap map;
+    adm::core::MappedSection text;
+    text.name = ".text";
+    text.size = 0x1000;
+    adm::core::MappedSection data;
+    data.name = ".data";
+    data.linkAddr = 0x1000;
+    data.size = 0x100;
+    adm::core::MappedSection bss;
+    bss.name = ".bss";
+    bss.linkAddr = 0x1100;
+    bss.size = 0x80;
+    bss.bss = true;
+    map.SetSections({text, data, bss});
+    map.Place(0, 0x20000);
+    ASSERT_TRUE(map.IsRelocated());
+
+    EXPECT_EQ(map.AddSymbolFileArgs(), "-s .text 0x20000");
+
+    const std::string table = map.DescribeSections();
+    EXPECT_NE(table.find("runtime 0x00020000"), std::string::npos) << table;
+    EXPECT_EQ(table.find("runtime 0x00000000"), std::string::npos) << table;
+    // Both unplaced sections are still listed, marked as such.
+    size_t marked = 0;
+    for (size_t at = table.find("(not relocated)"); at != std::string::npos;
+         at = table.find("(not relocated)", at + 1))
+        ++marked;
+    EXPECT_EQ(marked, 2u) << table;
+
+    // Three offsets with two of them unknown describe nothing.
+    EXPECT_TRUE(map.QOffsetsReply().empty());
+}

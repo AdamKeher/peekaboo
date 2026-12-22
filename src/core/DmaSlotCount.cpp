@@ -67,7 +67,8 @@ DmaSlotTally CountDmaSlots(const std::function<int(int line, int hpos)>& typeAt,
     DmaSlotTally total;
     if (!(from < to) || hposCount <= 0)
         return total;
-    for (int line = from.line; line <= to.line; ++line) {
+    // The record starts at line 0: a line before it is not in the frame.
+    for (int line = std::max(from.line, 0); line <= to.line; ++line) {
         const int h0 = line == from.line ? from.hpos : 0;
         const int h1 = line == to.line ? std::min(to.hpos, hposCount) : hposCount;
         DmaSlotTally row;

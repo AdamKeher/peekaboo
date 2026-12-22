@@ -150,6 +150,24 @@ TEST_F(CdMediaTest, FindImagePrefersCueThenLargestIso)
     EXPECT_EQ(CdImageResolver::FindImage(dir)->filename(), "disc.cue");
 }
 
+TEST_F(CdMediaTest, TheCd32HasNoFloppyDrive)
+{
+    // F32: the host puts no disk in a CD32's DF0, or the CD32 boots it ahead of the CD.
+    EXPECT_FALSE(adm::core::MachineRoms::HasFloppyDrive("CD32"));
+    EXPECT_FALSE(adm::core::MachineRoms::HasFloppyDrive("CD32FR"));
+    for (const char* model : {"A500", "A1200", "A4040", "CDTV"})
+        EXPECT_TRUE(adm::core::MachineRoms::HasFloppyDrive(model)) << model;
+
+    // Nor does the generated configuration give it one.
+    adm::core::EmulatorLaunchProfile profile;
+    profile.modelId = "CD32";
+    profile.cdImage = root / "Game.cue";
+    std::string error;
+    const auto config = adm::core::UaeConfigBuilder::Build(profile, error);
+    ASSERT_TRUE(config.has_value()) << error;
+    EXPECT_EQ(config->find("floppy0="), std::string::npos) << *config;
+}
+
 TEST_F(CdMediaTest, LaunchProfileWritesTheCdAndScsiOnlyWhereNeeded)
 {
     adm::core::EmulatorLaunchProfile profile;

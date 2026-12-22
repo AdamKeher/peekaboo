@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -58,10 +60,19 @@ const char* RipToolDisplayName(RipToolKind kind); // "xfd-native" / "prowiz"
 // The oldest release whose JSON this code reads.
 const char* RipToolMinimumVersion(RipToolKind kind);
 
+// How long LocateRipTool waits for a tool's --version. Generous, as a first run can wait on a
+// virus scanner; but a program that is not the tool (a GUI program, one that ignores --version)
+// must not hold the rip worker, and Peekaboo's exit, for as long as it runs (APP-14).
+inline constexpr std::chrono::milliseconds kRipToolVersionTimeout{10000};
+
 // Finds a tool: the Preferences path, then <exeDir>/tools/, then PATH; and asks it its version.
-// Runs the tool once (--version), so call it off the UI thread when that matters.
+// Runs the tool once (--version), so call it off the UI thread when that matters. The run is
+// ended when it has not answered within `timeout`, or as soon as `stop` (asked while it runs)
+// says so, and the tool is then reported unusable.
 RipToolInfo LocateRipTool(RipToolKind kind, const std::string& overridePath,
-                          const std::filesystem::path& exeDir);
+                          const std::filesystem::path& exeDir,
+                          const std::function<bool()>& stop = {},
+                          std::chrono::milliseconds timeout = kRipToolVersionTimeout);
 
 // "xfdnative 0.5.0 (...)" -> "0.5.0"; empty when there is no version in the line.
 std::string ParseRipToolVersion(const std::string& versionLine);
@@ -175,12 +186,13 @@ bool ParseProwizReport(const std::string& json, std::vector<RipFinding>& out, st
 // Runs the tools. Every call works in its own temporary folder, passed to the child as its
 // working directory with relative file names, so a temp path with characters the tools' narrow
 // fopen cannot open never reaches them. Blocking; thread-safe (each call is a separate child
-// process, and Cancel ends whichever is running).
+// process, and Cancel ends whichever is running). The work calls are virtual so a test can stand
+// in for the programs (RipToolsService's second constructor).
 class RipToolRunner
 {
 public:
     RipToolRunner(RipToolInfo xfd, RipToolInfo prowiz, RipToolSettings settings);
-    ~RipToolRunner();
+    virtual ~RipToolRunner();
 
     RipToolRunner(const RipToolRunner&) = delete;
     RipToolRunner& operator=(const RipToolRunner&) = delete;
@@ -189,16 +201,17 @@ public:
     [[nodiscard]] const RipToolInfo& Prowiz() const { return m_prowiz; }
 
     // Names the packer of each buffer (one run for all of them).
-    bool Identify(const std::vector<std::span<const uint8_t>>& inputs,
-                  std::vector<PackerResult>& out, std::string& error);
+    virtual bool Identify(const std::vector<std::span<const uint8_t>>& inputs,
+                          std::vector<PackerResult>& out, std::string& error);
     // Decrunches each buffer (one run); `output` holds the result of each that was crunched.
-    bool Decrunch(const std::vector<std::span<const uint8_t>>& inputs, bool allLayers,
-                  XfdAddressHeader header, std::vector<PackerResult>& out, std::string& error);
-    bool Unlink(std::span<const uint8_t> input, UnlinkResult& out, std::string& error);
-    bool ListSlaves(std::vector<XfdSlave>& out, std::string& error);
+    virtual bool Decrunch(const std::vector<std::span<const uint8_t>>& inputs, bool allLayers,
+                          XfdAddressHeader header, std::vector<PackerResult>& out,
+                          std::string& error);
+    virtual bool Unlink(std::span<const uint8_t> input, UnlinkResult& out, std::string& error);
+    virtual bool ListSlaves(std::vector<XfdSlave>& out, std::string& error);
 
-    bool Scan(std::span<const uint8_t> input, const RipScanOptions& options,
-              std::vector<RipFinding>& out, std::string& error);
+    virtual bool Scan(std::span<const uint8_t> input, const RipScanOptions& options,
+                      std::vector<RipFinding>& out, std::string& error);
 
     // Ends the child that is running (from any thread); its call returns false.
     void Cancel();

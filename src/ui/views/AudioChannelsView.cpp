@@ -1,4 +1,5 @@
 #include "AudioChannelsView.h"
+#include "../../core/CoreWords.h"
 #include "../TableLayout.h"
 
 #include <algorithm>
@@ -17,14 +18,13 @@ namespace adm::ui {
 
 namespace {
 
-// DMACON / INTREQ / ADKCON bits this view reads. Named here rather than inline so the register
-// table reads as hardware documentation instead of magic numbers.
+// DMACON / INTREQ bits this view reads. Named here rather than inline so the register table
+// reads as hardware documentation instead of magic numbers.
 // Read from DMACONR (0x002), never DMACON (0x096): the latter is a raw write shadow holding the
 // last SET/CLR word the CPU wrote, so a clear looks identical to a set. DMACONR is live state.
+// The interrupt and ADKCON flags come from core::PaulaStateFromCustom, for the same reason.
 constexpr uint16_t kDmaconDmaEn = 0x0200;
-constexpr uint16_t kIntAud0 = 0x0080;          // AUD0 interrupt; channel n is kIntAud0 << n
-constexpr uint16_t kAdkconAttachVol0 = 0x0001; // USE0V1: channel n modulates n+1's volume
-constexpr uint16_t kAdkconAttachPer0 = 0x0010; // USE0P1: ... its period
+constexpr uint16_t kIntAud0 = 0x0080; // AUD0 interrupt; channel n is kIntAud0 << n
 
 // Distinct colour per voice. Deliberately not all kDmaColorAudio: four yellow traces in one grid
 // are unreadable, and these match the order the scrubber's DMA rows use.
@@ -526,14 +526,10 @@ void AudioChannelsView::DrawScopeGrid()
 {
     auto* emu = Emulator();
     if (emu && !emu->HasAudioDebug()) {
-        ImGui::TextDisabled("Paula channel capture not available (core predates the audio tap).");
-        ImGui::TextDisabled("Rebuild PuAE with scripts/build_puae.%s to enable the scopes.",
-#ifdef _WIN32
-                            "ps1"
-#else
-                            "sh"
-#endif
-        );
+        ImGui::TextDisabled(
+            "%s", adm::core::CoreWords(
+                      "Paula channel capture not available (core predates the audio tap).")
+                      .c_str());
         ImGui::Spacing();
         return;
     }
@@ -611,6 +607,9 @@ void AudioChannelsView::DrawRegisterTable()
     ImGui::TableHeadersRow();
 
     const bool masterDma = (m_regs.dmaconr & kDmaconDmaEn) != 0;
+    // The interrupt and modulation flags by the rule get_paula_state and PAULA use: the live
+    // INTREQR/INTENAR/ADKCONR, not the last SET/CLR word written.
+    const core::PaulaStateSnapshot paula = core::PaulaStateFromCustom(m_regs, m_channelMask);
 
     for (int ch = 0; ch < kChannels; ++ch) {
         const auto& a = m_regs.aud[ch];
@@ -672,8 +671,8 @@ void AudioChannelsView::DrawRegisterTable()
 
         ImGui::TableNextColumn();
         {
-            const bool pending = (m_regs.intreq & intBit) != 0;
-            const bool enabled = (m_regs.intena & intBit) != 0;
+            const bool pending = paula.channels[ch].intPending;
+            const bool enabled = paula.channels[ch].intEnabled;
             if (pending)
                 ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "req");
             else if (enabled)
@@ -687,8 +686,8 @@ void AudioChannelsView::DrawRegisterTable()
 
         ImGui::TableNextColumn();
         {
-            const bool attVol = (m_regs.adkcon & (kAdkconAttachVol0 << ch)) != 0;
-            const bool attPer = (m_regs.adkcon & (kAdkconAttachPer0 << ch)) != 0;
+            const bool attVol = paula.channels[ch].attachVolume;
+            const bool attPer = paula.channels[ch].attachPeriod;
             if (!attVol && !attPer) {
                 ImGui::TextDisabled("--");
             } else {

@@ -25,6 +25,19 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
 
+#ifdef PEEKABOO_TEST_DEFAULT_WINUAE_CORE
+    // The native tests take the core PEEKABOO_TEST_WINUAE_CORE names (set it empty to skip
+    // them); unset, the one this build deployed, when it is there.
+    if (!std::getenv("PEEKABOO_TEST_WINUAE_CORE") &&
+        std::filesystem::is_regular_file(PEEKABOO_TEST_DEFAULT_WINUAE_CORE)) {
+#ifdef _WIN32
+        _putenv_s("PEEKABOO_TEST_WINUAE_CORE", PEEKABOO_TEST_DEFAULT_WINUAE_CORE);
+#else
+        setenv("PEEKABOO_TEST_WINUAE_CORE", PEEKABOO_TEST_DEFAULT_WINUAE_CORE, 0);
+#endif
+    }
+#endif
+
     namespace fs = std::filesystem;
 #ifdef _WIN32
     const int pid = _getpid();

@@ -19,11 +19,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 void RunFrames(adm::AmigaEmulator& emu, int frames, bool present = false)
@@ -240,19 +240,20 @@ TEST(RtgHardwareBoard, APicassoIiShowsItsOwnPictureWhileItsSwitchIsOn)
     ASSERT_TRUE(emu->CaptureFrameRGBA(rgba, w, h));
     ASSERT_EQ(w, 640);
     ASSERT_EQ(h, 480);
-    // The DAC is 6 bits a gun: 63 comes out as $FC.
+    // The DAC is 6 bits a gun, which WinUAE widens to the full byte: 63 comes out as $FF (PuAE's
+    // shift gave $FC).
     for (int y : {0, 7}) {
         for (int x : {0, 15}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0xfc && p.g == 0 && p.b == 0) << "red at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0xff && p.g == 0 && p.b == 0) << "red at " << x << "," << y;
         }
         for (int x : {16, 31}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0 && p.g == 0xfc && p.b == 0) << "green at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0 && p.g == 0xff && p.b == 0) << "green at " << x << "," << y;
         }
         for (int x : {32, 47}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0 && p.g == 0 && p.b == 0xfc) << "blue at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0 && p.g == 0 && p.b == 0xff) << "blue at " << x << "," << y;
         }
     }
     for (auto [x, y] : {std::pair{48, 0}, std::pair{0, 8}, std::pair{639, 479}}) {

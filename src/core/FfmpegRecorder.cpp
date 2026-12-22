@@ -14,6 +14,7 @@
 
 #include "CaptureFrame.h"
 #include "Logger.h"
+#include "PathUtf8.h"
 
 #ifndef _WIN32
 #include <pthread.h>
@@ -46,17 +47,6 @@ constexpr const char* kToBt709 =
 bool IsFourTwoZero(VideoCaptureCodec codec)
 {
     return codec == VideoCaptureCodec::H264 || codec == VideoCaptureCodec::H265;
-}
-
-std::filesystem::path PathFromUtf8(const std::string& s)
-{
-    return std::filesystem::path(std::u8string(s.begin(), s.end()));
-}
-
-std::string PathUtf8(const std::filesystem::path& p)
-{
-    const auto u8 = p.u8string();
-    return std::string(u8.begin(), u8.end());
 }
 
 std::string Trim(std::string s)
@@ -107,8 +97,8 @@ FfmpegTools FfmpegTools::Probe(const std::string& configuredPath, int timeoutMs)
     FfmpegTools tools;
     if (!configuredPath.empty()) {
         std::error_code ec;
-        const std::filesystem::path p = PathFromUtf8(configuredPath);
-        if (!std::filesystem::is_regular_file(p, ec)) {
+        const auto p = PathFromUtf8(configuredPath);
+        if (!p || !std::filesystem::is_regular_file(*p, ec)) {
             tools.error = "FFmpeg was not found at " + configuredPath + ".";
             return tools;
         }
@@ -272,7 +262,7 @@ std::vector<std::string> FfmpegRecorder::EncodeArgs(const Config& config, int ou
             break;
     }
     // Matroska takes all three, and is only the intermediate.
-    args.insert(args.end(), {"-f", "matroska", PathUtf8(videoTemp)});
+    args.insert(args.end(), {"-f", "matroska", PathToUtf8(videoTemp)});
     return args;
 }
 
@@ -283,10 +273,10 @@ std::vector<std::string> FfmpegRecorder::MuxArgs(const Config& config,
 {
     std::vector<std::string> args = {
         config.executable, "-hide_banner", "-loglevel", "error",
-        "-nostdin",        "-y",           "-i",        PathUtf8(videoTemp)};
+        "-nostdin",        "-y",           "-i",        PathToUtf8(videoTemp)};
     if (haveAudio) {
         args.insert(args.end(), {"-f", "s16le", "-ar", std::to_string(config.sampleRate), "-ac",
-                                 std::to_string(config.channels), "-i", PathUtf8(audioTemp)});
+                                 std::to_string(config.channels), "-i", PathToUtf8(audioTemp)});
     }
     args.insert(args.end(), {"-map", "0:v"});
     if (haveAudio)
@@ -373,11 +363,17 @@ bool FfmpegRecorder::Begin(const Config& config, std::string& outError)
         return false;
     }
 
+    const auto chosenPath = PathFromUtf8(config.path);
+    if (!chosenPath) {
+        outError = "the file name is not UTF-8 text";
+        return false;
+    }
+
     m_config = config;
     // The container follows the codec: ffmpeg picks the muxer from the extension.
-    std::filesystem::path finalPath = PathFromUtf8(config.path);
+    std::filesystem::path finalPath = *chosenPath;
     finalPath.replace_extension(info.extension);
-    m_config.path = PathUtf8(finalPath);
+    m_config.path = PathToUtf8(finalPath);
 
     m_outWidth = config.width * config.scaleX;
     m_outHeight = config.height * config.scaleY;
@@ -412,7 +408,7 @@ bool FfmpegRecorder::Begin(const Config& config, std::string& outError)
     m_audio.open(m_audioTemp, std::ios::binary | std::ios::trunc);
     if (!m_audio) {
         m_encoder.Kill();
-        outError = "could not create " + PathUtf8(m_audioTemp);
+        outError = "could not create " + PathToUtf8(m_audioTemp);
         return false;
     }
 
@@ -475,7 +471,7 @@ void FfmpegRecorder::WriteAudio(const int16_t* interleaved, size_t frames)
     m_audio.write(reinterpret_cast<const char*>(interleaved),
                   static_cast<std::streamsize>(frames * m_config.channels * sizeof(int16_t)));
     if (!m_audio) {
-        Fail("could not write the sound to " + PathUtf8(m_audioTemp) + " (is the disk full?)");
+        Fail("could not write the sound to " + PathToUtf8(m_audioTemp) + " (is the disk full?)");
         return;
     }
     m_audioFrames += frames;
@@ -547,20 +543,29 @@ void FfmpegRecorder::FinishLoop()
 
     // Closing the pipe tells the encoder the film is over; it flushes and exits.
     const int encodeRc = m_encoder.Finish();
-    m_audio.close();
+    // close() writes the last of the sound; a failure there (a full disk, a share gone) is a
+    // short track, so the recording fails as it does for the encoder (EMU-14).
+    bool audioOk = true;
+    if (m_audio.is_open()) {
+        m_audio.close();
+        audioOk = !m_audio.fail();
+    }
     const uint32_t frames = m_frames.load();
 
     std::error_code ec;
     std::string result;
     bool keepTemps = false;
-    if (m_failed || encodeRc != 0) {
+    if (m_failed || encodeRc != 0 || !audioOk) {
         std::string why;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             why = m_result;
         }
-        if (why.empty())
+        if (why.empty() && encodeRc != 0)
             why = fmt::format("FFmpeg failed (exit code {})", encodeRc);
+        else if (why.empty())
+            why =
+                "could not write the sound to " + PathToUtf8(m_audioTemp) + " (is the disk full?)";
         const std::string tail = LogTail();
         result = tail.empty() ? why + "." : why + ": " + tail;
         std::filesystem::remove(m_videoTemp, ec);
@@ -579,7 +584,7 @@ void FfmpegRecorder::FinishLoop()
             result = fmt::format("FFmpeg could not write {} ({}). The encoded video was kept as "
                                  "{}.",
                                  m_config.path, output.empty() ? "no message" : output,
-                                 PathUtf8(m_videoTemp));
+                                 PathToUtf8(m_videoTemp));
         } else {
             result = fmt::format("Saved {} frames to {}", frames, m_config.path);
         }
@@ -619,8 +624,10 @@ uint64_t FfmpegRecorder::BytesWritten() const
             size += ec ? 0 : v;
             size += m_audioFrames * m_config.channels * sizeof(int16_t);
         } else {
-            const auto f = std::filesystem::file_size(PathFromUtf8(m_config.path), ec);
-            size = ec ? 0 : f;
+            if (const auto p = PathFromUtf8(m_config.path)) {
+                const auto f = std::filesystem::file_size(*p, ec);
+                size = ec ? 0 : f;
+            }
         }
         m_sizeCache = size;
     }

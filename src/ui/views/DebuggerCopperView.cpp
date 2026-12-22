@@ -8,11 +8,13 @@
 #include "../../core/AmigaEmulator.h"
 #include "../../core/BreakpointModel.h"
 #include "../../core/CopperDisassembler.h"
+#include "../../core/CoreWords.h"
 #include "../AddressLink.h"
 #include "../FontRoles.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
 #include "../TableLayout.h"
+#include "CoreLacksScope.h"
 #include "EmulatorView.h"
 #include "RegisterDocRenderer.h"
 #include "TurboSuppressedPlaceholder.h"
@@ -1014,7 +1016,9 @@ void DebuggerCopperView::DrawContent()
             else if (!paused)
                 ImGui::SetTooltip("Emulator must be paused to step the Copper");
             else if (!able)
-                ImGui::SetTooltip("Copper stepping needs core 1.112.0 or later");
+                ImGui::SetTooltip(
+                    "%s",
+                    adm::core::CoreWords("Copper stepping needs core 1.112.0 or later").c_str());
             else
                 ImGui::SetTooltip("Run until the Copper completes its next instruction");
         }
@@ -1150,18 +1154,12 @@ void DebuggerCopperView::DrawLiveMode()
     bool running = m_emulatorView && m_emulatorView->IsRunning();
     adm::core::Custom customRegs{};
     bool regsValid = false;
-    if (running) {
-        if (!m_emulatorView->GetEmulator()->GetCustomRegisters(customRegs)) {
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            const char* msg = "Custom Registers unavailable";
-            ImVec2 textSize = ImGui::CalcTextSize(msg);
-            ImGui::SetCursorPos(
-                ImVec2((avail.x - textSize.x) * 0.5f, (avail.y - textSize.y) * 0.5f));
-            ImGui::TextDisabled("%s", msg);
-            return;
-        }
-        regsValid = true;
-    }
+    if (running)
+        regsValid = m_emulatorView->GetEmulator()->GetCustomRegisters(customRegs);
+    // Without the registers there is no copper list to find.
+    CoreLacksScope lacks(running && !regsValid,
+                         "The loaded core doesn't give the custom chip registers, so the copper "
+                         "lists can't be found");
 
     // COP1LC / COP2LC are word-swapped in the Custom snapshot; normalize to 24-bit Amiga addresses.
     uint32_t cop1Addr = regsValid ? adm::core::DecodeAmigaPtr(customRegs.cop1lc) : 0;

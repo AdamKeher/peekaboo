@@ -15,14 +15,11 @@ if ! command -v "$CLANG_FORMAT" >/dev/null 2>&1; then
     exit 0
 fi
 
-# Staged, added/copied/modified files; C/C++ only; skip vendored code.
-# patches/ is excluded for the same reason as src/vendor/: it holds third-party
-# sources and near-verbatim derivatives of them (e.g. patches/floppybridge/),
-# kept in their upstream style so future upstream diffs stay readable.
+# Staged, added/copied/modified files; C/C++ only; skip vendored code (src/vendor/, kept in
+# its upstream style so future upstream diffs stay readable).
 files=$(git diff --cached --name-only --diff-filter=ACM \
         | grep -E '\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$' \
-        | grep -v '^src/vendor/' \
-        | grep -v '^patches/')
+        | grep -v '^src/vendor/')
 
 [ -z "$files" ] && exit 0
 

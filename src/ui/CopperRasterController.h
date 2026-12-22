@@ -54,6 +54,24 @@ private:
     // Right-click menu on a colour clock: arms a one-shot beam breakpoint through
     // BreakpointsView, so it appears in the Breakpoints window like any other.
     void DrawContextMenu();
+    // The Copper overlay (RasterSettings::copperOverlay) is the beam view's layout with the
+    // Copper layer alone and ENGINE9000's legend. True when it is the mode on.
+    bool IsCopperOverlayMode() const;
+
+    // The box the legend takes, beside the raster (`column`) or under it, in the room `avail`
+    // gives. Both overlays reserve the larger of their two legends, so switching between them
+    // leaves the raster where it was and the same size.
+    ImVec2 MeasureLegend(bool column, ImVec2 avail) const;
+    // Draws the mode's legend in the box the emulator window made room for: the Copper overlay's
+    // classes, or every layer of the beam view, a layer that is off greyed.
+    void DrawLegend(ImDrawList* dl, bool copperMode) const;
+
+    // The Copper mark nearest `pos`, within a few pixels: marks are a colour clock wide and a line
+    // tall, a pixel or two at picture scale, too small to hit exactly. Returns its trace event
+    // index (-1 for none), its beam position and its screen rect.
+    int NearestCopperMark(ImVec2 pos, ImVec2 rasterMin, ImVec2 rasterMax, int& outCC, int& outLine,
+                          ImVec2& outMin, ImVec2& outMax) const;
+
     // The checkpoints layer: drawn, not rasterised, so each line can carry its name.
     void DrawCheckpoints(ImDrawList* dl, ImVec2 rasterMin, ImVec2 rasterMax);
     void CheckpointTooltipLines(int line);

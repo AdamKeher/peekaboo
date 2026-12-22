@@ -175,8 +175,7 @@ bridge sends `notifications/tools/list_changed`.
   `add_disk_breakpoint` / `remove_disk_breakpoint` trap a transfer as it starts, so a disk write
   halts on the instruction that caused it; `access`/`track`/`cyl`/`side`/`addrLo`/`addrHi` are
   evaluated when DSKLEN is written, while a `sector` filter needs the MFM headers and so halts at
-  transfer completion instead (the log still reports the arming PC). Needs the emulator running
-  and a core built from PuAE >= 1.19.0 (`scripts/build_puae`).
+  transfer completion instead (the log still reports the arming PC). Needs the emulator running.
 - **CD32 drive:** `get_cd_trace` (the Akiko commands, newest last: the bytes sent and the reply,
   with the emulated time of each stage - accepted, executed, replied and, for a data read, the
   first sector DMA'd - and the sectors or TOC entries it delivered; `clear` empties it). Needs

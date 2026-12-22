@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
+#include <cstring>
 #include <fstream>
 #include <set>
 
@@ -255,59 +257,99 @@ HardfileInspector::GunzipResult HardfileInspector::Gunzip(const std::filesystem:
 {
     out.clear();
     error.clear();
-#ifdef _WIN32
-    gzFile file = gzopen_w(path.wstring().c_str(), "rb");
-#else
-    gzFile file = gzopen(path.string().c_str(), "rb");
-#endif
+    std::ifstream file(path, std::ios::binary);
     if (!file)
         return GunzipResult::CannotOpen;
+    std::vector<uint8_t> input(1 << 20);
     std::vector<uint8_t> chunk(1 << 20);
+    bool eof = false; // nothing more comes: the end, or a read error
+    const auto read = [&](uint8_t* to, size_t size) {
+        file.read(reinterpret_cast<char*>(to), static_cast<std::streamsize>(size));
+        const auto got = static_cast<size_t>(file.gcount());
+        if (!file)
+            eof = true;
+        return got;
+    };
+    size_t avail = read(input.data(), input.size());
+
+    // Not gzip at all: read as it is, as zlib's gzread reads such a file.
+    if (avail < 2 || input[0] != 0x1F || input[1] != 0x8B) {
+        for (;;) {
+            if (out.size() + avail > maxBytes) {
+                out.clear();
+                return GunzipResult::TooLarge;
+            }
+            const auto end = input.begin() + static_cast<std::ptrdiff_t>(avail);
+            out.insert(out.end(), input.begin(), end);
+            if (eof)
+                break;
+            avail = read(input.data(), input.size());
+        }
+        if (file.bad()) {
+            out.clear();
+            error = "the file could not be read";
+            return GunzipResult::Damaged;
+        }
+        return GunzipResult::Ok;
+    }
+
+    // Member by member, as gunzip reads them: gzip allows members one after another (cat a.gz
+    // b.gz, bgzip's BGZF blocks), each with its own trailer - the CRC-32 and size (mod 2^32) of
+    // what it holds - which zlib checks as the member ends. What follows the last member and is
+    // not another one (zero padding) is ignored, as gunzip and gzread ignore it. A file that ends
+    // inside a member is cut short.
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        error = "zlib could not start";
+        return GunzipResult::Damaged;
+    }
+    zs.next_in = input.data();
+    zs.avail_in = static_cast<uInt>(avail);
     GunzipResult result = GunzipResult::Ok;
     for (;;) {
-        const int n = gzread(file, chunk.data(), static_cast<unsigned>(chunk.size()));
-        if (n == 0)
-            break;
-        if (n < 0) {
-            result = GunzipResult::Damaged;
-            break;
+        if (zs.avail_in == 0 && !eof) {
+            zs.next_in = input.data();
+            zs.avail_in = static_cast<uInt>(read(input.data(), input.size()));
         }
-        if (out.size() + static_cast<size_t>(n) > maxBytes) {
+        zs.next_out = chunk.data();
+        zs.avail_out = static_cast<uInt>(chunk.size());
+        const int rc = inflate(&zs, Z_NO_FLUSH);
+        const size_t produced = chunk.size() - zs.avail_out;
+        if (out.size() + produced > maxBytes) {
             result = GunzipResult::TooLarge;
             break;
         }
-        out.insert(out.end(), chunk.begin(), chunk.begin() + n);
-    }
-    int code = Z_OK;
-    const char* message = gzerror(file, &code);
-    if (result == GunzipResult::Damaged || (result == GunzipResult::Ok && code != Z_OK))
-        error = message && *message ? message : "corrupt data";
-    if (!error.empty())
-        result = GunzipResult::Damaged;
-    const bool gzip = !gzdirect(file); // not gzip at all: zlib read the file as it is
-    gzclose(file);
-    // A stream cut short reads to where it stops and then ends with no error from zlib. The
-    // trailer says what the whole image was: its CRC-32 and its size (mod 2^32), in the file's
-    // last eight bytes - which, in a cut file, are compressed data instead.
-    if (result == GunzipResult::Ok && gzip) {
-        uint8_t trailer[8] = {};
-        std::ifstream in(path, std::ios::binary);
-        in.seekg(-8, std::ios::end);
-        in.read(reinterpret_cast<char*>(trailer), sizeof trailer);
-        const auto le32 = [&](int at) {
-            return uint32_t(trailer[at]) | uint32_t(trailer[at + 1]) << 8 |
-                   uint32_t(trailer[at + 2]) << 16 | uint32_t(trailer[at + 3]) << 24;
-        };
-        uLong crc = crc32(0L, Z_NULL, 0);
-        for (size_t at = 0; at < out.size(); at += 1u << 30)
-            crc = crc32(crc, out.data() + at,
-                        static_cast<uInt>(std::min<size_t>(out.size() - at, 1u << 30)));
-        if (!in || le32(0) != static_cast<uint32_t>(crc) ||
-            le32(4) != static_cast<uint32_t>(out.size())) {
-            result = GunzipResult::Damaged;
-            error = "the image is shorter than the file says (cut short, or corrupt)";
+        out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(produced));
+        if (rc == Z_OK)
+            continue; // progress; more to come
+        if (rc == Z_STREAM_END) {
+            // Another member starts with the magic. Fewer than two bytes left: read on behind
+            // them to see.
+            if (zs.avail_in < 2 && !eof) {
+                const size_t kept = zs.avail_in;
+                std::memmove(input.data(), zs.next_in, kept);
+                const size_t more = read(input.data() + kept, input.size() - kept);
+                zs.next_in = input.data();
+                zs.avail_in = static_cast<uInt>(kept + more);
+            }
+            if (zs.avail_in >= 2 && zs.next_in[0] == 0x1F && zs.next_in[1] == 0x8B) {
+                if (inflateReset(&zs) != Z_OK) {
+                    result = GunzipResult::Damaged;
+                    error = "corrupt data";
+                    break;
+                }
+                continue;
+            }
+            break;
         }
+        result = GunzipResult::Damaged;
+        if (rc == Z_BUF_ERROR && zs.avail_in == 0 && eof)
+            error = "the image is shorter than the file says (cut short, or corrupt)";
+        else
+            error = zs.msg && *zs.msg ? zs.msg : "corrupt data";
+        break;
     }
+    inflateEnd(&zs);
     if (result != GunzipResult::Ok)
         out.clear();
     return result;

@@ -21,11 +21,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 std::vector<uint8_t> ReadAll(const std::filesystem::path& path)
@@ -95,7 +95,7 @@ TEST(AviCapture, RecordsARunningMachineToAPlayableFile)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const auto path = OutputPath("machine.avi");
     std::string error;
@@ -152,7 +152,7 @@ TEST(AviCapture, StoppingTheMachineClosesTheFile)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const auto path = OutputPath("interrupted.avi");
     std::string error;
@@ -183,7 +183,7 @@ TEST(AviCapture, ZmbvRecordsTheMachineAtAFractionOfTheSize)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const auto path = OutputPath("machine-zmbv.avi");
     adm::AmigaEmulator::VideoCaptureOptions options;
@@ -220,7 +220,7 @@ TEST(AviCapture, FfmpegCaptureFinishesInTheBackgroundAndSaysWhereItSaved)
         GTEST_SKIP() << tools.UnavailableReason(adm::core::VideoCaptureCodec::H264);
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const auto requested = OutputPath("machine-h264.avi"); // the codec decides the extension
     const auto expected = OutputPath("machine-h264.mp4");
@@ -271,7 +271,7 @@ TEST(AviCapture, TheSizeQuotedBeforeRecordingIsTheSizeRecorded)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     int w = 0, h = 0, srcW = 0, srcH = 0;
     ASSERT_TRUE(emulator->GetVideoCaptureSize(w, h, srcW, srcH));

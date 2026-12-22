@@ -205,6 +205,20 @@ public:
             bool operator==(const BitplanePrefs&) const = default;
         };
 
+        // Debugger -> Bitplanes window: which tab, and the Display tab's settings (the Decoder
+        // tab's are BitplanePrefs).
+        struct BitplaneDisplayPrefs
+        {
+            int tab = 0; // 0 Display, 1 Decoder
+            bool palette = true;
+            bool fitToWindow = true;
+            float zoom = 1.0f;
+            bool lockAspect = false;
+            bool magnifier = true;
+
+            bool operator==(const BitplaneDisplayPrefs&) const = default;
+        };
+
         // Debugger -> Audio window. channelMask is deliberately persisted: leaving a voice
         // muted across a restart and forgetting why is a worse surprise than losing the setting.
         struct AudioPrefs
@@ -295,8 +309,6 @@ public:
         struct BlitOverlayPrefs
         {
             bool enabled = false;
-            bool useProvenance = true;
-            bool outlineAll = false;
             float opacity = 0.65f;
             int decayFrames = 5;
         };
@@ -389,6 +401,7 @@ public:
         SourcePrefs source;
 
         BitplanePrefs bitplanes;
+        BitplaneDisplayPrefs bitplaneDisplay;
         bool showDebugAudio = false;
         AudioPrefs audio;
         bool showBartmanBitmaps = false;
@@ -421,6 +434,7 @@ public:
         std::vector<std::string> exocetTrustedKits;
         bool showBlitterMinterm = false;
         bool showDmaStats = false;
+        bool showCpuWaitsWindow = false;
         bool showFrameScrubber = false;
         int frameScrubberUnit = 0; // 0=%, 1=µs, 2=Cycles, 3=Rasterlines
         bool frameScrubberShowInstrNumbers = true;
@@ -758,6 +772,11 @@ public:
         m_prefs.bitplanes = settings;
         Save();
     }
+    void SetBitplaneDisplaySettings(const Preferences::BitplaneDisplayPrefs& settings)
+    {
+        m_prefs.bitplaneDisplay = settings;
+        Save();
+    }
     void SetShowDebugAudio(bool show)
     {
         m_prefs.showDebugAudio = show;
@@ -924,6 +943,11 @@ public:
     void SetShowDmaStats(bool show)
     {
         m_prefs.showDmaStats = show;
+        Save();
+    }
+    void SetShowCpuWaitsWindow(bool show)
+    {
+        m_prefs.showCpuWaitsWindow = show;
         Save();
     }
     void SetShowFrameScrubber(bool show)
@@ -1418,8 +1442,8 @@ private:
         j["showDebugBitplanes"] = m_prefs.showDebugBitplanes;
         const auto& bo = m_prefs.blitOverlay;
         j["blitOverlay"] = {
-            {"enabled", bo.enabled},         {"useProvenance", bo.useProvenance},
-            {"outlineAll", bo.outlineAll},   {"opacity", bo.opacity},
+            {"enabled", bo.enabled},
+            {"opacity", bo.opacity},
             {"decayFrames", bo.decayFrames},
         };
         j["captureBlitDestData"] = m_prefs.captureBlitDestData;
@@ -1482,6 +1506,14 @@ private:
             {"fitToWindow", b.fitToWindow},
             {"showInspector", b.showInspector},
         };
+        const auto& bd = m_prefs.bitplaneDisplay;
+        auto& jbd = j["bitplaneDisplay"];
+        jbd["tab"] = bd.tab;
+        jbd["palette"] = bd.palette;
+        jbd["fitToWindow"] = bd.fitToWindow;
+        jbd["zoom"] = bd.zoom;
+        jbd["lockAspect"] = bd.lockAspect;
+        jbd["magnifier"] = bd.magnifier;
         j["showDebugAudio"] = m_prefs.showDebugAudio;
         const auto& au = m_prefs.audio;
         j["audio"] = {
@@ -1516,6 +1548,7 @@ private:
         j["exocetTrustedKits"] = m_prefs.exocetTrustedKits;
         j["showBlitterMinterm"] = m_prefs.showBlitterMinterm;
         j["showDmaStats"] = m_prefs.showDmaStats;
+        j["showCpuWaitsWindow"] = m_prefs.showCpuWaitsWindow;
         j["showFrameScrubber"] = m_prefs.showFrameScrubber;
         j["frameScrubberUnit"] = m_prefs.frameScrubberUnit;
         j["frameScrubberShowInstrNumbers"] = m_prefs.frameScrubberShowInstrNumbers;
@@ -1671,6 +1704,9 @@ private:
                     jsonread::ReadIf(j, "maximized", m_prefs.maximized);
                     jsonread::ReadIf(j, "gwDriveIndex", m_prefs.gwDriveIndex);
                     jsonread::ReadIf(j, "gwFormatIndex", m_prefs.gwFormatIndex);
+                    // indices into the Floppy Disk window's two-entry tables (APP-07)
+                    m_prefs.gwDriveIndex = std::clamp(m_prefs.gwDriveIndex, 0, 1);
+                    m_prefs.gwFormatIndex = std::clamp(m_prefs.gwFormatIndex, 0, 1);
                     jsonread::ReadIf(j, "gwVerify", m_prefs.gwVerify);
                     jsonread::ReadIf(j, "gwPreErase", m_prefs.gwPreErase);
                     jsonread::ReadIf(j, "gwEraseEmpty", m_prefs.gwEraseEmpty);
@@ -1769,8 +1805,6 @@ private:
                         const auto& b = j["blitOverlay"];
                         auto& bo = m_prefs.blitOverlay;
                         jsonread::ReadIf(b, "enabled", bo.enabled);
-                        jsonread::ReadIf(b, "useProvenance", bo.useProvenance);
-                        jsonread::ReadIf(b, "outlineAll", bo.outlineAll);
                         if (jsonread::ReadIf(b, "opacity", bo.opacity))
                             bo.opacity = std::clamp(bo.opacity, 0.0f, 1.0f);
                         // 30 is blitvis::kMaxDecayFrames, hardcoded rather than included: this
@@ -1866,6 +1900,16 @@ private:
                         jsonread::ReadIf(jb, "fitToWindow", b.fitToWindow);
                         jsonread::ReadIf(jb, "showInspector", b.showInspector);
                     }
+                    if (j.contains("bitplaneDisplay") && j["bitplaneDisplay"].is_object()) {
+                        const auto& jd = j["bitplaneDisplay"];
+                        auto& bd = m_prefs.bitplaneDisplay;
+                        jsonread::ReadIf(jd, "tab", bd.tab);
+                        jsonread::ReadIf(jd, "palette", bd.palette);
+                        jsonread::ReadIf(jd, "fitToWindow", bd.fitToWindow);
+                        jsonread::ReadIf(jd, "zoom", bd.zoom);
+                        jsonread::ReadIf(jd, "lockAspect", bd.lockAspect);
+                        jsonread::ReadIf(jd, "magnifier", bd.magnifier);
+                    }
                     jsonread::ReadIf(j, "showDebugAudio", m_prefs.showDebugAudio);
                     if (j.contains("audio") && j["audio"].is_object()) {
                         const auto& ja = j["audio"];
@@ -1916,6 +1960,7 @@ private:
                     }
                     jsonread::ReadIf(j, "showBlitterMinterm", m_prefs.showBlitterMinterm);
                     jsonread::ReadIf(j, "showDmaStats", m_prefs.showDmaStats);
+                    jsonread::ReadIf(j, "showCpuWaitsWindow", m_prefs.showCpuWaitsWindow);
                     jsonread::ReadIf(j, "showFrameScrubber", m_prefs.showFrameScrubber);
                     jsonread::ReadIf(j, "frameScrubberUnit", m_prefs.frameScrubberUnit);
                     jsonread::ReadIf(j, "frameScrubberShowInstrNumbers",

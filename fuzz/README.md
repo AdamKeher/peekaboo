@@ -37,7 +37,7 @@ built two ways:
 | `elf_vars` | `DebugVariables`: locals, globals, `Evaluate` | ELF |
 | `elf_hunk_map` | `ElfHunkMap`: build, relocate, translate | u32 ELF size + ELF + hunk exe |
 | `uss` | `ParseUssState`, `RewriteUssRomPaths` | WinUAE state |
-| `uae_savestate` | `ExtractCustomRegisters`, `ExtractRamRegions` | libretro state |
+| `uae_savestate` | `ExtractRamRegions` | the core's state (PKWS), or a WinUAE stream |
 | `frame_history` | `FrameHistory::Deserialize`, frame rebuilds | framehistory.bin |
 | `peek_session` | `SessionSerializer::Read` | entries `[name\0][u32 len][bytes]`, zipped by the target |
 | `scenario` | `ScenarioFile::Deserialize` | .pkscn |

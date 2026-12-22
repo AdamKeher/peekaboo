@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/core/EmulatorStateOps.h"
 #include "../src/core/EmulatorStateStore.h"
 
 using adm::core::EmulatorStateStore;
@@ -260,4 +261,23 @@ TEST_F(EmulatorStateStoreTest, SlotNamesAreReservedNames)
     EXPECT_EQ(EmulatorStateStore::SlotOf("slot10"), 0);
     EXPECT_EQ(EmulatorStateStore::SlotOf("boot"), 0);
     EXPECT_TRUE(EmulatorStateStore::IsValidName(EmulatorStateStore::SlotName(5)));
+}
+
+// Phase 5 F3: what the PuAE core wrote. Its states are a bare UAE savestate stream ("ASF "
+// first), the WinUAE core's start "PKWS"; its versions are 1.x, the WinUAE core's 2.0 and on.
+TEST(PuaeState, TheCheckKnowsPuaesStatesAndVersions)
+{
+    using adm::core::IsPuaeCoreVersion;
+    using adm::core::IsPuaeState;
+    EXPECT_TRUE(IsPuaeState({'A', 'S', 'F', ' ', 0, 0, 0, 0x26}));
+    EXPECT_FALSE(IsPuaeState({'P', 'K', 'W', 'S', 6, 0, 0, 0}));
+    EXPECT_FALSE(IsPuaeState({'A', 'S', 'F'}));
+    EXPECT_FALSE(IsPuaeState({}));
+    EXPECT_TRUE(IsPuaeCoreVersion("1.140.2+2b0ed42"));
+    EXPECT_TRUE(IsPuaeCoreVersion("1.80.0+2b0ed42"));
+    EXPECT_FALSE(IsPuaeCoreVersion("2.0.0+winuae-6.1.0-fc5fc9c"));
+    EXPECT_FALSE(IsPuaeCoreVersion("2.0.0-dev+winuae-6.1.0-fc5fc9c"));
+    EXPECT_FALSE(IsPuaeCoreVersion("10.0.0"));
+    EXPECT_FALSE(IsPuaeCoreVersion(""));
+    EXPECT_NE(std::string(adm::core::kPuaeStateRefusal).find("PuAE"), std::string::npos);
 }

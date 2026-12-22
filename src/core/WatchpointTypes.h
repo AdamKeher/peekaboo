@@ -58,17 +58,20 @@ struct WatchCondition
     {
         return std::find(ignoreAddrs.begin(), ignoreAddrs.end(), addr) != ignoreAddrs.end();
     }
-    // The span the core has to watch for an address pattern: every 24-bit address that can
-    // match it, [lo, hi] inclusive. The pattern itself then filters each access.
-    [[nodiscard]] std::pair<uint32_t, uint32_t> MaskedSpan(uint32_t addr) const
+    // The span the core has to watch for an address pattern: every address that can match it on
+    // a machine with `addressBits` address lines (24, or 32 for a 68020 or better with 32-bit
+    // addressing), [lo, hi] inclusive. The pattern itself then filters each access.
+    [[nodiscard]] std::pair<uint32_t, uint32_t> MaskedSpan(uint32_t addr,
+                                                           int addressBits = 24) const
     {
-        const uint32_t lo = addr & addrMask & 0x00FFFFFFu;
-        return {lo, lo | (~addrMask & 0x00FFFFFFu)};
+        const uint32_t space = addressBits >= 32 ? 0xFFFFFFFFu : 0x00FFFFFFu;
+        const uint32_t lo = addr & addrMask & space;
+        return {lo, lo | (~addrMask & space)};
     }
 };
 
-// What adm_memwatch_set_ext() takes for one slot. Flag values match ADM_MWX_* in
-// patches/series/1440-memwatch-conditions.patch.
+// What a watchpoint slot's conditions are. Flag values are PKC_WATCH_*'s (AmigaEmulator's
+// SetMemwatchExt asserts it).
 struct MemwatchExt
 {
     static constexpr uint32_t kValue = 0x01;
@@ -176,6 +179,10 @@ struct WatchpointSpec
     bool oneShot = false;
     // Old value, access width, address pattern, value mask, changed-only, ignored addresses.
     WatchCondition cond;
+    // The console command that set it and keeps track of it ("TRAIN"); empty otherwise. Listed
+    // back unchanged, so the command finds its own watch by this, not by a slot that another
+    // watch may hold since. Not saved in a session.
+    std::string tag;
 
     // "r", "w", "rw", "x", "rwx", ... in the order read/write/exec. Empty if nothing is set.
     std::string AccessString() const

@@ -28,8 +28,9 @@ constexpr int kMaxScrollPages = 64;
 
 } // namespace
 
-HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations)
-    : m_headless(headless), m_annotations(annotations),
+HeadlessConsole::HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations,
+                                 DocumentLoader loadDocument)
+    : m_headless(headless), m_annotations(annotations), m_loadDocument(std::move(loadDocument)),
       m_disassembler([headless](uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
                                 uint32_t& nextPc) {
           return headless->Machine().Emulator().Disassemble(pc, mnemo, mnemoSz, hex, hexSz, nextPc);
@@ -156,9 +157,11 @@ void HeadlessConsole::BuildInterpreter()
     };
     host.customRegDesc = [this](uint32_t offset) { return CustomRegisterDescription(offset); };
 
-    host.loadDocument = [headless](const std::string& path, bool /*force*/) -> bool {
-        std::string error;
-        if (headless->LoadDocument(path, error))
+    // The one load path: a .uss is a machine to restore, and the disk tools, the debug info and
+    // the Exocet pack follow the document, as after the load_document tool.
+    host.loadDocument = [this](const std::string& path, bool /*force*/) -> bool {
+        std::string error = "no document loader";
+        if (m_loadDocument && m_loadDocument(path, error))
             return true;
         core::Logger::Error("Console: {}", error);
         return false;

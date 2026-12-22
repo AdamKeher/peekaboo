@@ -45,8 +45,9 @@ uint32_t Catches::ResolveJumpSlot(const exec::Readers& r, uint32_t slot)
 std::string Catches::CatchAlert(bool on)
 {
     if (!on) {
-        if (m_alertPc && m_bps)
-            m_bps->RemoveEntryAt(m_alertPc, "PC");
+        if (m_alertStop && m_bps)
+            m_bps->RemoveOwnedStop(m_alertStop);
+        m_alertStop = 0;
         m_alertPc = 0;
         return {};
     }
@@ -60,8 +61,10 @@ std::string Catches::CatchAlert(bool on)
     if (!execBase)
         return "no ExecBase yet: boot the OS first";
     const uint32_t pc = ResolveJumpSlot(r, *execBase - static_cast<uint32_t>(-kLvoAlert));
-    if (!m_bps->AddBreakpointAt(pc, "PC"))
-        return fmt::format("could not set a breakpoint at ${:08X} (one is already there?)", pc);
+    const int stop = m_bps->AddOwnedBreakpoint(pc, "CATCHALERT");
+    if (!stop)
+        return fmt::format("could not set a breakpoint at ${:08X}: {}", pc, m_bps->LastAddError());
+    m_alertStop = stop;
     m_alertPc = pc;
     m_alertHits = 0;
     return {};
@@ -72,16 +75,20 @@ std::string Catches::EnsureAddTaskBreakpoint(const exec::Readers& r, uint32_t ex
     if (m_addTaskPc)
         return {};
     const uint32_t pc = ResolveJumpSlot(r, execBase - static_cast<uint32_t>(-kLvoAddTask));
-    if (!m_bps->AddBreakpointAt(pc, "PC"))
-        return fmt::format("could not set a breakpoint on AddTask at ${:08X}", pc);
+    const int stop = m_bps->AddOwnedBreakpoint(pc, "CATCHTASK");
+    if (!stop)
+        return fmt::format("could not set a breakpoint on AddTask at ${:08X}: {}", pc,
+                           m_bps->LastAddError());
+    m_addTaskStop = stop;
     m_addTaskPc = pc;
     return {};
 }
 
 void Catches::DropAddTaskBreakpoint()
 {
-    if (m_addTaskPc && m_bps)
-        m_bps->RemoveEntryAt(m_addTaskPc, "PC");
+    if (m_addTaskStop && m_bps)
+        m_bps->RemoveOwnedStop(m_addTaskStop);
+    m_addTaskStop = 0;
     m_addTaskPc = 0;
 }
 
@@ -99,27 +106,27 @@ std::string Catches::ArmTaskWatch(TaskCatch& c)
     std::string err;
     // Two catches on tasks that share a low word share one watch.
     for (const auto& o : m_tasks)
-        if (&o != &c && o.watchSlot >= 0 && (o.task & 0xFFFFu) == (c.task & 0xFFFFu)) {
-            c.watchSlot = o.watchSlot;
+        if (&o != &c && o.watch != 0 && (o.task & 0xFFFFu) == (c.task & 0xFFFFu)) {
+            c.watch = o.watch;
             return {};
         }
-    const int slot = m_bps->AddWatchpoint(spec, err);
-    if (slot < 0)
+    const int watch = m_bps->AddOwnedWatchpoint(spec, "CATCHTASK", err);
+    if (!watch)
         return err.empty() ? "could not set the ThisTask watch" : err;
-    c.watchSlot = slot;
+    c.watch = watch;
     return {};
 }
 
 void Catches::DisarmTaskWatch(TaskCatch& c)
 {
-    if (c.watchSlot < 0)
+    if (c.watch == 0)
         return;
     const bool shared = std::any_of(m_tasks.begin(), m_tasks.end(), [&](const TaskCatch& o) {
-        return &o != &c && o.watchSlot == c.watchSlot;
+        return &o != &c && o.watch == c.watch;
     });
     if (!shared && m_bps)
-        m_bps->RemoveWatchpointSlot(c.watchSlot);
-    c.watchSlot = -1;
+        m_bps->RemoveOwnedStop(c.watch);
+    c.watch = 0;
 }
 
 std::string Catches::CatchTask(const std::string& name, int* outId)
@@ -222,9 +229,8 @@ Catches::Outcome Catches::OnBreak()
     const auto r = MakeEmulatorExecReaders(emu);
     if (m_addTaskPc && cpu.pc == m_addTaskPc) {
         // A task being added: if it is one being waited for, watch for it now. AddTask itself
-        // is never the stop.
-        o.ours = true;
-        o.resume = true;
+        // is never the stop - unless the user has a breakpoint of their own there: then it is
+        // theirs, and shown.
         const uint32_t task = cpu.a[1];
         const std::string name = TaskName(r, task);
         if (!m_execBase)
@@ -236,6 +242,10 @@ Catches::Outcome Catches::OnBreak()
                 c.task = task;
                 ArmTaskWatch(c);
             }
+        if (m_bps && m_bps->UserBreakpointAt(cpu.pc))
+            return o;
+        o.ours = true;
+        o.resume = true;
         return o;
     }
 
@@ -244,13 +254,13 @@ Catches::Outcome Catches::OnBreak()
     if (m_execBase && emu->GetLastMemwatchHit(wh) && wh.addr >= thisTask &&
         wh.addr < thisTask + 4) {
         const bool watching = std::any_of(m_tasks.begin(), m_tasks.end(),
-                                          [](const TaskCatch& c) { return c.watchSlot >= 0; });
+                                          [](const TaskCatch& c) { return c.watch != 0; });
         if (!watching)
             return o;
         o.ours = true;
         const uint32_t current = r.Long(thisTask);
         for (auto& c : m_tasks) {
-            if (c.watchSlot < 0 || c.task != current)
+            if (c.watch == 0 || c.task != current)
                 continue;
             if (!EqualsNoCase(TaskName(r, current), c.name)) {
                 // The task ended and something else now lives at its address.
@@ -265,7 +275,13 @@ Catches::Outcome Catches::OnBreak()
             m_lastBanner = o.banner;
             return o;
         }
-        o.resume = true; // another task whose address shares the low word
+        // Another task whose address shares the low word: run on, unless a watchpoint of the
+        // user's covers the write too - then the stop is theirs.
+        if (m_bps && m_bps->UserWatchCovers(wh.addr, wh.size, wh.rwi)) {
+            o.ours = false;
+            return o;
+        }
+        o.resume = true;
     }
     return o;
 }

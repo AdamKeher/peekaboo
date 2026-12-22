@@ -387,11 +387,11 @@ TEST(SystemFiles, EncryptedRomsAreFoundByTheirHeader)
 // --- With the real core ----------------------------------------------------------------------
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 std::unique_ptr<adm::AmigaEmulator> LoadCoreOnly()

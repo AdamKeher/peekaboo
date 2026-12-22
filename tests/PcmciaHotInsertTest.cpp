@@ -20,17 +20,21 @@
 // where the Amiga sees them: the card's attribute memory (its CIS) at $A00000 and an SRAM card's
 // common memory at $600000. The A1200 without Fast RAM, because the 8 MB Zorro II board of the
 // usual preset covers $600000, on the real machine too (that case has its own test).
+//
+// The WinUAE core's gayle.cpp accessor block does what PuAE's 1720 patch did.
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 using Kind = adm::AmigaEmulator::PcmciaCardKind;
+
+#define PCMCIA_TEST(name) TEST(PcmciaHotInsert, name)
 
 constexpr uint32_t kCommon = 0x600000;    // an SRAM card's memory
 constexpr uint32_t kAttribute = 0xA00000; // every card's CIS
@@ -46,7 +50,9 @@ void RunFrames(adm::AmigaEmulator& emu, int frames)
 std::unique_ptr<adm::AmigaEmulator> Boot(adm::AmigaModel model)
 {
     const auto systemDirectory = std::filesystem::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
+    auto corePath = systemDirectory / kCoreName;
+    if (const char* env = std::getenv("PEEKABOO_TEST_WINUAE_CORE"); env && *env)
+        corePath = std::filesystem::u8path(env);
     if (!std::filesystem::is_regular_file(corePath))
         return nullptr;
     auto emulator = std::make_unique<adm::AmigaEmulator>();
@@ -149,11 +155,11 @@ bool HasCardMemory(const std::vector<ExecMemory>& list, uint32_t upper)
 #define BOOT_OR_SKIP(emu, model)                                                                   \
     auto emu = Boot(model);                                                                        \
     if (!emu)                                                                                      \
-    GTEST_SKIP() << "no PuAE 1.135.0 core, or no Kickstart for the model, under emulation/"
+    GTEST_SKIP() << "no core, or no Kickstart for the model, under emulation/"
 
 } // namespace
 
-TEST(PcmciaHotInsert, AnA500HasNoSlot)
+PCMCIA_TEST(AnA500HasNoSlot)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A500);
     EXPECT_FALSE(emu->GetPcmciaStatus().hasSlot);
@@ -165,7 +171,7 @@ TEST(PcmciaHotInsert, AnA500HasNoSlot)
     EXPECT_FALSE(emu->EjectPcmciaCard(error));
 }
 
-TEST(PcmciaHotInsert, AnSramCardGoesInAndItsWritesComeOutWithIt)
+PCMCIA_TEST(AnSramCardGoesInAndItsWritesComeOutWithIt)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     auto st = emu->GetPcmciaStatus();
@@ -211,7 +217,7 @@ TEST(PcmciaHotInsert, AnSramCardGoesInAndItsWritesComeOutWithIt)
     EXPECT_TRUE(std::filesystem::remove(image, ec)) << ec.message();
 }
 
-TEST(PcmciaHotInsert, AWriteProtectedCardKeepsItsImage)
+PCMCIA_TEST(AWriteProtectedCardKeepsItsImage)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     const auto image = Scratch("protected.sram");
@@ -227,7 +233,7 @@ TEST(PcmciaHotInsert, AWriteProtectedCardKeepsItsImage)
     EXPECT_EQ(ReadFile(image).at(0x10), 0);
 }
 
-TEST(PcmciaHotInsert, ACompactFlashCardGoesInAndComesOut)
+PCMCIA_TEST(ACompactFlashCardGoesInAndComesOut)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     const auto image = Scratch("card.hdf");
@@ -247,7 +253,7 @@ TEST(PcmciaHotInsert, ACompactFlashCardGoesInAndComesOut)
     EXPECT_TRUE(std::filesystem::remove(image, ec)) << ec.message();
 }
 
-TEST(PcmciaHotInsert, ASwapLeavesTheSlotEmptyForASecond)
+PCMCIA_TEST(ASwapLeavesTheSlotEmptyForASecond)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     const auto sram = Scratch("swap.sram");
@@ -271,7 +277,7 @@ TEST(PcmciaHotInsert, ASwapLeavesTheSlotEmptyForASecond)
     EXPECT_EQ(st.image, cf);
 }
 
-TEST(PcmciaHotInsert, ACardStaysInAcrossAReset)
+PCMCIA_TEST(ACardStaysInAcrossAReset)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     const auto image = Scratch("reset.sram");
@@ -290,7 +296,7 @@ TEST(PcmciaHotInsert, ACardStaysInAcrossAReset)
     EXPECT_EQ(ReadByte(*emu, kCommon), 'R');
 }
 
-TEST(PcmciaHotInsert, ACardStaysInAcrossAColdBoot)
+PCMCIA_TEST(ACardStaysInAcrossAColdBoot)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     const auto image = Scratch("cold.sram");
@@ -306,7 +312,7 @@ TEST(PcmciaHotInsert, ACardStaysInAcrossAColdBoot)
     EXPECT_EQ(ReadByte(*emu, kAttribute), kCistplDevice);
 }
 
-TEST(PcmciaHotInsert, EightMegabytesOfFastRamHideAnSramCard)
+PCMCIA_TEST(EightMegabytesOfFastRamHideAnSramCard)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200); // 8 MB of Zorro II Fast RAM at $200000
     const auto image = Scratch("hidden.sram");
@@ -320,7 +326,7 @@ TEST(PcmciaHotInsert, EightMegabytesOfFastRamHideAnSramCard)
     EXPECT_EQ(ReadByte(*emu, kAttribute), kCistplDevice); // the card is there all the same
 }
 
-TEST(PcmciaHotInsert, AnImageThatIsNotACardIsRefused)
+PCMCIA_TEST(AnImageThatIsNotACardIsRefused)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     std::string error;
@@ -355,7 +361,7 @@ TEST(PcmciaHotInsert, ABlankSramCardIsZeros)
 
 // Kickstart, finding a blank SRAM card in the slot as it starts, adds it as Fast RAM - and sets
 // Gayle to reset the machine when that card comes out, so taking it out reboots without it.
-TEST(PcmciaHotInsert, KickstartTakesABlankCardAsFastRamAndRebootsWhenItGoes)
+PCMCIA_TEST(KickstartTakesABlankCardAsFastRamAndRebootsWhenItGoes)
 {
     BOOT_OR_SKIP(emu, adm::AmigaModel::A1200OG);
     EXPECT_FALSE(HasCardMemory(ExecMemoryList(*emu), kCommon + 0x100000));

@@ -40,6 +40,7 @@
 #include "DisplayMasks.h"
 #include "ExocetBlock.h"
 #include "FaultInjection.h"
+#include "FrameColourCount.h"
 #include "FrameDigest.h"
 #include "FrameInput.h"
 #include "FrameTiming.h"
@@ -52,6 +53,9 @@
 #include "TimeTravel.h"
 #include "WatchpointTypes.h"
 #include "WaveformTypes.h"
+#include "coreapi/CoreApi.h"
+#include "coreapi/CoreLoader.h"
+#include "coreapi/NativeMachine.h"
 
 // Forward declare ImGui/OpenGL types to avoid heavy include dependencies in header
 typedef unsigned int GLuint;
@@ -173,41 +177,6 @@ enum retro_pixel_format {
 #define RETRO_DEVICE_ID_JOYPAD_L3     14
 #define RETRO_DEVICE_ID_JOYPAD_R3     15
 
-// Libretro keyboard callback
-typedef void (*retro_keyboard_event_t)(bool down, unsigned keycode, uint32_t character,
-                                       uint16_t key_modifiers);
-
-// Libretro callback types
-typedef void (*retro_set_environment_t)(bool (*cb)(unsigned cmd, void* data));
-typedef void (*retro_set_video_refresh_t)(const void* data, unsigned width, unsigned height,
-                                          size_t pitch);
-typedef void (*retro_set_audio_sample_t)(int16_t left, int16_t right);
-typedef size_t (*retro_set_audio_sample_batch_t)(const int16_t* data, size_t frames);
-typedef void (*retro_set_input_poll_t)(void (*cb)());
-typedef void (*retro_set_input_state_t)(int16_t (*cb)(unsigned port, unsigned device,
-                                                      unsigned index, unsigned id));
-
-typedef void (*retro_init_t)();
-typedef void (*retro_deinit_t)();
-typedef unsigned (*retro_api_version_t)();
-typedef void (*retro_get_system_info_t)(struct retro_system_info* info);
-typedef void (*retro_get_system_av_info_t)(struct retro_system_av_info* info);
-typedef void (*retro_set_controller_port_device_t)(unsigned port, unsigned device);
-typedef void (*retro_reset_t)();
-typedef void (*retro_run_t)();
-typedef size_t (*retro_serialize_size_t)();
-typedef bool (*retro_serialize_t)(void* data, size_t size);
-typedef bool (*retro_unserialize_t)(const void* data, size_t size);
-typedef bool (*retro_cheat_reset_t)();
-typedef void (*retro_cheat_set_t)(unsigned index, bool enabled, const char* code);
-typedef bool (*retro_load_game_t)(const struct retro_game_info* game);
-typedef bool (*retro_load_game_special_t)(unsigned game_type, const struct retro_game_info* info,
-                                          size_t num_info);
-typedef void (*retro_unload_game_t)();
-typedef unsigned (*retro_get_region_t)();
-typedef void* (*retro_get_memory_data_t)(unsigned id);
-typedef size_t (*retro_get_memory_size_t)(unsigned id);
-
 // Hardware profiles for Amiga
 enum class AmigaModel {
     A500OG,   // Amiga 500 (v1.3, OCS, 0.5MB Chip)
@@ -257,22 +226,27 @@ public:
     static std::vector<uint8_t> CreateBootableADF(const std::vector<uint8_t>& exeData,
                                                   const std::string& filename);
 
-    // Default platform-specific path to the bundled PuAE core.
+    // Default platform-specific path to the bundled PuAE core, or the one SetDefaultCorePath
+    // gave (`--core <path>`: a native core such as the WinUAE fork, or another PuAE build).
     static std::string GetDefaultCorePath();
+    static void SetDefaultCorePath(const std::string& path);
 
     // Copies the default core to a unique temp file and returns its path. Loading a *distinct*
     // dylib file gives the second emulator instance its own copy of the core's C globals, which
     // is what makes running two independent emulators in one process possible. Returns "" on error.
     static std::string DuplicateCoreToTemp();
 
-    // Lightweight probe (dlopen + symbol check + dlclose, no retro_init) that verifies a core
-    // file is our patched PuAE fork — i.e. it exports the adm_* symbols the rest of the code
-    // dereferences unconditionally. Returns false and fills outError if the file is the wrong
-    // build. Used at startup to fail fast instead of crashing later on a missing symbol.
+    // Lightweight probe (dlopen + symbol check + dlclose, no create) that verifies a core file
+    // can be used: a native core speaks our ABI (the major the same, the minor no newer), a
+    // PuAE one is our patched fork with every adm_* export. Returns false and fills outError if
+    // the file is the wrong build. Used at startup to fail fast instead of failing later.
     static bool VerifyCore(const std::string& corePath, std::string& outError);
+    // A CD32's (cd32.nvr) or CDTV's (cdtv.nvr) NVRAM in `saveDir`. PuAE's file
+    // (puae_libretro.nvr, puae_libretro_cdtv.nvr) is copied to it first when it isn't there.
+    static std::filesystem::path NvramPath(const std::filesystem::path& saveDir, bool cdtv);
 
-    // Returns the version string from adm_get_version without a full retro_init.
-    // Returns "" if the core file cannot be opened or is missing the symbol.
+    // The version the core reports (a native core's PkcApi::version, PuAE's adm_get_version)
+    // without making one. Returns "" if the core file cannot be opened or has none.
     static std::string ProbeVersion(const std::string& corePath);
 
     // Core Management
@@ -292,6 +266,20 @@ public:
      */
     bool ReinitCore();
     bool IsCoreLoaded() const { return m_coreLoaded; }
+    // Moves each time a core is made in a fresh image of the library (LoadCore, and on the fork
+    // every new machine: ReinitCore). The new core holds none of what was set in the last one -
+    // stops, watch slots - and numbers its stops from 1 again: whoever keeps something in the
+    // core and sees this move sets it again (BreakpointModel).
+    uint64_t GetCoreImageGeneration() const { return m_coreImageGeneration; }
+    // The core has run in this image, so its machine is built: the fork builds it at the first
+    // run, and refuses PC and memory stops (and the rest that needs a machine) until then.
+    bool HasCoreImageRun() const { return m_image.machineBuilt; }
+    // Moves each time a state is put under the machine (LoadState): a saved state, a rewind, a
+    // replayed frame of the timeline. Whatever records the machine's own run (a scenario) knows
+    // by it that the run it was recording was replaced.
+    uint64_t GetStateRestoreCount() const { return m_stateRestoreCount; }
+    // Why the last start didn't give a machine (the core refused its configuration), or empty.
+    const std::string& GetStartError() const { return m_startError; }
     bool IsGameLoaded() const { return m_gameLoaded; }
     const std::string& GetCoreVersion() const { return m_coreVersionString; }
 
@@ -339,27 +327,13 @@ public:
     /// from EmulatorOptions.h, then the core's own declared default. Empty when nothing supplies
     /// it - which is exactly when RETRO_ENVIRONMENT_GET_VARIABLE answers false.
     std::string ResolveCoreVariable(const std::string& key) const;
-    /// What RETRO_ENVIRONMENT_GET_VARIABLE actually hands the core: ResolveCoreVariable(), with
-    /// Peekaboo's own values put in the core's words. The one so far is the freezer cartridge
-    /// "ar5", which the core is told is "file", with the ROM in assets/cartridges as the image.
-    std::string AnswerCoreVariable(const std::string& key) const;
-
-    /// What the loaded core declared for `key` in SET_VARIABLES: its own default and the full set
-    /// of values it will parse. Empty until a core has been loaded.
-    struct CoreOptionDeclaration
-    {
-        std::string defaultValue;
-        std::vector<std::string> values;
-    };
-    const std::unordered_map<std::string, CoreOptionDeclaration>& GetCoreOptionDeclarations() const
-    {
-        return m_coreOptionDeclarations;
-    }
 
     // UAE config file loading (.uae format from ./uae/configs/)
     bool LoadUaeConfig(const std::string& configPath);
     void ClearUaeConfig();
     bool HasUaeConfig() const { return !m_uaeConfigPath.empty(); }
+    // The .uae the user chose (the Configurations menu ticks it), not the generated one a CD
+    // machine, a CD image or a host mount boots from: empty unless they chose one.
     std::string GetUaeConfigName() const;
 
     // Execution
@@ -431,7 +405,6 @@ public:
      * re-insert it afterwards.
      */
     void HardReset();
-    void EjectDisk();
     void SetSpeedMultiplier(double multiplier) { m_speedMultiplier = multiplier; }
     // Restarts wall-clock pacing from now: the machine was not being advanced (paused, hidden),
     // so it owes no emulated time for the gap. Without this the first Update() after a pause ran
@@ -444,20 +417,30 @@ public:
         EndPushStream();
     }
     double GetSpeedMultiplier() const { return m_speedMultiplier; }
-    // The machine's own frame rate (50 Hz PAL, 60-ish NTSC), as the core reports it.
-    // Anything that steps frames by hand has to pace itself against this - Update()'s
-    // wall-clock accumulator is not in the loop for it.
+    // The machine's own frame rate (50 Hz PAL, 60-ish NTSC), as the core reported it when the
+    // machine was configured: what its crystal makes of a standard frame. Read it for "is this a
+    // PAL or an NTSC machine" (the colour clock) and for a fixed scale between frame numbers
+    // and seconds since frame 0 (atSeconds). It does not follow the program: anything that
+    // paces frames or turns a span from now into frames reads GetRefreshHz().
     double GetTargetFps() const { return m_targetFps; }
+    // The field rate the machine is running at now: the colour clock over the length of the last
+    // whole frame. A program that changes the frame's length changes it: BEAMCON0's PAL bit
+    // cleared on a PAL machine gives 263-line fields at 59.28 Hz, a programmed beam (VARBEAMEN)
+    // whatever its totals make, interlace 49.92/50.08 Hz fields in turn. Update() paces by this,
+    // and anything else that steps frames by hand has to as well - Update()'s wall-clock
+    // accumulator is not in the loop for it - as does a span from now in frames (run_until's
+    // seconds) and a film's frame rate.
+    double GetRefreshHz() const { return m_refreshHz; }
     // Stops Update()'s catch-up batch as soon as the total frame count reaches `frame`, so a
     // run-until-frame lands on its target instead of wherever the accumulator happened to
     // stop. At warp speed a batch is tens of frames, all of them past the target. 0 clears it.
     void SetFrameStopTarget(uint64_t frame) { m_frameStopTarget = frame; }
     // A host-side break from the frame-complete hook (an Exocet row breakpoint): the catch-up
     // batch stops after the frame that raised it, and IsDebugBreakPending() reports it once.
-    void RequestHostBreak() { m_hostBreakPending = true; }
+    void RequestHostBreak() { m_image.hostBreakPending = true; }
     // Where a host break is expected: the batch is capped there, as a run-until-frame target
     // caps it, so that frame is the one presented and harvested. Cleared once reached; 0 clears.
-    void SetFrameBreakTarget(uint64_t frame) { m_frameBreakTarget = frame; }
+    void SetFrameBreakTarget(uint64_t frame) { m_image.frameBreakTarget = frame; }
 
     // Full machine-state snapshot via libretro retro_serialize/retro_unserialize.
     // Used by the .peek session format to resume a debug session at the exact PC. The restore
@@ -546,8 +529,8 @@ public:
     // still running. So it stays off unless something actually wants a restorable state -
     // Application::UpdateFrameHistory() owns that decision.
     void SetStateCaptureEnabled(bool enable);
-    bool IsStateCaptureEnabled() const { return m_stateCaptureArmed; }
-    bool HasFrameStartStateCapture() const { return m_adm_get_frame_start_state != nullptr; }
+    bool IsStateCaptureEnabled() const { return m_image.stateCaptureArmed; }
+    bool HasFrameStartStateCapture() const { return m_core.valid() && m_coreHasFrameStartState; }
 
     // Let PUAE's own log through to the host Log window, or keep discarding it.
     //
@@ -566,7 +549,7 @@ public:
     // True once anything has asked for a restorable state since this game was loaded. The
     // arming policy latches on it: whoever asked once is likely to ask again, and the second
     // ask should not have to pay for the first one having been unarmed.
-    bool RestorableStateWasRequested() const { return m_restorableStateRequested; }
+    bool RestorableStateWasRequested() const { return m_image.restorableStateRequested; }
 
     // ---- Frame input capture / replay ----
     // The frame history needs a recorded frame to re-execute identically, and a save
@@ -614,6 +597,21 @@ public:
     // The digest of the frame that just completed. Meaningless with the digest off.
     FrameDigest GetLastFrameDigest() const { return m_lastFrameDigest; }
 
+    // ---- Colours on screen ----
+    // How many distinct colours the last presented frame held, as the core delivered it, border
+    // included: more than the palette has pens when a colour register is rewritten while the
+    // frame is drawn. ENGINE9000 shows the same figure. Off by default - it is a pass over every
+    // presented frame - and armed by whoever shows it (the Display window's Palette section).
+    // Turning it on counts the frame already on screen, so a paused machine has a figure too.
+    void SetFrameColourCountEnabled(bool enabled);
+    bool IsFrameColourCountEnabled() const { return m_colourCountEnabled; }
+    struct FrameColours
+    {
+        int count = -1;     // -1 while off, or before there is a frame to count
+        bool black = false; // pure black among them: a pen, or the blanking around the picture
+    };
+    FrameColours GetFrameColours() const { return m_frameColours; }
+
     // Stop once `frames` pictures in a row are identical (MCP run_until stableFrames): the
     // frame that completes the run raises a host break. Turns the video digest on for as long
     // as it is armed and puts it back after. 0 disarms.
@@ -646,7 +644,6 @@ public:
     // since it was mounted stays. Used to present a write-protect change as the disk
     // change it physically is; see the definition for why nothing less works.
     bool ReinsertDisk(unsigned driveIndex);
-    unsigned GetNumDriveSlots() const;
 
     // Drive enable/disable (affects PuAE floppy type at boot)
     void SetDriveEnabled(int drive, bool enabled);
@@ -664,10 +661,7 @@ public:
     [[nodiscard]] int GetEffectiveFloppyDriveType(int drive) const;
     // What the running machine's drive is: -1 off, 0-2 as above. -1 without a machine.
     [[nodiscard]] int GetMachineFloppyDriveType(int drive) const;
-    [[nodiscard]] bool HasFloppyDriveTypes() const
-    {
-        return !m_coreLoaded || m_adm_set_drive_type != nullptr;
-    }
+    [[nodiscard]] bool HasFloppyDriveTypes() const { return !m_coreLoaded || m_coreDriveTypes; }
     // An HD ADF (80 x 2 x 22 sectors). ADZ reaches the emulator unpacked, as "adf".
     static bool IsHdFloppyImage(const std::vector<uint8_t>& data, const std::string& fileExt);
 
@@ -841,7 +835,8 @@ public:
         std::string backend; // "wasapi-push" or "miniaudio"
         double coreSampleRate = 0.0;
         uint32_t deviceSampleRate = 0;
-        double targetFps = 0.0;
+        double targetFps = 0.0; // the machine's configured frame rate (GetTargetFps())
+        double refreshHz = 0.0; // the live field rate Update() paces by (GetRefreshHz())
 
         uint64_t framesProduced = 0;         // frames handed to us by the core
         uint64_t framesDroppedOverrun = 0;   // dropped because the ring was full
@@ -954,7 +949,7 @@ public:
     };
     AudioFilterState GetAudioFilterState() const;
 
-    bool HasAudioDebug() const { return m_adm_get_audio_trace != nullptr; }
+    bool HasAudioDebug() const { return HasStream(PKC_STREAM_AUDIO); }
 
     // Drop both the core-side rings and our per-frame cache. Called from every reset/load path —
     // samples captured by the previous machine must not bleed into the new one's scopes.
@@ -1005,7 +1000,7 @@ public:
     // True when the loaded core exports the per-drive write-protect entry points
     // (PuAE >= 1.78.0). Older cores load fine; protection is then enforced host-side
     // only and the guest still sees a writable disk.
-    bool HasWriteProtectSupport() const { return m_adm_set_floppy_write_protect != nullptr; }
+    bool HasWriteProtectSupport() const { return m_coreMediaFlags; }
 
     // Forces the drive's write-protect the way a tab on a real disk does. The core
     // reads it live through drive_writeprotected() -> CIAA PRA /WPRO, so the guest
@@ -1035,9 +1030,10 @@ public:
     // display uses the host's request, see Application::GetFloppyDriveStatus().
     bool IsCoreFloppyWriteProtected(int driveIndex) const
     {
-        if (driveIndex < 0 || driveIndex > 3 || !m_adm_get_floppy_write_protect)
+        if (driveIndex < 0 || driveIndex > 3 || !m_coreMediaFlags)
             return false;
-        return m_adm_get_floppy_write_protect(driveIndex) != 0;
+        const auto info = m_core.MediaGet(PKC_MEDIA_DF0 + static_cast<uint32_t>(driveIndex));
+        return info && (info->flags & PKC_MEDIA_WRITE_PROTECT) != 0;
     }
     // How many frames the core was caught having dropped this slot's forced write
     // protection, since the core was loaded. Any non-zero value means a core path
@@ -1047,42 +1043,63 @@ public:
     {
         if (driveIndex < 0 || driveIndex > 3)
             return 0;
-        return m_floppyWriteProtectDrift[driveIndex];
+        return m_image.floppyWriteProtectDrift[driveIndex];
     }
 
     int GetCurrentSide() const { return m_currentSide; }
-    bool HasPerUnitHdActivity() const { return m_adm_drain_hd_activity != nullptr; }
+    bool HasPerUnitHdActivity() const { return m_coreHdActivity; }
 
     // ---- Media exports (core 1.84.0) ----
-    // WHDLoad payload: the core writes its embedded WHDLoad boot files and WHDSaves directory
-    // into the save directory, exactly as a WHDLoad content load would, and reports both paths.
+    // WHDLoad payload: PuAE writes its embedded WHDLoad boot files and WHDSaves directory into
+    // the save directory, exactly as a WHDLoad content load would, and reports both paths. For a
+    // native core the host installs the same files from whdload/ (core::WhdloadInstall).
     struct WhdloadPayload
     {
         std::filesystem::path whdloadDirectory;
         std::filesystem::path savesDirectory;
     };
-    bool HasWhdloadSupport() const { return m_adm_whdload_prepare != nullptr; }
+    // PuAE: its export. A native core: the host installs whdload/ beside the program (F29).
+    bool HasWhdloadSupport() const;
     bool PrepareWhdloadPayload(bool buttonWait, bool noWriteCache, int prefsMode, int theme,
                                WhdloadPayload& out, std::string& outError);
     // CD0 while the machine runs. The insert takes effect on the core's next blkdev poll.
-    bool HasCdControl() const { return m_adm_cd_insert && m_adm_cd_eject && m_adm_cd_get_image; }
+    bool HasCdControl() const { return HasMediaSlot(PKC_MEDIA_CD0); }
     bool InsertCd(const std::string& imagePath);
     void EjectCd();
     // The image the running machine has in CD0; empty when the drive is empty or no game runs.
     std::string GetCdImage() const;
-    // CD activity lamp from gui_data.cd: 0 off, otherwise the core's LED state.
+    // CD activity lamp (media_get(CD0), PKC_MEDIA_ACTIVITY): 0 off, 1 on.
     int GetCdLed() const;
     // .zip/.7z extraction through the core's own archivers. Stateless; safe off the UI thread.
-    bool HasArchiveExtraction() const { return m_adm_extract_archive != nullptr; }
+    // False while a core image is being dropped (DropCoreImage).
+    bool HasArchiveExtraction() const;
 
     // Kickstart/extended ROM identification by content, through the core's own ROM database
-    // (core 1.96.0). Use core::KickstartRoms rather than calling this directly.
-    bool HasRomIdentification() const { return m_adm_identify_rom != nullptr; }
+    // (core 1.96.0). Use core::KickstartRoms rather than calling this directly. Safe off the UI
+    // thread (the system-files scan), as ExtractArchive is.
+    bool HasRomIdentification() const;
     // 1 identified, 0 read but unknown to the database, -1 unreadable (or no such export).
     int IdentifyRom(const std::filesystem::path& file, const std::filesystem::path& keyDirectory,
                     core::RomIdentity& out) const;
     bool ExtractArchive(const std::filesystem::path& archive,
                         const std::filesystem::path& destination) const;
+    // The core's list_archive and extract_archive_limit (core 2.0.6, ABI 1.1; December review
+    // EMU-05), counted in as ExtractArchive is. ListArchive: the files extraction would write and
+    // the bytes of each, unpacking nothing; false when the archive can't be listed (or the core
+    // has no lister). ExtractArchiveLimited: ExtractArchive, but false with nothing written when
+    // the files come to more than `maxBytes`; `error` gets the core's reason.
+    bool ListArchive(const std::filesystem::path& archive,
+                     std::vector<pkc::ArchiveFile>& out) const;
+    bool ExtractArchiveLimited(const std::filesystem::path& archive,
+                               const std::filesystem::path& destination, uint64_t maxBytes,
+                               std::string* error = nullptr) const;
+    // Tests only: called on the calling thread inside every off-thread core call (ExtractArchive,
+    // ListArchive, ExtractArchiveLimited, IdentifyRom) once it is counted in, before the core is
+    // called - to hold one there.
+    void SetOffThreadCoreCallHookForTest(std::function<void()> hook)
+    {
+        m_offThreadCallHookForTest = std::move(hook);
+    }
 
     // ---- RTG / Picasso96 (core 1.99.0) ----
     // What the uaegfx board is doing. `boardSize` is the configured VRAM in bytes and is 0 when
@@ -1099,7 +1116,7 @@ public:
         uint32_t depth = 0;
         bool active = false;
     };
-    bool HasRtg() const { return m_adm_get_rtg_state != nullptr; }
+    bool HasRtg() const { return HasSnapshot(PKC_SNAP_RTG); }
     RtgState GetRtgState() const;
     // True while a Picasso96 screen is the picture on screen. Every raster overlay maps a beam
     // position onto the frame and an RTG frame has no beam, so they all check this first.
@@ -1108,14 +1125,14 @@ public:
     // ---- Machine configuration (core 1.86.0) ----
     // The chipset and CPU the running machine really has. Empty before a game loads, and on an
     // older core, which has no chipset options either - the interface shows them disabled.
-    bool HasMachineConfig() const { return m_adm_get_machine_config != nullptr; }
+    bool HasMachineConfig() const { return HasSnapshot(PKC_SNAP_MACHINE); }
     std::optional<core::MachineConfig> GetMachineConfig() const;
 
     // ---- Serial and parallel ports (core 1.89.0) ----
     // The core applies a port on its own thread at the next frame, keeps it across machine
     // reloads, and forgets it only when the DLL is unloaded - LoadCore pushes these again.
     // A port the user never set is not pushed, so a .uae's own serial_port= stands.
-    bool HasHostPorts() const { return m_adm_serial_set_port && m_adm_hostio_get_status; }
+    bool HasHostPorts() const { return m_coreHostPorts && HasSnapshot(PKC_SNAP_HOSTIO); }
     void SetSerialPort(const core::SerialPortTarget& target);
     const core::SerialPortTarget& GetSerialPort() const { return m_serialPort; }
     void SetParallelOutput(const std::filesystem::path& path);
@@ -1123,31 +1140,19 @@ public:
     std::optional<core::HostPortsStatus> GetHostPortsStatus() const;
     // MIDI through host devices (core 1.90.0): out -2 none, -1 the system mapper, 0.. a device;
     // in -1 none. Used while the Amiga runs its UART at MIDI speed.
-    bool HasMidi() const { return m_adm_midi_set_devices != nullptr; }
-    // bsdsocket.library (core 1.91.0) has no export; the core declaring its option is the test.
-    // True before a core is loaded, when nothing says otherwise.
-    bool HasBsdsocket() const
-    {
-        return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_bsdsocket") != 0;
-    }
-    // The A2065 and uaenet.device (core 1.92.0) are only compiled into Windows builds, where
-    // SLIRP's host glue is; the same test.
-    bool HasNetworkCard() const
-    {
-        return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_a2065") != 0;
-    }
-    // Expansion sound cards (core 1.93.0); the same test.
+    bool HasMidi() const { return m_coreMidi; }
+    // bsdsocket.library, the A2065 and uaenet.device, and the expansion sound cards: the core
+    // says so in its caps' features (the A2065 only on Windows builds, where SLIRP's host glue
+    // is). True before a core is loaded, when nothing says otherwise.
+    bool HasBsdsocket() const { return !m_coreLoaded || (m_coreFeatures & PKC_FEATURE_BSDSOCKET); }
+    bool HasNetworkCard() const { return !m_coreLoaded || (m_coreFeatures & PKC_FEATURE_A2065); }
     bool HasSoundBoard() const
     {
-        return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_sound_board") != 0;
+        return !m_coreLoaded || (m_coreFeatures & PKC_FEATURE_SOUND_BOARD);
     }
-    // Freezer cartridges (core 1.124.0); the same test for the option, the exports for the
-    // button.
-    bool HasCartridgeOption() const
-    {
-        return !m_coreLoaded || GetCoreOptionDeclarations().count("puae_cartridge") != 0;
-    }
-    bool HasCartridgeButton() const { return m_adm_freeze_cartridge != nullptr; }
+    // Freezer cartridges: the core has the cartridge's media slot (the option, and the button).
+    bool HasCartridgeOption() const { return !m_coreLoaded || HasMediaSlot(PKC_MEDIA_CARTRIDGE); }
+    bool HasCartridgeButton() const { return HasMediaSlot(PKC_MEDIA_CARTRIDGE); }
 
     // The battery-backed clock fixed at `seconds` since 1970 (the Amiga's wall time, as UTC),
     // moving on with emulated time from each machine start; 0 gives it the host's clock. Kept
@@ -1155,7 +1160,7 @@ public:
     // cannot (older); the setting is kept anyway.
     bool SetFixedRtc(int64_t seconds);
     [[nodiscard]] int64_t GetFixedRtc() const { return m_fixedRtc; }
-    [[nodiscard]] bool HasFixedRtc() const { return m_adm_set_rtc_fixed != nullptr; }
+    [[nodiscard]] bool HasFixedRtc() const { return HasKnob(PKC_KNOB_RTC_FIXED); }
 
     // Clipboard sharing (core 1.126.0): text the Amiga puts on clipboard.device unit 0 comes
     // out here, and text put in here lands there; pictures too (core 1.134.9), as IFF ILBM on
@@ -1169,7 +1174,7 @@ public:
     [[nodiscard]] bool GetClipboardSharing() const { return m_clipboardSharing; }
     [[nodiscard]] bool HasClipboardSharing() const
     {
-        return !m_coreLoaded || m_adm_clipboard_set_sharing != nullptr;
+        return !m_coreLoaded || HasKnob(PKC_KNOB_CLIPBOARD_SHARING);
     }
     struct ClipboardStatus
     {
@@ -1181,10 +1186,7 @@ public:
         bool amigaPicture = false;    // the Amiga's last clip is a picture (1.134.9)
     };
     // Pictures as well as text (core 1.134.9).
-    [[nodiscard]] bool HasClipboardPictures() const
-    {
-        return m_adm_clipboard_set_host_iff != nullptr;
-    }
+    [[nodiscard]] bool HasClipboardPictures() const { return m_coreClipboardIff; }
     [[nodiscard]] ClipboardStatus GetClipboardStatus() const;
     // Puts UTF-8 text on the Amiga's clipboard, as ISO-8859-1 (anything it lacks becomes '?').
     // Before the Amiga side is up it is kept and delivered when it is. False while an earlier
@@ -1217,7 +1219,7 @@ public:
     // for the next one with a slot.
     using PcmciaCardKind = core::PcmciaCardKind;
     using PcmciaStatus = core::PcmciaStatus;
-    [[nodiscard]] bool HasPcmciaControl() const { return m_adm_pcmcia_insert != nullptr; }
+    [[nodiscard]] bool HasPcmciaControl() const { return HasMediaSlot(PKC_MEDIA_PCMCIA); }
     [[nodiscard]] PcmciaStatus GetPcmciaStatus() const;
     // False with `error` when there is no machine, no slot, no such core, or the image is not
     // a card's: missing, empty, or (SRAM) over 4 MB and 256 KB of attribute memory.
@@ -1289,7 +1291,6 @@ public:
     // Hold an injected mouse button independently of physical mouse capture, then release it
     // automatically after durationFrames complete emulated frames. Returns the release frame.
     uint64_t ClickMouseButton(MouseButton button, uint32_t durationFrames);
-    void SendInput(int port, int device, int index, int id, int16_t value);
 
     // Hold an injected key (a RetroKey code) for durationFrames complete emulated frames,
     // then release it automatically. Mirrors ClickMouseButton: the hold is independent of
@@ -1483,8 +1484,8 @@ public:
     // Returns events captured during the most recent retro_run() frame.
     int GetBplptEvents(BplptEvent* out, int maxEvents) const;
 
-    // Per-frame sprite pointer events (captured during retro_run() when libretro patch active)
-    // DLL wire format — must match adm_sprpt_event_t in libretro-core.c exactly.
+    // Per-frame sprite pointer events (captured during retro_run() when libretro patch active).
+    // PkcSprptRecord: the adapter joins each pointer write to the colours at it.
     struct SprptEvent
     {
         uint16_t vpos;     // scanline when SPRxPTL was written
@@ -1492,14 +1493,9 @@ public:
         uint8_t pad;
         uint32_t ptr;        // full 24-bit Amiga sprite pointer
         uint32_t cycle;      // absolute CCK at time of write (get_cycles()/512)
-        uint16_t colors[16]; // COLOR16-31 snapshot; populated from adm_get_sprpt_color_snaps
+        uint16_t colors[16]; // COLOR16-31 when the pointer was written
     };
 
-    // Parallel color snapshot read from adm_get_sprpt_color_snaps (new DLL only).
-    struct SprptColorSnap
-    {
-        uint16_t colors[16]; // COLOR16-31 at arm time
-    };
     static constexpr int kMaxSprptEvents = 256;
 
     // Returns events captured during the most recent retro_run() frame (0 if patch not active).
@@ -1553,7 +1549,7 @@ public:
     bool IsBlitDataCaptureEnabled() const;
 
     // Whether the loaded core exports the capture API at all.
-    bool HasBlitDataCapture() const { return m_adm_set_blit_data_enabled != nullptr; }
+    bool HasBlitDataCapture() const { return m_coreBlitData; }
 
     // Copies one blit's captured D writes out of the core ring, oldest first. `off`/`count`
     // come from BlitEvent::dataOff/dataWords. Returns the number of words copied, which is
@@ -1563,7 +1559,7 @@ public:
 
     // ---- Blitter destination provenance ("blitter-vis") ----------------------------------
     // A run of native output pixels that the display fetched from chip RAM last written by
-    // blit `blitId`. Produced by the core patch described in patches/adm_blitvis.c: rather
+    // blit `blitId`. Produced by the core (the fork's od-peekaboo/blitvis.cpp): rather
     // than reconstructing a destination rectangle from bltdpt/bltdmod geometry, the core
     // tags pixels at display-fetch time, so these coordinates are already correct for
     // BPLxMOD, fetch mode, x-scroll delay, plane number, crop and scale.
@@ -1572,10 +1568,10 @@ public:
     // AmigaScreenMap conversion needed. x..xEnd are inclusive.
     //
     // A blit whose destination is never fetched for display produces no spans at all; that
-    // is inherent to the technique, not a failure. BlitScreenMapper's geometry boxes remain
-    // the fallback for that case.
+    // is inherent to the technique, not a failure. Into a back buffer, it produces them when
+    // that buffer is displayed, under the same id.
     //
-    // DLL wire format — must match adm_blitvis_span_t in patches/adm_blitvis.c exactly.
+    // DLL wire format — must match the span record in od-peekaboo/blitvis.cpp exactly.
     struct BlitVisSpan
     {
         uint16_t x;      // first native pixel of the span (inclusive)
@@ -1591,18 +1587,18 @@ public:
     // shown. No-op on a core that predates the patch.
     void SetBlitterVisEnabled(bool enabled);
     // Whether the map is on in the core, for the overlay or a recording
-    bool IsBlitterVisEnabled() const { return m_blitVisEnabled; }
+    bool IsBlitterVisEnabled() const { return m_image.blitVisEnabled; }
     // The same map, asked for by a recording (the Exocet video's blitter fill) rather than the
     // Display window: a request of its own, so neither turns the other's off. The map runs
     // while either wants it; the recording's request ends with it.
     void SetBlitterVisForCapture(bool enabled);
 
     // Whether the loaded core exports the provenance API at all (false on an older DLL).
-    bool HasBlitterVis() const { return m_adm_set_blitter_vis_enabled != nullptr; }
+    bool HasBlitterVis() const { return HasStream(PKC_STREAM_BLIT_VIS); }
 
     // Spans captured during the most recent retro_run() frame.
     int GetBlitVisSpans(BlitVisSpan* out, int maxSpans) const;
-    int GetBlitVisSpanCount() const { return m_blitVisSpanCount; }
+    int GetBlitVisSpanCount() const { return m_image.blitVisSpanCount; }
 
     // Core-side diagnostics for the last completed frame: how many words the blitter wrote
     // into the map, and how many of those the display actually fetched. writes > 0 with
@@ -1633,7 +1629,7 @@ public:
     // predates idle profiling or no idle markers fired).
     int GetIdleEvents(IdleEvent* out, int maxEvents) const;
     // Whether the loaded core exports idle profiling (drives the scrubber's Idle-row availability).
-    bool HasIdleProfiling() const { return m_adm_get_idle_events != nullptr; }
+    bool HasIdleProfiling() const { return HasStream(PKC_STREAM_IDLE); }
 
     // Per-frame copper execution events (captured during retro_run() when libretro patch active)
     struct CopperExecEvent
@@ -1651,7 +1647,7 @@ public:
 
     // Returns events captured during the most recent retro_run() frame (0 if patch not active).
     int GetCopperExecEvents(CopperExecEvent* out, int maxEvents) const;
-    bool GetCopperExecOverflow() const { return m_copperExecOverflow; }
+    bool GetCopperExecOverflow() const { return m_image.copperExecOverflow; }
 
     // Per-frame custom-register write log (captured during retro_run()). Every CPU and Copper
     // write to $DFFxxx passes through custom_wput_1 in the core, which is where this is hooked,
@@ -1679,10 +1675,10 @@ public:
 
     // Returns writes captured during the most recent retro_run() frame (0 if patch not active).
     int GetRegWriteEvents(RegWriteEvent* out, int maxEvents) const;
-    bool GetRegWriteOverflow() const { return m_regWriteOverflow; }
+    bool GetRegWriteOverflow() const { return m_image.regWriteOverflow; }
     // Whether the loaded core exports the register-write log. Optional rather than required, so
     // a DLL predating the patch still loads and the window reports it instead of crashing.
-    bool HasRegWriteLog() const { return m_adm_get_reg_write_events != nullptr; }
+    bool HasRegWriteLog() const { return HasStream(PKC_STREAM_REG_WRITE); }
 
     // MCP event taps (subscribe_events' interrupt and register kinds, core 1.123.0). While a
     // tap is on, every frame run - catch-up frames and a frame cut short by a breakpoint
@@ -1693,7 +1689,7 @@ public:
     {
         uint8_t level;
         uint8_t pad;
-        uint16_t vpos, hpos;
+        uint16_t vpos, hpos;     // as the handler starts: after the exception's 44 cycles
         uint16_t intreq, intena; // as the interrupt was taken
         uint16_t sr;             // before the exception
         uint32_t pc;             // the interrupted PC
@@ -1714,11 +1710,11 @@ public:
     static constexpr size_t kMaxTapped = 65536; // per tap, between drains
     bool HasEventTaps() const
     {
-        return m_adm_get_irq_events_since != nullptr && m_adm_get_reg_writes_since != nullptr;
+        return HasStream(PKC_STREAM_IRQ) && HasStream(PKC_STREAM_REG_WRITE);
     }
     void SetEventTaps(bool interrupts, bool registers);
-    bool IsIrqTapOn() const { return m_tapIrq; }
-    bool IsRegTapOn() const { return m_tapRegs; }
+    bool IsIrqTapOn() const { return m_image.tapIrq; }
+    bool IsRegTapOn() const { return m_image.tapRegs; }
     // Moves what the taps hold into the vectors (appended) and adds the entries lost since the
     // last drain - fallen out of the core's ring, or past kMaxTapped - to the counters.
     void DrainEventTaps(std::vector<TappedIrq>& irqs, std::vector<TappedRegWrite>& writes,
@@ -1729,17 +1725,17 @@ public:
     // mode is on; 0 this CPU cannot be tested (only a 68000 "compatible", not cycle-exact); -1 no
     // core or no memory. While it is on the machine must not run: StepOneFrame does nothing.
     // End puts the machine's memory map and registers back.
-    bool HasCpuTestMode() const { return m_adm_cputest_run != nullptr; }
+    bool HasCpuTestMode() const { return m_coreCputest; }
     int BeginCpuTest();
     // ramIn: (address, byte) pairs to store first; the bytes at readAddrs come back in readOut.
     bool RunCpuTest(core::CpuTestState& state,
                     const std::vector<std::pair<uint32_t, uint8_t>>& ramIn,
                     const std::vector<uint32_t>& readAddrs, std::vector<uint8_t>& readOut);
     void EndCpuTest();
-    bool IsCpuTestOn() const { return m_cpuTestOn; }
+    bool IsCpuTestOn() const { return m_image.cpuTestOn; }
 
     // The CD command trace and the bus error ring (core 1.132.0, patch 1690; core/CdTrace.h).
-    bool HasCdTrace() const { return m_adm_cdtrace_get != nullptr; }
+    bool HasCdTrace() const { return HasStream(PKC_STREAM_CD); }
     // The newest records the core holds (up to 64), oldest first. Empty with no core.
     std::vector<core::CdTraceRecord> GetCdTrace() const;
     void ClearCdTrace();
@@ -1748,10 +1744,10 @@ public:
     // MCP's cd and bus event taps, pumped every frame run like the interrupt tap. A CD record is
     // tapped once its reply is in the guest's ring - a data read once its first sector is in
     // too, or a later command came - or as it is about to fall out of the core's ring.
-    bool HasBusEvents() const { return m_adm_get_bus_events_since != nullptr; }
+    bool HasBusEvents() const { return HasStream(PKC_STREAM_BUS); }
     void SetCdBusTaps(bool cd, bool bus);
-    bool IsCdTapOn() const { return m_tapCd; }
-    bool IsBusTapOn() const { return m_tapBus; }
+    bool IsCdTapOn() const { return m_image.tapCd; }
+    bool IsBusTapOn() const { return m_image.tapBus; }
     struct TappedCd
     {
         uint64_t frame;
@@ -1781,7 +1777,7 @@ public:
 
     // Returns the absolute CCK cycle counter captured at the start of the most recent frame.
     // All event absolute_cycle / start_cycle fields can be normalized by subtracting this.
-    uint32_t GetFrameStartCycle() const { return m_frameStartCycle; }
+    uint32_t GetFrameStartCycle() const { return m_image.frameStartCycle; }
     uint32_t GetPrevFrameStartCycle() const { return m_prevFrameStartCycle; }
 
     // Mid-frame breakpoint support. When retro_run() stops early (a breakpoint fired before
@@ -1795,8 +1791,8 @@ public:
     // CCK offset of the break within the current frame (0 if not partial).
     uint32_t GetBreakFrameOffset() const
     {
-        return (m_partialFrame && m_breakCycle >= m_frameStartCycle)
-                   ? m_breakCycle - m_frameStartCycle
+        return (m_partialFrame && m_breakCycle >= m_image.frameStartCycle)
+                   ? m_breakCycle - m_image.frameStartCycle
                    : 0;
     }
 
@@ -1813,8 +1809,8 @@ public:
     // Direct (zero-copy) view of the same buffer; valid until the next frame runs or a
     // clear/load/reset. Prefer this over GetCpuTrace() when the caller only reads the entries.
     const CpuTraceEntry* GetCpuTracePtr() const { return m_cpuTrace; }
-    int GetCpuTraceCount() const { return m_cpuTraceCount; }
-    bool GetCpuTraceOverflow() const { return m_cpuTraceOverflow; }
+    int GetCpuTraceCount() const { return m_image.cpuTraceCount; }
+    bool GetCpuTraceOverflow() const { return m_image.cpuTraceOverflow; }
 
     // Enable/disable per-instruction CPU tracing (opt-in; UAE no-ops when disabled)
     void SetCpuTraceEnabled(bool enabled);
@@ -1860,6 +1856,7 @@ public:
         uint16_t ciavalue;
         bool end;
     };
+    static_assert(sizeof(DmaSlotRecord) == 80, "DmaSlotRecord must match PuAE's struct dma_rec");
 
     // Per-frame DMA slot statistics
     struct DmaFrameStats
@@ -1878,18 +1875,23 @@ public:
     };
 
     // DMA debug API
-    bool GetDmaRecord(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount) const;
+    // `outUsedLines`, when given: the lines that hold records, from the top; the rest of the
+    // table is empty, so a walk over the record can stop there. The table's height when the
+    // core doesn't say (or the table is empty).
+    bool GetDmaRecord(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount,
+                      int* outUsedLines = nullptr) const;
     // In-progress frame's DMA record (the buffer currently being filled). Valid while paused
     // at a mid-frame breakpoint — slots past the break read as no-DMA. Falls back to the
     // completed-frame record on cores without the live export.
-    bool GetDmaRecordLive(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount) const;
+    bool GetDmaRecordLive(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount,
+                          int* outUsedLines = nullptr) const;
     void SetDebugDma(int mode);
     int GetDebugDma() const;
     // The DMA record for a recording (the Exocet video's slot map): armed when nothing has it
     // on - call it each frame, a restart clears it - and off again when the recording ends,
     // if it was the recording that armed it. The windows re-arm it every frame they want it.
     void ArmDebugDmaForCapture();
-    bool HasDmaDebug() const { return m_adm_get_dma_record != nullptr; }
+    bool HasDmaDebug() const { return HasSnapshot(PKC_SNAP_DMA_RECORD); }
     // Whether the DMA record buffers hold what they appear to. PuAE records only while debug_dma
     // is on and stamps no frame number, so a buffer left over from before recording stopped (a
     // turbo run, a closed window) reads exactly like a fresh one. These say whether recording
@@ -1922,7 +1924,7 @@ public:
     // paused-at-a-boundary register log covers. False on an older core, or when that frame
     // start has not happened since the machine started or a state was restored.
     bool GetFrameStartCustom(bool previous, uint16_t (&out)[256]) const;
-    bool HasFrameStartCustom() const { return m_adm_get_frame_start_custom != nullptr; }
+    bool HasFrameStartCustom() const { return HasSnapshot(PKC_SNAP_FRAME_START_CUSTOM); }
 
     // Disk write events — populated after retro_run() when write-redirect is disabled.
     // Each event records the drive index and track number (cyl*2+side) that was written.
@@ -1934,11 +1936,15 @@ public:
     };
     static constexpr int kMaxDiskWriteEvents = 64;
 
-    int GetDiskWriteEventCount() const { return m_diskWriteEventCount; }
+    int GetDiskWriteEventCount() const { return m_image.diskWriteEventCount; }
     const DiskWriteEvent* GetDiskWriteEvents() const { return m_diskWriteEventCache; }
-    // Read back 11*512=5632 bytes of decoded sector data for a given drive+track.
-    // Returns bytes read, or -1 if the export is unavailable or parameters are invalid.
+    // A track's decoded sectors as the image stores them (media_read_track, F17): 5632 bytes on a
+    // DD disk, 11264 on an HD one; a buffer smaller than that gets the track's first bytes.
+    // Returns bytes read, or -1 for an empty or live drive, a track the image doesn't have, or
+    // bad parameters.
     int ReadDiskTrack(int drive, int track, uint8_t* buf, int buflen) const;
+    // How many bytes a track of the disk in `drive` holds (track 0's), or -1 as ReadDiskTrack.
+    int DiskTrackBytes(int drive) const;
     // Write numBytes bytes into the disk image at the given ADF byte offset.
     // Reads all 160 tracks, patches the range, and re-inserts via InsertDisk.
     // Returns false if unavailable or parameters are out of range.
@@ -1989,7 +1995,7 @@ public:
     // Only meaningful once IsCoreLoaded() is true: with no core loaded this is
     // false because there is nothing to ask, NOT because support is missing.
     // Anything user-facing must check IsCoreLoaded() before reporting on it.
-    bool HasBridgeSupport() const { return m_adm_set_drive_bridge_config != nullptr; }
+    bool HasBridgeSupport() const { return m_coreDriveBridges; }
 
     // Queue an attach. Returns false only when the request was rejected outright
     // (no core support, bad slot, or a config string too long for UAE's 32-char
@@ -2031,7 +2037,7 @@ public:
     // driver object attached to the drive. `opened` is the field to trust; when
     // it is false and `configured` is true, `lastError` says why.
     //
-    // Layout must stay byte-identical to adm_bridge_status_t in the core.
+    // From PKC_SNAP_DRIVE_BRIDGE.
     struct BridgeStatus
     {
         int configured = 0;
@@ -2094,11 +2100,11 @@ public:
                   "DiskDmaEvent must match adm_disk_dma_event_t in the PuAE core");
     static constexpr int kMaxDiskDmaEvents = 256;
 
-    int GetDiskDmaEventCount() const { return m_diskDmaEventCount; }
+    int GetDiskDmaEventCount() const { return m_image.diskDmaEventCount; }
     const DiskDmaEvent* GetDiskDmaEvents() const { return m_diskDmaEventCache; }
     // Copies a transfer's captured payload out of the core arena. Returns bytes read.
     int GetDiskDmaPayload(uint32_t off, uint32_t len, uint8_t* out) const;
-    bool HasDiskDmaLog() const { return m_adm_get_disk_dma_events != nullptr; }
+    bool HasDiskDmaLog() const { return HasStream(PKC_STREAM_DISK_DMA); }
 
     // Disk DMA breakpoint. access: -1 disarm, 0 any, 1 read, 2 write.
     // cyl/side/sector < 0 mean "any"; addrHi == 0 means "any address".
@@ -2107,7 +2113,7 @@ public:
     bool IsDiskBreakArmed() const;
     // Read-and-clear: fills outEvent with the transfer that tripped the break.
     bool ConsumeDiskBreakHit(DiskDmaEvent& outEvent) const;
-    bool HasDiskBreak() const { return m_adm_arm_disk_break != nullptr; }
+    bool HasDiskBreak() const { return HasCondition(PKC_COND_DISK); }
 
     // Memory map
     struct MemoryRegion
@@ -2136,25 +2142,25 @@ public:
     };
     bool GetCpuState(CpuState& outState) const;
     // Stack pointers, control, MMU and FPU registers for the configured CPU (core 1.102.0).
-    bool HasCpuExtState() const { return m_adm_get_cpu_ext_state != nullptr; }
+    bool HasCpuExtState() const { return HasSnapshot(PKC_SNAP_CPU_EXT); }
     bool GetCpuExtState(core::CpuExtendedState& out) const;
     bool Disassemble(uint32_t pc, char* mnemo, int mnemoSz, char* hex, int hexSz,
                      uint32_t& nextPc) const;
     // Assembles one 68k source line at addr into words (host-endian opcode words).
     // Returns >0 word count, 0 syntax error, -1 line too long, -2 unavailable.
     int Assemble(const std::string& src, uint32_t addr, uint16_t* words, int maxWords) const;
-    bool HasAssembler() const { return m_adm_asm_one != nullptr; }
+    bool HasAssembler() const { return m_coreAssemble; }
     bool ExecuteDebugCommand(const std::string& cmd, std::string& output) const;
-    bool HasDebugCommand() const { return m_adm_debug_command != nullptr; }
+    bool HasDebugCommand() const { return m_coreDebugCommand; }
 
     // Returns true (and clears the flag) if a CPU breakpoint fired during the last Update().
     // Used by EmulatorView to auto-pause when the emulator hits a breakpoint.
     bool IsDebugBreakPending() const;
-    // Arms the CPU trace: sets SPCFLAG_BRK + trace mode so active bpnodes are evaluated
-    // on the next retro_run() frame. Call after adding breakpoints or before resuming
-    // after a step/trace command.
+    // Arms the CPU trace: the next run resumes over the debugger's stop (PKC_RUN_STEP_OVER), so
+    // active bpnodes are evaluated and the instruction under a stop runs. Call after adding
+    // breakpoints or before resuming after a step/trace command.
     void ArmDebugTrace() const;
-    bool HasArmDebug() const { return m_adm_arm_debug != nullptr; }
+    bool HasArmDebug() const { return m_coreStepOver; }
     // Disarm a trace set by a debug command (f <lo> <hi>, fi, z) that is no longer wanted:
     // only a debugger stop clears one, so an abandoned run would stop at its old target on the
     // next resume. Breakpoints stay. No-op on a core before 1.109.0.
@@ -2174,25 +2180,21 @@ public:
     void CancelOneShotBreakpoint() const;
     OneShotBreakpointStatus GetOneShotBreakpointStatus(uint32_t* stopPc = nullptr,
                                                        uint32_t* executed = nullptr) const;
-    bool HasOneShotBreakpoint() const
-    {
-        return m_adm_arm_oneshot_breakpoint && m_adm_cancel_oneshot_breakpoint &&
-               m_adm_get_oneshot_breakpoint_status;
-    }
+    bool HasOneShotBreakpoint() const { return HasCondition(PKC_COND_INSTRUCTIONS); }
 
     // Break-on-bootblock-entry (FB): a one-shot trap that halts on the first
-    // instruction of a disk bootblock (address-agnostic; see build_puae.sh).
+    // instruction of a disk bootblock (address-agnostic).
     void ArmBreakOnBootblock(bool on) const;
     bool IsBootblockArmed() const;
     uint32_t BootblockEntry() const;
     bool ConsumeBootblockHit() const; // read-and-clear: did FB cause the last break?
-    bool HasFb() const { return m_adm_arm_fb != nullptr; }
+    bool HasFb() const { return HasCondition(PKC_COND_BOOTBLOCK); }
 
     // Break-on-CPU-exception (EB): arm UAE's native exception mask (bitmask of vector numbers
     // 0..63; interrupt vectors 24..31 are always masked out core-side). mask 0 disarms.
     void ArmExceptionBreak(uint64_t mask) const;
     bool ConsumeExceptionHit(int& outVector) const; // read-and-clear: did an exception break us?
-    bool HasExceptionBreak() const { return m_adm_arm_exception != nullptr; }
+    bool HasExceptionBreak() const { return HasCondition(PKC_COND_EXCEPTION); }
 
     // Break-on-KPrintF-text: the rules matched against the debug output the emulated program
     // writes to the serial port. The store lives here (not in the core) because the text is
@@ -2212,7 +2214,7 @@ public:
     // vpos < 0 disarms. One-shot (auto-disarms when it fires).
     void ArmBeamBreak(int vpos, int hpos = -1) const;
     bool ConsumeBeamHit() const; // read-and-clear: did a beam break fire?
-    bool HasBeamBreak() const { return m_adm_arm_beam_break != nullptr; }
+    bool HasBeamBreak() const { return HasCondition(PKC_COND_BEAM); }
 
     // Copper single-step (core 1.112.0). Arm, then let the machine run: the core stops when
     // the Copper completes its next instruction (a MOVE executed, a WAIT/SKIP fetched) and holds
@@ -2226,7 +2228,7 @@ public:
         uint16_t ir0 = 0, ir1 = 0;
         uint16_t vpos = 0, hpos = 0;
     };
-    bool HasCopperStep() const { return m_adm_copper_step_arm != nullptr; }
+    bool HasCopperStep() const { return HasCondition(PKC_COND_COPPER); }
     void ArmCopperStep(bool on) const;
     bool IsCopperHeld() const;
     bool ConsumeCopperStepHit(CopperStepHit& out) const; // read-and-clear
@@ -2236,27 +2238,35 @@ public:
     // setting survives a core reload. GetCpuWaits: the last whole frame, or with `live` the frame
     // so far; nullopt when collection is off, nothing is recorded yet, or the core has no
     // support. `maxPcs` caps the stalled-instruction list.
-    bool HasCpuWaits() const { return m_adm_get_cpu_wait_frame != nullptr; }
+    //
+    // This, the chipset checks and the SMC detector: Is...() is what was asked for, which each
+    // new machine is given again (ReapplyCoreDebugState, ArmOnceMachineBuilt); Is...Live() is
+    // whether the core is capturing (PKC_STREAM_CAPTURING) - false before a machine has taken
+    // it, or when the core refused it.
+    bool HasCpuWaits() const { return HasStream(PKC_STREAM_CPU_WAIT); }
     void SetCpuWaitCapture(bool on);
     bool IsCpuWaitCapture() const { return m_cpuWaitCapture; }
+    bool IsCpuWaitCaptureLive() const { return StreamCapturing(PKC_STREAM_CPU_WAIT); }
     bool IsCpuWaitCycleExact() const; // false: the CPU never asks the arbiter, nothing is charged
     std::optional<core::CpuWaitReport> GetCpuWaits(bool live, size_t maxPcs = 64) const;
 
     // Chipset checks (core 1.114.0): UAE's register-access validator, reporting into a table of
     // counted findings (core/ChipChecks.h) instead of its log. The setting survives a core
     // reload; the findings do not. GetChipChecks false when the core has no support.
-    bool HasChipChecks() const { return m_adm_get_chipcheck != nullptr; }
+    bool HasChipChecks() const { return HasStream(PKC_STREAM_CHIPCHECK); }
     void SetChipChecks(bool on);
     bool IsChipChecks() const { return m_chipChecks; }
+    bool IsChipChecksLive() const { return StreamCapturing(PKC_STREAM_CHIPCHECK); }
     bool GetChipChecks(core::chipcheck::Report& out) const;
     void ClearChipChecks();
 
     // Self-modifying code detector (core 1.115.0): writes - CPU, blitter, disk DMA - that land
     // on code the CPU has run (core/SmcReport.h). The setting survives a core reload; the
     // findings and the record of what ran do not. GetSmc false when the core has no support.
-    bool HasSmc() const { return m_adm_get_smc != nullptr; }
+    bool HasSmc() const { return HasStream(PKC_STREAM_SMC); }
     void SetSmc(bool on);
     bool IsSmc() const { return m_smc; }
+    bool IsSmcLive() const { return StreamCapturing(PKC_STREAM_SMC); }
     bool GetSmc(core::smc::Report& out) const;
     void ClearSmc();
 
@@ -2299,12 +2309,32 @@ public:
         int rwi = 0;
         int size = 0;
     };
-    bool HasMemwatchLog() const { return m_adm_drain_memwatch_log != nullptr; }
+    bool HasMemwatchLog() const { return HasStream(PKC_STREAM_MEMWATCH); }
 
     // Per-slot watchpoint conditions judged against the access (core 1.108.0): see
     // core::MemwatchExt. Set after the "w" command created the slot, which clears them.
-    bool HasMemwatchExt() const { return m_adm_memwatch_set_ext != nullptr; }
+    bool HasMemwatchExt() const { return HasKnob(PKC_KNOB_WATCH_EXT); }
     bool SetMemwatchExt(int slot, const core::MemwatchExt& ext);
+
+    // PC breakpoints and watchpoints are the core debugger's own breakpoint nodes and watch
+    // slots, the ones its console sets too, through the stop calls (PKC_COND_PC /
+    // PKC_COND_MEMORY, ABI 0.6, core-api.md F19). Add answers the condition's id, or 0 with
+    // `error` set; Remove counts one already gone as removed; List has every node and slot,
+    // those the console made with PKC_COND_FOREIGN.
+    bool HasDebuggerStops() const
+    {
+        return HasCondition(PKC_COND_PC) && HasCondition(PKC_COND_MEMORY);
+    }
+    uint32_t AddDebuggerStop(const PkcStopCond& cond, std::string* error = nullptr) const;
+    bool RemoveDebuggerStop(uint32_t id) const;
+    struct DebuggerStop
+    {
+        uint32_t id = 0;
+        PkcStopCond cond{};
+    };
+    std::vector<DebuggerStop> ListDebuggerStops() const;
+    // The core's API as this machine holds it, for tests that call it directly.
+    const pkc::Core& CoreApiForTest() const { return m_core; }
 
     // The index frame (core 1.107.0): every drawn line's raw bitplane bits, captured as the
     // core draws it, so it always matches the picture. Off until switched on; lines drawn
@@ -2323,7 +2353,7 @@ public:
                   "IndexLineHeader must match adm_idx_line_t in the PuAE core");
     static constexpr int kIndexMaxLines = 1024;
     static constexpr int kIndexLineBytes = 2304;
-    bool HasIndexCapture() const { return m_adm_get_index_frame != nullptr; }
+    bool HasIndexCapture() const { return HasSnapshot(PKC_SNAP_INDEX_FRAME); }
     void SetIndexCapture(bool on) const;
     bool IsIndexCaptureOn() const;
     // Copies every line slot: headers[kIndexMaxLines], pixels[kIndexMaxLines * kIndexLineBytes].
@@ -2338,7 +2368,7 @@ public:
     // event ring is drained after every retro_run(); each event's frame is the host frame
     // count it was drained in. Everything since the last call, oldest first; `dropped`
     // receives how many were lost since then because nobody took them in time.
-    bool HasGuestDebug() const { return m_adm_drain_guestdbg_events != nullptr; }
+    bool HasGuestDebug() const { return HasStream(PKC_STREAM_GUEST_DEBUG); }
     std::vector<core::GuestDebugEvent> TakeGuestDebugEvents(uint64_t* dropped = nullptr);
     // The argument registers ($B7E900 + n*4). Kept, and given to every core loaded after.
     void SetGuestDebugArgs(const std::array<uint32_t, core::kGuestDebugArgCount>& args);
@@ -2353,7 +2383,7 @@ public:
     // Frame timing with wait accounting (core 1.111.0): see core/FrameTiming.h. The mode is
     // kept and given to every core loaded after; the records are drained after every
     // retro_run(), like the guest debug events.
-    bool HasFrameTiming() const { return m_adm_set_frame_timing != nullptr; }
+    bool HasFrameTiming() const { return HasStream(PKC_STREAM_FRAME_TIMING); }
     void SetFrameTimingMode(core::FrameTimingMode mode);
     core::FrameTimingMode GetFrameTimingMode() const { return m_frameTimingMode; }
     bool FrameTimingCapturing() const;
@@ -2362,20 +2392,22 @@ public:
     std::vector<core::FrameTimingRecord> TakeFrameTiming(uint64_t* dropped = nullptr);
     std::vector<core::FrameTimingSite> FrameTimingSites() const;
 
+    // Writes one custom register ($DFF000-$DFF1FE, even) as the CPU would: its write handler
+    // runs, between runs (write_memory(PKC_SPACE_CUSTOM, PKC_MEM_BUS)).
     bool WriteCustomRegister(uint32_t addr, uint16_t value) const;
 
     // Writes a single CIA register. `addr` is a full CIA-space address ($BFD000-$BFEFFF);
     // CIA-A answers on odd addresses, CIA-B on even ones (see ArMemoryAccess::DecodeCia).
-    // Goes straight to UAE's cia_bank.bput between retro_run() calls, exactly as
-    // WriteCustomRegister goes to custom_bank.wput. Returns false when the core is not
+    // Goes to the CIA's write handler between runs, as WriteCustomRegister does
+    // (write_memory(PKC_SPACE_CIA, PKC_MEM_BUS)). Returns false when the core is not
     // loaded or the address is outside CIA space.
     bool WriteCIARegister(uint32_t addr, uint8_t value) const;
 
     // --- Memory protection (trainer locks) ---------------------------------------------
     // Blocks guest writes to an address/range, or forces a value there. Applied inside the
     // core's memory_put_{long,word,byte}, so it holds sub-frame rather than being a
-    // once-per-frame clamp. Mirrors adm_protect_entry_t in patches/adm_protect.inc; the
-    // layout is ABI and is pinned by tests/AdmProtectTest.cpp.
+    // once-per-frame clamp. PKC_KNOB_PROTECT's record (the fork's od-peekaboo/stops.cpp); the
+    // layout is ABI.
     //
     // NOTE: CPU writes (memory_put_*) and copper MOVEs (custom_wput_copper) are both hooked.
     // Blitter D-channel and disk DMA writes bypass both and are not blocked.
@@ -2389,26 +2421,36 @@ public:
         uint8_t size = 1;   // 1/2/4 - width of the forced value (Set only)
         uint32_t value = 0; // forced value, right-aligned (Set only)
     };
-    static_assert(sizeof(ProtectEntry) == 16, "ProtectEntry must match adm_protect_entry_t");
+    static_assert(sizeof(ProtectEntry) == 16, "ProtectEntry must match the core's record");
 
     // Replaces the core's protection table wholesale. An empty list disarms it. Returns
     // false when the core is too old to export adm_protect_set (rebuild PuAE).
     bool SetProtections(const std::vector<ProtectEntry>& entries) const;
     bool ClearProtections() const;
-    // True when the loaded core exports the protection hooks at all.
-    bool SupportsProtections() const { return m_adm_protect_set != nullptr; }
+    // How many entries the core has armed (PKC_KNOB_PROTECT's value); -1 with no core.
+    int GetProtectionCount() const;
+    // True when the loaded core has the protection table (PKC_KNOB_PROTECT, F10).
+    bool SupportsProtections() const { return HasKnob(PKC_KNOB_PROTECT); }
 
     // --- Fault injection (core 1.131.2, patch 1680; core/FaultInjection.h) -----------------
     // Bus errors on CPU accesses to address ranges, and seeded floppy faults on the disk DMA
     // paths. The rules are kept here and armed into the core again whenever a core loads; the
     // hit counts are the core's and restart when that kind's rules are set. Setting returns
     // false with `error` filled when the core has no fault injection or a rule is malformed.
-    bool HasFaultInjection() const { return m_adm_fault_bus_set != nullptr; }
+    bool HasFaultInjection() const
+    {
+        return HasKnob(PKC_KNOB_FAULT_BUS) && HasKnob(PKC_KNOB_FAULT_DISK) &&
+               HasSnapshot(PKC_SNAP_FAULT_LAST);
+    }
     bool SetBusFaults(const std::vector<core::BusFaultRule>& rules, std::string& error);
     bool SetDiskFaults(const std::vector<core::DiskFaultRule>& rules, uint64_t seed,
                        std::string& error);
     // The rules with the core's live hit counts, the seed, and the last bus error raised.
     core::FaultStatus GetFaultStatus() const;
+    // The tables as the core holds them (PKC_KNOB_FAULT_BUS / FAULT_DISK blocks, F10): the rules
+    // it kept, with their hits, and the disk rules' seed. False with no fault injection.
+    bool ReadCoreFaultTables(std::vector<core::BusFaultRule>& bus,
+                             std::vector<core::DiskFaultRule>& disk, uint64_t& seed) const;
 
     // Custom Registers State
     bool GetCustomRegisters(core::Custom& outCustom) const;
@@ -2467,24 +2509,27 @@ public:
     uint32_t GetDebugResourceGeneration() const;
     // Clears the registry (called on program load; also callable by the UI).
     void ClearDebugResources() const;
-    bool HasBartmanDebug() const { return m_adm_get_debug_resources != nullptr; }
+    bool HasBartmanDebug() const { return HasSnapshot(PKC_SNAP_DEBUG_RESOURCES); }
 
     // Bartman debug drawing (core 1.116.0): what the program drew with debug_rect(),
     // debug_filled_rect() and debug_text() since its last debug_clear() (core/BartmanDraw.h).
     // RefreshDebugDraw copies the list into `s` only when it changed since `s` was filled:
     // -1 no core support, 0 unchanged, 1 refreshed. Cleared on program load with the resources.
-    bool HasDebugDraw() const { return m_adm_get_debug_draw != nullptr; }
+    bool HasDebugDraw() const { return HasStream(PKC_STREAM_DEBUG_DRAW); }
     int RefreshDebugDraw(core::bartdraw::Snapshot& s) const;
     void ClearDebugDraw() const;
 
-    // Instruction-level reverse execution (core 1.117.0, patch 1530). A position is how many
+    // Instruction-level reverse execution (PKC_CAP_REVERSE). A position is how many
     // instructions the CPU has executed; core/TimeTravel builds step-back, reverse-continue and
-    // last-writer on these. Before core 1.129.0 (patch 1660) only the two 68000 loops counted
-    // and stopped, so IsReverseSupported() was false on a 68020+ machine; now every CPU loop but
-    // the JIT does. The PC ring (2M positions, 16 MB) is armed with the frame-start capture, which
-    // is what makes a position restorable in the first place.
-    bool HasReverse() const { return m_adm_rev_get_icount != nullptr && m_adm_rev_get_wlog; }
+    // last-writer on these. The core counts on a cycle-exact 68000, 68010 or 68020 (core-api.md
+    // F51, F69) and refuses the position on any other CPU; ReverseRefusal() is its reason. The PC
+    // ring (2M positions, 16 MB) is armed with the frame-start capture, which is what makes a
+    // position restorable in the first place.
+    bool HasReverse() const { return m_coreReverse; }
     bool IsReverseSupported() const;
+    // Why the core refuses reverse execution on this machine's CPU, in its words; empty when it
+    // doesn't.
+    std::string ReverseRefusal() const;
     uint64_t GetReversePosition() const;
     // Put the count back after LoadState(): a save state does not carry it.
     void SetReversePosition(uint64_t pos) const;
@@ -2524,7 +2569,7 @@ public:
     bool GetDebugGateInfo(DebugGateInfo& out) const;
     // True only when the loaded core actually exports the gate diagnostic. Distinguishes
     // "symbol missing from this DLL" from "no game running" so the UI can report the former.
-    bool HasDebugGateInfo() const { return m_adm_get_debug_gate_info != nullptr; }
+    bool HasDebugGateInfo() const { return HasSnapshot(PKC_SNAP_DEBUG_GATE); }
 
     // Names of the optional Bartman debug exports the loaded core is missing (empty when the
     // core exports the full set). Lets the Bartman window flag a stale/partial DLL explicitly
@@ -2562,8 +2607,8 @@ public:
     bool GetBplcon1ScrollEnabled() const { return m_bplcon1ScrollEnabled; }
     // Both are optional exports: a core built before this patch resolves them to null, and the
     // UI greys the controls rather than pretending the toggle did something.
-    bool HasPaletteVis() const { return m_adm_set_palette_vis != nullptr; }
-    bool HasBplcon1Scroll() const { return m_adm_set_bplcon1_scroll != nullptr; }
+    bool HasPaletteVis() const { return HasKnob(PKC_KNOB_PALETTE_VIS); }
+    bool HasBplcon1Scroll() const { return HasKnob(PKC_KNOB_BPLCON1_SCROLL); }
 
     // Chipset write blocks (see core/DisplayBlocks.h). Copper-only write suppression over a
     // band of scanlines: the copper keeps running and the timing is unchanged, so what
@@ -2577,10 +2622,10 @@ public:
     // no line range: it gates every blitter D write, from every blit path.
     void SetBlitterWritesEnabled(bool enabled);
     bool GetBlitterWritesEnabled() const { return m_blitterWritesEnabled; }
-    bool HasBlitterWrites() const { return m_adm_set_blitter_writes != nullptr; }
+    bool HasBlitterWrites() const { return HasKnob(PKC_KNOB_BLITTER_WRITES); }
     bool HasChipsetBlocks() const
     {
-        return m_adm_set_copper_block != nullptr && m_adm_set_bplptr_block != nullptr;
+        return HasKnob(PKC_KNOB_COPPER_BLOCK) && HasKnob(PKC_KNOB_BPLPTR_BLOCK);
     }
 
     // Performance profiling
@@ -2782,181 +2827,86 @@ public:
     void SendKeyEvent(bool down, RetroKey key);
 
 private:
-    // Core function pointers
+    // The core library, loaded and unloaded here (coreapi/CoreLoader.h resolves its one
+    // export), and where it was loaded from.
     void* m_libHandle = nullptr;
+    std::string m_corePath;
 
-    typedef void (*retro_get_system_info_t)(struct retro_system_info* info);
-    typedef void (*retro_get_system_av_info_t)(struct retro_system_av_info* info);
-    typedef void (*retro_init_t)(void);
-    typedef void (*retro_deinit_t)(void);
-    typedef unsigned (*retro_api_version_t)(void);
-    typedef void (*retro_set_environment_t)(bool (*cb)(unsigned cmd, void* data));
-    typedef void (*retro_set_video_refresh_t)(void (*cb)(const void* data, unsigned width,
-                                                         unsigned height, size_t pitch));
-    typedef void (*retro_set_audio_sample_t)(void (*cb)(int16_t left, int16_t right));
-    typedef void (*retro_set_audio_sample_batch_t)(size_t (*cb)(const int16_t* data,
-                                                                size_t frames));
-    typedef void (*retro_set_input_poll_t)(void (*cb)(void));
-    typedef void (*retro_set_input_state_t)(int16_t (*cb)(unsigned port, unsigned device,
-                                                          unsigned index, unsigned id));
-    typedef bool (*retro_load_game_t)(const struct retro_game_info* game);
-    typedef void (*retro_run_t)(void);
-    typedef void (*retro_reset_t)(void);
-    typedef void (*retro_unload_game_t)(void);
-    typedef void* (*retro_get_memory_data_t)(unsigned id);
-    typedef size_t (*retro_get_memory_size_t)(unsigned id);
+    // The core, through the API.
+    pkc::Core m_core;
+    bool CreateCore();
+    void PushCoreOptionsIfChanged();
+    // A native core's picture options, from the puae_* ones (night run part D), and the
+    // peekaboo.picture.* lines it was last given (at configure or since), so only a change is
+    // sent.
+    pkc::NativePicture NativePictureFromOptions() const;
+    std::string m_nativePictureSent;
+    // PuAE's analog stick mouse for a native core (PuAE does its own): the motion the pads'
+    // sticks add to each port's mouse this frame, and each stick's sub-pixel remainder
+    // [mouse port][left, right][x, y].
+    void NativeStickMouse(int32_t dx[2], int32_t dy[2]);
+    float m_stickMouseRemainder[2][2][2] = {};
+    // configure(): the options, the drives and `contentPath` (nullptr = no content).
+    bool ConfigureMachine(const char* contentPath);
+    // A native core's machine as .uae lines: the model preset, its memory, the drives, DF0.
+    std::string NativeMachineText(const char* contentPath) const;
+    void ApplyCoreAvInfo();
+    // After a run or a redraw: what the core handed over (group 3).
+    void DeliverCoreFrame();
+    void DeliverCoreAudio();
+    bool RedrawCoreFrame();
+    void PresentCoreFrame(const void* data, unsigned width, unsigned height, size_t pitch);
+    bool m_coreCanRedraw = false;
+    bool m_coreReconfigure =
+        false; // PKC_CAP_RECONFIGURE: a loaded image builds machine after machine
+    // Takes the running machine down before the next ConfigureMachine (LoadADF, StartEmpty,
+    // LoadUaeConfig, HardReset). A core with PKC_CAP_RECONFIGURE unconfigures in place; one
+    // without gets a fresh image of its library (F23, F26). False when that fails: the core is
+    // unloaded then.
+    bool TakeMachineDown();
+    bool m_coreHasFrameStartState = false; // get_snapshot(PKC_SNAP_FRAME_START_STATE) and its knob
+    bool ReadFrameStartState(std::vector<uint8_t>& out, uint64_t& seq) const;
+    std::vector<int16_t> m_coreAudio; // read_audio's buffer, kept between runs
 
-    // Disk Control Interface
-    typedef bool (*retro_set_eject_state_t)(bool ejected);
-    typedef bool (*retro_get_eject_state_t)(void);
-    typedef unsigned (*retro_get_image_index_t)(void);
-    typedef bool (*retro_set_image_index_t)(unsigned index);
-    typedef unsigned (*retro_get_num_images_t)(void);
-    typedef bool (*retro_replace_image_index_t)(unsigned index, const struct retro_game_info* info);
-    typedef bool (*retro_add_image_index_t)(const struct retro_game_info* info);
+    // assemble(), when PkcCaps says PKC_CAP_ASSEMBLE (F18).
+    bool m_coreAssemble = false;
 
-    struct retro_disk_control_callback
-    {
-        retro_set_eject_state_t set_eject_state;
-        retro_get_eject_state_t get_eject_state;
-        retro_get_image_index_t get_image_index;
-        retro_set_image_index_t set_image_index;
-        retro_get_num_images_t get_num_images;
-        retro_replace_image_index_t replace_image_index;
-        retro_add_image_index_t add_image_index;
-    };
+    // debug_command(), when PkcCaps says PKC_CAP_DEBUG_COMMAND (group 6d).
+    bool m_coreDebugCommand = false;
 
-    typedef void (*retro_get_label_t)(unsigned index, char* label, size_t len);
+    // run()'s PKC_RUN_STEP_OVER, when PkcCaps says PKC_CAP_STEP_OVER (group 7).
+    bool m_coreStepOver = false;
 
-    struct retro_disk_control_ext_callback
-    {
-        retro_set_eject_state_t set_eject_state;
-        retro_get_eject_state_t get_eject_state;
-        retro_get_image_index_t get_image_index;
-        retro_set_image_index_t set_image_index;
-        retro_get_num_images_t get_num_images;
-        retro_replace_image_index_t replace_image_index;
-        retro_add_image_index_t add_image_index;
+    // Stop conditions (group 2b): the kinds the core can arm (PkcCaps::cond_mask). The host's
+    // live condition of each kind and what the runs reported are the image's (m_image).
+    uint64_t m_condMask = 0;
+    bool HasCondition(uint32_t kind) const { return (m_condMask >> kind) & 1u; }
+    void RemoveStop(uint32_t& id) const;
+    void TakeStop(const PkcStop& stop);
 
-        retro_get_label_t get_label;
-    };
-
-    retro_init_t m_retro_init = nullptr;
-    retro_deinit_t m_retro_deinit = nullptr;
-    retro_api_version_t m_retro_api_version = nullptr;
-    retro_get_system_info_t m_retro_get_system_info = nullptr;
-    retro_get_system_av_info_t m_retro_get_system_av_info = nullptr;
-    retro_set_environment_t m_retro_set_environment = nullptr;
-    retro_set_video_refresh_t m_retro_set_video_refresh = nullptr;
-    retro_set_audio_sample_t m_retro_set_audio_sample = nullptr;
-    retro_set_audio_sample_batch_t m_retro_set_audio_sample_batch = nullptr;
-    retro_set_input_poll_t m_retro_set_input_poll = nullptr;
-    retro_set_input_state_t m_retro_set_input_state = nullptr;
-    retro_set_controller_port_device_t m_retro_set_controller_port_device = nullptr;
-    retro_load_game_t m_retro_load_game = nullptr;
-    retro_run_t m_retro_run = nullptr;
-    retro_reset_t m_retro_reset = nullptr;
-    retro_unload_game_t m_retro_unload_game = nullptr;
-    retro_get_memory_data_t m_retro_get_memory_data = nullptr;
-    retro_get_memory_size_t m_retro_get_memory_size = nullptr;
-    retro_serialize_size_t m_retro_serialize_size = nullptr;
-    retro_serialize_t m_retro_serialize = nullptr;
-    retro_unserialize_t m_retro_unserialize = nullptr;
-
-    typedef void (*adm_get_cpu_state_t)(uint32_t* regs_out, uint32_t* pc, uint16_t* sr);
-    adm_get_cpu_state_t m_adm_get_cpu_state = nullptr;
-    typedef int (*adm_get_cpu_ext_state_t)(core::CpuExtRaw* out, int size);
-    adm_get_cpu_ext_state_t m_adm_get_cpu_ext_state = nullptr;
-
-    typedef uint32_t (*adm_disasm_one_t)(uint32_t pc, char* mnemoBuf, int mnemoSize, char* hexBuf,
-                                         int hexSize);
-    adm_disasm_one_t m_adm_disasm_one = nullptr;
-
-    typedef int (*adm_asm_one_t)(const char* src, uint32_t pc, uint16_t* outWords, int maxWords);
-    adm_asm_one_t m_adm_asm_one = nullptr;
-
-    typedef int (*adm_debug_command_t)(const char* cmd, char* output_buf, int buf_len);
-    adm_debug_command_t m_adm_debug_command = nullptr;
-
-    typedef int (*adm_get_debug_break_pending_t)(void);
-    adm_get_debug_break_pending_t m_adm_get_debug_break_pending = nullptr;
-
-    typedef void (*adm_arm_debug_t)(void);
-    adm_arm_debug_t m_adm_arm_debug = nullptr;
-    adm_arm_debug_t m_adm_cancel_trace = nullptr; // void(void), core 1.109.0
-
-    typedef int (*adm_arm_oneshot_breakpoint_t)(uint32_t pc, uint32_t instructionBudget);
-    adm_arm_oneshot_breakpoint_t m_adm_arm_oneshot_breakpoint = nullptr;
-    typedef void (*adm_cancel_oneshot_breakpoint_t)(void);
-    adm_cancel_oneshot_breakpoint_t m_adm_cancel_oneshot_breakpoint = nullptr;
-    typedef int (*adm_get_oneshot_breakpoint_status_t)(uint32_t* stopPc, uint32_t* executed);
-    adm_get_oneshot_breakpoint_status_t m_adm_get_oneshot_breakpoint_status = nullptr;
-
-    // Break-on-bootblock-entry (FB) trap
-    typedef void (*adm_arm_fb_t)(int on);
-    adm_arm_fb_t m_adm_arm_fb = nullptr;
-    typedef int (*adm_is_fb_armed_t)(void);
-    adm_is_fb_armed_t m_adm_is_fb_armed = nullptr;
-    typedef uint32_t (*adm_get_fb_entry_t)(void);
-    adm_get_fb_entry_t m_adm_get_fb_entry = nullptr;
-    typedef int (*adm_get_fb_hit_t)(void);
-    adm_get_fb_hit_t m_adm_get_fb_hit = nullptr;
-
-    // Break-on-CPU-exception (EB)
-    typedef void (*adm_arm_exception_t)(uint32_t mask_lo, uint32_t mask_hi);
-    adm_arm_exception_t m_adm_arm_exception = nullptr;
-    typedef int (*adm_get_exception_hit_t)(int* nr);
-    adm_get_exception_hit_t m_adm_get_exception_hit = nullptr;
-
-    // Break-on-beam-position (BL)
-    typedef void (*adm_arm_beam_break_t)(int vpos, int hpos);
-    adm_arm_beam_break_t m_adm_arm_beam_break = nullptr;
-    typedef int (*adm_get_beam_hit_t)(void);
-    adm_get_beam_hit_t m_adm_get_beam_hit = nullptr;
-
-    // Memory watchpoint hit accessor (read-and-clear in the core)
-    typedef int (*adm_get_last_memwatch_t)(uint32_t* pc, uint32_t* addr, uint32_t* val, int* rwi,
-                                           int* size);
-    adm_get_last_memwatch_t m_adm_get_last_memwatch = nullptr;
-    // Extended accessor (newer cores): also returns the triggering access mask + register.
-    // Optional — falls back to m_adm_get_last_memwatch when absent.
-    typedef int (*adm_get_last_memwatch2_t)(uint32_t* pc, uint32_t* addr, uint32_t* val, int* rwi,
-                                            int* size, uint32_t* access_mask, uint32_t* reg);
-    adm_get_last_memwatch2_t m_adm_get_last_memwatch2 = nullptr;
     // Host-side latch of the last memwatch hit, refreshed on every break so it can be
     // read by more than one consumer while paused. mutable: latched from the const
     // IsDebugBreakPending() query (which already drains core read-and-clear flags).
     mutable MemwatchHit m_latchedMemwatch{};
     mutable bool m_hasLatchedMemwatch = false;
 
-    typedef void (*adm_set_bitplane_mask_t)(uint8_t mask);
-    adm_set_bitplane_mask_t m_adm_set_bitplane_mask = nullptr;
-
-    typedef void (*adm_set_sprite_mask_t)(uint8_t mask);
-    adm_set_sprite_mask_t m_adm_set_sprite_mask = nullptr;
-
-    typedef void (*adm_set_palette_vis_t)(uint8_t enabled);
-    adm_set_palette_vis_t m_adm_set_palette_vis = nullptr;
-
-    // int, not uint8_t: this one is defined in custom.c (it needs the file-static
-    // bplcon1_written), where uint8_t is not in scope.
-    typedef void (*adm_set_bplcon1_scroll_t)(int enabled);
-    adm_set_bplcon1_scroll_t m_adm_set_bplcon1_scroll = nullptr;
-
-    // Both live in custom.c alongside the state they gate, so they take plain ints.
-    typedef void (*adm_set_copper_block_t)(int enabled, int startLine, int endLine);
-    adm_set_copper_block_t m_adm_set_copper_block = nullptr;
-
-    typedef void (*adm_set_bplptr_block_t)(int mask, int startLine, int endLine);
-    adm_set_bplptr_block_t m_adm_set_bplptr_block = nullptr;
-
-    typedef void (*adm_set_blitter_writes_t)(uint8_t enabled);
-    adm_set_blitter_writes_t m_adm_set_blitter_writes = nullptr;
+    // The knobs the core has (PkcCaps::knob_mask, bit n = kind n; group 7a).
+    uint64_t m_knobMask = 0;
+    bool HasKnob(uint32_t kind) const { return (m_knobMask >> kind) & 1u; }
+    // The streams the core has (PkcCaps::stream_mask; group 7b).
+    uint64_t m_streamMask = 0;
+    bool HasStream(uint32_t kind) const { return (m_streamMask >> kind) & 1u; }
+    // The input kinds the core takes (PkcCaps::input_mask, bit n = PKC_INPUT_ kind n): only
+    // those are pushed, so a core that refuses the rest still gets its keys.
+    uint32_t m_inputMask = 0;
+    std::vector<PkcInput> m_inputTaken; // the push, cut to m_inputMask; reused
+    bool m_inputCutLogged = false;
 
     // Host-side source of truth for the debug display masks; re-pushed to the core whenever it
     // changes and after a core load, so the selection survives loading a new program.
     core::DisplayMasks m_displayMasks{};
     void PushDisplayMasks();
+    void PushHostMirrors();
 
     // Same contract for the chipset display options. Defaults match the hardware: no palette
     // ramp, BPLCON1 scroll honoured.
@@ -2969,10 +2919,6 @@ private:
 
     // PuAE exposes bytes written to the emulated serial port through this drain API.
     // KPrintF uses that port, so assemble the byte stream into Debug-level LogView lines.
-    typedef int (*adm_drain_serial_output_t)(char* out, int maxLen);
-    adm_drain_serial_output_t m_adm_drain_serial_output = nullptr;
-    std::string m_serialLogLine;
-    bool m_serialLastWasCr = false;
     void DrainSerialOutput();
     void FlushSerialLogLine();
     // The last completed serial lines, numbered (MCP serial events).
@@ -3000,222 +2946,121 @@ public:
 
 private:
     // Break-on-KPrintF-text state. FlushSerialLogLine() offers each completed line to the rules;
-    // a match arms m_kprintfBreakPending, which IsDebugBreakPending() reports (and clears) so
+    // a match arms m_image.kprintfBreakPending, which IsDebugBreakPending() reports (and clears) so
     // EmulatorView pauses on the frame that produced the text. mutable: both are drained from
     // the const IsDebugBreakPending() / ConsumeKprintfHit() queries.
     core::KprintfBreakpoints m_kprintfBreakpoints;
-    mutable bool m_kprintfBreakPending = false;
-    // m_hasKprintfHit is consumable (ConsumeKprintfHit, one announcement per hit);
-    // m_hasLatchedKprintf is sticky so the UI can keep showing the last match.
-    mutable bool m_hasKprintfHit = false;
-    mutable bool m_hasLatchedKprintf = false;
+    // m_image.hasKprintfHit is consumable (ConsumeKprintfHit, one announcement per hit);
+    // m_image.hasLatchedKprintf is sticky so the UI can keep showing the last match.
     core::KprintfHit m_kprintfHit;
 
-    typedef void (*adm_redraw_frame_t)(void);
-    adm_redraw_frame_t m_adm_redraw_frame = nullptr;
+    // The frame rings are PKC_STREAM_BPLPT, SPRPT, BLIT, IDLE and COPPER (group 7c), read into
+    // these, which are their records field for field.
+    static_assert(sizeof(BplptEvent) == sizeof(PkcBplptRecord));
+    static_assert(sizeof(SprptEvent) == sizeof(PkcSprptRecord));
+    static_assert(sizeof(BlitEvent) == sizeof(PkcBlitRecord));
+    static_assert(sizeof(IdleEvent) == sizeof(PkcIdleRecord));
+    static_assert(sizeof(CopperExecEvent) == sizeof(PkcCopperRecord));
+    // A frame ring into `out` from its first record; 0 when the core has none.
+    static_assert(sizeof(CpuTraceEntry) == sizeof(PkcCpuTraceRecord));
+    static_assert(sizeof(DiskWriteEvent) == sizeof(PkcDiskWriteRecord));
+    static_assert(sizeof(DiskDmaEvent) == sizeof(PkcDiskDmaRecord));
+    static_assert(sizeof(AudioSampleEvent) == sizeof(PkcAudioRecord));
+    template <class T>
+    int ReadFrameRing(uint32_t kind, T* out, int max, bool* overflow = nullptr,
+                      uint32_t index = 0) const
+    {
+        uint64_t cursor = 0;
+        const auto read = m_core.StreamRead(kind, index, cursor, out, static_cast<size_t>(max));
+        if (!read || read->record_size != sizeof(T))
+            return 0;
+        if (overflow)
+            *overflow = (read->flags & PKC_STREAM_OVERFLOW) != 0;
+        return static_cast<int>(read->count);
+    }
+    // The position rings (REG_WRITE, IRQ, BUS, group 7d): the entries past `pos` into `out`, and
+    // `pos` moves to the core's count. With max 0 it only takes the position.
+    static_assert(sizeof(RegWriteEvent) == sizeof(PkcRegWriteRecord));
+    static_assert(sizeof(IrqEvent) == sizeof(PkcIrqRecord));
+    int ReadPositionRing(uint32_t kind, uint32_t& pos, void* out, int max, uint32_t* lost) const
+    {
+        uint64_t cursor = pos;
+        const auto read = m_core.StreamRead(kind, 0, cursor, out, static_cast<size_t>(max));
+        if (!read)
+            return 0;
+        pos = static_cast<uint32_t>(cursor);
+        if (lost)
+            *lost = static_cast<uint32_t>(read->lost);
+        return static_cast<int>(read->count);
+    }
+    void ClearStream(uint32_t kind) const
+    {
+        if (HasStream(kind))
+            (void)m_core.StreamClear(kind, 0);
+    }
 
-    typedef int (*adm_get_bplpt_events_t)(void* out, int max);
-    adm_get_bplpt_events_t m_adm_get_bplpt_events = nullptr;
+    // Blitter destination data capture (group 7g): stream_config(BLIT, PKC_STREAM_BLIT_DATA) and
+    // the BLIT payload, when PkcCaps says PKC_CAP_BLIT_DATA.
+    bool m_coreBlitData = false;
+    static_assert(sizeof(BlitWord) == sizeof(PkcBlitWord));
+    static_assert(sizeof(BlitVisSpan) == sizeof(PkcBlitVisSpan));
 
-    typedef void (*adm_clear_bplpt_events_t)(void);
-    adm_clear_bplpt_events_t m_adm_clear_bplpt_events = nullptr;
-
-    typedef int (*adm_get_sprpt_events_t)(void* out, int max);
-    adm_get_sprpt_events_t m_adm_get_sprpt_events = nullptr;
-
-    // Optional — only present in DLLs rebuilt with the colour-snapshot patch.
-    typedef int (*adm_get_sprpt_color_snaps_t)(void* out, int max);
-    adm_get_sprpt_color_snaps_t m_adm_get_sprpt_color_snaps = nullptr;
-
-    typedef void (*adm_clear_sprpt_events_t)(void);
-    adm_clear_sprpt_events_t m_adm_clear_sprpt_events = nullptr;
-
-    typedef int (*adm_get_blit_events_t)(void* out, int max);
-    adm_get_blit_events_t m_adm_get_blit_events = nullptr;
-
-    typedef void (*adm_clear_blit_events_t)(void);
-    adm_clear_blit_events_t m_adm_clear_blit_events = nullptr;
-
-    // Blitter destination data capture
-    typedef void (*adm_set_blit_data_enabled_t)(int);
-    adm_set_blit_data_enabled_t m_adm_set_blit_data_enabled = nullptr;
-
-    typedef int (*adm_get_blit_data_enabled_t)(void);
-    adm_get_blit_data_enabled_t m_adm_get_blit_data_enabled = nullptr;
-
-    typedef int (*adm_get_blit_data_t)(uint32_t, uint32_t, void*);
-    adm_get_blit_data_t m_adm_get_blit_data = nullptr;
-
-    // Fallback for a core that exports the setter but not the getter.
-    bool m_blitDataCaptureEnabled = false;
-
-    // Blitter-vis (optional — absent on cores predating the provenance patch)
-    typedef void (*adm_set_blitter_vis_enabled_t)(int);
-    adm_set_blitter_vis_enabled_t m_adm_set_blitter_vis_enabled = nullptr;
-
-    typedef int (*adm_get_blitter_vis_spans_t)(void* out, int max);
-    adm_get_blitter_vis_spans_t m_adm_get_blitter_vis_spans = nullptr;
-
-    typedef void (*adm_get_blitter_vis_stats_t)(int*, int*, int*, int*);
-    adm_get_blitter_vis_stats_t m_adm_get_blitter_vis_stats = nullptr;
-
-    typedef int (*adm_get_idle_events_t)(void* out, int max);
-    adm_get_idle_events_t m_adm_get_idle_events = nullptr;
-
-    typedef void (*adm_clear_idle_events_t)(void);
-    adm_clear_idle_events_t m_adm_clear_idle_events = nullptr;
-
-    typedef int (*adm_get_copper_events_t)(void* out, int max, int* overflow);
-    adm_get_copper_events_t m_adm_get_copper_events = nullptr;
-
-    typedef void (*adm_clear_copper_events_t)(void);
-    adm_clear_copper_events_t m_adm_clear_copper_events = nullptr;
-
-    // Custom-register write log — optional, so a core predating the patch still loads
-    // (HasRegWriteLog() reports false and the Register Operations window says so).
-    typedef int (*adm_get_reg_write_events_t)(void* out, int max, int* overflow);
-    adm_get_reg_write_events_t m_adm_get_reg_write_events = nullptr;
-
-    typedef void (*adm_clear_reg_write_events_t)(void);
-    adm_clear_reg_write_events_t m_adm_clear_reg_write_events = nullptr;
-
-    // The MCP event taps' readers (core 1.123.0, optional): entries past an absolute position.
-    typedef int (*adm_get_since_t)(uint32_t since, void* buf, int maxCount, uint32_t* pos,
-                                   uint32_t* lost);
-    adm_get_since_t m_adm_get_reg_writes_since = nullptr;
-    adm_get_since_t m_adm_get_irq_events_since = nullptr;
-
-    // The freezer cartridge (core 1.124.0, optional).
-    typedef int (*adm_int_void_t)(void);
-    adm_int_void_t m_adm_freeze_cartridge = nullptr;
-    adm_int_void_t m_adm_get_cartridge = nullptr;
+    // Media through the API (group 4): the slots the core has (PkcCaps::media_mask) and whether
+    // it sets a floppy's write protection (PKC_CAP_MEDIA_FLAGS).
+    uint32_t m_mediaMask = 0;
+    bool m_coreMediaFlags = false;
+    bool HasMediaSlot(uint32_t slot) const { return (m_mediaMask >> slot) & 1u; }
+    // A running machine's drive types (PKC_CAP_DRIVE_TYPES), and the snapshots and actions the
+    // core has (PkcCaps::snapshot_mask, action_mask: bit n = kind n).
+    bool m_coreDriveTypes = false;
+    bool m_coreDriveBridges = false;
+    uint64_t m_snapshotMask = 0;
+    uint64_t m_actionMask = 0;
+    bool HasSnapshot(uint32_t kind) const { return (m_snapshotMask >> kind) & 1u; }
+    bool HasAction(uint32_t kind) const { return (m_actionMask >> kind) & 1u; }
     // The fixed RTC (core 1.125.0, optional).
-    typedef void (*adm_set_rtc_fixed_t)(long long seconds);
-    adm_set_rtc_fixed_t m_adm_set_rtc_fixed = nullptr;
     int64_t m_fixedRtc = 0;
-    // Clipboard sharing (core 1.126.0, optional).
-    typedef void (*adm_clipboard_set_sharing_t)(int on);
-    typedef int (*adm_clipboard_set_host_text_t)(const char* text);
-    typedef int (*adm_clipboard_get_guest_text_t)(char* out, int outLen, unsigned int* seq);
-    typedef unsigned int (*adm_clipboard_get_delivered_t)(void);
-    typedef int (*adm_clipboard_set_host_iff_t)(const unsigned char* data, int len);
-    typedef int (*adm_clipboard_get_guest_kind_t)(unsigned int* seq);
-    typedef int (*adm_clipboard_get_guest_iff_t)(unsigned char* out, int outLen);
-    adm_clipboard_set_sharing_t m_adm_clipboard_set_sharing = nullptr;
-    adm_int_void_t m_adm_clipboard_get_status = nullptr;
-    adm_clipboard_set_host_text_t m_adm_clipboard_set_host_text = nullptr;
-    adm_clipboard_get_guest_text_t m_adm_clipboard_get_guest_text = nullptr;
-    adm_clipboard_get_delivered_t m_adm_clipboard_get_delivered = nullptr;
-    adm_clipboard_set_host_iff_t m_adm_clipboard_set_host_iff = nullptr;     // 1.134
-    adm_clipboard_get_guest_kind_t m_adm_clipboard_get_guest_kind = nullptr; // 1.134
-    adm_clipboard_get_guest_iff_t m_adm_clipboard_get_guest_iff = nullptr;   // 1.134
+    // Clipboard sharing: clipboard_put / clipboard_get and PKC_SNAP_CLIPBOARD (PKC_CAP_CLIPBOARD;
+    // pictures PKC_CAP_CLIPBOARD_IFF, core 1.134).
+    bool m_coreClipboard = false;
+    bool m_coreClipboardIff = false;
     bool m_clipboardSharing = false;
-    // PCMCIA hot insert (core 1.135.0, optional).
-    typedef int (*adm_pcmcia_insert_t)(int kind, const char* path, int readonly);
-    typedef int (*adm_pcmcia_get_state_t)(int* kind, int* readonly, int* pending, int* flags,
-                                          char* path, int pathSize);
-    adm_pcmcia_insert_t m_adm_pcmcia_insert = nullptr;
-    adm_int_void_t m_adm_pcmcia_eject = nullptr;
-    adm_pcmcia_get_state_t m_adm_pcmcia_get_state = nullptr;
-    // A side-effect-free read of the registers only hardware writes (core 1.139.0, optional).
-    typedef int (*adm_peek_custom_word_t)(uint32_t offset, uint16_t* out);
-    adm_peek_custom_word_t m_adm_peek_custom_word = nullptr;
-    bool m_tapIrq = false;
-    bool m_tapRegs = false;
-    uint32_t m_tapIrqPos = 0;
-    mutable uint32_t m_tapRegPos = 0; // reset with the ring by a restore (LoadState)
-    uint64_t m_tapIrqLost = 0;
-    uint64_t m_tapRegLost = 0;
-    std::vector<TappedIrq> m_tappedIrq;
-    std::vector<TappedRegWrite> m_tappedRegs;
     std::vector<uint8_t> m_tapScratch;
     void PumpEventTaps(uint64_t frame);
-    // The CPU test mode (core 1.133.0, optional).
-    typedef int (*adm_cputest_begin_t)(void);
-    typedef int (*adm_cputest_run_t)(void* state, const uint32_t* ram, int ramCount,
-                                     const uint32_t* readAddrs, uint8_t* readOut, int readCount);
-    typedef void (*adm_cputest_end_t)(void);
-    adm_cputest_begin_t m_adm_cputest_begin = nullptr;
-    adm_cputest_run_t m_adm_cputest_run = nullptr;
-    adm_cputest_end_t m_adm_cputest_end = nullptr;
-    bool m_cpuTestOn = false;
+    // The CPU test mode: cputest_* (PKC_CAP_CPUTEST, core 1.133.0).
+    bool m_coreCputest = false;
+    uint32_t m_coreFeatures = 0; // PkcCaps::features (PKC_FEATURE_*)
     std::vector<uint32_t> m_cpuTestRam;
-    // The CD trace and bus events (core 1.132.0, optional).
-    typedef int (*adm_cdtrace_get_t)(void* out, int max);
-    typedef void (*adm_cdtrace_clear_t)(void);
-    adm_cdtrace_get_t m_adm_cdtrace_get = nullptr;
-    adm_cdtrace_clear_t m_adm_cdtrace_clear = nullptr;
-    adm_get_since_t m_adm_get_bus_events_since = nullptr;
-    bool m_tapCd = false;
-    bool m_tapBus = false;
-    uint32_t m_tapBusPos = 0;
-    uint64_t m_tapBusLost = 0;
-    uint32_t m_tapCdFloor = 0;       // records at or below: from before the tap
-    std::set<uint32_t> m_tapCdTaken; // records above the floor already tapped
-    std::vector<TappedCd> m_tappedCd;
-    std::vector<TappedBus> m_tappedBus;
+    // The CD trace and bus event taps (PKC_STREAM_CD and BUS).
     void PumpCdBusTaps(uint64_t frame);
 
-    typedef void (*adm_set_cpu_trace_enabled_t)(int);
-    adm_set_cpu_trace_enabled_t m_adm_set_cpu_trace_enabled = nullptr;
-
-    typedef int (*adm_get_cpu_trace_t)(void* out, int max, int* overflow);
-    adm_get_cpu_trace_t m_adm_get_cpu_trace = nullptr;
-    // Exact completed-frame export added in ADM PuAE 1.16. Optional so older patched
-    // cores retain the continuous-ring + CCK-filtering path.
-    adm_get_cpu_trace_t m_adm_get_cpu_trace_frame = nullptr;
-
-    typedef void (*adm_clear_cpu_trace_t)(void);
-    adm_clear_cpu_trace_t m_adm_clear_cpu_trace = nullptr;
-
-    typedef const char* (*adm_get_version_t)(void);
-    adm_get_version_t m_adm_get_version = nullptr;
-
-    typedef int (*adm_drain_hd_activity_t)(void*, int);
-    adm_drain_hd_activity_t m_adm_drain_hd_activity = nullptr;
-    typedef int (*adm_get_active_filesystem_units_t)(int*, int);
-    adm_get_active_filesystem_units_t m_adm_get_active_filesystem_units = nullptr;
-    // Media exports (core 1.84.0). Optional: an older core leaves them null and the features
-    // that need them are shown disabled.
-    typedef int (*adm_whdload_prepare_t)(int, int, int, int, char*, char*, int);
-    adm_whdload_prepare_t m_adm_whdload_prepare = nullptr;
-    typedef int (*adm_cd_insert_t)(const char*);
-    adm_cd_insert_t m_adm_cd_insert = nullptr;
-    typedef void (*adm_cd_eject_t)(void);
-    adm_cd_eject_t m_adm_cd_eject = nullptr;
-    typedef int (*adm_cd_get_image_t)(char*, int);
-    adm_cd_get_image_t m_adm_cd_get_image = nullptr;
-    typedef int (*adm_extract_archive_t)(const char*, const char*);
-    adm_extract_archive_t m_adm_extract_archive = nullptr;
-    typedef int (*adm_identify_rom_t)(const char* path, const char* keydir, char* name,
-                                      int nameSize, char* model, int modelSize, int* ver, int* rev,
-                                      int* subver, int* subrev, unsigned* crc32, unsigned* size,
-                                      unsigned* type, int* cloanto);
-    adm_identify_rom_t m_adm_identify_rom = nullptr;
-    // RTG / Picasso96 (core 1.99.0).
-    typedef void (*adm_get_rtg_state_t)(uint32_t* boardSize, uint32_t* width, uint32_t* height,
-                                        uint32_t* depth, uint8_t* active);
-    adm_get_rtg_state_t m_adm_get_rtg_state = nullptr;
-    // ExtractArchive() runs on whatever host thread calls it (the CD Drive window's extraction
-    // worker) and executes inside the DLL. UnloadCore() frees that DLL, so it waits here for any
-    // such call to return, and refuses new ones from the moment it decides to unload until
-    // LoadCore() has a core again.
+    bool m_coreHdActivity = false; // PKC_EVENT_HD_ACTIVITY in the caps' event_mask
+    // The services the library has (PkcCaps; group 9). Without them the features that need
+    // them are shown disabled. ExtractArchive and IdentifyRom read these off the UI thread, under
+    // m_offThreadCoreMutex and only while no image is being dropped; they are written while none
+    // can.
+    bool m_coreIdentifyRom = false;
+    bool m_coreExtractArchive = false;
+    // ExtractArchive() and IdentifyRom() run on whatever host thread calls them (the CD Drive
+    // window's extraction worker, the system-files scan) and execute inside the DLL, through
+    // m_core. DropCoreImage() (UnloadCore, ReinitCore) frees that DLL or replaces m_core, so it
+    // waits here for any such call to return, and refuses new ones from the moment it decides to
+    // drop the image until a core is made again (LoadCore, ReinitCore).
     mutable std::mutex m_offThreadCoreMutex;
     mutable std::condition_variable m_offThreadCoreIdle;
     mutable int m_offThreadCoreCalls = 0;
     bool m_offThreadCoreBlocked = false;
+    // Counts a call in (false when an image is being dropped or the core lacks `service`), and
+    // out again.
+    bool EnterOffThreadCoreCall(const bool& service) const;
+    void LeaveOffThreadCoreCall() const;
+    std::function<void()> m_offThreadCallHookForTest;
     // Machine configuration (core 1.86.0).
-    typedef int (*adm_get_machine_config_t)(int*, int);
-    adm_get_machine_config_t m_adm_get_machine_config = nullptr;
-    // Serial and parallel ports (core 1.89.0).
-    typedef int (*adm_serial_set_port_t)(const char*);
-    adm_serial_set_port_t m_adm_serial_set_port = nullptr;
-    typedef int (*adm_parallel_set_output_t)(const char*);
-    adm_parallel_set_output_t m_adm_parallel_set_output = nullptr;
-    typedef int (*adm_hostio_get_status_t)(void*, int);
-    adm_hostio_get_status_t m_adm_hostio_get_status = nullptr;
-    typedef int (*adm_midi_set_devices_t)(int, int);
-    adm_midi_set_devices_t m_adm_midi_set_devices = nullptr;
+    // Serial and parallel ports (core 1.89.0) and MIDI: peekaboo.* configuration lines (F12).
+    bool m_coreHostPorts = false; // PKC_CAP_HOST_PORTS
+    bool m_coreMidi = false;      // PKC_CAP_MIDI
+    // Gives the core what the setters last said, for the ones asked.
+    void ApplyHostPorts(bool midi, bool serial, bool parallel);
     int m_midiOutDevice = -2;
     int m_midiInDevice = -1;
     bool m_midiDevicesSet = false;
@@ -3223,70 +3068,38 @@ private:
     bool m_serialPortSet = false;
     std::filesystem::path m_parallelOutput;
     bool m_parallelOutputSet = false;
-    bool m_reportedAggregateHdFallback = false;
-
-    typedef uint32_t (*adm_get_frame_start_cycles_t)(void);
-    adm_get_frame_start_cycles_t m_adm_get_frame_start_cycles = nullptr;
-    // Current beam position (optional; older cores lack it — partial-frame view then disabled).
-    typedef void (*adm_get_beampos_t)(uint32_t* cycle, int* vpos, int* hpos);
-    adm_get_beampos_t m_adm_get_beampos = nullptr;
 
     // Frame-start save-state capture. PUAE restores a state at vpos 0 but retro_serialize()
     // runs where retro_run() returned (vpos 3), so a state taken the ordinary way comes back
     // with the chipset rewound behind the CPU. These let the core take the state inside its
     // own vpos = 0 reset instead. Optional: a core built before 1.29.0 lacks them.
-    typedef void (*adm_set_state_capture_t)(int enable);
-    adm_set_state_capture_t m_adm_set_state_capture = nullptr;
-    typedef size_t (*adm_get_frame_start_state_t)(void* dst, size_t max, uint64_t* seq);
-    adm_get_frame_start_state_t m_adm_get_frame_start_state = nullptr;
-    typedef int (*adm_get_frame_start_custom_t)(int which, uint16_t* out, int max);
-    // Log-mode watchpoint ring. Wire format - must match adm_memwatch_log_entry_t.
+    // Log-mode watchpoint ring. Wire format - PkcMemwatchRecord, field for field.
     struct MemwatchLogWire
     {
         uint32_t pc, addr, value, accessMask, frame;
         uint16_t vpos, hpos;
         uint8_t slot, rwi, size, pad;
     };
-    static_assert(sizeof(MemwatchLogWire) == 28,
-                  "MemwatchLogWire must match adm_memwatch_log_entry_t in the PuAE core");
-    typedef int (*adm_drain_memwatch_log_t)(void* out, int max, uint32_t* dropped,
-                                            uint32_t* frameNow);
-    adm_drain_memwatch_log_t m_adm_drain_memwatch_log = nullptr;
-    typedef int (*adm_memwatch_set_ext_t)(int slot, uint32_t flags, uint32_t value,
-                                          uint32_t oldValue, uint32_t valueMask, uint32_t addrMask,
-                                          uint32_t addrCompare, int size);
-    adm_memwatch_set_ext_t m_adm_memwatch_set_ext = nullptr;
-    typedef void (*adm_set_index_capture_t)(int on);
-    typedef int (*adm_get_index_capture_t)(void);
-    typedef int (*adm_get_index_frame_t)(void* headers, int maxLines, uint8_t* pixels,
-                                         int lineBytes, int* lineShift);
-    adm_set_index_capture_t m_adm_set_index_capture = nullptr;
-    adm_get_index_capture_t m_adm_get_index_capture = nullptr;
-    adm_get_index_frame_t m_adm_get_index_frame = nullptr;
+    static_assert(sizeof(MemwatchLogWire) == sizeof(PkcMemwatchRecord),
+                  "MemwatchLogWire must match PkcMemwatchRecord");
     void DrainMemwatchLog();
     std::vector<MemwatchLogWire> m_memwatchWire; // drain scratch
-    // Guest debug register events. Wire format - must match adm_guestdbg_event_t.
+    // Guest debug register events. Wire format - PkcGuestDebugRecord, field for field.
     struct GuestDebugWire
     {
         uint32_t cycleLo, cycleHi, value, value2, pc, frame;
         uint16_t vpos, hpos;
         uint8_t type, index, flags, pad;
     };
-    static_assert(sizeof(GuestDebugWire) == 32,
-                  "GuestDebugWire must match adm_guestdbg_event_t in the PuAE core");
-    typedef int (*adm_drain_guestdbg_events_t)(void* out, int max, uint32_t* dropped);
-    typedef void (*adm_guestdbg_set_arg_t)(int index, uint32_t value);
-    typedef int (*adm_guestdbg_get_name_t)(int kind, int index, char* out, int cap);
-    adm_drain_guestdbg_events_t m_adm_drain_guestdbg_events = nullptr;
-    adm_guestdbg_set_arg_t m_adm_guestdbg_set_arg = nullptr;
-    adm_guestdbg_get_name_t m_adm_guestdbg_get_name = nullptr;
+    static_assert(sizeof(GuestDebugWire) == sizeof(PkcGuestDebugRecord),
+                  "GuestDebugWire must match PkcGuestDebugRecord");
     void DrainGuestDebugEvents();
     std::vector<GuestDebugWire> m_guestDebugWire; // drain scratch
     std::deque<core::GuestDebugEvent> m_guestDebugEvents;
     uint64_t m_guestDebugDropped = 0;
     std::array<uint32_t, core::kGuestDebugArgCount> m_guestDebugArgs{};
     static constexpr size_t kMaxGuestDebugEvents = 65536;
-    // Frame timing records. Wire formats - must match adm_ft_record_t / adm_ft_site_t.
+    // Frame timing records. Wire formats - PkcFrameTimingRecord / PkcFrameTimingSite.
     struct FrameTimingWire
     {
         uint32_t frame, flags;
@@ -3295,61 +3108,22 @@ private:
         uint32_t phaseCck, polls, pollCck, blits, blitCck, stallCck, pollStallCck, nastyCck,
             pollNastyCck, reserved;
     };
-    static_assert(sizeof(FrameTimingWire) == 56,
-                  "FrameTimingWire must match adm_ft_record_t in the PuAE core");
+    static_assert(sizeof(FrameTimingWire) == sizeof(PkcFrameTimingRecord),
+                  "FrameTimingWire must match PkcFrameTimingRecord");
     struct FrameTimingSiteWire
     {
         uint32_t pc, phase, count, pad;
         uint64_t cycles, longest;
     };
-    static_assert(sizeof(FrameTimingSiteWire) == 32,
-                  "FrameTimingSiteWire must match adm_ft_site_t in the PuAE core");
-    typedef void (*adm_set_frame_timing_t)(int mode);
-    typedef int (*adm_get_frame_timing_state_t)(void);
-    typedef int (*adm_drain_frame_timing_t)(void* out, int max, uint32_t* dropped);
-    typedef int (*adm_get_frame_timing_sites_t)(void* out, int max);
-    adm_set_frame_timing_t m_adm_set_frame_timing = nullptr;
-    adm_get_frame_timing_state_t m_adm_get_frame_timing_state = nullptr;
-    adm_drain_frame_timing_t m_adm_drain_frame_timing = nullptr;
-    adm_get_frame_timing_sites_t m_adm_get_frame_timing_sites = nullptr;
-    // Copper single-step (core 1.112.0)
-    typedef void (*adm_copper_step_arm_t)(int on);
-    typedef void (*adm_copper_release_t)(void);
-    typedef int (*adm_get_copper_hold_t)(void);
-    typedef int (*adm_get_copper_step_hit_t)(uint32_t* ip, uint16_t* ir0, uint16_t* ir1,
-                                             uint16_t* vpos, uint16_t* hpos);
-    adm_copper_step_arm_t m_adm_copper_step_arm = nullptr;
-    adm_copper_release_t m_adm_copper_release = nullptr;
-    adm_get_copper_hold_t m_adm_get_copper_hold = nullptr;
-    adm_get_copper_step_hit_t m_adm_get_copper_step_hit = nullptr;
-    // CPU wait attribution (core 1.113.0)
-    typedef void (*adm_set_cpu_wait_t)(int on);
-    typedef int (*adm_get_cpu_wait_state_t)(void);
-    typedef int (*adm_get_cpu_wait_frame_t)(int live, void* out, int size);
-    adm_set_cpu_wait_t m_adm_set_cpu_wait = nullptr;
-    adm_get_cpu_wait_state_t m_adm_get_cpu_wait_state = nullptr;
-    adm_get_cpu_wait_frame_t m_adm_get_cpu_wait_frame = nullptr;
+    static_assert(sizeof(FrameTimingSiteWire) == sizeof(PkcFrameTimingSite),
+                  "FrameTimingSiteWire must match PkcFrameTimingSite");
+    // CPU wait attribution, the chipset checks and the SMC detector are streams (group 7h); what
+    // the host last set them to, pushed into every core it loads.
     bool m_cpuWaitCapture = false;
-    typedef void (*adm_set_chipcheck_t)(int on);
-    typedef int (*adm_get_chipcheck_state_t)(void);
-    typedef int (*adm_get_chipcheck_t)(void* out, int max, int entrySize, uint32_t* dropped);
-    typedef void (*adm_clear_chipcheck_t)(void);
-    adm_set_chipcheck_t m_adm_set_chipcheck = nullptr;
-    adm_get_chipcheck_state_t m_adm_get_chipcheck_state = nullptr;
-    adm_get_chipcheck_t m_adm_get_chipcheck = nullptr;
-    adm_clear_chipcheck_t m_adm_clear_chipcheck = nullptr;
     bool m_chipChecks = false;
-    typedef void (*adm_set_smc_t)(int on);
-    typedef int (*adm_get_smc_state_t)(void);
-    typedef int (*adm_get_smc_t)(void* out, int max, int entrySize, uint32_t* dropped,
-                                 uint32_t* codeWords);
-    typedef void (*adm_clear_smc_t)(void);
-    adm_set_smc_t m_adm_set_smc = nullptr;
-    adm_get_smc_state_t m_adm_get_smc_state = nullptr;
-    adm_get_smc_t m_adm_get_smc = nullptr;
-    adm_clear_smc_t m_adm_clear_smc = nullptr;
     bool m_smc = false;
     void DrainFrameTiming();
+    uint32_t FrameTimingState() const; // bit 2 capturing, bit 3 the site table filled up
     std::vector<FrameTimingWire> m_frameTimingWire; // drain scratch
     std::deque<core::FrameTimingRecord> m_frameTimingRecords;
     uint64_t m_frameTimingDropped = 0;
@@ -3358,10 +3132,6 @@ private:
     std::deque<MemwatchLogHit> m_memwatchLog;
     uint64_t m_memwatchLogDropped = 0;
     static constexpr size_t kMaxMemwatchLog = 262144;
-    adm_get_frame_start_custom_t m_adm_get_frame_start_custom = nullptr;
-    // Frame starts since the game loaded or a state was restored; a frame-start shadow from
-    // before either belongs to another timeline. Mutable for LoadState() (const).
-    mutable uint64_t m_frameStartsSinceRestore = 0;
     // Where a restored machine's frame began (the beam's cycle at the restore), held until it
     // crosses a frame start of its own: the core's vsync anchor is not in a save state, and
     // until then it still names the timeline that was left.
@@ -3369,86 +3139,11 @@ private:
     mutable uint32_t m_restoreAnchor = 0;
     // Empties the core's cycle-filtered event rings (LoadState).
     void ClearCoreEventRings() const;
-    // Sequence of the capture most recently handed out, so a stale one is never reused.
-    uint64_t m_lastFrameStartStateSeq = 0;
     bool m_warnedNoFrameStartCapture = false;
-    // What the core was last *told*, not what we would like it to be. Kept separate so the
-    // per-redraw arming call is a comparison rather than a DLL call, and reset explicitly at
-    // every game load - a first load skips UnloadCore(), so a mirror that is only cleared
-    // there goes stale and the core silently keeps the previous session's setting.
-    bool m_stateCaptureArmed = false;
-    bool m_restorableStateRequested = false;
 
-    typedef void (*adm_get_display_geometry_t)(int*, int*, int*, int*, int*, int*);
-    adm_get_display_geometry_t m_adm_get_display_geometry = nullptr;
-
-    // DMA debug record access
-    typedef int (*adm_get_dma_record_t)(void** out_ptr, int* out_hpos, int* out_vpos);
-    adm_get_dma_record_t m_adm_get_dma_record = nullptr;
-    adm_get_dma_record_t m_adm_get_dma_record_live = nullptr; // optional (newer cores)
-
-    typedef void (*adm_set_debug_dma_t)(int mode);
-    adm_set_debug_dma_t m_adm_set_debug_dma = nullptr;
-
-    typedef int (*adm_get_debug_dma_t)(void);
-    adm_get_debug_dma_t m_adm_get_debug_dma = nullptr;
-
-    // Paula channel telemetry — all optional, so a core predating the audio patch still loads
-    // (HasAudioDebug() reports false and the Audio window says so).
-    typedef int (*adm_get_audio_trace_t)(int ch, void* out, int max);
-    adm_get_audio_trace_t m_adm_get_audio_trace = nullptr;
-
-    typedef void (*adm_clear_audio_trace_t)(void);
-    adm_clear_audio_trace_t m_adm_clear_audio_trace = nullptr;
-
-    typedef void (*adm_set_audio_trace_enabled_t)(int enable);
-    adm_set_audio_trace_enabled_t m_adm_set_audio_trace_enabled = nullptr;
-
-    typedef void (*adm_set_audio_channel_mask_t)(uint8_t mask);
-    adm_set_audio_channel_mask_t m_adm_set_audio_channel_mask = nullptr;
-
-    typedef uint8_t (*adm_get_audio_channel_mask_t)(void);
-    adm_get_audio_channel_mask_t m_adm_get_audio_channel_mask = nullptr;
-
-    typedef int (*adm_get_audio_filter_state_t)(void);
-    adm_get_audio_filter_state_t m_adm_get_audio_filter_state = nullptr;
-
-    typedef int (*adm_get_disk_write_events_t)(void*, int);
-    adm_get_disk_write_events_t m_adm_get_disk_write_events = nullptr;
-
-    typedef void (*adm_clear_disk_write_events_t)(void);
-    adm_clear_disk_write_events_t m_adm_clear_disk_write_events = nullptr;
-
-    typedef int (*adm_read_disk_track_t)(int, int, uint8_t*, int);
-    adm_read_disk_track_t m_adm_read_disk_track = nullptr;
-
-    // FloppyBridge configuration. Resolved optionally: a core predating these
-    // exports still loads, and HasBridgeSupport() reports false.
-    typedef int (*adm_set_drive_bridge_config_t)(int, const char*);
-    adm_set_drive_bridge_config_t m_adm_set_drive_bridge_config = nullptr;
-
-    typedef int (*adm_clear_drive_bridge_config_t)(int);
-    adm_clear_drive_bridge_config_t m_adm_clear_drive_bridge_config = nullptr;
-
-    typedef int (*adm_get_bridge_driver_list_t)(char*, int);
-    adm_get_bridge_driver_list_t m_adm_get_bridge_driver_list = nullptr;
-
-    typedef int (*adm_enum_bridge_com_ports_t)(char*, int);
-    adm_enum_bridge_com_ports_t m_adm_enum_bridge_com_ports = nullptr;
-
-    typedef int (*adm_get_drive_bridge_status_t)(int, void*);
-    adm_get_drive_bridge_status_t m_adm_get_drive_bridge_status = nullptr;
-
-    // Optional (PuAE >= 1.81.0): synchronous teardown of every live drive.
-    typedef int (*adm_shutdown_drive_bridges_t)(void);
-    adm_shutdown_drive_bridges_t m_adm_shutdown_drive_bridges = nullptr;
-
-    // Per-drive write protect. Resolved optionally, like the bridge exports.
-    typedef int (*adm_set_floppy_write_protect_t)(int, int);
-    adm_set_floppy_write_protect_t m_adm_set_floppy_write_protect = nullptr;
-
-    typedef int (*adm_get_floppy_write_protect_t)(int);
-    adm_get_floppy_write_protect_t m_adm_get_floppy_write_protect = nullptr;
+    // PKC_SNAP_DMA_RECORD: index 0 the last whole frame, 1 the one filling (group 6c).
+    bool ReadDmaRecord(uint32_t index, DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount,
+                       int* outUsedLines = nullptr) const;
 
     // What the host last asked for per slot. Images open protected, so does a slot.
     bool m_floppyWriteProtect[4] = {true, true, true, true};
@@ -3458,118 +3153,27 @@ private:
     // definition.
     void AssertFloppyWriteProtect();
 
-    // Times the core was found to have dropped a slot's protection. Reset with the core.
-    uint32_t m_floppyWriteProtectDrift[4] = {0, 0, 0, 0};
-
-    // One warning per core is enough when the exports are missing entirely.
-    bool m_warnedNoWriteProtectSupport = false;
-
     // Mirror of what AttachBridgeDrive()/DetachBridgeDrive() last requested per
     // slot. The core exports no query, and gui_data cannot distinguish a bridged
     // slot from an empty file-backed one.
     bool m_bridgeDrive[4] = {false, false, false, false};
 
-    // Disk DMA log + breakpoint. Resolved optionally: a core predating these
-    // exports still loads, and the feature reports itself unavailable instead.
-    typedef int (*adm_get_disk_dma_events_t)(void*, int);
-    adm_get_disk_dma_events_t m_adm_get_disk_dma_events = nullptr;
-
-    typedef void (*adm_clear_disk_dma_events_t)(void);
-    adm_clear_disk_dma_events_t m_adm_clear_disk_dma_events = nullptr;
-
-    typedef int (*adm_get_disk_dma_payload_t)(uint32_t, uint32_t, void*);
-    adm_get_disk_dma_payload_t m_adm_get_disk_dma_payload = nullptr;
-
-    typedef void (*adm_arm_disk_break_t)(int, int, int, int, uint32_t, uint32_t);
-    adm_arm_disk_break_t m_adm_arm_disk_break = nullptr;
-
-    typedef int (*adm_is_disk_break_armed_t)(void);
-    adm_is_disk_break_armed_t m_adm_is_disk_break_armed = nullptr;
-
-    typedef int (*adm_get_disk_break_hit_t)(void*);
-    adm_get_disk_break_hit_t m_adm_get_disk_break_hit = nullptr;
-
-    // CIA state snapshot (adm_get_cia_state from cia.c patch)
-    struct adm_cia_chip_t
-    {
-        uint8_t pra, prb, dra, drb;
-        uint8_t talo, tahi, tblo, tbhi;
-        uint8_t todlo, todmid, todhi;
-        uint8_t sdr, icr, imask, cra, crb;
-    };
-    struct adm_cia_state_t
-    {
-        adm_cia_chip_t a;
-        adm_cia_chip_t b;
-    };
-    typedef void (*adm_get_cia_state_t)(adm_cia_state_t* out);
-    adm_get_cia_state_t m_adm_get_cia_state = nullptr;
-
     // Bartman debug resource registry (optional — present only in newer cores)
-    typedef int (*adm_get_debug_resources_t)(void* out, int max);
-    adm_get_debug_resources_t m_adm_get_debug_resources = nullptr;
-    typedef uint32_t (*adm_get_debug_resource_generation_t)(void);
-    adm_get_debug_resource_generation_t m_adm_get_debug_resource_generation = nullptr;
-    typedef void (*adm_clear_debug_resources_t)(void);
-    adm_clear_debug_resources_t m_adm_clear_debug_resources = nullptr;
-    typedef int (*adm_get_debug_draw_t)(void* out, int max, int entrySize, uint32_t* generation,
-                                        uint32_t* dropped, uint32_t* calls);
-    adm_get_debug_draw_t m_adm_get_debug_draw = nullptr;
-    typedef void (*adm_clear_debug_draw_t)(void);
-    adm_clear_debug_draw_t m_adm_clear_debug_draw = nullptr;
-    // Reverse execution (patch 1530).
-    typedef int (*adm_rev_supported_t)(void);
-    typedef int (*adm_rev_set_ring_t)(int on);
-    typedef uint64_t (*adm_rev_get_icount_t)(void);
-    typedef void (*adm_rev_set_icount_t)(uint64_t n);
-    typedef int (*adm_rev_ring_pc_t)(uint64_t pos, uint32_t* pc);
-    typedef int (*adm_rev_ring_find_t)(uint64_t from, uint64_t lo, const uint32_t* pcs, int n,
-                                       uint64_t* found);
-    typedef void (*adm_rev_arm_stop_t)(uint64_t pos);
-    typedef void (*adm_rev_cancel_stop_t)(void);
-    typedef int (*adm_rev_get_status_t)(void);
-    typedef void (*adm_rev_set_quiet_t)(int on);
-    typedef uint64_t (*adm_rev_frame_start_icount_t)(uint64_t* seq);
-    typedef void (*adm_rev_set_wlog_t)(uint32_t lo, uint32_t hi);
-    typedef int (*adm_rev_get_wlog_t)(void* out, int max, int entrySize, uint32_t* total);
-    adm_rev_supported_t m_adm_rev_supported = nullptr;
-    adm_rev_set_ring_t m_adm_rev_set_ring = nullptr;
-    adm_rev_get_icount_t m_adm_rev_get_icount = nullptr;
-    adm_rev_set_icount_t m_adm_rev_set_icount = nullptr;
-    adm_rev_ring_pc_t m_adm_rev_ring_pc = nullptr;
-    adm_rev_ring_find_t m_adm_rev_ring_find = nullptr;
-    adm_rev_arm_stop_t m_adm_rev_arm_stop = nullptr;
-    adm_rev_cancel_stop_t m_adm_rev_cancel_stop = nullptr;
-    adm_rev_get_status_t m_adm_rev_get_status = nullptr;
-    adm_rev_set_quiet_t m_adm_rev_set_quiet = nullptr;
-    adm_rev_frame_start_icount_t m_adm_rev_frame_start_icount = nullptr;
-    adm_rev_set_wlog_t m_adm_rev_set_wlog = nullptr;
-    adm_rev_get_wlog_t m_adm_rev_get_wlog = nullptr;
+    // Reverse execution (patch 1530): the rev_* calls, when PkcCaps says PKC_CAP_REVERSE
+    // (group 8). The stop at a position is PKC_COND_ICOUNT, its hit kept until taken.
+    bool m_coreReverse = false;
     // Whether the state SaveStateForRestoreInto() last returned was the frame-start capture.
     bool m_lastRestoreStateFromCapture = false;
-    typedef void (*adm_set_force_boot_rom_t)(int on);
-    adm_set_force_boot_rom_t m_adm_set_force_boot_rom = nullptr;
-    typedef void (*adm_get_debug_gate_info_t)(uint32_t*, uint32_t*, int*, int*);
-    adm_get_debug_gate_info_t m_adm_get_debug_gate_info = nullptr;
     bool m_bartmanDebugEnabled = false;
-
-    retro_disk_control_callback m_diskControl = {};
-    retro_disk_control_ext_callback m_diskControlExt = {};
 
     // State
     bool m_coreLoaded = false;
+    std::string m_startError; // GetStartError()
     bool m_gameLoaded = false;
     std::string m_coreVersionString;
     bool m_driveEnabled[4] = {true, true, false, false};
     int m_floppyType[4] = {kFloppyTypeAuto, kFloppyTypeAuto, kFloppyTypeAuto, kFloppyTypeAuto};
     bool m_floppyHdDisk[4] = {}; // the image in the drive is HD (for kFloppyTypeAuto)
-    // Floppy drive types (core 1.126.0, optional).
-    typedef int (*adm_set_drive_type_t)(int drive, int type);
-    typedef int (*adm_get_drive_type_t)(int drive);
-    adm_set_drive_type_t m_adm_set_drive_type = nullptr;
-    adm_get_drive_type_t m_adm_get_drive_type = nullptr;
-    // ADM_DRIVEn_ENABLED / ADM_DRIVEn_TYPE for the core's next config.
-    void PutDriveEnv() const;
     // Gives a running machine's drive its effective type.
     void ApplyFloppyDriveType(int drive) const;
     std::string m_systemDir;
@@ -3586,27 +3190,30 @@ private:
     // config, so it must not fall back to IsCdMachine() alone (EMU-05).
     bool m_uaeConfigHasCdDrive = false;
     AmigaModel m_currentModel = AmigaModel::A500;
-    std::unordered_map<std::string, std::string> m_coreVariables; // key -> default value
-    // Everything the core declared, overridden keys included, so the option schema can be
-    // checked against the core that is actually loaded.
-    std::unordered_map<std::string, CoreOptionDeclaration> m_coreOptionDeclarations;
     std::unordered_map<std::string, std::string>
         m_userVariables; // user overrides (highest priority)
     std::unordered_map<std::string, std::string>
         m_sessionVariables; // SetSessionVariable: this session's overrides, above the user's
-    // Backing store for the string handed back through RETRO_ENVIRONMENT_GET_VARIABLE; the core
-    // only reads it before the next call.
-    std::string m_variableScratch;
     // puae_cartridge as the core read it while starting the running machine, Peekaboo's own
     // "ar5" included: the cartridge is mapped at power-on, so a later change in Preferences
     // does not describe the board that is in it (GetCartridgeName).
     std::string m_cartridgeAtStart;
+    // A native core: the PCMCIA card the user put in, for each new machine (PuAE's core keeps
+    // it itself while it stays loaded; the fork's machine is a fresh image each time, F23).
+    struct NativePcmciaCard
+    {
+        uint32_t kind = 0; // PKC_MEDIA_KIND_PCMCIA_*; 0 none
+        std::string path;
+        bool readOnly = false;
+    } m_nativePcmcia;
     // The CD32 FMV module setting (SetCd32Fmv).
     core::Cd32FmvSettings m_cd32Fmv;
     bool m_variablesUpdated = false;
 
     // Path of the currently loaded UAE config file (empty when using default model settings)
     std::string m_uaeConfigPath;
+    // The .uae the user chose: m_uaeConfigPath itself, or the base of a generated config.
+    std::string m_uaeConfigChosenPath;
     VideoResolution m_videoResolution = VideoResolution::Lores;
 
     // Video
@@ -3636,6 +3243,12 @@ private:
     // draws an uncropped picture at. A crop (SET_GEOMETRY) scales it by the picture's shape
     // against the frame's, so a pixel keeps the shape it had. 0 until a machine starts.
     float m_fullFrameAspect = 0.0f;
+    // The picture's size from the core's last PKC_EVENT_GEOMETRY (0 until one comes). The aspect
+    // is worked out from it against the frame's size after every drain, not only when the event
+    // comes: the event can come a frame before the frame's size (the CD32 going laced).
+    unsigned int m_geometryPictureW = 0;
+    unsigned int m_geometryPictureH = 0;
+    void UpdatePictureAspect();
     std::vector<uint8_t> m_videoBuffer;
     retro_pixel_format m_pixelFormat = RETRO_PIXEL_FORMAT_UNKNOWN;
 
@@ -3653,6 +3266,18 @@ private:
 
     // Timing
     double m_targetFps = 50.0; // PAL default
+    // The live field rate (GetRefreshHz()); m_targetFps until a whole frame has been measured.
+    double m_refreshHz = 50.0;
+    // The last rate the log was told, and when (NoteFrameLength()).
+    double m_refreshHzLogged = 50.0;
+    std::chrono::steady_clock::time_point m_refreshHzLoggedAt;
+    // The last whole frames' lengths in colour clocks, and how many have been seen since the
+    // machine was configured (NoteFrameLength() paces by their mean, less outliers).
+    std::array<uint32_t, 8> m_frameCckRecent{};
+    uint32_t m_frameCckSeen = 0;
+    // The length of the field the last RunOneRetroFrame() ended, colour clocks; 0 when it ended
+    // none it could measure (a stop part-way, the first after a start). Update() paces by it.
+    uint32_t m_lastRunFieldCck = 0;
     double m_speedMultiplier = 1.0;
     std::chrono::steady_clock::time_point m_lastFrameTime;
     double m_frameAccumulator = 0.0;
@@ -3667,6 +3292,9 @@ private:
     // The frame the machine is in was counted when a breakpoint stopped it partway; the
     // boundary that ends it does not count it again (RunOneRetroFrame).
     mutable bool m_frameCountedEarly = false; // the const LoadState clears it
+    // A native core's load ran on to the frame end inside the load (core-api.md F31, F54):
+    // the next run reports no frame end of its own. Set by LoadState, cleared by that run.
+    mutable bool m_loadRanOn = false;
     uint64_t m_totalRunCount = 0;
     std::chrono::steady_clock::time_point m_fpsTimer;
     float m_rollingFps = 0.0f;
@@ -3887,8 +3515,9 @@ private:
     std::atomic<uint32_t> m_diagFrameCckMin{0xFFFFFFFFu};
     std::atomic<uint32_t> m_diagFrameCckMax{0};
 
-    // CD32 device ID captured from SET_CONTROLLER_INFO
-    unsigned m_cd32DeviceId = 0;
+    // The device on an Amiga port, through apply_config (peekaboo.port.<n>.device, group 3c).
+    void SetCorePortDevice(int amigaPort, const char* device);
+    const char* JoystickPortDevice() const; // the joystick or the CD32 pad
 
     // Per-controller configuration
     std::map<std::string, ControllerType> m_controllerConfigs;
@@ -3929,33 +3558,20 @@ private:
     // Disk activity
     bool m_driveLedState = false;
     bool m_driveActiveLatch = false;
+    // After each run: the core's LED and picture-shape events (group 3c).
+    void DrainCoreEvents();
     int m_aggregateHdActivityLatch = 0;
     uint64_t m_aggregateHdActivityCount = 0;
     bool m_driveMotorState[4] = {false, false, false, false};
     bool m_driveWriteState[4] = {false, false, false, false};
     bool m_diskInserted[4] = {false, false, false, false};
     bool m_diskWriteProtected[4] = {false, false, false, false};
-    void* m_guiDataPtr = nullptr;          // PuAE gui_data symbol for drive state
     int m_currentTracks[4] = {0, 0, 0, 0}; // Current cylinder (0-79) for each drive
     int m_currentSide = 0;                 // Current side (0 or 1)
 
     // Power LED state (from PuAE gui_data)
     bool m_powerLedOn = false;
     uint8_t m_powerLedBrightness = 0; // 0-255, dim = audio filter active
-
-    // UAE memory bank pointers (dlsym'd from dylib data section, already exported)
-    void* m_chipMemBankPtr = nullptr;
-    void* m_bogoMemBankPtr = nullptr;
-    void* m_fastMemBankPtr = nullptr;   // array of up to 4 boards
-    void* m_z3FastMemBankPtr = nullptr; // array of up to 4 boards
-    void* m_z3ChipMemBankPtr = nullptr;
-    void* m_kickMemBankPtr = nullptr;
-    // The CD32/CDTV extended ROM at $F00000. Optional: exported from core 1.97.0 on, and absent
-    // on every other machine, so a null here is the normal case rather than a stale core.
-    void* m_extendedKickMemBankPtr = nullptr;
-    // The uaegfx RTG board's VRAM. Optional: exported from core 1.99.0 on, and empty unless a
-    // graphics card is configured, so a null here is the normal case rather than a stale core.
-    void* m_gfxMemBankPtr = nullptr;
 
     // Cache for GetMemoryRegions(): the friendly-name mapping + sort is comparatively expensive and
     // runs every frame across several debugger views, but the bank layout only changes on
@@ -3969,16 +3585,12 @@ private:
     // when the resource generation moves. A zero address means "no profiler registered".
     mutable core::CrassProfileStats m_crassProfile;
     mutable uint64_t m_crassProfileRun = ~0ull;
-    mutable uint32_t m_crassProfileResourceGen = 0;
-    mutable bool m_crassProfileResourceGenValid = false;
     mutable uint32_t m_crassProfileAddr = 0;
 
     // The same for GetExocetBlock(): the block re-read once per core run, the type-4 registry
     // entry looked up again only when the resource generation moves.
     mutable core::ExocetBlockState m_exocetBlock;
     mutable uint64_t m_exocetBlockRun = ~0ull;
-    mutable uint32_t m_exocetResourceGen = 0;
-    mutable bool m_exocetResourceGenValid = false;
     mutable uint32_t m_exocetBlockAddr = 0;
     // An unregistered block (a disk that ships): where the scan found it, and when it last ran
     mutable uint32_t m_exocetScanAddr = 0;
@@ -3987,50 +3599,32 @@ private:
     // GetExocetMemory()'s last read
     mutable core::ExocetMemoryState m_exocetMemory;
     mutable uint64_t m_exocetMemoryRun = ~0ull;
-    void* m_customBankPtr = nullptr;
-    void* m_ciaBankPtr = nullptr;
-    void* m_customStoragePtr = nullptr;
 
-    // Memory protection exports (adm_protect_* in patches/adm_protect.inc). Null on a core
-    // built before the memory-protect patch; SupportsProtections() reports that.
-    typedef void (*adm_protect_set_t)(const void*, int);
-    typedef void (*adm_protect_clear_t)(void);
-    adm_protect_set_t m_adm_protect_set = nullptr;
-    adm_protect_clear_t m_adm_protect_clear = nullptr;
-    int* m_adm_protect_count = nullptr;
-
-    // Fault injection exports (patches/adm_fault.inc). The tables are passed as the core's own
-    // structs (AdmBusFault / AdmDiskFault in AmigaEmulator.cpp pin their layouts).
-    typedef void (*adm_fault_bus_set_t)(const void*, int);
-    typedef int (*adm_fault_bus_get_t)(void*, int);
-    typedef void (*adm_fault_bus_last_t)(uint32_t*);
-    typedef void (*adm_fault_disk_set_t)(const void*, int, uint64_t);
-    typedef int (*adm_fault_disk_get_t)(void*, int);
-    adm_fault_bus_set_t m_adm_fault_bus_set = nullptr;
-    adm_fault_bus_get_t m_adm_fault_bus_get = nullptr;
-    adm_fault_bus_last_t m_adm_fault_bus_last = nullptr;
-    adm_fault_disk_set_t m_adm_fault_disk_set = nullptr;
-    adm_fault_disk_get_t m_adm_fault_disk_get = nullptr;
+    // Memory protection and fault injection are knob blocks (F10). The fault tables go as the
+    // core's own structs (AdmBusFault / AdmDiskFault in AmigaEmulator.cpp pin their layouts).
     std::vector<core::BusFaultRule> m_busFaults;
     std::vector<core::DiskFaultRule> m_diskFaults;
     uint64_t m_faultSeed = 1;
     void ArmFaults(); // m_busFaults / m_diskFaults into a newly loaded core
+    // What the fork takes only once its machine is built, at the first run of each machine: the
+    // SMC detector, the fault rules, the blitter-vis map, and any stream the start refused.
+    // RunOneRetroFrame, once a machine (CoreImageState::armedOnceBuilt).
+    void ArmOnceMachineBuilt();
+    // A read of no records: whether `stream` is capturing (PKC_STREAM_CAPTURING).
+    bool StreamCapturing(uint32_t stream) const;
 
-    // Rebuild PUAE's custom_storage[] write shadow from a savestate blob. The shadow is not
-    // part of the savestate and restore_custom() never writes back into it, so without this
-    // every write-only register reads stale (or zero) after a restore — see UaeSavestate.h.
-    // Returns false when the blob could not be parsed, leaving the shadow untouched.
-    bool RebuildCustomStorage(const std::vector<uint8_t>& state) const;
-
-    bool RunOneRetroFrame(bool countFrame, bool presentFrame = true, bool harvestFrame = true);
+    // runFlags: PKC_RUN_* for the core's run (PKC_RUN_STEP_OVER resumes from a stop).
+    bool RunOneRetroFrame(bool countFrame, bool presentFrame = true, bool harvestFrame = true,
+                          uint32_t runFlags = 0);
     void UpdateDemoPerformance(uint32_t frameStart, uint32_t frameEnd);
+    // Sets m_refreshHz from a whole frame's length in colour clocks.
+    void NoteFrameLength(uint32_t cck);
     void ResetDemoPerformance();
     void HarvestDiskEventsAndState();
     void PollDiskState();
     void PollHostMountActivity();
     void ClearInjectedMouseButtons();
     void ClearExpiredInjectedKeys();
-    static void LedStateCallback(int led, int state);
 
     // Mouse input state
     int16_t m_mouseDeltaX = 0;
@@ -4066,6 +3660,9 @@ private:
     bool m_replayFramePending = false;
     core::FrameInput m_lastFrameInput;
     bool m_frameDigestEnabled = false;
+    bool m_colourCountEnabled = false;
+    FrameColours m_frameColours;
+    core::DistinctColourCounter m_colourCounter;
     core::DigestExclusions m_digestExclusions;
     FrameDigest m_lastFrameDigest;
     uint64_t m_videoDigestPending = 0;
@@ -4094,7 +3691,15 @@ private:
     std::vector<ScheduledInput> m_scheduledInput;
     void ApplyScheduledInput(const ScheduledInput& in);
     void ApplyDueScheduledInput();
-    retro_keyboard_event_t m_keyboardCallback = nullptr;
+    // Key edges for the core by RetroKey, in the order they happened, pushed with the next run's
+    // input (PushFrameInput). The core turns them into levels at its poll, as it did when they
+    // went straight to its keyboard callback.
+    void QueueCoreKey(bool down, int retroKey);
+    // Before each run: what the core's input poll used to do inside it (replay substitution, the
+    // gamepads, the capture), then that frame's input pushed (group 3b).
+    void PrepareFrameInput();
+    void PushFrameInput();
+    std::vector<PkcInput> m_inputPush; // reused: no allocation a frame
 
     // Joypad state for the physical/host controller (libretro port 0 only).
     bool m_joypadButtons[16] = {};
@@ -4144,86 +3749,45 @@ private:
 
     // Bplpt event cache (populated during Update() → retro_run())
     BplptEvent m_bplptEvents[kMaxBplptEvents];
-    int m_bplptEventCount = 0;
 
     // Sprpt event cache (populated during Update() → retro_run())
     SprptEvent m_sprptEvents[kMaxSprptEvents];
-    int m_sprptEventCount = 0;
 
     // Paula channel trace cache (populated during Update() → retro_run(), only while enabled).
     // 4 × 2048 × 16 bytes = 128 KB, heap-allocated on first use rather than inlined: this object
     // is already ~5 MB of inline caches, so it can only ever be created on the heap. Also means a
     // session that never opens the Audio window pays nothing.
     std::vector<AudioSampleEvent> m_audioTrace[kAudioChannels];
-    int m_audioTraceCount[kAudioChannels] = {};
     bool m_audioTraceEnabled = false;    // what the UI asked for
     bool m_audioTraceForCapture = false; // ... and what a recording did
     bool AudioTraceWanted() const { return m_audioTraceEnabled || m_audioTraceForCapture; }
-    // What the core was last actually told. Arming while no core is loaded (a workspace that
-    // restores the Audio window open before the first disk) can only set the intent, so the two
-    // must be tracked apart or the request is silently lost.
-    bool m_audioTraceEnabledCore = false;
-
     // Scratch buffers used during RunOneRetroFrame() to avoid large stack allocations.
     // Stored as class members (heap) so they don't blow the main-thread stack.
-    struct SprptWireScratch
-    {
-        uint16_t vpos;
-        uint8_t spriteIdx;
-        uint8_t pad;
-        uint32_t ptr;
-        uint32_t cycle;
-    }; // must stay 12 bytes — matches DLL adm_sprpt_event_t ABI
-    static_assert(sizeof(SprptWireScratch) == 12, "SprptWireScratch must be 12 bytes");
-    SprptWireScratch m_sprptWireBuf[kMaxSprptEvents];    // 256 × 12 = 3 072 bytes
-    SprptColorSnap m_sprptColorSnapBuf[kMaxSprptEvents]; // 256 × 32 = 8 192 bytes
-
     // Blit event cache (populated during Update() → retro_run())
     BlitEvent m_blitEvents[kMaxBlitEvents];
-    int m_blitEventCount = 0;
 
     // Drops the core-side provenance map. Called wherever the emulated machine's chip RAM
     // is replaced wholesale (reset, savestate restore, disk swap) — stale stamps would
     // otherwise describe memory that no longer exists.
     void ClearBlitterVisMap();
 
-    // Blitter-vis span cache (populated during Update() → retro_run()). Heap-allocated and
-    // only while enabled: 64 K spans × 12 bytes is too large to sit in the object.
-    std::vector<BlitVisSpan> m_blitVisSpans;
-    int m_blitVisSpanCount = 0;
-    bool m_blitVisEnabled = false;    // what the core was told
+    // The blitter-vis map: what asked for it. Its span cache is the image's (m_image).
     bool m_blitVisRequested = false;  // what the overlay asked for
     bool m_blitVisForCapture = false; // ... and what a recording did
     void ApplyBlitterVis();
 
     // Idle-region event cache (populated during Update() → retro_run(); empty on older cores)
     IdleEvent m_idleEvents[kMaxIdleEvents];
-    int m_idleEventCount = 0;
 
     // Copper exec event cache (populated during Update() → retro_run())
     CopperExecEvent m_copperExecEvents[kMaxCopperExecEvents];
-    int m_copperExecEventCount = 0;
-    bool m_copperExecOverflow = false;
 
-    // Custom-register write cache (populated during Update() → retro_run()).
-    // Heap-allocated, sized on first harvest: kMaxRegWriteEvents * 20 bytes is ~320 KB, which
-    // only a session that actually profiles register writes should pay for.
-    std::vector<RegWriteEvent> m_regWriteEvents;
-    int m_regWriteEventCount = 0;
-    bool m_regWriteOverflow = false;
-
-    // Frame start cycle (absolute CCK from adm_get_frame_start_cycles(), updated each frame).
-    // Mutable: a restore (LoadState, const) starts the next window where it put the machine.
-    mutable uint32_t m_frameStartCycle = 0;
+    // The frame start cycle before the last run's (m_image.frameStartCycle). Mutable: a restore
+    // (LoadState, const) starts the next window where it put the machine.
     mutable uint32_t m_prevFrameStartCycle = 0;
 
     // Frame count Update()'s catch-up batch stops at (0 = no limit). See SetFrameStopTarget.
     uint64_t m_frameStopTarget = 0;
-    uint64_t m_frameBreakTarget = 0;         // SetFrameBreakTarget
-    mutable bool m_hostBreakPending = false; // RequestHostBreak
-    // The core's pending break, taken by Update() to end a catch-up batch on the frame it
-    // stopped in; handed out by the next IsDebugBreakPending().
-    mutable bool m_coreBreakLatched = false;
 
     // Partial-frame state, latched in RunOneRetroFrame when retro_run() stops mid-frame.
     // Stable while paused (RunOneRetroFrame isn't called again until the user steps/resumes).
@@ -4234,43 +3798,158 @@ private:
 
     // CPU instruction trace cache (populated during Update() → retro_run() when enabled)
     CpuTraceEntry m_cpuTrace[kMaxCpuTraceEntries];
-    int m_cpuTraceCount = 0;
-    bool m_cpuTraceOverflow = false;
     bool m_cpuTraceEnabled = false;
 
     // Disk write event cache (populated during Update() → retro_run() when write-redirect off)
     DiskWriteEvent m_diskWriteEventCache[kMaxDiskWriteEvents];
-    int m_diskWriteEventCount = 0;
 
     // Disk DMA transfer cache (drained each frame alongside the write events)
     DiskDmaEvent m_diskDmaEventCache[kMaxDiskDmaEvents];
-    int m_diskDmaEventCount = 0;
-
-    // Static "active" instance used to route libretro C callbacks back to a C++ object.
-    // libretro callbacks carry no user-data, but they only fire synchronously inside a core
-    // call on the calling thread, so each core-entry method scopes s_instance to itself via
-    // ActiveInstanceScope. This lets a second (preview) emulator coexist with the main one.
-    static AmigaEmulator* s_instance;
-
-    struct ActiveInstanceScope
-    {
-        AmigaEmulator* prev;
-        explicit ActiveInstanceScope(AmigaEmulator* self) : prev(s_instance) { s_instance = self; }
-        ~ActiveInstanceScope() { s_instance = prev; }
-    };
 
     // Unique per-instance id (folded into temp file paths so two instances don't collide).
     int m_instanceId = 0;
     static int s_nextInstanceId;
 
-    // Callbacks
-    static bool EnvironmentCallback(unsigned cmd, void* data);
-    static void VideoRefreshCallback(const void* data, unsigned width, unsigned height,
-                                     size_t pitch);
-    static void AudioSampleCallback(int16_t left, int16_t right);
-    static size_t AudioSampleBatchCallback(const int16_t* data, size_t frames);
-    static void InputPollCallback();
-    static int16_t InputStateCallback(unsigned port, unsigned device, unsigned index, unsigned id);
+    // Everything that belongs to one image of the core library and goes with it: the stops the
+    // host armed in it and what its runs latched, what it was told (taps, traces, captures) and
+    // what was read from it. A fresh image (ReinitCore, or LoadCore after UnloadCore) has none of
+    // it, so DropCoreImage() resets this by value: a member added here is reset by construction,
+    // in both. Mutable: most of it is latched from const queries (IsDebugBreakPending and the
+    // like). Kept small: the in-object caches it counts stay outside (megabytes).
+    struct CoreImageState
+    {
+        bool cpuTestOn = false; // cputest_*: the memory map is the test's
+        // An ArmDebugTrace() since the last run sets the next run's PKC_RUN_STEP_OVER.
+        bool stepOverNextRun = false;
+
+        // The host's live stop of each kind (0 = none). The core numbers its stops from 1 again
+        // in each image, so an id kept past one names whatever the next image added first.
+        uint32_t stopInstructions = 0;
+        uint32_t stopBootblock = 0;
+        uint32_t stopException = 0;
+        uint32_t stopBeam = 0;
+        uint32_t stopDisk = 0;
+        uint32_t stopCopper = 0;
+        uint32_t stopIcount = 0; // reverse execution's PKC_COND_ICOUNT
+        // What the runs reported, kept until asked: the core's own latches, which the adapter
+        // takes after every run.
+        int oneShotStatus = 0; // OneShotBreakpointStatus
+        uint32_t oneShotStopPc = 0, oneShotExecuted = 0, oneShotBudget = 0;
+        bool fbHit = false;
+        uint32_t fbEntry = 0;
+        bool exceptionHit = false;
+        int exceptionVector = -1;
+        bool beamHit = false;
+        bool diskBreakHit = false;
+        uint8_t diskBreakEvent[64] = {};
+        bool copperStepHit = false;
+        uint32_t copperStepIp = 0;
+        uint16_t copperStepIr0 = 0, copperStepIr1 = 0;
+        uint16_t copperStepVpos = 0, copperStepHpos = 0;
+        bool revStopHit = false;
+        // The core's debugger break flag, as the runs left it (PkcStop::debug_break), and the one
+        // Update() took to end a catch-up batch on the frame it stopped in, handed out by the
+        // next IsDebugBreakPending().
+        bool coreBreakPending = false;
+        bool coreBreakLatched = false;
+        // A KPrintF rule's match (the rules are host-side and outlive the image), a host break
+        // (RequestHostBreak) and where one is expected (SetFrameBreakTarget, a frame of this
+        // machine's count, which a new machine starts again from 0).
+        bool kprintfBreakPending = false;
+        bool hasKprintfHit = false;
+        bool hasLatchedKprintf = false;
+        bool hostBreakPending = false;
+        uint64_t frameBreakTarget = 0;
+
+        // The serial line being assembled (KPrintF), and the key edges not yet pushed.
+        std::string serialLogLine;
+        bool serialLastWasCr = false;
+        std::vector<std::pair<int, bool>> coreKeyEvents;
+        // The floppy lamps as the library's LED events left them; "any drive" is these together.
+        bool floppyLamp[4] = {false, false, false, false};
+        // Times the core was found to have dropped a slot's protection, and one warning per core
+        // when the exports are missing entirely.
+        uint32_t floppyWriteProtectDrift[4] = {0, 0, 0, 0};
+        bool warnedNoWriteProtectSupport = false;
+        bool reportedAggregateHdFallback = false;
+
+        // The event taps (MCP), as the core was told; McpToolHandler puts them back after a
+        // reload. CD records at or below the floor are from before the tap; those above it
+        // already tapped are in tapCdTaken. tapRegPos is reset with the ring by a restore.
+        bool tapIrq = false;
+        bool tapRegs = false;
+        uint32_t tapIrqPos = 0;
+        uint32_t tapRegPos = 0;
+        uint64_t tapIrqLost = 0;
+        uint64_t tapRegLost = 0;
+        std::vector<TappedIrq> tappedIrq;
+        std::vector<TappedRegWrite> tappedRegs;
+        bool tapCd = false;
+        bool tapBus = false;
+        uint32_t tapBusPos = 0;
+        uint64_t tapBusLost = 0;
+        uint32_t tapCdFloor = 0;
+        std::set<uint32_t> tapCdTaken;
+        std::vector<TappedCd> tappedCd;
+        std::vector<TappedBus> tappedBus;
+
+        // What the core was last *told*, not what the host would like: the blitter-vis map (its
+        // span cache heap-allocated only while on: 64 K spans x 12 bytes), the Paula trace, blit
+        // data capture and the vpos-0 state capture. Compared with the request every frame or
+        // redraw, so a request that outlives the image arms the next one; tracked apart from the
+        // request, or one made while no core can take it is silently lost.
+        bool blitVisEnabled = false;
+        std::vector<BlitVisSpan> blitVisSpans;
+        int blitVisSpanCount = 0;
+        bool audioTraceEnabledCore = false;
+        bool blitDataCaptureEnabled = false;
+        bool stateCaptureArmed = false;
+        bool restorableStateRequested = false;
+        // HasCoreImageRun.
+        bool machineBuilt = false;
+        // ArmOnceMachineBuilt has run for this machine (ReapplyCoreDebugState clears it for a
+        // machine a core made without a new image).
+        bool armedOnceBuilt = false;
+        // The capture most recently handed out, so a stale one is never reused, and the frame
+        // starts since the game loaded or a state was restored: a frame-start shadow from before
+        // either belongs to another timeline.
+        uint64_t lastFrameStartStateSeq = 0;
+        uint64_t frameStartsSinceRestore = 0;
+        // Bartman's resource generation the profiler and Exocet blocks were found at: it starts
+        // at 0 again in each image.
+        uint32_t crassProfileResourceGen = 0;
+        bool crassProfileResourceGenValid = false;
+        uint32_t exocetResourceGen = 0;
+        bool exocetResourceGenValid = false;
+
+        // How much of each per-frame cache the last run filled. The custom-register write cache
+        // is heap-allocated, sized on first harvest (~320 KB, for a session that profiles them).
+        int bplptEventCount = 0;
+        int sprptEventCount = 0;
+        int blitEventCount = 0;
+        int idleEventCount = 0;
+        int copperExecEventCount = 0;
+        bool copperExecOverflow = false;
+        std::vector<RegWriteEvent> regWriteEvents;
+        int regWriteEventCount = 0;
+        bool regWriteOverflow = false;
+        int cpuTraceCount = 0;
+        bool cpuTraceOverflow = false;
+        int diskWriteEventCount = 0;
+        int diskDmaEventCount = 0;
+        int audioTraceCount[kAudioChannels] = {};
+        // The absolute CCK the most recent frame started at (updated each frame).
+        uint32_t frameStartCycle = 0;
+    };
+    mutable CoreImageState m_image;
+    uint64_t m_coreImageGeneration = 0;       // GetCoreImageGeneration
+    mutable uint64_t m_stateRestoreCount = 0; // GetStateRestoreCount
+    // Drops the machine and the core, and with them this image's state; the library too when
+    // `closeLibrary`. Off-thread callers are waited out and turned away until a core is made
+    // again (UnblockOffThreadCoreCalls). The one way UnloadCore() and ReinitCore() drop an image.
+    void DropCoreImage(bool closeLibrary);
+    void BlockOffThreadCoreCalls();
+    void UnblockOffThreadCoreCalls();
 };
 
 } // namespace adm

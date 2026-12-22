@@ -75,6 +75,9 @@ public:
 
     // A whole .hdz decompressed into `out`, up to `maxBytes`. A stream cut short or corrupt is
     // Damaged (with zlib's message in `error`), never a shorter image that looks whole.
+    // Concatenated gzip members are read one after another, each checked by its own trailer;
+    // what follows the last member and is not another one (padding) is ignored, as gunzip does.
+    // A file that is not gzip at all is read as it is.
     enum class GunzipResult { Ok, CannotOpen, TooLarge, Damaged };
     static GunzipResult Gunzip(const std::filesystem::path& path, uint64_t maxBytes,
                                std::vector<uint8_t>& out, std::string& error);

@@ -1,4 +1,5 @@
 #include "RegisterOpsView.h"
+#include "../../core/CoreWords.h"
 #include "../FontRoles.h"
 #include "../TableLayout.h"
 
@@ -172,10 +173,9 @@ void RegisterOpsView::Draw()
     }
 
     if (!m_coreSupported) {
-        ImGui::TextColored({1.0f, 0.7f, 0.2f, 1.0f},
-                           "The loaded PuAE core predates the register-log patch.");
-        ImGui::TextDisabled("Rebuild it with scripts/build_puae.ps1 (Windows) or "
-                            "scripts/build_puae.sh (macOS/Linux).");
+        ImGui::TextColored(
+            {1.0f, 0.7f, 0.2f, 1.0f}, "%s",
+            adm::core::CoreWords("The loaded PuAE core predates the register-log patch.").c_str());
         ImGui::End();
         return;
     }

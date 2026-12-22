@@ -36,6 +36,7 @@
 #define ICON_FA_FORWARD_STEP          "\xef\x81\x91" // U+f051
 #define ICON_FA_BACKWARD_STEP         "\xef\x81\x88" // U+f048
 #define ICON_FA_FORWARD_FAST          "\xef\x81\x90" // U+f050
+#define ICON_FA_HOURGLASS_HALF        "\xef\x89\x92" // U+f252
 #define ICON_FA_ARROW_ROTATE_RIGHT    "\xef\x80\x9e" // U+f01e
 #define ICON_FA_VOLUME_HIGH           "\xef\x80\xa8" // U+f028
 #define ICON_FA_VOLUME_LOW            "\xef\x80\xa7" // U+f027

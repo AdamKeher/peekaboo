@@ -214,6 +214,18 @@ TEST(AudioCushionTest, PushCapsACatchUpBurstAtTwoBlocksAboveTheTarget)
     EXPECT_EQ(c.PlanPush(kTarget + 2 * kBlock, kBlock, true).skip, kBlock);
 }
 
+TEST(AudioCushionTest, PushWritesOneLongFieldWhole)
+{
+    // Super Street Fighter II Turbo (CD32) switching display modes ran a 131 ms field: its
+    // 5,888 frames land in one block, and cutting them for their own length dropped 82 ms.
+    AudioCushion c;
+    c.Reset(kTarget, kBlock, kPeriod, kWindow);
+    constexpr uint32_t kLong = 7 * kBlock;
+    EXPECT_EQ(c.PlanPush(kTarget - kBlock, kLong, true).skip, 0u);
+    // On a queue a burst already left deep, the excess past a block over the target is still cut.
+    EXPECT_EQ(c.PlanPush(kTarget + kBlock + 300, kLong, true).skip, 300u);
+}
+
 TEST(AudioCushionTest, PushTrimsAQueueThatStaysDeepInHalfBlockSteps)
 {
     AudioCushion c;

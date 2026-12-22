@@ -645,8 +645,10 @@ void ExocetView::Draw()
         ImGui::EndTable();
     }
 
+    // the grid's keys are its own while it has the focus: MainLayout leaves them (HasKeyboard)
+    const bool focused = TakeKeyboard(m_session->Pack() && m_session->Check().valid);
     // not while a widget has the keys - the colour's RGBA fields, typed into, would key the grid
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive())
+    if (focused && !ImGui::IsAnyItemActive())
         HandleKeys();
     ImGui::End();
 }

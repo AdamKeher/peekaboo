@@ -3,7 +3,7 @@
     Packages a built Peekaboo into a self-contained folder + zip that runs on another Windows PC.
 
 .DESCRIPTION
-    Copies peekaboo.exe and peekaboo-headless.exe, the MinGW runtime DLLs, the patched PuAE core, Kickstart ROMs, all the
+    Copies peekaboo.exe and peekaboo-headless.exe, the MinGW runtime DLLs, the emulator core (Peekaboo's WinUAE fork), Kickstart ROMs, all the
     runtime data folders, the workspaces, the licences, and a set of Workbench floppies /
     hardfiles / hard-drive directories from Amiga Forever's Shared folder (-Public: none of the
     ROMs or Workbench; -Private: the bundled Python and Exocet's tools as well). -Sign signs the
@@ -25,7 +25,7 @@
 param(
     # Build to package, relative to the repo root.
     [string]$BuildDir = "build\release",
-    # Where the staging folder and the zip are written, relative to the repo root.
+    # Where the staging folder and the zip are written: relative to the repo root, or a full path.
     [string]$OutDir = "dist",
     # Amiga Forever's Shared folder (adf\, hdf\, dir\, rom\). Default: $env:PEEKABOO_AMIGA_FILES,
     # else Amiga Forever's own place in Public or the user's Documents. A package other than
@@ -51,7 +51,7 @@ param(
     # with the bundled Python and exocet-tools\ they need. Without it neither ships and the prefs
     # hide them.
     [switch]$Private,
-    # Sign peekaboo.exe and emulation\puae_libretro.dll in the staged folder (the build's
+    # Sign peekaboo.exe and emulation\peekaboo_core.dll in the staged folder (the build's
     # own copies are left unsigned) with signtool from the Windows SDK. The certificate is either
     # one in the Windows certificate store, by thumbprint - where a hardware token's or Certum
     # SimplySign's appears - or a .pfx file (a test certificate).
@@ -119,8 +119,8 @@ function ConvertTo-Dictionary($value) {
 foreach ($f in @($exeName, $headlessName)) {
     if (-not (Test-Path (Join-Path $build $f))) { throw "no $f in $build - build first" }
 }
-if (-not (Test-Path (Join-Path $build "emulation\puae_libretro.dll"))) {
-    throw "no emulation\puae_libretro.dll in $build - run scripts\build_puae.ps1 and rebuild"
+if (-not (Test-Path (Join-Path $build "emulation\peekaboo_core.dll"))) {
+    throw "no emulation\peekaboo_core.dll in $build - build first (the build makes the core)"
 }
 
 # The version the exe was built with (its version resource, from CMakeLists.txt's project()).
@@ -162,7 +162,7 @@ foreach ($f in @($exeName, $headlessName)) {
     }
 }
 
-$outRoot = Join-Path $repo $OutDir
+$outRoot = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $repo $OutDir }
 $stage = Join-Path $outRoot $pkgName
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
@@ -177,7 +177,7 @@ foreach ($f in @($exeName, $headlessName, "libgcc_s_seh-1.dll", "libstdc++-6.dll
 }
 
 Step "Data folders"
-$dataDirs = @("assets", "bootblocks", "datatypes", "images")
+$dataDirs = @("assets", "bootblocks", "datatypes", "images", "whdload")
 if ($Private) { $dataDirs += "exocet-tools" }
 foreach ($d in $dataDirs) {
     Copy-Tree (Join-Path $build $d) (Join-Path $stage $d)
@@ -219,11 +219,11 @@ if ($IncludeStates) {
 
 # --- Emulator core + ROMs -------------------------------------------------------------------
 
-Step "PuAE core and Kickstart ROMs"
+Step "Emulator core and Kickstart ROMs"
 if ($Public) {
     # Only what may be published goes in: the core and its own files. Everything else in the
     # build's emulation\ - ROMs under any name, rom.key, NVRAM, saves - is named and left out.
-    $allowed = @("puae_libretro.dll", "puae_libretro.dylib", "required_files.md", "WHDLoad.prefs")
+    $allowed = @("peekaboo_core.dll", "required_files.md", "WHDLoad.prefs")
     $emuOut = Join-Path $stage "emulation"
     New-Item -ItemType Directory -Force $emuOut | Out-Null
     $leftOut = @()
@@ -236,7 +236,8 @@ if ($Public) {
     }
     if ($leftOut) { Step "Left out of emulation\ ($($leftOut.Count)): $($leftOut -join ', ')" }
 } else {
-    # PuAE's per-session *_save.adf.gz redirects and the WHDLoad prefs backup are local leftovers.
+    # Per-session *_save.adf.gz redirects (the core before 2.0 wrote them) and the WHDLoad prefs
+    # backup are local leftovers.
     Copy-Tree (Join-Path $build "emulation") (Join-Path $stage "emulation") `
         -excludeFiles @("*_save.adf.gz", "*.prefs_backup")
 }
@@ -443,7 +444,8 @@ if ($shipRipTools) {
 }
 $contents = if ($Public) {
 @"
-  emulation\     Patched PuAE emulator core (Kickstart ROMs are not included - see below)$pythonListing
+  emulation\     The emulator core, Peekaboo's WinUAE fork (Kickstart ROMs are not included - see below)$pythonListing
+  whdload\       The WHDLoad files a WHDLoad launch installs (whdload\NOTICE.md)
   extras\        Claude MCP bridge, VS Code "compile & run" extension, Chrome extension
   THIRD_PARTY_NOTICES.md   What Peekaboo is built on, and the licences
 
@@ -457,7 +459,8 @@ Run it again from Help > Setup Wizard, or use Emulator > Preferences > System Fi
 "@
 } else {
 @"
-  emulation\     Patched PuAE emulator core + Kickstart ROMs (A1000/A500/A600/A1200/A4000/CD32)
+  emulation\     The emulator core, Peekaboo's WinUAE fork, + Kickstart ROMs (A1000/A500/A600/A1200/A4000/CD32)
+  whdload\       The WHDLoad files a WHDLoad launch installs (whdload\NOTICE.md)
   media\adf\     Workbench / Extras / Install floppies, OS 1.0 - 3.1, and AROS$hdfListing
   harddisks\     Host-directory hard drives: System and Work (a full 3.1 install),
                  workbench1.3 / workbench3.1 (small boot drives for running executables)$pythonListing
@@ -534,7 +537,7 @@ if ($Public) {
 
 if ($Sign) {
     $targets = @((Join-Path $stage $exeName), (Join-Path $stage $headlessName),
-                 (Join-Path $stage "emulation\puae_libretro.dll"))
+                 (Join-Path $stage "emulation\peekaboo_core.dll"))
     $signArgs = @("sign", "/fd", "SHA256", "/d", "PEEKaboo",
                   "/du", "https://github.com/AdamKeher/peekaboo")
     if ($PfxFile) {

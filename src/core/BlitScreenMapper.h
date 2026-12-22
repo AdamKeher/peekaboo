@@ -2,7 +2,6 @@
 
 #include <algorithm>
 
-#include "AmigaScreenMap.h"
 #include "BitplaneLayout.h"
 #include "BlitProfiler.h"
 
@@ -14,9 +13,8 @@ enum class BlitBufferKind {
     Back   // destination aligns to an off-screen double/triple buffer of the same geometry
 };
 
-// Result of mapping a blit's destination onto the emulator display, in normalized [0,1]
-// texture coordinates (u=horizontal, v=vertical). Convert to screen space with the image
-// corners: screen = min + uv * (max - min).
+// Where a blit's destination lands on a bitplane tile (MapBlitDestToPlane), in normalized [0,1]
+// coordinates of that tile (u=horizontal, v=vertical).
 struct BlitOverlayBox
 {
     bool valid = false;
@@ -51,7 +49,7 @@ inline uint32_t NormalizeDestStart(const BlitRecord& rec)
 {
     uint32_t startAddr = rec.raw.bltdpt;
     if (rec.raw.bltcon1 & 0x0002) {
-        const uint32_t rowStep = static_cast<uint32_t>(rec.wordsPerRow) * 2u + rec.raw.bltdmod;
+        const uint32_t rowStep = BlitRowStep(rec.wordsPerRow, rec.raw.bltdmod);
         startAddr -= static_cast<uint32_t>(rec.rows - 1) * rowStep;
         startAddr -= static_cast<uint32_t>(rec.wordsPerRow) * 2u - 2u;
     }
@@ -139,46 +137,6 @@ inline BlitDestPlacement FindDestPlacement(const BlitRecord& rec, const Bitplane
 
 } // namespace detail
 
-// Computes where a blit's destination rectangle lands on the displayed frame.
-//
-// Handles descending-mode normalization and resolution scaling. A destination that matches
-// an on-screen plane is classified Front; one that aligns to a contiguous off-screen buffer
-// of the same geometry is classified Back. No match returns {valid=false}.
-//
-// Pure function — no ImGui, no emulator access — so it is unit-testable.
-inline BlitOverlayBox MapBlitDestToScreen(const BlitRecord& rec, const BitplaneLayout& layout,
-                                          const AmigaScreenMap& map)
-{
-    BlitOverlayBox box;
-    if (!map.valid)
-        return box;
-
-    const BlitDestPlacement p = detail::FindDestPlacement(rec, layout);
-    if (!p.found)
-        return box;
-
-    // Plane-relative position → Amiga lores pixel / scanline. A byte spans 8 bitplane pixels;
-    // convert those to the lores units the screen map expects using the BITPLANE's own
-    // resolution (a hires bitplane pixel is half a lores pixel, a super-hires one a quarter).
-    // This must not use map.loresScale: that reflects the texture's resolution, which differs
-    // from the bitplane's when a lores screen is rendered into a hires-width texture — using it
-    // would halve the box.
-    const float loresPerBit = 1.0f / static_cast<float>(layout.PixelsPerLores());
-    const float ax = static_cast<float>(p.colByte * 8) * loresPerBit;
-    const float aw = static_cast<float>(rec.wordsPerRow * 16) * loresPerBit;
-    const float hpix = static_cast<float>(layout.ddfStartLoresPx) + ax;
-    const float vscan = static_cast<float>(layout.diwVStart + p.row);
-
-    box.plane = p.plane;
-    box.kind = p.kind;
-    box.u0 = map.ToU(hpix);
-    box.u1 = map.ToU(hpix + aw);
-    box.v0 = map.ToV(vscan);
-    box.v1 = map.ToV(vscan + static_cast<float>(rec.rows));
-    box.valid = true;
-    return box;
-}
-
 // Plane-local destination box: where the blit wrote within a single bitplane buffer, in
 // normalized [0,1] coordinates relative to that plane's texture (which spans the visible
 // screenWidth × screenHeight). Use `plane` to draw on the matching plane tile (and, since
@@ -208,41 +166,6 @@ inline BlitOverlayBox MapBlitDestToPlane(const BlitRecord& rec, const BitplaneLa
     box.v1 = y1 / static_cast<float>(layout.screenHeight);
     box.valid = true;
     return box;
-}
-
-// Index of the smallest box containing the normalized point (u,v), or -1 when none does.
-//
-// Smallest wins because blits nest: a full-screen clear and the sprite blitted on top of it both
-// contain the same point, and the one worth selecting is almost always the small one. Invalid
-// boxes are skipped, and edges are inclusive so a click on a one-pixel-tall box still lands.
-//
-// Pure function -- no ImGui -- so it is unit-testable.
-inline int PickSmallestBoxContaining(const BlitOverlayBox* boxes, int count, float u, float v)
-{
-    int best = -1;
-    float bestArea = 0.0f;
-
-    for (int i = 0; i < count; ++i) {
-        const BlitOverlayBox& b = boxes[i];
-        if (!b.valid)
-            continue;
-
-        // Normalize: MapBlitDestToScreen always emits u0<=u1, but a caller-built box need not.
-        const float x0 = std::min(b.u0, b.u1);
-        const float x1 = std::max(b.u0, b.u1);
-        const float y0 = std::min(b.v0, b.v1);
-        const float y1 = std::max(b.v0, b.v1);
-        if (u < x0 || u > x1 || v < y0 || v > y1)
-            continue;
-
-        const float area = (x1 - x0) * (y1 - y0);
-        if (best < 0 || area < bestArea) {
-            best = i;
-            bestArea = area;
-        }
-    }
-
-    return best;
 }
 
 } // namespace adm::core

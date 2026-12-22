@@ -2,10 +2,17 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "../src/core/AmigaEmulator.h"
 #include "../src/core/EmulatorStateOps.h"
+#include "../src/core/EmulatorStateStore.h"
+#include "../src/core/PathUtf8.h"
 #include "../src/core/UssState.h"
 
 using adm::core::ParseUssState;
@@ -58,7 +65,8 @@ std::vector<uint8_t> RomBody(uint32_t crc, const std::string& name, const std::s
 
 // A WinUAE-shaped A500 state: 68000, 512K chip (packed) + 512K slow, Kickstart 1.3, a disk in
 // DF0, the configuration WinUAE appends after END.
-std::vector<uint8_t> A500State(const std::string& romPath)
+std::vector<uint8_t> A500State(const std::string& romPath,
+                               const std::string& df0 = "C:\\disks\\paradise.adf")
 {
     std::vector<uint8_t> f;
     std::vector<uint8_t> asf;
@@ -75,7 +83,7 @@ std::vector<uint8_t> A500State(const std::string& romPath)
     dsk.insert(dsk.end(), {0x21, 0x2a, 0x01, 0x0e});
     Be32(dsk, 0x1054b);    // MFM position
     Be32(dsk, 0xd2dc8d91); // image CRC
-    Str(dsk, "C:\\disks\\paradise.adf");
+    Str(dsk, df0);
     dsk.insert(dsk.end(), {0, 0, 0, 0});
     Chunk(f, "DSK0", dsk);
     Chunk(f, "CRAM", std::vector<uint8_t>(37, 0xAA), 512 * 1024);
@@ -171,4 +179,58 @@ TEST(UssState, ASnapshotNameComesFromTheFileName)
     EXPECT_EQ(adm::core::UssSnapshotName("C:/states/paradise.uss"), "paradise");
     EXPECT_EQ(adm::core::UssSnapshotName("C:/states/Turrican II (1).uss"), "Turrican_II__1_");
     EXPECT_EQ(adm::core::UssSnapshotName("C:/states/....uss"), "imported"); // only dots
+}
+
+// EMU-10: older UAE builds wrote a state's paths in the ANSI code page. A Kickstart or disk path
+// that is not UTF-8 is one that is not on this PC - a note, in UTF-8 - not an exception out of
+// the import.
+TEST(EmulatorStateOpsTest, ImportUssLatin1RomPathIsANote)
+{
+    const char* corePath = std::getenv("PEEKABOO_TEST_WINUAE_CORE");
+    if (!corePath || !*corePath)
+        GTEST_SKIP() << "PEEKABOO_TEST_WINUAE_CORE is not set";
+    namespace fs = std::filesystem;
+    auto emulator = std::make_unique<adm::AmigaEmulator>();
+    auto& emu = *emulator;
+    emu.SetMuted(true);
+    emu.SetSystemDirectory(fs::absolute("emulation").string());
+    ASSERT_TRUE(emu.SelectModelPreset(adm::AmigaModel::A500));
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+    emu.StepOneFrame(false);
+
+    const fs::path dir = fs::temp_directory_path() / "peekaboo-uss-latin1";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const fs::path file = dir / "latin1.uss";
+    {
+        const auto state = A500State("C:\\J\xFCrgen\\kick.rom", "C:\\J\xFCrgen\\paradise.adf");
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(state.data()),
+                  static_cast<std::streamsize>(state.size()));
+    }
+    adm::core::EmulatorStateStore store(dir / "states");
+    adm::core::UssImportResult r;
+    ASSERT_NO_THROW(r = adm::core::ImportUssState(emu, store, file, "latin1"));
+    bool rom = false;
+    bool disk = false;
+    for (const auto& note : r.notes) {
+        EXPECT_TRUE(adm::core::IsUtf8(note)) << note;
+        // Never "found" at the path the state names: by CRC from the ROM folder, or not at all.
+        if (note.find("(CRC C4F0F55F)") != std::string::npos) {
+            rom = true;
+            EXPECT_EQ(note.find("J\xC3\xBCrgen"), std::string::npos) << note;
+        }
+        if (note.rfind("DF0: ", 0) == 0) {
+            disk = true;
+            EXPECT_NE(note.find("C:\\J\xC3\xBCrgen\\paradise.adf is not on this PC"),
+                      std::string::npos)
+                << note;
+        }
+    }
+    EXPECT_TRUE(rom);
+    EXPECT_TRUE(disk);
+    emu.UnloadCore();
+    fs::remove_all(dir, ec);
 }

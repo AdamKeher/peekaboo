@@ -10,6 +10,7 @@
 
 #include "core/DebugSymbols.h"
 #include "core/ElfHunkMap.h"
+#include "core/HunkParser.h"
 #include "core/MemoryAnnotations.h"
 #include "core/ProgramSymbols.h"
 #include "core/SourceDebugContext.h"
@@ -21,6 +22,7 @@ using adm::core::DebugSymbols;
 using adm::core::ElfSymbol;
 using adm::core::FindSymbolByName;
 using adm::core::FindSymbolForAddress;
+using adm::core::HunkParser;
 using adm::core::HunkSymbolSet;
 using adm::core::ProgramSymbol;
 using adm::core::SourceDebugContext;
@@ -272,6 +274,47 @@ TEST(HunkSymbolSetTest, RefusesAnExecutableWithoutSymbols)
     EXPECT_FALSE(HunkSymbolSet::FromExecutable(MakeHunkExe(false), set, error));
     EXPECT_NE(error.find("HUNK_SYMBOL"), std::string::npos) << error;
     EXPECT_FALSE(HunkSymbolSet::FromExecutable({1, 2, 3, 4}, set, error));
+}
+
+// A header's first..last load range is checked against its table: first 0 and last $7FFFFFFF
+// would ask for 2^31 hunks, and first 2, last 0 wraps to $FFFFFFFF. Both are refused with an
+// error, not a bad_alloc out of the Symbols window's Load Executable button.
+TEST(ProgramSymbolsTest, FromExecutableRejectsBadHunkRange)
+{
+    struct Range
+    {
+        uint32_t first;
+        uint32_t last;
+    };
+    for (const Range r : {Range{0, 0x7FFFFFFF}, Range{2, 0}}) {
+        std::vector<uint8_t> b;
+        Append32(b, 0x3F3); // HUNK_HEADER
+        Append32(b, 0);     // no resident libraries
+        Append32(b, 1);     // table size
+        Append32(b, r.first);
+        Append32(b, r.last);
+        Append32(b, 1);     // hunk 0: 1 long
+        Append32(b, 0x3E9); // HUNK_CODE
+        Append32(b, 1);
+        Append32(b, 0x4E754E75);
+        Append32(b, 0x3F0); // HUNK_SYMBOL: "go" @0
+        Append32(b, 1);
+        b.insert(b.end(), {'g', 'o', 0, 0});
+        Append32(b, 0);
+        Append32(b, 0);
+        Append32(b, 0x3F2); // HUNK_END
+
+        // The header is refused by the parser itself. Asserted first, so that a parser that
+        // let it through stops the test here rather than allocating gigabytes below.
+        ASSERT_FALSE(HunkParser::Parse(b).success) << std::hex << r.first << ".." << r.last;
+        HunkSymbolSet set;
+        std::string error;
+        bool ok = true;
+        EXPECT_NO_THROW(ok = HunkSymbolSet::FromExecutable(b, set, error));
+        EXPECT_FALSE(ok);
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(set.hunkKinds.empty());
+    }
 }
 
 TEST(ProgramSymbolsTest, PlacesHunkSymbolsAtTheirSegments)

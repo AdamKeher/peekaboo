@@ -79,6 +79,10 @@ struct Palette
 struct Options
 {
     bool showCopper = true;
+    // A second mark for each WAIT where the Copper woke from it, in the WAIT's colour. That is
+    // ENGINE9000's Copper visualiser: its core records a WAIT as it is fetched and again as it
+    // finishes. Needs the DMA record, whose COPPERWAKE event is where it finished.
+    bool showCopperWakes = false;
     bool showWaitSpans = false;
     bool showCopperWanted = true;
     bool showBlanking = true;
@@ -103,6 +107,7 @@ struct Cell
     CopClass copClass = CopClass::None;
     uint8_t dmaType = 0;       // DMARECORD_*
     bool waitBlocked = false;  // inside a WAIT's stalled run
+    bool copperWake = false;   // where the WAIT copperEvent names woke (showCopperWakes)
     bool copperWanted = false; // Copper was refused the bus here
     uint8_t cpuWaitOwner = 0;  // the CPU waited here; cpuwait::Owner of the slot, 0 = no wait
 };

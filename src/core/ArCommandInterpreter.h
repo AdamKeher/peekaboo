@@ -133,6 +133,8 @@ struct ArHost
 
     // Breakpoints / memory watchpoints (kept in sync with the Breakpoints window)
     std::function<bool(uint32_t addr)> addBreakpoint; // false if already set
+    // Why the last add (plain or smart) was refused, said for a person.
+    std::function<std::string()> breakpointAddError;
     // Conditional / smart PC breakpoint (BS ... IF/N/ONESHOT). reg/oper are UAE tokens
     // (e.g. "D0", "=="). null -> the BS command falls back to a plain addBreakpoint.
     std::function<bool(uint32_t addr, bool condEnabled, const std::string& reg,
@@ -1079,7 +1081,8 @@ private:
     };
     TrainerState m_trainer;
 
-    // TRAIN: the memwatch slot of the every-address old->new write watch, -1 when none.
+    // TRAIN: the memwatch slot of the every-address old->new write watch (the listed watch with
+    // TRAIN's tag, as last found), -1 when none.
     int m_trainSlot = -1;
 
     // TDS/TDC deep trainer (changed-value search for energy-bar style counters)

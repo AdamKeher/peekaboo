@@ -34,7 +34,7 @@ Cd32FmvRomLookup FindCd32FmvRom(const std::filesystem::path& configured,
 {
     Cd32FmvRomLookup lookup;
     if (!identify) {
-        lookup.problem = "ROMs cannot be identified without the PuAE core";
+        lookup.problem = "ROMs cannot be identified without the core";
         return lookup;
     }
     std::error_code ec;

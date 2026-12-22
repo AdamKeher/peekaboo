@@ -8,17 +8,19 @@ makes of it as 716x285 raw RGB (`<name>_ocs.raw`). This boots each ADF on Peekab
 script waits, and compares the last frame with vAmiga's picture through peekaboo-headless's batch
 mode (`--expect`).
 
-vAmiga's picture is not a hardware photo, and its palette is not PuAE's, so a pass means "draws
-what vAmiga draws, within a colour tolerance". A results file from one run is the baseline for the
-next: a test that passed there and fails now is a regression, and the exit status says so.
+vAmiga's picture is not a hardware photo, and its palette is not the core's, so a pass means
+"draws what vAmiga draws, within a colour tolerance". A results file from one run is the baseline
+for the next: a test that passed there and fails now is a regression, and the exit status says so.
+Agnus/Copper is the triaged set (0 failures expected). The whole suite (558 tests, no --filter)
+has failures in its other areas on both cores, so judge it against a baseline, not against zero
 
 Two things make the comparison fair. Each run powers on with a black palette
-(`--black-palette`), as vAmiga does: PuAE fills the colour registers with random values at a
-hard reset, like WinUAE, and some tests show a colour they never set (steal3, copcpu1).
-And the tests in KNOWN differ for a reason already looked at - vAmiga's picture disagrees
-with the photo of a real Amiga, or PuAE's Copper timing differs from the hardware's in a case
-upstream WinUAE has since rewritten. They are reported as `known` with the reason, not as
-failures; one that starts to pass is reported too.
+(`--black-palette`), as vAmiga does: WinUAE fills the colour registers with random values at a
+hard reset, and some tests show a colour they never set (steal3, copcpu1). And the tests in
+KNOWN differ for a reason already looked at - vAmiga's picture disagrees with the photo of a
+real Amiga, or the Copper's timing differs from vAmiga's by a few CCK where the photos can't
+settle it (the same on WinUAE 6.1's rewritten Copper as on PuAE's 5.3.1). They are reported as
+`known` with the reason, not as failures; one that starts to pass is reported too.
 
     scripts/vamigats_sweep.py --root D:/src/vAmigaTS --filter Agnus/Copper \\
         --results copper.json [--baseline copper-before.json] [--diffs out/diffs]
@@ -62,7 +64,6 @@ KNOWN: dict[str, str] = {
         "vAmiga's picture lacks the CPU's colour bars the photo shows; the blit ends 12 CCK "
         "later than vAmiga's"),
     "Agnus/Copper/Wait/waitblt5": "the blit starts and ends 1-2 CCK off vAmiga's; ECS photo only",
-    "Agnus/Copper/lc/lc2b": "1 CCK off vAmiga's after the COP2LC redirect; ECS photo only",
     "Agnus/Copper/CopDma/dmatoggle1": (
         "the Copper restarts 1-5 CCK earlier than vAmiga's after DMA toggles; the photo is too "
         "skewed to say which is right"),

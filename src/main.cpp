@@ -6,12 +6,14 @@
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
+#include <imgui_internal.h>
 #include <stb_image.h>
 #include "core/FileDialogs.h"
 
 #include "core/GuestDebug.h"
 #include "core/LaunchOptions.h"
 #include "core/Logger.h"
+#include "core/LoopPacer.h"
 #include "core/PrivateFeatures.h"
 
 #include <algorithm>
@@ -70,6 +72,7 @@ void set_macos_dock_icon(const char* imagePath)
 #include "ui/views/BlockEditorView.h"
 #include "ui/views/BlockMapView.h"
 #include "ui/views/ChangeMapView.h"
+#include "ui/views/CpuWaitsView.h"
 #include "ui/views/DebuggerView.h"
 #include "ui/views/DiskIoView.h"
 #include "ui/views/DmaStatsView.h"
@@ -134,17 +137,10 @@ Size=376,1066
 Collapsed=0
 DockId=0x00000009,3
 
-[Window][DMS Information]
-Pos=0,516
-Size=400,284
-Collapsed=0
-DockId=0x0000000A,1
-
 [Window][Identify Disk]
 Pos=0,516
 Size=400,284
 Collapsed=0
-DockId=0x0000000A,0
 
 [Table][0x6A9A5C90,6]
 Column 0  Weight=2.0461 Sort=0v
@@ -245,6 +241,36 @@ static void glfw_joystick_callback(int /*jid*/, int /*event*/)
         g_app->GetEmulatorView()->RefreshConnectedControllers();
 }
 
+// The last resort for an exception out of a frame's UI work (DBG-A2): the menus open documents
+// and sessions, and RunFrame runs every view and pump. It logs and saves nothing, then unwinds
+// ImGui's window, ID and style stacks to where the frame began so the frame still ends and
+// renders, and puts the default framebuffer back in case a view threw while drawing into its own.
+// `sane` turns false when the stacks could not be unwound. False when the step threw.
+static constexpr int kMaxFailedFrames = 3;
+
+template <class Step>
+static bool RunFrameStep(const char* what, const ImGuiErrorRecoveryState& frameStart, bool& sane,
+                         Step&& step)
+{
+    try {
+        step();
+        return true;
+    } catch (const std::exception& e) {
+        adm::core::Logger::Error("{} threw: {}", what, e.what());
+    } catch (...) {
+        adm::core::Logger::Error("{} threw an unknown exception", what);
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    const bool asserts = io.ConfigErrorRecoveryEnableAssert;
+    io.ConfigErrorRecoveryEnableAssert = false; // the missing End()s are expected here
+    ImGui::ErrorRecoveryTryToRecoverState(&frameStart);
+    io.ConfigErrorRecoveryEnableAssert = asserts;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    const ImGuiContext* g = ImGui::GetCurrentContext();
+    sane = sane && g && g->CurrentWindowStack.Size == frameStart.SizeOfWindowStack;
+    return false;
+}
+
 static void glfw_window_close_callback(GLFWwindow* window)
 {
     if (g_app && g_app->HasUnsavedChanges()) {
@@ -296,6 +322,8 @@ int main(int argc, char** argv)
             fmt::print("  --model ID        Select a machine preset (e.g. A500) before running.\n");
             fmt::print("  --minimized       Start with the window minimised.\n");
             fmt::print("  --hidden          Never show the window (MCP and HTTP still work).\n");
+            fmt::print(
+                "  --core PATH       Load this emulator core instead of the bundled core.\n");
             fmt::print("  Ports, token and --silent are this launch's only; nothing is saved.\n");
             fmt::print("  -h, --help, /? Show this help message.\n");
             return 0;
@@ -327,6 +355,10 @@ int main(int argc, char** argv)
                 launch.mcpToken = argv[++i];
             } else if (arg == "--model" && hasValue) {
                 launch.model = argv[++i];
+            } else if (arg == "--core" && hasValue) {
+                // Before the working directory moves to the exe's.
+                adm::AmigaEmulator::SetDefaultCorePath(
+                    std::filesystem::absolute(std::filesystem::u8path(argv[++i])).string());
             } else if (arg == "--silent") {
                 launch.silent = true;
             } else if (arg == "--minimized") {
@@ -681,7 +713,8 @@ int main(int argc, char** argv)
             exitAfterRecord = true;
         } else if (arg == "--profile" || arg == "--http-port" || arg == "--mcp-port" ||
                    arg == "--gdb-port" || arg == "--dap-port" || arg == "--mcp-token" ||
-                   arg == "--model" || arg == "--debug-arg" || arg == "--frame-timing") {
+                   arg == "--model" || arg == "--debug-arg" || arg == "--frame-timing" ||
+                   arg == "--core") {
             ++i; // read before Application was made
         } else if (arg.rfind("-", 0) != 0) {
             // A bare argument is a file to load (drag and drop, a file association), wherever
@@ -823,6 +856,18 @@ int main(int argc, char** argv)
     // The setup wizard is offered once a launch, when the screen profile is settled
     bool onboardingAsked = false;
 
+    // The loop's own pace while no display paces it. vsync holds a shown window's swap to the
+    // display; a minimised window's swap returns at once, so the loop (ImGui, the views, every
+    // per-frame poll) ran flat out, and a hidden one's (--hidden) driver throttled it by
+    // spinning inside the next frame's GL calls: three quarters of the thread
+    // (perf-pass-2026-12.md). Off screen, vsync is off and the loop sleeps out the rest of a
+    // 60 Hz period. The emulator's own clock says how many frames an iteration runs, so 1x
+    // stays 1x, and turbo's batch is longer than the period, so it never waits.
+    constexpr double kOffscreenPeriod = 1.0 / 60.0;
+    bool pacedOffscreen = false;
+    // Frames in a row that threw out of their UI work (the last-resort catch, DBG-A2).
+    int failedFrames = 0;
+
     while (!glfwWindowShouldClose(window) && !shouldExit && !captureComplete &&
            !app.WantsToExit()) {
         double currentTime = glfwGetTime();
@@ -899,6 +944,11 @@ int main(int argc, char** argv)
         // Overwrite what ImGui_ImplGlfw just set to ensure our stable deltaTime is used
         io.DeltaTime = deltaTime;
         ImGui::NewFrame();
+        // Where this frame's ImGui stacks start, for the last-resort catch (DBG-A2).
+        ImGuiErrorRecoveryState frameStart;
+        ImGui::ErrorRecoveryStoreState(&frameStart);
+        bool frameThrew = false;
+        bool frameSane = true;
 
         // While the emulator owns the mouse, hide the position from ImGui so widgets
         // throughout the frame don't highlight on hover even though the cursor is invisible.
@@ -1247,14 +1297,26 @@ int main(int argc, char** argv)
             ctx.documents = app.GetDiskDocumentInfos();
             ctx.onSelectDocument = [&](uint32_t id) { app.SwitchActiveDocumentById(id); };
 
-            shouldExit = adm::ui::MainLayout::Draw(ctx);
+            // The menus open documents and sessions: under the last-resort catch too.
+            frameThrew |= !RunFrameStep("The menu bar", frameStart, frameSane,
+                                        [&]() { shouldExit = adm::ui::MainLayout::Draw(ctx); });
         }
 
         // Dockspace - Moved to Application::RunFrame to allow Toolbar to reserve space
         // ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
 
         // Draw all views
-        app.RunFrame();
+        frameThrew |= !RunFrameStep("The frame", frameStart, frameSane, [&]() { app.RunFrame(); });
+        if (!frameThrew) {
+            failedFrames = 0;
+        } else if (!frameSane || ++failedFrames >= kMaxFailedFrames) {
+            // A frame that cannot be unwound, or one that keeps failing, is no state to go on
+            // in: leave the loop and shut down the ordinary way.
+            adm::core::Logger::Error("Exiting: {}",
+                                     frameSane ? "every frame is failing"
+                                               : "a failed frame left the interface unusable");
+            shouldExit = true;
+        }
 
         // Update transition progress
         app.GetWorkspaceTransitionManager().Update(io.DeltaTime);
@@ -1379,6 +1441,16 @@ int main(int argc, char** argv)
 
         const double preSwap = glfwGetTime();
         glfwSwapBuffers(window);
+
+        const bool offscreen = adm::core::GetLaunchOptions().hidden ||
+                               glfwGetWindowAttrib(window, GLFW_ICONIFIED) ||
+                               !glfwGetWindowAttrib(window, GLFW_VISIBLE);
+        if (offscreen != pacedOffscreen) {
+            pacedOffscreen = offscreen;
+            glfwSwapInterval(offscreen ? 0 : 1);
+        }
+        if (offscreen)
+            adm::core::SleepPrecise(iterStart + kOffscreenPeriod - glfwGetTime());
         const double iterEnd = glfwGetTime();
 
         // "UI" here is everything in the iteration except the buffer swap: ImGui, the views, and
@@ -1412,15 +1484,16 @@ int main(int argc, char** argv)
         if (auto* emulatorView = app.GetEmulatorView()) {
             if (auto* emu = emulatorView->GetEmulator()) {
                 const auto geometry = emu->GetDisplayGeometry();
+                // The rate the host paces by: the live field rate, which follows the program.
                 const double expected =
-                    stats.targetFps > 1.0 ? stats.coreSampleRate / stats.targetFps : 882.0;
+                    stats.refreshHz > 1.0 ? stats.coreSampleRate / stats.refreshHz : 882.0;
                 adm::core::Logger::Info(
-                    "AudioDiag: pacing targetFps={:.4f} expects {:.0f} frames/emulated-frame, core "
-                    "delivers {:.1f} ({:.1f}%). Implied real frame rate {:.1f} Hz. Display {}x{} "
-                    "(yAdjust {}).",
-                    stats.targetFps, expected, stats.meanBlockFrames,
+                    "AudioDiag: pacing refreshHz={:.4f} (configured {:.4f}) expects {:.0f} "
+                    "frames/emulated-frame, core delivers {:.1f} ({:.1f}%). Implied real frame "
+                    "rate {:.1f} Hz. Display {}x{} (yAdjust {}).",
+                    stats.refreshHz, stats.targetFps, expected, stats.meanBlockFrames,
                     expected > 0.0 ? stats.meanBlockFrames / expected * 100.0 : 0.0,
-                    expected > 0.0 ? stats.targetFps * expected / stats.meanBlockFrames : 0.0,
+                    expected > 0.0 ? stats.refreshHz * expected / stats.meanBlockFrames : 0.0,
                     geometry.fullW, geometry.fullH, geometry.frameYAdjust);
                 // A PAL frame is 312 lines x 227 CCK = 70,824. If the core reports that and still
                 // emits far fewer than 882 audio frames, the frame length is fine and the audio
@@ -1532,8 +1605,7 @@ int main(int argc, char** argv)
                 // ::SetBlitOverlaySettings writes them through); this catches the case
                 // where the panel was never touched this session.
                 const auto& bs = dbg->GetBlitOverlaySettings();
-                app.GetUserPrefs().SetBlitOverlayPrefs(
-                    {bs.enabled, bs.useProvenance, bs.outlineAll, bs.opacity, bs.decayFrames});
+                app.GetUserPrefs().SetBlitOverlayPrefs({bs.enabled, bs.opacity, bs.decayFrames});
             }
             // Owned by the emulator rather than the view (the AR console and MCP can change them
             // too), so save the emulator's copy.
@@ -1612,6 +1684,9 @@ int main(int argc, char** argv)
         }
         if (app.GetDmaStatsView()) {
             app.GetUserPrefs().SetShowDmaStats(app.GetDmaStatsView()->IsOpen());
+        }
+        if (app.GetCpuWaitsView()) {
+            app.GetUserPrefs().SetShowCpuWaitsWindow(app.GetCpuWaitsView()->IsOpen());
         }
         if (app.GetTosecBrowserView()) {
             app.GetUserPrefs().SetShowTosecBrowser(app.GetTosecBrowserView()->IsOpen());

@@ -168,6 +168,47 @@ TEST(BatchMedia, StemsAreFourAlignedVoicesOnTheMixClock)
     std::filesystem::remove_all(dir);
 }
 
+// Phase 4, E2: the stems keep to the core's mix, on the colour clock: rate / the frame rate.
+// (PuAE's rate / 50 a PAL frame went at the phase 5 cutover.)
+TEST(BatchMedia, TheStemsFrameIsTheCoresMixFrame)
+{
+    using adm::core::StemsSamplesPerFrame;
+    EXPECT_NEAR(StemsSamplesPerFrame(44100, 49.920410), 883.4, 0.01);
+    EXPECT_NEAR(StemsSamplesPerFrame(44100, 59.826), 737.14, 0.01);
+    EXPECT_EQ(StemsSamplesPerFrame(44100, 0.0), 882.0); // no rate yet: a PAL frame
+    EXPECT_EQ(adm::core::StemsColourClockHz(49.92), 3546895.0);
+    EXPECT_EQ(adm::core::StemsColourClockHz(59.94), 3579545.0);
+}
+
+// On the colour clock each frame is its own clocks' worth: a 313-line PAL frame 883.4 samples,
+// a 312-line one (an interlaced field) 880.6, and the stems end where the mix does.
+TEST(BatchMedia, OnTheColourClockAFrameIsItsOwnLength)
+{
+    const auto dir = TempDir("peekaboo_stems_cck_test");
+    PaulaStemRecorder rec;
+    std::string error;
+    ASSERT_TRUE(rec.Open(dir / "c", 44100, 44100 / 49.920410, error, 3546895.0)) << error;
+    std::array<std::vector<PaulaStemRecorder::Event>, 4> voices;
+    // The native core's first stop after power-on: a few lines into a frame starting at 0, no
+    // clocks between the frame starts, no sound yet.
+    rec.AddFrame(voices, 0, 0);
+    EXPECT_EQ(rec.Frames(), 0u);
+    uint32_t at = 5000;
+    for (int i = 0; i < 100; ++i) {
+        const uint32_t length = 227u * (i % 2 ? 312u : 313u);
+        rec.AddFrame(voices, at, at + length);
+        at += length;
+    }
+    // 50 x (71051 + 70824) clocks at 44100 / 3546895 a clock: 88,205.4 samples.
+    EXPECT_NEAR(double(rec.Frames()), 50.0 * (71051 + 70824) * 44100 / 3546895.0, 1.0);
+    // A frame start the core didn't give (0 after a reset) is a frame of the usual length.
+    const uint64_t before = rec.Frames();
+    rec.AddFrame(voices, 0, at);
+    EXPECT_NEAR(double(rec.Frames() - before), 44100 / 49.920410, 1.0);
+    ASSERT_TRUE(rec.Close());
+    std::filesystem::remove_all(dir);
+}
+
 TEST(BatchMedia, AnApngIsWellFormed)
 {
     const auto dir = TempDir("peekaboo_apng_test");

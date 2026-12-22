@@ -4,8 +4,12 @@
 #include "../UiIntrospect.h"
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 #include <glad/glad.h>
 #include <imgui.h>
@@ -53,8 +57,9 @@ MemoryMapView::~MemoryMapView()
 void MemoryMapView::UpdateHeat(uint64_t emuFrame)
 {
     auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
-    const bool want = m_showHeat && m_isOpen && emu && m_emulatorView->IsRunning() &&
-                      emu->HasDmaDebug() && !emu->IsDebugHarvestSuppressed();
+    const bool want = m_showHeat && m_isOpen && m_window.IsShown() && emu &&
+                      m_emulatorView->IsRunning() && emu->HasDmaDebug() &&
+                      !emu->IsDebugHarvestSuppressed();
     // The same discipline as the other DMA record consumers: re-arm every frame (a restart
     // resets it), drop it on the falling edge - the others re-arm it if they still want it.
     if (want && emu->GetDebugDma() == 0)
@@ -81,10 +86,11 @@ void MemoryMapView::UpdateHeat(uint64_t emuFrame)
     if (emuFrame == m_heatFoldedFrame || !emu->IsDmaRecordWholeFrame())
         return;
     adm::AmigaEmulator::DmaSlotRecord* recs = nullptr;
-    int hc = 0, vc = 0;
-    if (!emu->GetDmaRecord(&recs, hc, vc) || !recs)
+    int hc = 0, vc = 0, used = 0;
+    if (!emu->GetDmaRecord(&recs, hc, vc, &used) || !recs)
         return;
-    m_heat.AddFrame(recs, hc, vc, emuFrame, m_heatWritesOnly);
+    // The lines past the last the core wrote are empty: nothing to fold in there.
+    m_heat.AddFrame(recs, hc, used, emuFrame, m_heatWritesOnly);
     m_heatFoldedFrame = emuFrame;
     m_heatDirty = true;
 }
@@ -161,6 +167,261 @@ void MemoryMapView::BuildHeatTexture(int texW, int texH, int down)
         }
     }
     UploadTexture(m_heatTexId, m_heatPixels.data(), texW, texH);
+}
+
+namespace {
+
+constexpr core::BlitMemChannel kBlitChannels[] = {
+    core::BlitMemChannel::SourceA, core::BlitMemChannel::SourceB, core::BlitMemChannel::SourceC,
+    core::BlitMemChannel::Dest};
+
+ImU32 BlitChannelColour(core::BlitMemChannel ch, int alpha)
+{
+    switch (ch) {
+        case core::BlitMemChannel::Dest:
+            return IM_COL32(90, 255, 120, alpha);
+        case core::BlitMemChannel::SourceA:
+            return IM_COL32(80, 220, 255, alpha);
+        case core::BlitMemChannel::SourceB:
+            return IM_COL32(255, 120, 230, alpha);
+        case core::BlitMemChannel::SourceC:
+            return IM_COL32(255, 180, 70, alpha);
+    }
+    return IM_COL32(255, 255, 255, alpha);
+}
+
+const char* BlitChannelName(core::BlitMemChannel ch)
+{
+    switch (ch) {
+        case core::BlitMemChannel::SourceA:
+            return "A";
+        case core::BlitMemChannel::SourceB:
+            return "B";
+        case core::BlitMemChannel::SourceC:
+            return "C";
+        case core::BlitMemChannel::Dest:
+            break;
+    }
+    return "D";
+}
+
+// One channel as the blit used it: whether it did, its pointer and modulo as written.
+struct BlitChannelUse
+{
+    bool used = false;
+    uint32_t ptr = 0;
+    uint16_t mod = 0;
+};
+
+// A line draw reads no memory through A or B: BLTAPT holds the slope's error term and the
+// pattern comes from BLTBDAT, so neither is an address to show.
+BlitChannelUse ChannelUse(const core::BlitRecord& rec, core::BlitMemChannel ch)
+{
+    switch (ch) {
+        case core::BlitMemChannel::SourceA:
+            return {rec.useA && !rec.lineMode, rec.raw.bltapt, rec.raw.bltamod};
+        case core::BlitMemChannel::SourceB:
+            return {rec.useB && !rec.lineMode, rec.raw.bltbpt, rec.raw.bltbmod};
+        case core::BlitMemChannel::SourceC:
+            return {rec.useC, rec.raw.bltcpt, rec.raw.bltcmod};
+        case core::BlitMemChannel::Dest:
+            break;
+    }
+    return {rec.useD, rec.raw.bltdpt, rec.raw.bltdmod};
+}
+
+// Joins a channel's one-row rectangles into blocks: rows that sit directly under one another at
+// the same columns become one rectangle. A blit whose row step matches the map's width then
+// outlines as the block it is, not as a stack of lines.
+std::vector<core::BlitMemRect> MergeBlitRows(std::vector<core::BlitMemRect> rects)
+{
+    std::sort(rects.begin(), rects.end(), [](const auto& x, const auto& y) {
+        if (x.channel != y.channel)
+            return x.channel < y.channel;
+        if (x.x0 != y.x0)
+            return x.x0 < y.x0;
+        if (x.x1 != y.x1)
+            return x.x1 < y.x1;
+        return x.y0 < y.y0;
+    });
+    std::vector<core::BlitMemRect> out;
+    for (const auto& r : rects) {
+        if (!out.empty()) {
+            auto& last = out.back();
+            if (last.channel == r.channel && last.x0 == r.x0 && last.x1 == r.x1 &&
+                r.y0 <= last.y1) {
+                last.y1 = std::max(last.y1, r.y1);
+                continue;
+            }
+        }
+        out.push_back(r);
+    }
+    return out;
+}
+
+} // namespace
+
+// Every channel the blit used, wherever it falls in the memory shown.
+//
+// The destination is a translucent fill, so the memory under it still reads. The read channels
+// are outlined in their own colours on top of it rather than tinted: channels overlap all the
+// time - a cookie-cut points C and D at the same bytes, a shift-and-combine reads A a row away
+// from D - and tints blended into one colour that read as the destination alone. An outline on
+// exactly the same bytes as one already drawn is inset inside it, when there is room. The key
+// names each channel's pointer and says when two share one, which covers an outline hidden under
+// another (one-row runs, or zoomed out).
+void MemoryMapView::DrawBlitHighlight(const core::BlitRecord& rec, ImVec2 imgPos, ImVec2 imgSize,
+                                      float screenPerGrid) const
+{
+    core::MemoryGridLayout g;
+    g.startAddress = m_startAddress;
+    g.colW = m_width;
+    g.texW = m_gridW;
+    g.texH = m_gridH;
+    const std::vector<core::BlitMemRect> rects = MergeBlitRows(core::MapBlitToMemoryGrid(rec, g));
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 imgMax(imgPos.x + imgSize.x, imgPos.y + imgSize.y);
+    dl->PushClipRect(imgPos, imgMax, true);
+
+    auto toScreen = [&](const core::BlitMemRect& r, ImVec2& tl, ImVec2& br) {
+        tl = {imgPos.x + static_cast<float>(r.x0) * screenPerGrid,
+              imgPos.y + static_cast<float>(r.y0) * screenPerGrid};
+        br = {imgPos.x + static_cast<float>(r.x1) * screenPerGrid,
+              imgPos.y + static_cast<float>(r.y1) * screenPerGrid};
+        // Keep a one-row run visible when zoomed out below a screen pixel.
+        br.x = std::max(br.x, tl.x + 1.0f);
+        br.y = std::max(br.y, tl.y + 1.0f);
+    };
+
+    bool anyRect = false;
+    ImVec2 boundsMin(FLT_MAX, FLT_MAX), boundsMax(-FLT_MAX, -FLT_MAX);
+    bool onMap[4] = {}; // indexed like kBlitChannels
+    for (const auto& r : rects) {
+        ImVec2 tl, br;
+        toScreen(r, tl, br);
+        boundsMin = {std::min(boundsMin.x, tl.x), std::min(boundsMin.y, tl.y)};
+        boundsMax = {std::max(boundsMax.x, br.x), std::max(boundsMax.y, br.y)};
+        anyRect = true;
+        for (int c = 0; c < 4; ++c)
+            onMap[c] |= (r.channel == kBlitChannels[c]);
+        if (r.channel == core::BlitMemChannel::Dest)
+            dl->AddRectFilled(tl, br, BlitChannelColour(r.channel, 110));
+    }
+
+    // Outlines: D's own first, then C, B and A over it. One that lands exactly on an outline
+    // already drawn is inset a pixel per outline under it, so a channel on the same bytes as
+    // another still shows; every other outline sits where its bytes are.
+    constexpr core::BlitMemChannel kOutlineOrder[] = {
+        core::BlitMemChannel::Dest, core::BlitMemChannel::SourceC, core::BlitMemChannel::SourceB,
+        core::BlitMemChannel::SourceA};
+    std::map<std::array<int, 4>, int> drawn;
+    for (const core::BlitMemChannel ch : kOutlineOrder) {
+        for (const auto& r : rects) {
+            if (r.channel != ch)
+                continue;
+            int& under = drawn[{r.x0, r.y0, r.x1, r.y1}];
+            ImVec2 tl, br;
+            toScreen(r, tl, br);
+            const float inset = static_cast<float>(under);
+            if (under > 0 && br.x - tl.x > 2.0f * inset + 2.0f &&
+                br.y - tl.y > 2.0f * inset + 2.0f) {
+                tl = {tl.x + inset, tl.y + inset};
+                br = {br.x - inset, br.y - inset};
+            }
+            dl->AddRect(tl, br, BlitChannelColour(ch, 255));
+            ++under;
+        }
+    }
+
+    // --- the key ---------------------------------------------------------------------------------
+    struct KeyLine
+    {
+        core::BlitMemChannel ch;
+        char text[64];
+    };
+    KeyLine lines[4];
+    int lineCount = 0;
+    for (int c = 0; c < 4; ++c) {
+        const core::BlitMemChannel ch = kBlitChannels[c];
+        const BlitChannelUse use = ChannelUse(rec, ch);
+        if (!use.used)
+            continue;
+
+        // Another channel the blit used with the same pointer and modulo reads or writes the
+        // very same bytes. Named after the first such, so C = D and A = C = D both read right.
+        const char* same = nullptr;
+        for (int o = c + 1; o < 4 && !same; ++o) {
+            const BlitChannelUse other = ChannelUse(rec, kBlitChannels[o]);
+            if (other.used && other.ptr == use.ptr && (other.mod & 0xFFFE) == (use.mod & 0xFFFE))
+                same = BlitChannelName(kBlitChannels[o]);
+        }
+
+        const int mod = static_cast<int16_t>(use.mod & 0xFFFE);
+        KeyLine& line = lines[lineCount++];
+        line.ch = ch;
+        int n =
+            std::snprintf(line.text, sizeof(line.text), "%s  $%06X", BlitChannelName(ch), use.ptr);
+        if (mod != 0 && n > 0 && n < static_cast<int>(sizeof(line.text)))
+            n += std::snprintf(line.text + n, sizeof(line.text) - n, "  mod %+d", mod);
+        if (same && n > 0 && n < static_cast<int>(sizeof(line.text)))
+            n += std::snprintf(line.text + n, sizeof(line.text) - n, "  = %s", same);
+        if (!onMap[c] && n > 0 && n < static_cast<int>(sizeof(line.text)))
+            std::snprintf(line.text + n, sizeof(line.text) - n, "  (not in view)");
+    }
+
+    char title[48];
+    const char* kind = rec.lineMode ? " \xc2\xb7 line draw" : "";
+    if (rec.blitId != 0)
+        std::snprintf(title, sizeof(title), "Blit #%u%s", rec.blitId, kind);
+    else
+        std::snprintf(title, sizeof(title), "Blit%s", kind);
+
+    const float lineH = ImGui::GetTextLineHeight();
+    const float swatch = std::floor(lineH * 0.7f);
+    const float pad = 6.0f, gap = 6.0f;
+    float textW = ImGui::CalcTextSize(title).x;
+    for (int i = 0; i < lineCount; ++i)
+        textW = std::max(textW, swatch + gap + ImGui::CalcTextSize(lines[i].text).x);
+    const ImVec2 keySize(textW + pad * 2.0f,
+                         lineH * static_cast<float>(lineCount + 1) + 2.0f + pad * 2.0f);
+
+    // The first corner the highlight leaves clear, top right first.
+    const float margin = 6.0f;
+    const ImVec2 corners[4] = {
+        {imgMax.x - margin - keySize.x, imgPos.y + margin},
+        {imgMax.x - margin - keySize.x, imgMax.y - margin - keySize.y},
+        {imgPos.x + margin, imgPos.y + margin},
+        {imgPos.x + margin, imgMax.y - margin - keySize.y},
+    };
+    ImVec2 keyPos = corners[0];
+    for (const ImVec2& c : corners) {
+        const bool overlaps = anyRect && c.x < boundsMax.x && c.x + keySize.x > boundsMin.x &&
+                              c.y < boundsMax.y && c.y + keySize.y > boundsMin.y;
+        if (!overlaps) {
+            keyPos = c;
+            break;
+        }
+    }
+
+    const ImVec2 keyMax(keyPos.x + keySize.x, keyPos.y + keySize.y);
+    dl->AddRectFilled(keyPos, keyMax, IM_COL32(16, 16, 18, 225), 3.0f);
+    dl->AddRect(keyPos, keyMax, IM_COL32(72, 72, 80, 255), 3.0f);
+    ImVec2 cursor(keyPos.x + pad, keyPos.y + pad);
+    dl->AddText(cursor, IM_COL32(150, 150, 160, 255), title);
+    cursor.y += lineH + 2.0f;
+    for (int i = 0; i < lineCount; ++i) {
+        const ImVec2 sMin(cursor.x, cursor.y + std::floor((lineH - swatch) * 0.5f));
+        const ImVec2 sMax(sMin.x + swatch, sMin.y + swatch);
+        if (lines[i].ch == core::BlitMemChannel::Dest)
+            dl->AddRectFilled(sMin, sMax, BlitChannelColour(lines[i].ch, 110));
+        dl->AddRect(sMin, sMax, BlitChannelColour(lines[i].ch, 255));
+        dl->AddText({cursor.x + swatch + gap, cursor.y}, IM_COL32(220, 220, 226, 255),
+                    lines[i].text);
+        cursor.y += lineH;
+    }
+
+    dl->PopClipRect();
 }
 
 void MemoryMapView::HeatTooltipLine(uint32_t addr) const
@@ -842,7 +1103,10 @@ void MemoryMapView::Draw()
         m_noFocusOnAppearing = false;
     }
 
-    if (!ImGui::Begin(ICON_FA_MAP " Memory Map###Memory Map", &m_isOpen, flags)) {
+    if (!m_window.Begin(ICON_FA_MAP " Memory Map###Memory Map", &m_isOpen, flags)) {
+        // Open but not drawn (a tab behind another, collapsed): the heatmap's record goes off.
+        if (m_heatArmedDma)
+            UpdateHeat(0);
         ImGui::End();
         return;
     }
@@ -1280,56 +1544,8 @@ void MemoryMapView::Draw()
             dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear, nullptr);
         }
 
-        // Blit highlight: tint the destination (green) and any active source channels
-        // (A=cyan, B=magenta, C=orange) wherever they fall within the currently-shown memory.
-        //
-        // The tint is translucent so the memory content underneath stays readable — the point
-        // of the highlight is to say "this blit touched *these* bytes", which is useless if it
-        // paints over the bytes. A highlight row is only one pixel tall, so an outline is not
-        // an option; alpha is.
-        //
-        // Channels are drawn A, B, C then D, so where they overlap the colours blend rather
-        // than the last one winning outright. That is worth having: a cookie-cut blit points C
-        // and D at the same address, and the blended band shows the read-modify-write region.
-        if (m_activeBlit) {
-            core::MemoryGridLayout g;
-            g.startAddress = m_startAddress;
-            g.colW = m_width;
-            g.texW = m_gridW;
-            g.texH = m_gridH;
-
-            // Enough tint to identify the channel at a glance, little enough that the memory
-            // pixels beneath still read. The destination gets a touch more weight than the
-            // read channels because it is the one most often being looked for.
-            constexpr int kDestAlpha = 130;
-            constexpr int kSourceAlpha = 100;
-
-            auto colorFor = [](core::BlitMemChannel ch) -> ImU32 {
-                switch (ch) {
-                    case core::BlitMemChannel::Dest:
-                        return IM_COL32(90, 255, 120, kDestAlpha);
-                    case core::BlitMemChannel::SourceA:
-                        return IM_COL32(80, 220, 255, kSourceAlpha);
-                    case core::BlitMemChannel::SourceB:
-                        return IM_COL32(255, 120, 230, kSourceAlpha);
-                    case core::BlitMemChannel::SourceC:
-                        return IM_COL32(255, 180, 70, kSourceAlpha);
-                }
-                return IM_COL32(255, 255, 255, kSourceAlpha);
-            };
-
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            for (const auto& r : core::MapBlitToMemoryGrid(*m_activeBlit, g)) {
-                ImVec2 tl(imgPos.x + static_cast<float>(r.x0) * screenPerGrid,
-                          imgPos.y + static_cast<float>(r.y0) * screenPerGrid);
-                ImVec2 br(imgPos.x + static_cast<float>(r.x1) * screenPerGrid,
-                          imgPos.y + static_cast<float>(r.y1) * screenPerGrid);
-                // Keep a one-row run visible when zoomed out below a screen pixel.
-                br.x = std::max(br.x, tl.x + 1.0f);
-                br.y = std::max(br.y, tl.y + 1.0f);
-                dl->AddRectFilled(tl, br, colorFor(r.channel));
-            }
-        }
+        if (m_activeBlit)
+            DrawBlitHighlight(*m_activeBlit, imgPos, imgSize, screenPerGrid);
 
         if (ImGui::IsItemHovered() || isActive)
             ImGui::SetMouseCursor(isActive ? ImGuiMouseCursor_ResizeAll : ImGuiMouseCursor_Hand);

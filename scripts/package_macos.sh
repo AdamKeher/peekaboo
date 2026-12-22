@@ -5,11 +5,11 @@
 # workspaces, the sanitised preferences, the TOSEC database, the extras - and is put together on
 # Windows by scripts/package_peekaboo.ps1 -Public from a real build's settings. So this takes that
 # zip, removes its six Windows files (peekaboo.exe, peekaboo-headless.exe, the three MinGW
-# runtime DLLs and emulation/puae_libretro.dll), puts the macOS peekaboo, peekaboo-headless and
-# emulation/puae_libretro.dylib in their place and writes a macOS README. The two downloads hold
+# runtime DLLs and emulation/peekaboo_core.dll), puts the macOS peekaboo, peekaboo-headless and
+# emulation/peekaboo_core.dylib in their place and writes a macOS README. The two downloads hold
 # the same data.
 #
-#   scripts/package_macos.sh [--any-version] <windows -public.zip> <peekaboo> <puae_libretro.dylib> <out dir>
+#   scripts/package_macos.sh [--any-version] <windows -public.zip> <peekaboo> <peekaboo_core.dylib> <out dir>
 #
 # peekaboo-headless is taken from beside <peekaboo>: cmake builds both into the same folder.
 #
@@ -20,7 +20,7 @@ set -euo pipefail
 any_version=0
 if [[ "${1:-}" == "--any-version" ]]; then any_version=1; shift; fi
 if [[ $# -ne 4 ]]; then
-    echo "usage: $0 [--any-version] <windows -public.zip> <peekaboo> <puae_libretro.dylib> <out dir>" >&2
+    echo "usage: $0 [--any-version] <windows -public.zip> <peekaboo> <peekaboo_core.dylib> <out dir>" >&2
     exit 2
 fi
 win_zip=$1; exe=$2; core=$3; out_dir=$4
@@ -62,10 +62,12 @@ stage="$work/$pkg"
 mv "$work/$win_name" "$stage"
 
 # The Windows programs out, the macOS ones in. (A package from before 0.9.5 has no
-# peekaboo-headless.exe.)
+# peekaboo-headless.exe; one from before 0.9.6 has PuAE's core, puae_libretro.dll, which a ci/
+# run's base package, the latest release's, can still be.)
 rm -f "$stage/peekaboo.exe" "$stage/peekaboo-headless.exe" \
       "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
-      "$stage/libwinpthread-1.dll" "$stage/emulation/puae_libretro.dll"
+      "$stage/libwinpthread-1.dll" "$stage/emulation/peekaboo_core.dll" \
+      "$stage/emulation/puae_libretro.dll"
 # xfd-native and prowiz: the Windows builds out; the macOS ones cmake put beside the macOS
 # peekaboo in its own tools/ (cmake/RipToolsBundle.cmake) in. Without those, no tools/ at all.
 rm -f "$stage/tools/xfdnative.exe" "$stage/tools/prowiz.exe"
@@ -83,10 +85,19 @@ else
 fi
 left=$(cd "$stage" && find . -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)
 [[ -z "$left" ]] || die "Windows files the script does not know about:"$'\n'"$left"
+# A package from before 0.9.6 has no whdload/ (PuAE carried those files inside its core): a test
+# build (--any-version) on one, a ci/ run's on the latest release, takes the checkout's.
+if [[ ! -d "$stage/whdload" && $any_version -eq 1 ]]; then
+    cp -R "$repo/whdload" "$stage/whdload"
+fi
+# The WHDLoad files the host installs for a WHDLoad launch (whdload/NOTICE.md) come with the
+# Windows package's data folders.
+[[ -f "$stage/whdload/MANIFEST.txt" && -d "$stage/whdload/WHDLoad_files/C" ]] ||
+    die "$win_name has no whdload/ folder"
 cp "$exe" "$stage/peekaboo"
 cp "$headless" "$stage/peekaboo-headless"
 chmod 755 "$stage/peekaboo" "$stage/peekaboo-headless"
-cp "$core" "$stage/emulation/puae_libretro.dylib"
+cp "$core" "$stage/emulation/peekaboo_core.dylib"
 
 cat > "$stage/README.txt" <<EOF
 Peekaboo ($pkg)
@@ -113,7 +124,8 @@ What is in here
   peekaboo-headless   The emulator and its MCP tools with no window, for agents and scripts:
                       ./peekaboo-headless --mcp-token <token> prints the port it listens on.
                       See "Headless" in the README on GitHub.
-  emulation/          Patched PuAE emulator core (Kickstart ROMs are not included - see below)
+  emulation/          The emulator core, Peekaboo's WinUAE fork (Kickstart ROMs are not included - see below)
+  whdload/            The WHDLoad files a WHDLoad launch installs (whdload/NOTICE.md)
   extras/             Claude MCP bridge, VS Code "compile & run" extension, Chrome extension
   THIRD_PARTY_NOTICES.md   What Peekaboo is built on, and the licences
 

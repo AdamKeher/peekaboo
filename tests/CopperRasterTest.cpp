@@ -817,3 +817,92 @@ TEST(CopperRasterBuild, ReusingAResultClearsThePreviousFrame)
     EXPECT_EQ(out.pixels[6 * out.width + 40], 0u);
     EXPECT_EQ(out.At(40, 6)->dmaSlot, -1);
 }
+
+// --- Build: WAIT wake-ups (the Copper overlay) ----------------------------------------------
+
+namespace {
+
+// A WAIT fetched at clock 20 of line 8 for line 9, woken at clock 8 of line 9 (the record's
+// COPPERWAKE), then a MOVE at clock 12. The shape of a line-per-WAIT Copper list.
+struct WakeFixture
+{
+    std::vector<DmaSlot> records = MakeRecords();
+    std::vector<CopEvent> events = std::vector<CopEvent>(2);
+    copraster::Input in;
+
+    WakeFixture()
+    {
+        SlotAt(records, 9, 8).evt = kEvtCopperWake;
+        events[0].vpos = 8;
+        events[0].hpos = 20;
+        events[0].word1 = 0x0907; // WAIT for line 9, clock 6
+        events[0].word2 = 0xFFFE;
+        events[1].vpos = 9;
+        events[1].hpos = 12;
+        events[1].word1 = 0x0180;
+        events[1].word2 = 0x0F00;
+        in.records = records.data();
+        in.hposCount = kHpos;
+        in.vposCount = kVpos;
+        in.copperEvents = events.data();
+        in.copperEventCount = 2;
+    }
+};
+
+} // namespace
+
+TEST(CopperRasterBuild, AWaitIsMarkedAgainWhereItWokeWhenAsked)
+{
+    WakeFixture f;
+    auto opt = QuietOptions();
+    opt.channelMask = 0;
+    opt.showCopperWakes = true;
+    const auto pal = TestPalette();
+
+    copraster::Result out;
+    copraster::Build(f.in, RasterFrameMap::Build(MakeScreenMap(), kHpos, kVpos), pal, opt, out);
+
+    const auto* fetched = out.At(20, 8);
+    ASSERT_NE(fetched, nullptr);
+    EXPECT_EQ(fetched->copperEvent, 0);
+    EXPECT_FALSE(fetched->copperWake);
+
+    const auto* woke = out.At(8, 9);
+    ASSERT_NE(woke, nullptr);
+    EXPECT_EQ(woke->copperEvent, 0) << "the wake names the WAIT, so hover and click reach it";
+    EXPECT_EQ(woke->copClass, CopClass::Wait);
+    EXPECT_TRUE(woke->copperWake);
+    EXPECT_EQ(out.pixels[9 * out.width + 8], pal.copper[static_cast<size_t>(CopClass::Wait)]);
+    EXPECT_EQ(out.copperCells, 3) << "the two instructions and the wake";
+}
+
+TEST(CopperRasterBuild, AWaitsWakeIsNotMarkedByDefault)
+{
+    WakeFixture f;
+    auto opt = QuietOptions();
+    opt.channelMask = 0;
+
+    copraster::Result out;
+    copraster::Build(f.in, RasterFrameMap::Build(MakeScreenMap(), kHpos, kVpos), TestPalette(), opt,
+                     out);
+
+    EXPECT_EQ(out.At(8, 9)->copperEvent, -1);
+    EXPECT_FALSE(out.At(8, 9)->copperWake);
+    EXPECT_EQ(out.copperCells, 2);
+}
+
+TEST(CopperRasterBuild, AWakeAfterTheNextInstructionIsNotTheWaits)
+{
+    // The record's wake belongs to a later WAIT when the next instruction comes first.
+    WakeFixture f;
+    f.events[1].hpos = 4; // the MOVE now runs before the clock-8 wake
+    auto opt = QuietOptions();
+    opt.channelMask = 0;
+    opt.showCopperWakes = true;
+
+    copraster::Result out;
+    copraster::Build(f.in, RasterFrameMap::Build(MakeScreenMap(), kHpos, kVpos), TestPalette(), opt,
+                     out);
+
+    EXPECT_EQ(out.At(8, 9)->copperEvent, -1);
+}

@@ -15,27 +15,38 @@
 #include <string>
 #include <vector>
 
-// Core 1.126.0: clipboard sharing's host interface and the floppy drive types, on a real A500.
-// Core 1.134.9: pictures, and Kickstart 1.x. The whole round trip needs a Workbench to boot,
+// Clipboard sharing's host interface, pictures and the floppy drive types, on a real A500.
+// The whole round trip needs a Workbench to boot,
 // which is not in the repository: ClipboardRoundTrip runs where PEEKABOO_TEST_WB13_ADF /
 // PEEKABOO_TEST_WB31_ADF name a Workbench 1.3 / 3.1 disk, booting it from a folder with
 // tests/clipboard/cliptest run from its startup-sequence.
+//
+// On the WinUAE core, od-peekaboo/clipboard.cpp puts WinUAE's own clipboard engine behind the
+// API.
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
+
+// The core PEEKABOO_TEST_WINUAE_CORE names, else the one this build deployed.
+std::filesystem::path CorePath()
+{
+    if (const char* core = std::getenv("PEEKABOO_TEST_WINUAE_CORE"); core && *core)
+        return std::filesystem::u8path(core);
+    return std::filesystem::absolute("emulation") / kCoreName;
+}
 
 // `setup` runs with the core loaded and before the machine starts.
 template <typename Setup> std::unique_ptr<adm::AmigaEmulator> BootA500(Setup setup)
 {
     const auto systemDirectory = std::filesystem::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
-    if (!std::filesystem::is_regular_file(corePath))
+    const auto corePath = CorePath();
+    if (corePath.empty() || !std::filesystem::is_regular_file(corePath))
         return nullptr;
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     emulator->SetMuted(true); // StartEmpty() opens a real playback device
@@ -142,7 +153,7 @@ TEST(ClipboardSharing, HostTextWaitsForTheAmigaSide)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "PuAE core not found under emulation/";
+        GTEST_SKIP() << "no core under emulation/";
     ASSERT_TRUE(emu->HasClipboardSharing());
 
     emu->SetClipboardSharing(true);
@@ -169,26 +180,31 @@ TEST(FloppyDriveTypes, AutomaticFollowsTheImageAndKeepsTheDisk)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "PuAE core not found under emulation/";
+        GTEST_SKIP() << "no core under emulation/";
     ASSERT_TRUE(emu->HasFloppyDriveTypes());
     EXPECT_EQ(emu->GetMachineFloppyDriveType(0), adm::AmigaEmulator::kFloppyTypeDD);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(2), -1); // off
 
     const std::vector<uint8_t> hd(80 * 2 * 22 * 512, 0);
     const std::vector<uint8_t> dd(80 * 2 * 11 * 512, 0);
+    // The core takes a drive's type at the next frame end.
     ASSERT_TRUE(emu->InsertDisk(1, hd, "adf"));
+    RunFrames(*emu, 1);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(1), adm::AmigaEmulator::kFloppyTypeHD);
     RunFrames(*emu, 120); // UAE's two-second disk change
     EXPECT_TRUE(emu->IsDiskInserted(1));
 
     ASSERT_TRUE(emu->InsertDisk(1, dd, "adf"));
+    RunFrames(*emu, 1);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(1), adm::AmigaEmulator::kFloppyTypeDD);
     RunFrames(*emu, 120);
     ASSERT_TRUE(emu->IsDiskInserted(1));
 
     // A fixed type reaches the running drive without taking its disk out.
     emu->SetFloppyDriveType(1, adm::AmigaEmulator::kFloppyTypeHD);
+    RunFrames(*emu, 1);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(1), adm::AmigaEmulator::kFloppyTypeHD);
+    EXPECT_TRUE(emu->IsDiskInserted(1)) << "the disk stays in as the type changes";
     RunFrames(*emu, 20);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(1), adm::AmigaEmulator::kFloppyTypeHD);
     EXPECT_TRUE(emu->IsDiskInserted(1));
@@ -202,22 +218,21 @@ TEST(FloppyDriveTypes, TheNextMachineGetsTheSetting)
         e.SetFloppyDriveType(2, adm::AmigaEmulator::kFloppyType525);
     });
     if (!emu)
-        GTEST_SKIP() << "PuAE core not found under emulation/";
+        GTEST_SKIP() << "no core under emulation/";
     EXPECT_EQ(emu->GetMachineFloppyDriveType(0), adm::AmigaEmulator::kFloppyTypeHD);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(1), adm::AmigaEmulator::kFloppyTypeDD);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(2), adm::AmigaEmulator::kFloppyType525);
     EXPECT_EQ(emu->GetMachineFloppyDriveType(3), -1);
 }
 
-// Core 1.134.9: a picture waits for the Amiga side as text does, as an IFF ILBM; anything that
+// A picture waits for the Amiga side as text does, as an IFF ILBM; anything that
 // is not a FORM is refused.
 TEST(ClipboardSharing, AHostPictureWaitsAsAnIlbm)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "PuAE core not found under emulation/";
-    if (!emu->HasClipboardPictures())
-        GTEST_SKIP() << "the bundled core has no clipboard pictures (1.134.9)";
+        GTEST_SKIP() << "no core under emulation/";
+    ASSERT_TRUE(emu->HasClipboardPictures());
     emu->SetClipboardSharing(true);
     const std::vector<uint8_t> rgb = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
     EXPECT_EQ(emu->PutAmigaClipboardPicture(rgb.data(), 2, 2), 1);
@@ -240,16 +255,19 @@ class ClipboardRoundTrip : public ::testing::TestWithParam<int>
 TEST_P(ClipboardRoundTrip, TextInPictureOutOnAWorkbench)
 {
     const bool ks13 = GetParam() == 13;
+    if (ks13)
+        GTEST_SKIP() << "WinUAE's boot ROM shares the clipboard from Kickstart 2.04 on; PuAE's "
+                        "Kickstart 1.x path (patch 1710) is not in WinUAE (core-api.md F39)";
     const char* env = std::getenv(ks13 ? "PEEKABOO_TEST_WB13_ADF" : "PEEKABOO_TEST_WB31_ADF");
     if (!env || !*env || !std::filesystem::is_regular_file(env))
         GTEST_SKIP() << (ks13 ? "PEEKABOO_TEST_WB13_ADF" : "PEEKABOO_TEST_WB31_ADF")
                      << " does not name a Workbench disk";
     const auto systemDirectory = std::filesystem::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
-    if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "PuAE core not found under emulation/";
-    const auto folder =
-        std::filesystem::temp_directory_path() / (ks13 ? "adm-clip-wb13" : "adm-clip-wb31");
+    const auto corePath = CorePath();
+    if (corePath.empty() || !std::filesystem::is_regular_file(corePath))
+        GTEST_SKIP() << "no core under emulation/";
+    const auto folder = std::filesystem::temp_directory_path() /
+                        std::string(ks13 ? "adm-clip-wb13" : "adm-clip-wb31");
     std::string error;
     ASSERT_TRUE(PrepareWorkbench(env, folder, error)) << error;
 

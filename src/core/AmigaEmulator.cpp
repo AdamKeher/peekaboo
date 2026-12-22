@@ -5,6 +5,7 @@
 #include "AviRecorder.h"
 #include "CdMedia.h"
 #include "Constants.h"
+#include "CoreWords.h"
 #include "EmulatorOptions.h"
 #include "ExecIntrospect.h"
 #include "FfmpegRecorder.h"
@@ -12,20 +13,27 @@
 #include "KickstartRoms.h"
 #include "Latin1Text.h"
 #include "Logger.h"
-#include "UaeSavestate.h"
+#include "PortDeviceInput.h"
 #include "WaveformCapture.h"
+#include "WhdloadInstall.h"
+#include "coreapi/CoreLoader.h"
+#include "coreapi/KeyCodes.h"
+#include "coreapi/NativeMachine.h"
 
 #include <miniaudio.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // Platform specific includes for dynamic loading
@@ -82,17 +90,9 @@ void RemoveTempDiskImage(std::string& path)
 // Libretro constants usually defined in libretro.h
 #define RETRO_ENVIRONMENT_GET_OVERSCAN                       2
 #define RETRO_ENVIRONMENT_GET_CAN_DUPE                       3
-#define RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL              8
-#define RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY               9
 #define RETRO_ENVIRONMENT_SET_PIXEL_FORMAT                   10
-#define RETRO_ENVIRONMENT_GET_VARIABLE                       15
-#define RETRO_ENVIRONMENT_SET_VARIABLES                      16
-#define RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE                17
-#define RETRO_ENVIRONMENT_GET_LOG_INTERFACE                  27
-#define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY                 31
 #define RETRO_ENVIRONMENT_SET_MESSAGE                        6
 #define RETRO_ENVIRONMENT_SET_MESSAGE_EXT                    60
-#define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION           52
 #define RETRO_ENVIRONMENT_GET_LED_INTERFACE                  46
 #define RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE         25
 #define RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION 57
@@ -112,27 +112,6 @@ void RemoveTempDiskImage(std::string& path)
 #define RETRO_DEVICE_ID_MOUSE_RIGHT 3
 // Redefinition removed: RETRO_DEVICE_ID_MOUSE_MIDDLE is defined in the header
 
-struct retro_variable
-{
-    const char* key;
-    const char* value;
-};
-
-enum retro_log_level {
-    RETRO_LOG_DEBUG = 0,
-    RETRO_LOG_INFO,
-    RETRO_LOG_WARN,
-    RETRO_LOG_ERROR,
-    RETRO_LOG_DUMMY = 2147483647
-};
-
-typedef void (*retro_log_printf_t)(enum retro_log_level level, const char* fmt, ...);
-
-struct retro_log_callback
-{
-    retro_log_printf_t log;
-};
-
 struct retro_message
 {
     const char* msg;
@@ -144,82 +123,6 @@ typedef void (*retro_set_led_state_t)(int led, int state);
 struct retro_led_interface
 {
     retro_set_led_state_t set_led_state;
-};
-
-// UAE addrbank layout — matches sources/src/include/memory.h in libretro-uae.
-// sizeof == 184 bytes (0xB8), verified by consecutive bank symbol spacing in nm output.
-// TCHAR is char in libretro builds (ASCII mode).
-struct UAEAddrBank
-{
-    void* lget;                 // +0
-    void* wget;                 // +8
-    void* bget;                 // +16
-    void* lput;                 // +24
-    void* wput;                 // +32
-    void* bput;                 // +40
-    void* xlateaddr;            // +48
-    void* check;                // +56
-    uint8_t* baseaddr;          // +64  host RAM pointer
-    const char* label;          // +72  short name (e.g. "chip memory")
-    const char* name;           // +80  display name (e.g. "Chip memory")
-    void* lgeti;                // +88
-    void* wgeti;                // +96
-    int flags;                  // +104
-    int jit_read_flag;          // +108
-    int jit_write_flag;         // +112
-    int _pad;                   // +116  alignment padding for next pointer
-    void* sub_banks;            // +120
-    uint32_t mask;              // +128
-    uint32_t startmask;         // +132
-    uint32_t start;             // +136  Amiga address space start
-    uint32_t allocated_size;    // +140  bytes allocated
-    uint32_t reserved_size;     // +144
-    uint8_t* baseaddr_direct_r; // +152
-    uint8_t* baseaddr_direct_w; // +160
-    uint32_t startaccessmask;   // +168
-    bool barrier;               // +172
-    uint32_t protectmode;       // +176
-};
-static_assert(offsetof(UAEAddrBank, baseaddr) == 64, "UAEAddrBank.baseaddr offset mismatch");
-static_assert(offsetof(UAEAddrBank, label) == 72, "UAEAddrBank.label offset mismatch");
-static_assert(offsetof(UAEAddrBank, start) == 136, "UAEAddrBank.start offset mismatch");
-static_assert(offsetof(UAEAddrBank, allocated_size) == 140,
-              "UAEAddrBank.allocated_size offset mismatch");
-// The whole struct, not just the fields read: fastmem_bank and z3fastmem_bank are arrays walked
-// by this stride. At 144 bytes the second "bank" started 40 bytes into the first, and its garbage
-// function pointers crashed an A4000/040 the first time the Memory Map drew.
-static_assert(sizeof(UAEAddrBank) == 184, "UAEAddrBank size mismatch (sizeof(addrbank))");
-
-// PuAE gui_data structures for reading drive state directly from the core.
-// These must match the ABI of sources/src/include/gui.h in libretro-uae.
-// TCHAR is char in libretro builds.
-struct puae_gui_info_drive
-{
-    bool drive_motor;
-    uint8_t drive_track;
-    bool drive_writing;
-    bool drive_disabled;
-    char df[256];
-    uint32_t crc32;
-    bool floppy_protected;
-    bool floppy_inserted;
-};
-
-struct puae_gui_info
-{
-    bool powerled;
-    uint8_t powerled_brightness;
-    int8_t drive_side;
-    int8_t hd;
-    int8_t cd;
-    int8_t md;
-    int8_t net;
-    int cpu_halted;
-    int fps, idle;
-    int fps_color;
-    int sndbuf, sndbuf_status;
-    bool sndbuf_avail;
-    puae_gui_info_drive drives[4];
 };
 
 // Whether the core's own log is let through. Read on the emulation thread, written from the
@@ -248,40 +151,33 @@ bool adm::AmigaEmulator::IsCoreLogVerbose()
     return g_coreVerboseLog.load(std::memory_order_relaxed);
 }
 
-static void CoreLog(enum retro_log_level level, const char* fmt, ...)
+// PkcHost::log. The adapter has formatted the line (cut at 1 KB: UAE's help block is a few KB in
+// one call, and a diagnostic is still a diagnostic with its tail cut off).
+static void CoreHostLog(void*, uint32_t level, const char* text, size_t len)
 {
-    if (level < RETRO_LOG_WARN && !g_coreVerboseLog.load(std::memory_order_relaxed))
+    if (level < PKC_LOG_WARN && !g_coreVerboseLog.load(std::memory_order_relaxed))
         return;
-    va_list args;
-    va_start(args, fmt);
-    // UAE's help block is a few KB emitted in one call, so a long line is truncated here.
-    // That is deliberate: this runs on the emulation thread, and a diagnostic is still a
-    // diagnostic with its tail cut off.
-    char buf[1024];
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
     // Strip trailing newlines; Logger adds its own line terminator.
-    std::string msg(buf);
+    std::string msg(text, len);
     while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r'))
         msg.pop_back();
     if (msg.empty())
         return;
     switch (level) {
-        case RETRO_LOG_ERROR:
-            adm::core::Logger::Error("PuAE: {}", msg);
+        case PKC_LOG_ERROR:
+            adm::core::Logger::Error("Core: {}", msg);
             break;
-        case RETRO_LOG_WARN:
-            adm::core::Logger::Warn("PuAE: {}", msg);
+        case PKC_LOG_WARN:
+            adm::core::Logger::Warn("Core: {}", msg);
             break;
         default:
-            adm::core::Logger::Info("PuAE: {}", msg);
+            adm::core::Logger::Info("Core: {}", msg);
             break;
     }
 }
 
 namespace adm {
 
-AmigaEmulator* AmigaEmulator::s_instance = nullptr;
 int AmigaEmulator::s_nextInstanceId = 0;
 
 static const std::vector<AmigaModelInfo> kAmigaModels = {
@@ -333,7 +229,6 @@ const std::vector<AmigaModelInfo>& GetAllAmigaModels() { return kAmigaModels; }
 AmigaEmulator::AmigaEmulator()
 {
     m_instanceId = s_nextInstanceId++;
-    s_instance = this;
     m_fpsTimer = std::chrono::steady_clock::now();
     RefreshConnectedControllers();
 }
@@ -368,7 +263,7 @@ AmigaEmulator::~AmigaEmulator()
         const std::string filename = saveDirectory.filename().string();
         const bool isOwnedSessionDirectory = !tempError && !absoluteError &&
                                              saveDirectory.parent_path() == tempDirectory &&
-                                             filename.starts_with("adm_puae_session_");
+                                             filename.starts_with("peekaboo_session_");
         if (!isOwnedSessionDirectory) {
             core::Logger::Warn("Emulator: refusing to remove unexpected save directory '{}'",
                                m_saveDir);
@@ -381,54 +276,28 @@ AmigaEmulator::~AmigaEmulator()
             }
         }
     }
-    if (s_instance == this)
-        s_instance = nullptr;
 }
 
-// Symbols that identify our patched PuAE fork. These are dereferenced unconditionally on the
-// per-frame path (RunOneRetroFrame) and at load time, so a core missing any of them is not the
-// build this program targets and must be rejected rather than crashed on.
-// Keep in sync with the unconditional m_adm_* calls in LoadCore() / RunOneRetroFrame().
-static const char* const kRequiredCoreSymbols[] = {
-    "retro_init",
-    "retro_run",
-    // Called unconditionally in LoadCore() right after the null check on retro_init/retro_run —
-    // a core exporting those two but not the setters would be a null-pointer call.
-    "retro_set_environment",
-    "retro_set_video_refresh",
-    "retro_set_audio_sample",
-    "retro_set_audio_sample_batch",
-    "retro_set_input_poll",
-    "retro_set_input_state",
-    "adm_get_version",
-    "adm_get_frame_start_cycles",
-    "adm_get_bplpt_events",
-    "adm_get_sprpt_events",
-    "adm_get_blit_events",
-    // Required, not optional: adm_blit_event_t gained a blitId field alongside the blitter-vis
-    // patch, so a DLL without this export also has the older, smaller blit-event struct and
-    // would feed GetBlitEvents() records at the wrong stride. Reject it instead.
-    "adm_get_blitter_vis_spans",
-    // Same reasoning again: adm_blit_event_t grew a data_off/data_words pair alongside the
-    // destination-data capture, so a core without this export also has the older, smaller
-    // blit-event struct.
-    "adm_get_blit_data",
-    "adm_get_copper_events",
-    "adm_get_cpu_trace",
-    "adm_drain_serial_output",
-    "adm_arm_oneshot_breakpoint",
-    "adm_cancel_oneshot_breakpoint",
-    "adm_get_oneshot_breakpoint_status",
-};
+namespace {
+std::string& CorePathOverride()
+{
+    static std::string path;
+    return path;
+}
+} // namespace
+
+void AmigaEmulator::SetDefaultCorePath(const std::string& path) { CorePathOverride() = path; }
 
 std::string AmigaEmulator::GetDefaultCorePath()
 {
+    if (!CorePathOverride().empty())
+        return CorePathOverride();
 #if defined(_WIN32)
-    return "./emulation/puae_libretro.dll";
+    return "./emulation/peekaboo_core.dll";
 #elif defined(__APPLE__)
-    return "./emulation/puae_libretro.dylib";
+    return "./emulation/peekaboo_core.dylib";
 #else
-    return "./emulation/puae_libretro.so";
+    return "./emulation/peekaboo_core.so";
 #endif
 }
 
@@ -448,10 +317,12 @@ std::string AmigaEmulator::DuplicateCoreToTemp()
 #else
     const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-    // The process id keeps Peekaboos running side by side off each other's copy.
-    fs::path dst =
-        fs::temp_directory_path() / ("adm_puae_preview_" + std::to_string(pid) + "_" +
-                                     std::to_string(s_nextInstanceId) + src.extension().string());
+    // The process id keeps Peekaboos running side by side off each other's copy. A native core
+    // is copied for the same reason as PuAE: its state is global too (no core sets
+    // PKC_CAP_MULTI_INSTANCE yet), and a second image of the library is a second set of globals.
+    fs::path dst = fs::temp_directory_path() /
+                   ("adm_" + src.stem().string() + "_preview_" + std::to_string(pid) + "_" +
+                    std::to_string(s_nextInstanceId) + src.extension().string());
 
     fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
     if (ec) {
@@ -463,161 +334,66 @@ std::string AmigaEmulator::DuplicateCoreToTemp()
 
 bool AmigaEmulator::VerifyCore(const std::string& corePath, std::string& outError)
 {
-#ifdef _WIN32
-    HMODULE handle = LoadLibraryA(corePath.c_str());
-#else
-    void* handle = dlopen(corePath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-#endif
-    if (!handle) {
-        outError = "Could not open emulator core '" + corePath + "'";
-#ifndef _WIN32
-        if (const char* err = dlerror())
-            outError += std::string(": ") + err;
-#endif
+    void* handle = pkc::OpenCoreLibrary(corePath, &outError);
+    if (!handle)
         return false;
-    }
 
-    auto sym = [&](const char* name) -> void* {
-#ifdef _WIN32
-        return (void*)GetProcAddress(handle, name);
-#else
-        return dlsym(handle, name);
-#endif
-    };
+    // The loader knows what makes a core usable: peekaboo_core_get_api, and its ABI.
+    const std::string problem = pkc::CheckCoreLibrary(handle, pkc::DetectCoreKind(handle));
+    pkc::CloseCoreLibrary(handle);
 
-    std::string missing;
-    for (const char* name : kRequiredCoreSymbols) {
-        if (!sym(name)) {
-            if (!missing.empty())
-                missing += ", ";
-            missing += name;
-        }
-    }
-
-#ifdef _WIN32
-    FreeLibrary(handle);
-#else
-    dlclose(handle);
-#endif
-
-    if (!missing.empty()) {
-        outError = "Emulator core '" + corePath +
-                   "' is not the required patched PuAE fork (missing symbols: " + missing +
-                   "). Rebuild the core with scripts/build_puae.";
-        return false;
-    }
-    return true;
+    if (problem.empty())
+        return true;
+    outError = "Emulator core '" + corePath + "' can't be used: " + problem + ".";
+    return false;
 }
 
 std::string AmigaEmulator::ProbeVersion(const std::string& corePath)
 {
-#ifdef _WIN32
-    HMODULE handle = LoadLibraryA(corePath.c_str());
-#else
-    void* handle = dlopen(corePath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-#endif
+    void* handle = pkc::OpenCoreLibrary(corePath);
     if (!handle)
         return {};
-
-#ifdef _WIN32
-    auto fn = (const char* (*)(void))GetProcAddress(handle, "adm_get_version");
-#else
-    auto fn = (const char* (*)(void))dlsym(handle, "adm_get_version");
-#endif
-
-    std::string version;
-    if (fn)
-        version = fn();
-
-#ifdef _WIN32
-    FreeLibrary(handle);
-#else
-    dlclose(handle);
-#endif
+    const std::string version = pkc::CoreLibraryVersion(handle, pkc::DetectCoreKind(handle));
+    pkc::CloseCoreLibrary(handle);
     return version;
 }
 
 bool AmigaEmulator::LoadCore(const std::string& corePath)
 {
-    ActiveInstanceScope _g(this);
-
     if (m_coreLoaded)
         UnloadCore();
 
-#ifdef _WIN32
-    m_libHandle = LoadLibraryA(corePath.c_str());
-#else
-    m_libHandle = dlopen(corePath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-#endif
-
+    std::string openError;
+    m_libHandle = pkc::OpenCoreLibrary(corePath, &openError);
     if (!m_libHandle) {
-#ifndef _WIN32
-        core::Logger::Error("Emulator: Failed to load core: {}", dlerror());
-#endif
+        core::Logger::Error("Emulator: Failed to load core: {}", openError);
         return false;
     }
+    // Only a Peekaboo core is taken: it exports peekaboo_core_get_api (coreapi/CoreLoader.h).
+    // Not every caller runs VerifyCore first.
+    if (pkc::DetectCoreKind(m_libHandle) != pkc::CoreKind::Native) {
+        core::Logger::Error("Emulator: core '{}' is not a Peekaboo core (no "
+                            "peekaboo_core_get_api export)",
+                            corePath);
+        pkc::CloseCoreLibrary(m_libHandle);
+        m_libHandle = nullptr;
+        return false;
+    }
+    m_corePath = corePath;
+    core::Logger::Info("Emulator: LoadCore: a native core, {}", corePath);
 
-    auto loadSym = [&](const char* name) -> void* {
-#ifdef _WIN32
-        return (void*)GetProcAddress((HMODULE)m_libHandle, name);
-#else
-        return dlsym(m_libHandle, name);
-#endif
-    };
-
-    m_retro_init = (retro_init_t)loadSym("retro_init");
-    m_retro_deinit = (retro_deinit_t)loadSym("retro_deinit");
-    m_retro_api_version = (retro_api_version_t)loadSym("retro_api_version");
-    m_retro_get_system_info = (retro_get_system_info_t)loadSym("retro_get_system_info");
-    m_retro_get_system_av_info = (retro_get_system_av_info_t)loadSym("retro_get_system_av_info");
-    m_retro_set_environment = (retro_set_environment_t)loadSym("retro_set_environment");
-    m_retro_set_video_refresh = (retro_set_video_refresh_t)loadSym("retro_set_video_refresh");
-    m_retro_set_audio_sample = (retro_set_audio_sample_t)loadSym("retro_set_audio_sample");
-    m_retro_set_audio_sample_batch =
-        (retro_set_audio_sample_batch_t)loadSym("retro_set_audio_sample_batch");
-    m_retro_set_input_poll = (retro_set_input_poll_t)loadSym("retro_set_input_poll");
-    m_retro_set_input_state = (retro_set_input_state_t)loadSym("retro_set_input_state");
-    m_retro_set_controller_port_device =
-        (retro_set_controller_port_device_t)loadSym("retro_set_controller_port_device");
-    m_retro_load_game = (retro_load_game_t)loadSym("retro_load_game");
-    m_retro_run = (retro_run_t)loadSym("retro_run");
-    m_retro_reset = (retro_reset_t)loadSym("retro_reset");
-    m_retro_unload_game = (retro_unload_game_t)loadSym("retro_unload_game");
-    m_retro_serialize_size = (retro_serialize_size_t)loadSym("retro_serialize_size");
-    m_retro_serialize = (retro_serialize_t)loadSym("retro_serialize");
-    m_retro_unserialize = (retro_unserialize_t)loadSym("retro_unserialize");
-
-    if (!m_retro_init || !m_retro_run || !m_retro_set_environment || !m_retro_set_video_refresh ||
-        !m_retro_set_audio_sample || !m_retro_set_audio_sample_batch || !m_retro_set_input_poll ||
-        !m_retro_set_input_state) {
-        core::Logger::Error("Emulator: Failed to load required symbols from core.");
+    // Only the loader resolves the library's symbols; the core makes its own PkcCore.
+    if (!CreateCore()) {
         UnloadCore();
         return false;
     }
 
-    m_retro_set_environment(EnvironmentCallback);
-    m_retro_set_video_refresh(VideoRefreshCallback);
-    m_retro_set_audio_sample(AudioSampleCallback);
-    m_retro_set_audio_sample_batch(AudioSampleBatchCallback);
-    m_retro_set_input_poll(InputPollCallback);
-    m_retro_set_input_state(InputStateCallback);
-
-    m_retro_init();
-
-    // Set controller port device - PuAE uses port 0 for all input (mouse, keyboard, joypad)
-    // Keyboard works through the dedicated keyboard callback, not through port device setting
-    if (m_retro_set_controller_port_device) {
-        unsigned device;
-        if (m_controllerType == ControllerType::CD32Controller) {
-            device = (m_cd32DeviceId != 0) ? m_cd32DeviceId
-                                           : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
-        } else {
-            device = RETRO_DEVICE_JOYPAD;
-        }
-        core::Logger::Info("Emulator: LoadCore: Setting controller port 0 to device {} "
-                           "(cd32DeviceId={})",
-                           device, m_cd32DeviceId);
-        m_retro_set_controller_port_device(0, device);
+    // The joystick port's device: the mouse, the keyboard and the first joypad are on the host's
+    // port 0 (the Amiga's port 1); the keyboard comes through push_input.
+    if (m_core) {
+        const char* device = JoystickPortDevice();
+        core::Logger::Info("Emulator: LoadCore: the joystick port is a {}", device);
+        SetCorePortDevice(1, device);
         m_joypadPortActive[0] = true;
         // Port 1 stays unregistered until set_joystick asks for the Amiga's port 0,
         // so the emulated mouse keeps that port by default.
@@ -630,394 +406,177 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
 
     SetModel(m_currentModel);
 
-    // Resolve PuAE's gui_data symbol for direct drive state access
-    m_guiDataPtr = loadSym("gui_data");
+    // The assembler is assemble() (PKC_CAP_ASSEMBLE, F18). Arming the debugger is the next
+    // run's PKC_RUN_STEP_OVER, a trace's cancel PKC_ACTION_CANCEL_TRACE, the last watchpoint
+    // hit PKC_SNAP_STOP_HIT's watch fields (group 7).
 
-    // Resolve custom CPU state access
-    m_adm_get_cpu_state = (adm_get_cpu_state_t)loadSym("adm_get_cpu_state");
-    // Control/FPU/MMU registers (core 1.102.0); optional so an older DLL still loads.
-    m_adm_get_cpu_ext_state = (adm_get_cpu_ext_state_t)loadSym("adm_get_cpu_ext_state");
+    // The emulated serial output used by KPrintF is PKC_STREAM_SERIAL_OUT.
+    m_image.serialLogLine.clear();
+    m_image.serialLastWasCr = false;
+    m_image.kprintfBreakPending = false;
+    m_image.hasKprintfHit = false;
+    m_image.hasLatchedKprintf = false;
 
-    // Resolve disassembler / assembler
-    m_adm_disasm_one = (adm_disasm_one_t)loadSym("adm_disasm_one");
-    m_adm_asm_one = (adm_asm_one_t)loadSym("adm_asm_one");
-    m_adm_debug_command = (adm_debug_command_t)loadSym("adm_debug_command");
-    m_adm_get_debug_break_pending =
-        (adm_get_debug_break_pending_t)loadSym("adm_get_debug_break_pending");
-    m_adm_arm_debug = (adm_arm_debug_t)loadSym("adm_arm_debug");
-    m_adm_cancel_trace = (adm_arm_debug_t)loadSym("adm_cancel_trace");
-    m_adm_arm_oneshot_breakpoint =
-        (adm_arm_oneshot_breakpoint_t)loadSym("adm_arm_oneshot_breakpoint");
-    m_adm_cancel_oneshot_breakpoint =
-        (adm_cancel_oneshot_breakpoint_t)loadSym("adm_cancel_oneshot_breakpoint");
-    m_adm_get_oneshot_breakpoint_status =
-        (adm_get_oneshot_breakpoint_status_t)loadSym("adm_get_oneshot_breakpoint_status");
-    m_adm_arm_fb = (adm_arm_fb_t)loadSym("adm_arm_fb");
-    m_adm_is_fb_armed = (adm_is_fb_armed_t)loadSym("adm_is_fb_armed");
-    m_adm_get_fb_entry = (adm_get_fb_entry_t)loadSym("adm_get_fb_entry");
-    m_adm_get_fb_hit = (adm_get_fb_hit_t)loadSym("adm_get_fb_hit");
-    m_adm_arm_exception = (adm_arm_exception_t)loadSym("adm_arm_exception");
-    m_adm_get_exception_hit = (adm_get_exception_hit_t)loadSym("adm_get_exception_hit");
-    m_adm_arm_beam_break = (adm_arm_beam_break_t)loadSym("adm_arm_beam_break");
-    m_adm_get_beam_hit = (adm_get_beam_hit_t)loadSym("adm_get_beam_hit");
-    m_adm_get_last_memwatch = (adm_get_last_memwatch_t)loadSym("adm_get_last_memwatch");
-    m_adm_get_last_memwatch2 = (adm_get_last_memwatch2_t)loadSym("adm_get_last_memwatch2");
+    // The toggles the host keeps for the core, given to this one.
+    PushHostMirrors();
 
+    // The core says what it has in its caps, and the host does without the rest.
+    const bool hasFramePath = HasSnapshot(PKC_SNAP_FRAME_START) && HasStream(PKC_STREAM_BPLPT) &&
+                              HasStream(PKC_STREAM_SPRPT) && HasStream(PKC_STREAM_BLIT) &&
+                              HasStream(PKC_STREAM_COPPER) && HasStream(PKC_STREAM_CPU_TRACE) &&
+                              HasStream(PKC_STREAM_SERIAL_OUT);
+    if (!hasFramePath)
+        core::Logger::Info("Emulator: LoadCore: the core has no frame anchor or frame rings "
+                           "(FRAME_START, BPLPT, SPRPT, BLIT, COPPER, CPU_TRACE, SERIAL_OUT); "
+                           "the windows that read them stay empty");
+
+    m_coreVersionString = m_core.version();
+    core::Logger::Info("Emulator: core version: {}", m_coreVersionString);
+
+    m_coreLoaded = true;
+    ArmFaults(); // the fault rules outlive a core reload
+    UnblockOffThreadCoreCalls();
+    return true;
+}
+
+// What the host keeps for the core and gives each core it loads: the display masks and options,
+// clipboard sharing, the host ports, the guest debug arguments, the streams that outlive a
+// reload and the forced boot ROM. LoadCore gives them to a new core; ReinitCore to the fresh
+// image of the fork's library each new machine gets (F23), which starts without them.
+void AmigaEmulator::PushHostMirrors()
+{
     // Resolve display mask setters
-    m_adm_set_bitplane_mask = (adm_set_bitplane_mask_t)loadSym("adm_set_bitplane_mask");
-    m_adm_set_sprite_mask = (adm_set_sprite_mask_t)loadSym("adm_set_sprite_mask");
-    m_adm_redraw_frame = (adm_redraw_frame_t)loadSym("adm_redraw_frame");
     // Resolve the chipset display options (see PATCHES.md, "palette-vis")
-    m_adm_set_palette_vis = (adm_set_palette_vis_t)loadSym("adm_set_palette_vis");
-    m_adm_set_bplcon1_scroll = (adm_set_bplcon1_scroll_t)loadSym("adm_set_bplcon1_scroll");
-    m_adm_set_copper_block = (adm_set_copper_block_t)loadSym("adm_set_copper_block");
-    m_adm_set_bplptr_block = (adm_set_bplptr_block_t)loadSym("adm_set_bplptr_block");
-    m_adm_set_blitter_writes = (adm_set_blitter_writes_t)loadSym("adm_set_blitter_writes");
     // Re-apply whatever masking the user had selected before this core was (re)loaded.
     PushDisplayMasks();
     PushDisplayOptions();
 
     // Resolve event capture APIs
-    m_adm_get_bplpt_events = (adm_get_bplpt_events_t)loadSym("adm_get_bplpt_events");
-    m_adm_clear_bplpt_events = (adm_clear_bplpt_events_t)loadSym("adm_clear_bplpt_events");
-    m_adm_get_sprpt_events = (adm_get_sprpt_events_t)loadSym("adm_get_sprpt_events");
-    m_adm_get_sprpt_color_snaps =
-        (adm_get_sprpt_color_snaps_t)loadSym("adm_get_sprpt_color_snaps"); // optional
-    m_adm_clear_sprpt_events = (adm_clear_sprpt_events_t)loadSym("adm_clear_sprpt_events");
-    m_adm_get_blit_events = (adm_get_blit_events_t)loadSym("adm_get_blit_events");
-    m_adm_clear_blit_events = (adm_clear_blit_events_t)loadSym("adm_clear_blit_events");
-    m_adm_set_blit_data_enabled = (adm_set_blit_data_enabled_t)loadSym("adm_set_blit_data_enabled");
-    m_adm_get_blit_data = (adm_get_blit_data_t)loadSym("adm_get_blit_data");
-    m_adm_get_blit_data_enabled = (adm_get_blit_data_enabled_t)loadSym("adm_get_blit_data_enabled");
-    // Blitter-vis. Present on any core new enough to pass the required-symbol check above;
-    // the null guards remain so a partial DLL degrades instead of crashing.
-    m_adm_set_blitter_vis_enabled =
-        (adm_set_blitter_vis_enabled_t)loadSym("adm_set_blitter_vis_enabled");
-    m_adm_get_blitter_vis_spans = (adm_get_blitter_vis_spans_t)loadSym("adm_get_blitter_vis_spans");
-    m_adm_get_blitter_vis_stats = (adm_get_blitter_vis_stats_t)loadSym("adm_get_blitter_vis_stats");
-    m_adm_get_idle_events = (adm_get_idle_events_t)loadSym("adm_get_idle_events");       // optional
-    m_adm_clear_idle_events = (adm_clear_idle_events_t)loadSym("adm_clear_idle_events"); // optional
-    m_adm_get_copper_events = (adm_get_copper_events_t)loadSym("adm_get_copper_events");
-    m_adm_clear_copper_events = (adm_clear_copper_events_t)loadSym("adm_clear_copper_events");
-    // Register-write log — optional (see HasRegWriteLog).
-    m_adm_get_reg_write_events = (adm_get_reg_write_events_t)loadSym("adm_get_reg_write_events");
-    m_adm_clear_reg_write_events =
-        (adm_clear_reg_write_events_t)loadSym("adm_clear_reg_write_events");
-    m_adm_get_reg_writes_since = (adm_get_since_t)loadSym("adm_get_reg_writes_since"); // 1.123
-    m_adm_get_irq_events_since = (adm_get_since_t)loadSym("adm_get_irq_events_since"); // 1.123
-    m_adm_freeze_cartridge = (adm_int_void_t)loadSym("adm_freeze_cartridge");          // 1.124
-    m_adm_get_cartridge = (adm_int_void_t)loadSym("adm_get_cartridge");                // 1.124
-    m_adm_set_rtc_fixed = (adm_set_rtc_fixed_t)loadSym("adm_set_rtc_fixed");           // 1.125
-    m_adm_clipboard_set_sharing =
-        (adm_clipboard_set_sharing_t)loadSym("adm_clipboard_set_sharing"); // 1.126
-    m_adm_clipboard_get_status = (adm_int_void_t)loadSym("adm_clipboard_get_status");
-    m_adm_clipboard_set_host_text =
-        (adm_clipboard_set_host_text_t)loadSym("adm_clipboard_set_host_text");
-    m_adm_clipboard_get_guest_text =
-        (adm_clipboard_get_guest_text_t)loadSym("adm_clipboard_get_guest_text");
-    m_adm_clipboard_get_delivered =
-        (adm_clipboard_get_delivered_t)loadSym("adm_clipboard_get_delivered");
-    m_adm_clipboard_set_host_iff =
-        (adm_clipboard_set_host_iff_t)loadSym("adm_clipboard_set_host_iff"); // 1.134
-    m_adm_clipboard_get_guest_kind =
-        (adm_clipboard_get_guest_kind_t)loadSym("adm_clipboard_get_guest_kind");
-    m_adm_clipboard_get_guest_iff =
-        (adm_clipboard_get_guest_iff_t)loadSym("adm_clipboard_get_guest_iff");
-    m_adm_pcmcia_insert = (adm_pcmcia_insert_t)loadSym("adm_pcmcia_insert"); // 1.135
-    m_adm_pcmcia_eject = (adm_int_void_t)loadSym("adm_pcmcia_eject");
-    m_adm_pcmcia_get_state = (adm_pcmcia_get_state_t)loadSym("adm_pcmcia_get_state");
-    // 1.139
-    m_adm_peek_custom_word = (adm_peek_custom_word_t)loadSym("adm_peek_custom_word");
-    m_adm_set_drive_type = (adm_set_drive_type_t)loadSym("adm_set_drive_type"); // 1.126
-    m_adm_get_drive_type = (adm_get_drive_type_t)loadSym("adm_get_drive_type"); // 1.126
+    // The bitplane and sprite pointer, blit, idle and copper rings are streams (group 7c).
+    // The blit words (PKC_CAP_BLIT_DATA) and the blitter-vis map (BLIT_VIS) too (group 7g).
+    // The register-write, interrupt and bus-error logs are streams (group 7d).
+    // The clipboard is clipboard_put / clipboard_get and PKC_SNAP_CLIPBOARD (group 9, F6).
+    // The custom register peek is read_memory(PKC_SPACE_CUSTOM, PKC_MEM_PEEK) (group 6c).
     // Read by the boot ROM decision at the next machine start, so before any machine starts.
-    if (m_adm_clipboard_set_sharing)
-        m_adm_clipboard_set_sharing(m_clipboardSharing ? 1 : 0);
+    if (HasKnob(PKC_KNOB_CLIPBOARD_SHARING))
+        (void)m_core.KnobSet(PKC_KNOB_CLIPBOARD_SHARING, 0, m_clipboardSharing ? 1 : 0);
 
-    // Resolve CPU trace API
-    m_adm_set_cpu_trace_enabled = (adm_set_cpu_trace_enabled_t)loadSym("adm_set_cpu_trace_enabled");
-    m_adm_get_cpu_trace = (adm_get_cpu_trace_t)loadSym("adm_get_cpu_trace");
-    m_adm_get_cpu_trace_frame = (adm_get_cpu_trace_t)loadSym("adm_get_cpu_trace_frame"); // optional
-    m_adm_clear_cpu_trace = (adm_clear_cpu_trace_t)loadSym("adm_clear_cpu_trace");
+    // The CPU and Paula traces are PKC_STREAM_CPU_TRACE and PKC_STREAM_AUDIO (group 7e).
 
-    // Resolve the emulated serial output drain used by KPrintF.
-    m_adm_drain_serial_output = (adm_drain_serial_output_t)loadSym("adm_drain_serial_output");
-    m_serialLogLine.clear();
-    m_serialLastWasCr = false;
-    m_kprintfBreakPending = false;
-    m_hasKprintfHit = false;
-    m_hasLatchedKprintf = false;
+    // Bartman's debug gate and resources, and the host ports' status, are snapshots (group 6e).
+    // Reverse execution is the rev_* calls, PKC_COND_ICOUNT, the REV_* knobs and the REV_WRITES
+    // stream (group 8).
 
-    // Resolve CIA state snapshot
-    m_adm_get_cia_state = (adm_get_cia_state_t)loadSym("adm_get_cia_state");
+    // WHDLoad, archives, ROM identification and the bridge lists are services (group 9).
+    // Host serial and parallel ports and MIDI (F12). A fresh core has none; give it the ones the
+    // user chose.
+    ApplyHostPorts(m_midiDevicesSet, m_serialPortSet, m_parallelOutputSet);
 
-    // Resolve Bartman debug resource registry (optional — newer cores only)
-    m_adm_get_debug_resources = (adm_get_debug_resources_t)loadSym("adm_get_debug_resources");
-    m_adm_get_debug_resource_generation =
-        (adm_get_debug_resource_generation_t)loadSym("adm_get_debug_resource_generation");
-    m_adm_clear_debug_resources = (adm_clear_debug_resources_t)loadSym("adm_clear_debug_resources");
-    m_adm_get_debug_draw = (adm_get_debug_draw_t)loadSym("adm_get_debug_draw");
-    m_adm_clear_debug_draw = (adm_clear_debug_draw_t)loadSym("adm_clear_debug_draw");
-    m_adm_rev_supported = (adm_rev_supported_t)loadSym("adm_rev_supported");
-    m_adm_rev_set_ring = (adm_rev_set_ring_t)loadSym("adm_rev_set_ring");
-    m_adm_rev_get_icount = (adm_rev_get_icount_t)loadSym("adm_rev_get_icount");
-    m_adm_rev_set_icount = (adm_rev_set_icount_t)loadSym("adm_rev_set_icount");
-    m_adm_rev_ring_pc = (adm_rev_ring_pc_t)loadSym("adm_rev_ring_pc");
-    m_adm_rev_ring_find = (adm_rev_ring_find_t)loadSym("adm_rev_ring_find");
-    m_adm_rev_arm_stop = (adm_rev_arm_stop_t)loadSym("adm_rev_arm_stop");
-    m_adm_rev_cancel_stop = (adm_rev_cancel_stop_t)loadSym("adm_rev_cancel_stop");
-    m_adm_rev_get_status = (adm_rev_get_status_t)loadSym("adm_rev_get_status");
-    m_adm_rev_set_quiet = (adm_rev_set_quiet_t)loadSym("adm_rev_set_quiet");
-    m_adm_rev_frame_start_icount =
-        (adm_rev_frame_start_icount_t)loadSym("adm_rev_frame_start_icount");
-    m_adm_rev_set_wlog = (adm_rev_set_wlog_t)loadSym("adm_rev_set_wlog");
-    m_adm_rev_get_wlog = (adm_rev_get_wlog_t)loadSym("adm_rev_get_wlog");
-    m_adm_set_force_boot_rom = (adm_set_force_boot_rom_t)loadSym("adm_set_force_boot_rom");
-    m_adm_get_debug_gate_info = (adm_get_debug_gate_info_t)loadSym("adm_get_debug_gate_info");
-
-    // Resolve version query
-    m_adm_get_version = (adm_get_version_t)loadSym("adm_get_version");
-    m_adm_drain_hd_activity =
-        (adm_drain_hd_activity_t)loadSym("adm_drain_hd_activity"); // optional, phase-4 core
-    m_adm_get_active_filesystem_units = (adm_get_active_filesystem_units_t)loadSym(
-        "adm_get_active_filesystem_units"); // optional, phase-5 core
-    // Optional, core 1.84.0: host-generated WHDLoad and CD boots.
-    m_adm_whdload_prepare = (adm_whdload_prepare_t)loadSym("adm_whdload_prepare");
-    m_adm_cd_insert = (adm_cd_insert_t)loadSym("adm_cd_insert");
-    m_adm_cd_eject = (adm_cd_eject_t)loadSym("adm_cd_eject");
-    m_adm_cd_get_image = (adm_cd_get_image_t)loadSym("adm_cd_get_image");
-    m_adm_extract_archive = (adm_extract_archive_t)loadSym("adm_extract_archive");
-    // Optional, core 1.96.0: identify a Kickstart by content against the core's ROM database.
-    m_adm_identify_rom = (adm_identify_rom_t)loadSym("adm_identify_rom");
-    // Optional, core 1.99.0: RTG / Picasso96 board and screen state.
-    m_adm_get_rtg_state = (adm_get_rtg_state_t)loadSym("adm_get_rtg_state");
-    // Optional, core 1.86.0: the chipset and CPU the machine is running.
-    m_adm_get_machine_config = (adm_get_machine_config_t)loadSym("adm_get_machine_config");
-    // Optional, core 1.89.0: host serial and parallel ports. A fresh DLL has no port; give it
-    // the ones the user chose.
-    m_adm_serial_set_port = (adm_serial_set_port_t)loadSym("adm_serial_set_port");
-    m_adm_parallel_set_output = (adm_parallel_set_output_t)loadSym("adm_parallel_set_output");
-    m_adm_hostio_get_status = (adm_hostio_get_status_t)loadSym("adm_hostio_get_status");
-    m_adm_midi_set_devices = (adm_midi_set_devices_t)loadSym("adm_midi_set_devices");
-    if (m_adm_midi_set_devices && m_midiDevicesSet)
-        m_adm_midi_set_devices(m_midiOutDevice, m_midiInDevice);
-    if (m_adm_serial_set_port && m_serialPortSet)
-        m_adm_serial_set_port(m_serialPort.ToCoreName().c_str());
-    if (m_adm_parallel_set_output && m_parallelOutputSet)
-        m_adm_parallel_set_output(
-            reinterpret_cast<const char*>(m_parallelOutput.u8string().c_str()));
-
-    // Resolve frame start cycle query
-    m_adm_get_frame_start_cycles =
-        (adm_get_frame_start_cycles_t)loadSym("adm_get_frame_start_cycles");
-    m_adm_get_beampos = (adm_get_beampos_t)loadSym("adm_get_beampos");
-    m_adm_set_state_capture = (adm_set_state_capture_t)loadSym("adm_set_state_capture");
-    m_adm_get_frame_start_state = (adm_get_frame_start_state_t)loadSym("adm_get_frame_start_state");
-    m_adm_get_frame_start_custom =
-        (adm_get_frame_start_custom_t)loadSym("adm_get_frame_start_custom");
-    m_adm_drain_memwatch_log = (adm_drain_memwatch_log_t)loadSym("adm_drain_memwatch_log");
-    m_adm_memwatch_set_ext = (adm_memwatch_set_ext_t)loadSym("adm_memwatch_set_ext");
+    // A watch slot's extra conditions are PKC_KNOB_WATCH_EXT (group 7).
     // Optional, core 1.110.0: ENGINE9000's guest debug registers. A fresh DLL's argument
     // registers are zero; give it the ones this session was told.
-    m_adm_drain_guestdbg_events = (adm_drain_guestdbg_events_t)loadSym("adm_drain_guestdbg_events");
-    m_adm_guestdbg_set_arg = (adm_guestdbg_set_arg_t)loadSym("adm_guestdbg_set_arg");
-    m_adm_guestdbg_get_name = (adm_guestdbg_get_name_t)loadSym("adm_guestdbg_get_name");
-    if (m_adm_guestdbg_set_arg)
+    if (HasKnob(PKC_KNOB_GUEST_DEBUG_ARG))
         for (int i = 0; i < core::kGuestDebugArgCount; ++i)
-            m_adm_guestdbg_set_arg(i, m_guestDebugArgs[static_cast<size_t>(i)]);
-    m_adm_set_frame_timing = (adm_set_frame_timing_t)loadSym("adm_set_frame_timing");
-    m_adm_get_frame_timing_state =
-        (adm_get_frame_timing_state_t)loadSym("adm_get_frame_timing_state");
-    m_adm_drain_frame_timing = (adm_drain_frame_timing_t)loadSym("adm_drain_frame_timing");
-    m_adm_get_frame_timing_sites =
-        (adm_get_frame_timing_sites_t)loadSym("adm_get_frame_timing_sites");
-    if (m_adm_set_frame_timing && m_frameTimingMode != core::FrameTimingMode::Off)
-        m_adm_set_frame_timing(static_cast<int>(m_frameTimingMode));
-    m_adm_copper_step_arm = (adm_copper_step_arm_t)loadSym("adm_copper_step_arm");
-    m_adm_copper_release = (adm_copper_release_t)loadSym("adm_copper_release");
-    m_adm_get_copper_hold = (adm_get_copper_hold_t)loadSym("adm_get_copper_hold");
-    m_adm_get_copper_step_hit = (adm_get_copper_step_hit_t)loadSym("adm_get_copper_step_hit");
-    m_adm_set_cpu_wait = (adm_set_cpu_wait_t)loadSym("adm_set_cpu_wait");
-    m_adm_get_cpu_wait_state = (adm_get_cpu_wait_state_t)loadSym("adm_get_cpu_wait_state");
-    m_adm_get_cpu_wait_frame = (adm_get_cpu_wait_frame_t)loadSym("adm_get_cpu_wait_frame");
-    if (m_adm_set_cpu_wait && m_cpuWaitCapture)
-        m_adm_set_cpu_wait(1);
-    m_adm_set_chipcheck = (adm_set_chipcheck_t)loadSym("adm_set_chipcheck");
-    m_adm_get_chipcheck_state = (adm_get_chipcheck_state_t)loadSym("adm_get_chipcheck_state");
-    m_adm_get_chipcheck = (adm_get_chipcheck_t)loadSym("adm_get_chipcheck");
-    m_adm_clear_chipcheck = (adm_clear_chipcheck_t)loadSym("adm_clear_chipcheck");
-    if (m_adm_set_chipcheck && m_chipChecks)
-        m_adm_set_chipcheck(1);
-    m_adm_set_smc = (adm_set_smc_t)loadSym("adm_set_smc");
-    m_adm_get_smc_state = (adm_get_smc_state_t)loadSym("adm_get_smc_state");
-    m_adm_get_smc = (adm_get_smc_t)loadSym("adm_get_smc");
-    m_adm_clear_smc = (adm_clear_smc_t)loadSym("adm_clear_smc");
-    if (m_adm_set_smc && m_smc)
-        m_adm_set_smc(1);
-    m_adm_set_index_capture = (adm_set_index_capture_t)loadSym("adm_set_index_capture");
-    m_adm_get_index_capture = (adm_get_index_capture_t)loadSym("adm_get_index_capture");
-    m_adm_get_index_frame = (adm_get_index_frame_t)loadSym("adm_get_index_frame");
+            (void)m_core.KnobSet(PKC_KNOB_GUEST_DEBUG_ARG, static_cast<uint32_t>(i),
+                                 m_guestDebugArgs[static_cast<size_t>(i)]);
+    // Frame timing, CPU wait attribution, the chipset checks and the SMC detector are streams
+    // (group 7h) whose settings survive a core reload. Not here: the fork takes a stream only
+    // once it is configured, and the SMC detector once its machine is built. Each machine is
+    // given them as it starts (ReapplyCoreDebugState) and as it first runs (ArmOnceMachineBuilt).
+    // The beam, the index frame and the DMA record are snapshots (group 6c).
 
-    // Resolve display geometry query (crop/frame info for overlay coordinate mapping)
-    m_adm_get_display_geometry = (adm_get_display_geometry_t)loadSym("adm_get_display_geometry");
-
-    // DMA debug record access
-    m_adm_get_dma_record = (adm_get_dma_record_t)loadSym("adm_get_dma_record");
-    m_adm_get_dma_record_live = (adm_get_dma_record_t)loadSym("adm_get_dma_record_live");
-    m_adm_set_debug_dma = (adm_set_debug_dma_t)loadSym("adm_set_debug_dma");
-    m_adm_get_debug_dma = (adm_get_debug_dma_t)loadSym("adm_get_debug_dma");
-
-    // Paula channel telemetry — optional, so cores predating the audio patch still load.
-    m_adm_get_audio_trace = (adm_get_audio_trace_t)loadSym("adm_get_audio_trace");
-    m_adm_clear_audio_trace = (adm_clear_audio_trace_t)loadSym("adm_clear_audio_trace");
-    m_adm_set_audio_trace_enabled =
-        (adm_set_audio_trace_enabled_t)loadSym("adm_set_audio_trace_enabled");
-    m_adm_set_audio_channel_mask =
-        (adm_set_audio_channel_mask_t)loadSym("adm_set_audio_channel_mask");
-    m_adm_get_audio_channel_mask =
-        (adm_get_audio_channel_mask_t)loadSym("adm_get_audio_channel_mask");
-    m_adm_get_audio_filter_state =
-        (adm_get_audio_filter_state_t)loadSym("adm_get_audio_filter_state");
-    m_adm_get_disk_write_events = (adm_get_disk_write_events_t)loadSym("adm_get_disk_write_events");
-    m_adm_clear_disk_write_events =
-        (adm_clear_disk_write_events_t)loadSym("adm_clear_disk_write_events");
-    m_adm_read_disk_track = (adm_read_disk_track_t)loadSym("adm_read_disk_track");
-    // Optional (PuAE >= 1.36.0): FloppyBridge live-drive configuration.
-    m_adm_set_drive_bridge_config =
-        (adm_set_drive_bridge_config_t)loadSym("adm_set_drive_bridge_config");
-    m_adm_clear_drive_bridge_config =
-        (adm_clear_drive_bridge_config_t)loadSym("adm_clear_drive_bridge_config");
-    m_adm_get_bridge_driver_list =
-        (adm_get_bridge_driver_list_t)loadSym("adm_get_bridge_driver_list");
-    m_adm_enum_bridge_com_ports = (adm_enum_bridge_com_ports_t)loadSym("adm_enum_bridge_com_ports");
-    m_adm_get_drive_bridge_status =
-        (adm_get_drive_bridge_status_t)loadSym("adm_get_drive_bridge_status");
-    // Optional (PuAE >= 1.81.0): synchronous live-drive teardown for unload.
-    m_adm_shutdown_drive_bridges =
-        (adm_shutdown_drive_bridges_t)loadSym("adm_shutdown_drive_bridges");
+    // The track reads are media_read_track (F17).
     // Optional (PuAE >= 1.78.0): per-drive write protect.
-    m_adm_set_floppy_write_protect =
-        (adm_set_floppy_write_protect_t)loadSym("adm_set_floppy_write_protect");
-    m_adm_get_floppy_write_protect =
-        (adm_get_floppy_write_protect_t)loadSym("adm_get_floppy_write_protect");
-    // Optional (PuAE >= 1.19.0): the disk DMA log degrades to "unavailable" on
-    // older cores rather than blocking the load.
-    m_adm_get_disk_dma_events = (adm_get_disk_dma_events_t)loadSym("adm_get_disk_dma_events");
-    m_adm_clear_disk_dma_events = (adm_clear_disk_dma_events_t)loadSym("adm_clear_disk_dma_events");
-    m_adm_get_disk_dma_payload = (adm_get_disk_dma_payload_t)loadSym("adm_get_disk_dma_payload");
-    m_adm_arm_disk_break = (adm_arm_disk_break_t)loadSym("adm_arm_disk_break");
-    m_adm_is_disk_break_armed = (adm_is_disk_break_armed_t)loadSym("adm_is_disk_break_armed");
-    m_adm_get_disk_break_hit = (adm_get_disk_break_hit_t)loadSym("adm_get_disk_break_hit");
+    // The disk write and DMA logs are PKC_STREAM_DISK_WRITE and DISK_DMA (group 7f).
 
-    // Resolve UAE memory bank symbols for dynamic memory map.
-    // These are exported data symbols (addrbank globals) in the dylib.
-    m_chipMemBankPtr = loadSym("chipmem_bank");
-    m_bogoMemBankPtr = loadSym("bogomem_bank");
-    m_fastMemBankPtr = loadSym("fastmem_bank");
-    m_z3FastMemBankPtr = loadSym("z3fastmem_bank");
-    m_z3ChipMemBankPtr = loadSym("z3chipmem_bank");
-    m_kickMemBankPtr = loadSym("kickmem_bank");
-    m_extendedKickMemBankPtr = loadSym("extendedkickmem_bank");
-    m_gfxMemBankPtr = loadSym("gfxmem_bank");
-    m_customBankPtr = loadSym("custom_bank");
-    m_ciaBankPtr = loadSym("cia_bank");
-    m_customStoragePtr = loadSym("custom_storage");
+    // The custom registers' write shadow is PKC_SNAP_CUSTOM, and the custom and CIA register
+    // writes are write_memory (group 6, the rest).
 
-    // Memory protection (trainer locks). Absent on a core built before the memory-protect
-    // patch, which SupportsProtections() reports rather than silently doing nothing.
-    m_adm_protect_set = (adm_protect_set_t)loadSym("adm_protect_set");
-    m_adm_protect_clear = (adm_protect_clear_t)loadSym("adm_protect_clear");
-    m_adm_protect_count = (int*)loadSym("adm_protect_count");
+    // Memory protection and fault injection are knob blocks (F10): PKC_KNOB_PROTECT,
+    // FAULT_BUS and FAULT_DISK, and PKC_SNAP_FAULT_LAST. The fork takes the fault rules once its
+    // machine is built: ArmOnceMachineBuilt gives each machine them again.
 
-    // Fault injection (core 1.131.2); LoadCore arms the rules again once the core is loaded.
-    m_adm_fault_bus_set = (adm_fault_bus_set_t)loadSym("adm_fault_bus_set");
-    m_adm_fault_bus_get = (adm_fault_bus_get_t)loadSym("adm_fault_bus_get");
-    m_adm_fault_bus_last = (adm_fault_bus_last_t)loadSym("adm_fault_bus_last");
-    m_adm_fault_disk_set = (adm_fault_disk_set_t)loadSym("adm_fault_disk_set");
-    m_adm_fault_disk_get = (adm_fault_disk_get_t)loadSym("adm_fault_disk_get");
-    if (!m_adm_fault_bus_get || !m_adm_fault_bus_last || !m_adm_fault_disk_set ||
-        !m_adm_fault_disk_get)
-        m_adm_fault_bus_set = nullptr; // all or nothing: HasFaultInjection() reads this one
+    // The CD command trace is PKC_STREAM_CD (group 7h).
 
-    // The CD command trace and the bus error ring (core 1.132.0).
-    m_adm_cdtrace_get = (adm_cdtrace_get_t)loadSym("adm_cdtrace_get");
-    m_adm_cdtrace_clear = (adm_cdtrace_clear_t)loadSym("adm_cdtrace_clear");
-    if (!m_adm_cdtrace_clear)
-        m_adm_cdtrace_get = nullptr; // HasCdTrace() reads this one
-    m_adm_get_bus_events_since = (adm_get_since_t)loadSym("adm_get_bus_events_since");
-
-    // The CPU test mode (core 1.133.0).
-    m_adm_cputest_begin = (adm_cputest_begin_t)loadSym("adm_cputest_begin");
-    m_adm_cputest_run = (adm_cputest_run_t)loadSym("adm_cputest_run");
-    m_adm_cputest_end = (adm_cputest_end_t)loadSym("adm_cputest_end");
-    if (!m_adm_cputest_begin || !m_adm_cputest_end)
-        m_adm_cputest_run = nullptr; // HasCpuTestMode() reads this one
+    // The CPU test mode is cputest_* (group 9, F7).
 
     // Re-assert the Bartman force-boot-rom flag on every core load so the uaelib debug gate
     // is present from the next machine boot when the user has enabled the feature.
-    if (m_adm_set_force_boot_rom)
-        m_adm_set_force_boot_rom(m_bartmanDebugEnabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_FORCE_BOOT_ROM))
+        (void)m_core.KnobSet(PKC_KNOB_FORCE_BOOT_ROM, 0, m_bartmanDebugEnabled ? 1 : 0);
+}
 
-    // Reject any core that isn't our patched fork: the per-frame path and several debug getters
-    // dereference these adm_* pointers without null-checks, so a missing symbol would crash.
-    // Fail cleanly here instead. (See kRequiredCoreSymbols for the full list.)
-    if (!m_adm_get_version || !m_adm_get_frame_start_cycles || !m_adm_get_bplpt_events ||
-        !m_adm_get_sprpt_events || !m_adm_get_blit_events || !m_adm_get_copper_events ||
-        !m_adm_get_cpu_trace || !m_adm_drain_serial_output) {
-        core::Logger::Error(
-            "Emulator: core '{}' is not the required patched PuAE fork (missing adm_* symbols).",
-            corePath);
-        UnloadCore();
-        return false;
+void AmigaEmulator::BlockOffThreadCoreCalls()
+{
+    // A background archive extraction (the CD Drive window's worker) or ROM identification (the
+    // system-files scan) runs inside this DLL and through m_core. FreeLibrary() under it would
+    // take that thread down with the mapping, and m_core is about to be replaced: wait it out
+    // here, and turn away any that arrives from now until a core is made again.
+    std::unique_lock<std::mutex> lock(m_offThreadCoreMutex);
+    m_offThreadCoreBlocked = true;
+    if (m_offThreadCoreCalls > 0)
+        core::Logger::Info("Emulator: waiting for a background archive extraction or ROM "
+                           "identification to finish before dropping the core");
+    m_offThreadCoreIdle.wait(lock, [this] { return m_offThreadCoreCalls == 0; });
+}
+
+void AmigaEmulator::UnblockOffThreadCoreCalls()
+{
+    // The exports are resolved and m_core made: off-thread callers may enter the DLL again.
+    std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
+    m_offThreadCoreBlocked = false;
+}
+
+void AmigaEmulator::DropCoreImage(bool closeLibrary)
+{
+    // Stop, closing the emulator window, the power lamp and every new machine (ReinitCore) all
+    // come through here, so this is the one place.
+    BlockOffThreadCoreCalls();
+    if (m_image.cpuTestOn) // the machine's memory map back before anything else
+        (void)m_core.CputestEnd();
+    // A waveform cannot outlive the machine it was recording: its frame bound counts that
+    // machine's frames, and the taps it armed are this image's.
+    if (IsWaveformActive())
+        StopWaveform();
+    if (m_coreLoaded) {
+        // Preserve a final KPrintF fragment even when it did not end with a newline.
+        DrainSerialOutput();
+        FlushSerialLogLine();
+        // Stop the live drives before anything else. Each FloppyBridge driver runs a
+        // worker thread inside this library and holds a serial port open, and neither
+        // retro_unload_game() nor retro_deinit() -> DISK_free() releases them. Left
+        // running, the thread keeps the motor on and the head stepping after the
+        // machine has stopped, then survives the FreeLibrary()/dlclose() below -
+        // the next core load maps the same image at the same base and the orphan
+        // wakes up inside it. Cores from 1.81.0 also do this in retro_deinit(); this
+        // call is the one that reports, and it is idempotent. The core's destroy() tears
+        // its runtime state down, and a live drive's worker thread is not part of that state.
+        ShutdownBridgeDrives();
     }
-
-    m_coreVersionString = m_adm_get_version();
-    core::Logger::Info("Emulator: PuAE ADM version: {}", m_coreVersionString);
-
-    m_coreLoaded = true;
-    ArmFaults(); // the fault rules outlive a core reload
-    {
-        // The exports are resolved: off-thread callers (ExtractArchive) may enter the DLL again.
-        std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
-        m_offThreadCoreBlocked = false;
+    // The machine, then the core: never past the library it lives in.
+    m_core.Reset();
+    m_gameLoaded = false;
+    if (closeLibrary) {
+        pkc::CloseCoreLibrary(m_libHandle);
+        m_libHandle = nullptr;
     }
-    return true;
+    // The library's stops, latches, taps and what it was told go with it.
+    m_image = CoreImageState{};
+    ResetDemoPerformance(); // Bartman's idle markers came from this image's program
 }
 
 void AmigaEmulator::UnloadCore()
 {
-    ActiveInstanceScope _g(this);
-    if (m_cpuTestOn && m_adm_cputest_end) // the machine's memory map back before anything else
-        m_adm_cputest_end();
-    m_cpuTestOn = false;
-
-    // A background archive extraction (the CD Drive window's worker) is inside this DLL;
-    // FreeLibrary() under it would take that thread down with the mapping. Wait it out here
-    // and turn away any that arrives from now until a core is loaded again. Stop, closing the
-    // emulator window and the power lamp all come through here, so this is the one place.
-    {
-        std::unique_lock<std::mutex> lock(m_offThreadCoreMutex);
-        m_offThreadCoreBlocked = true;
-        if (m_offThreadCoreCalls > 0)
-            core::Logger::Info("Emulator: waiting for a background archive extraction to finish "
-                               "before unloading the core");
-        m_offThreadCoreIdle.wait(lock, [this] { return m_offThreadCoreCalls == 0; });
-    }
+    m_nativePcmcia = {};
+    if (m_image.cpuTestOn) // the machine's memory map back before anything else
+        (void)m_core.CputestEnd();
+    m_image.cpuTestOn = false;
 
     ClearInjectedMouseButtons();
 
     // A film cannot outlive the machine it was recording: close it here so the file is left
     // complete (headers patched, index written) rather than as a truncated stub.
     EndVideoCapture({});
-    // Nor a waveform.
-    if (IsWaveformActive())
-        StopWaveform();
-
-    // Preserve a final KPrintF fragment even when it did not end with a newline.
-    if (m_coreLoaded) {
-        DrainSerialOutput();
-        FlushSerialLogLine();
-    }
 
     // Deliberately do NOT ShutdownAudio() here. Tearing down and recreating the
     // CoreAudio device on every power-cycle exhausts the macOS audio HAL after ~9
@@ -1026,270 +585,35 @@ void AmigaEmulator::UnloadCore()
     // reuse it via InitAudio()'s idempotent guard. The device is released in the
     // destructor, at the instance's true end of life.
 
-    if (m_coreLoaded) {
-        // Stop the live drives before anything else. Each FloppyBridge driver runs a
-        // worker thread inside this library and holds a serial port open, and neither
-        // retro_unload_game() nor retro_deinit() -> DISK_free() releases them. Left
-        // running, the thread keeps the motor on and the head stepping after the
-        // machine has stopped, then survives the FreeLibrary()/dlclose() below -
-        // the next core load maps the same image at the same base and the orphan
-        // wakes up inside it. Cores from 1.81.0 also do this in retro_deinit(); this
-        // call is the one that reports, and it is idempotent.
-        ShutdownBridgeDrives();
-        if (m_retro_unload_game && m_gameLoaded) {
-            m_retro_unload_game();
-        }
-        if (m_retro_deinit) {
-            m_retro_deinit();
-        }
-        m_gameLoaded = false;
+    const bool wasLoaded = m_coreLoaded;
+    DropCoreImage(true);
+    if (wasLoaded) {
+        // What the core said it has goes with it; CreateCore() reads the next one's.
         m_coreLoaded = false;
-        m_guiDataPtr = nullptr;
-        m_chipMemBankPtr = nullptr;
-        m_bogoMemBankPtr = nullptr;
-        m_fastMemBankPtr = nullptr;
-        m_z3FastMemBankPtr = nullptr;
-        m_z3ChipMemBankPtr = nullptr;
-        m_kickMemBankPtr = nullptr;
-        m_extendedKickMemBankPtr = nullptr;
-        m_gfxMemBankPtr = nullptr;
-        m_customBankPtr = nullptr;
-        m_ciaBankPtr = nullptr;
-        m_customStoragePtr = nullptr;
-        m_adm_protect_set = nullptr;
-        m_adm_protect_clear = nullptr;
-        m_adm_protect_count = nullptr;
-        m_adm_fault_bus_set = nullptr;
-        m_adm_fault_bus_get = nullptr;
-        m_adm_fault_bus_last = nullptr;
-        m_adm_fault_disk_set = nullptr;
-        m_adm_fault_disk_get = nullptr;
-        m_adm_cdtrace_get = nullptr;
-        m_adm_cdtrace_clear = nullptr;
-        m_adm_get_bus_events_since = nullptr;
-        m_adm_cputest_begin = nullptr;
-        m_adm_cputest_run = nullptr;
-        m_adm_cputest_end = nullptr;
-        m_cpuTestOn = false;
-        m_adm_get_cpu_state = nullptr;
-        m_adm_get_cpu_ext_state = nullptr;
-        m_adm_debug_command = nullptr;
-        m_adm_get_debug_break_pending = nullptr;
-        m_adm_arm_debug = nullptr;
-        m_adm_cancel_trace = nullptr;
-        m_adm_arm_oneshot_breakpoint = nullptr;
-        m_adm_cancel_oneshot_breakpoint = nullptr;
-        m_adm_get_oneshot_breakpoint_status = nullptr;
-        m_adm_arm_fb = nullptr;
-        m_adm_is_fb_armed = nullptr;
-        m_adm_get_fb_entry = nullptr;
-        m_adm_get_fb_hit = nullptr;
-        m_adm_arm_exception = nullptr;
-        m_adm_get_exception_hit = nullptr;
-        m_adm_arm_beam_break = nullptr;
-        m_adm_get_beam_hit = nullptr;
-        m_adm_get_last_memwatch = nullptr;
-        m_adm_get_last_memwatch2 = nullptr;
-        m_adm_set_bitplane_mask = nullptr;
-        m_adm_set_sprite_mask = nullptr;
-        m_adm_set_palette_vis = nullptr;
-        m_adm_set_bplcon1_scroll = nullptr;
-        m_adm_set_copper_block = nullptr;
-        m_adm_set_bplptr_block = nullptr;
-        m_adm_set_blitter_writes = nullptr;
-        m_adm_redraw_frame = nullptr;
-        m_adm_get_bplpt_events = nullptr;
-        m_adm_clear_bplpt_events = nullptr;
-        m_bplptEventCount = 0;
-        m_adm_get_sprpt_events = nullptr;
-        m_adm_get_sprpt_color_snaps = nullptr;
-        m_adm_clear_sprpt_events = nullptr;
-        m_sprptEventCount = 0;
-        m_adm_get_blit_events = nullptr;
-        m_adm_clear_blit_events = nullptr;
-        m_blitEventCount = 0;
-        m_adm_set_blit_data_enabled = nullptr;
-        m_adm_get_blit_data = nullptr;
-        m_adm_get_blit_data_enabled = nullptr;
-        m_blitDataCaptureEnabled = false;
-        m_adm_set_blitter_vis_enabled = nullptr;
-        m_adm_get_blitter_vis_spans = nullptr;
-        m_adm_get_blitter_vis_stats = nullptr;
-        m_blitVisSpans.clear();
-        m_blitVisSpans.shrink_to_fit();
-        m_blitVisSpanCount = 0;
-        m_blitVisEnabled = false;
-        m_adm_get_idle_events = nullptr;
-        m_adm_clear_idle_events = nullptr;
-        m_idleEventCount = 0;
-        m_adm_get_copper_events = nullptr;
-        m_adm_clear_copper_events = nullptr;
-        m_copperExecEventCount = 0;
-        m_copperExecOverflow = false;
-        m_adm_get_reg_write_events = nullptr;
-        m_adm_clear_reg_write_events = nullptr;
-        m_adm_get_reg_writes_since = nullptr;
-        m_adm_get_irq_events_since = nullptr;
-        m_adm_freeze_cartridge = nullptr;
-        m_adm_get_cartridge = nullptr;
-        m_adm_set_rtc_fixed = nullptr;
-        m_adm_clipboard_set_sharing = nullptr;
-        m_adm_clipboard_get_status = nullptr;
-        m_adm_clipboard_set_host_text = nullptr;
-        m_adm_clipboard_get_guest_text = nullptr;
-        m_adm_clipboard_get_delivered = nullptr;
-        m_adm_clipboard_set_host_iff = nullptr;
-        m_adm_clipboard_get_guest_kind = nullptr;
-        m_adm_clipboard_get_guest_iff = nullptr;
-        m_adm_pcmcia_insert = nullptr;
-        m_adm_pcmcia_eject = nullptr;
-        m_adm_pcmcia_get_state = nullptr;
-        m_adm_peek_custom_word = nullptr;
-        m_adm_set_drive_type = nullptr;
-        m_adm_get_drive_type = nullptr;
-        m_tapIrq = m_tapRegs = false;
-        m_tappedIrq.clear();
-        m_tappedRegs.clear();
-        m_tapCd = m_tapBus = false;
-        m_tappedCd.clear();
-        m_tappedBus.clear();
-        m_tapCdTaken.clear();
-        m_regWriteEvents.clear();
-        m_regWriteEvents.shrink_to_fit();
-        m_regWriteEventCount = 0;
-        m_regWriteOverflow = false;
-        m_adm_set_cpu_trace_enabled = nullptr;
-        m_adm_get_cpu_trace = nullptr;
-        m_adm_get_cpu_trace_frame = nullptr;
-        m_adm_clear_cpu_trace = nullptr;
-        m_adm_get_audio_trace = nullptr;
-        m_adm_clear_audio_trace = nullptr;
-        m_adm_set_audio_trace_enabled = nullptr;
-        m_adm_set_audio_channel_mask = nullptr;
-        m_adm_get_audio_channel_mask = nullptr;
-        m_adm_get_audio_filter_state = nullptr;
-        // Deliberately NOT clearing m_audioTraceEnabled: that is the UI's request, and it has
-        // to survive a core swap so the next core gets armed again by SyncAudioTraceEnabled().
-        m_audioTraceEnabledCore = false;
-        for (int i = 0; i < kAudioChannels; ++i)
-            m_audioTraceCount[i] = 0;
-        m_adm_drain_serial_output = nullptr;
-        m_serialLogLine.clear();
-        m_serialLastWasCr = false;
-        // The KPrintF rules themselves are host-side and deliberately survive an unload; only
-        // the pending hit is dropped so a stale break doesn't fire into the next session.
-        m_kprintfBreakPending = false;
-        m_hostBreakPending = false;
-        m_frameBreakTarget = 0;
-        m_hasKprintfHit = false;
-        m_hasLatchedKprintf = false;
-        m_cpuTraceCount = 0;
-        m_cpuTraceOverflow = false;
-        m_adm_get_version = nullptr;
-        m_adm_drain_hd_activity = nullptr;
-        m_adm_get_active_filesystem_units = nullptr;
-        m_adm_whdload_prepare = nullptr;
-        m_adm_cd_insert = nullptr;
-        m_adm_cd_eject = nullptr;
-        m_adm_cd_get_image = nullptr;
-        m_adm_extract_archive = nullptr;
-        m_adm_identify_rom = nullptr;
-        m_adm_get_rtg_state = nullptr;
-        m_adm_get_machine_config = nullptr;
-        m_adm_serial_set_port = nullptr;
-        m_adm_parallel_set_output = nullptr;
-        m_adm_hostio_get_status = nullptr;
-        m_adm_midi_set_devices = nullptr;
-        m_reportedAggregateHdFallback = false;
-        m_adm_asm_one = nullptr;
-        m_adm_get_frame_start_cycles = nullptr;
-        m_adm_get_beampos = nullptr;
-        m_adm_set_state_capture = nullptr;
-        m_adm_get_frame_start_state = nullptr;
-        m_adm_get_frame_start_custom = nullptr;
-        m_adm_drain_memwatch_log = nullptr;
-        m_adm_memwatch_set_ext = nullptr;
-        m_adm_drain_guestdbg_events = nullptr;
-        m_adm_guestdbg_set_arg = nullptr;
-        m_adm_guestdbg_get_name = nullptr;
-        m_adm_set_frame_timing = nullptr;
-        m_adm_get_frame_timing_state = nullptr;
-        m_adm_drain_frame_timing = nullptr;
-        m_adm_get_frame_timing_sites = nullptr;
-        m_adm_copper_step_arm = nullptr;
-        m_adm_copper_release = nullptr;
-        m_adm_get_copper_hold = nullptr;
-        m_adm_get_copper_step_hit = nullptr;
-        m_adm_set_cpu_wait = nullptr;
-        m_adm_get_cpu_wait_state = nullptr;
-        m_adm_get_cpu_wait_frame = nullptr;
-        m_adm_set_chipcheck = nullptr;
-        m_adm_get_chipcheck_state = nullptr;
-        m_adm_get_chipcheck = nullptr;
-        m_adm_clear_chipcheck = nullptr;
-        m_adm_set_smc = nullptr;
-        m_adm_get_smc_state = nullptr;
-        m_adm_get_smc = nullptr;
-        m_adm_clear_smc = nullptr;
-        m_adm_set_index_capture = nullptr;
-        m_adm_get_index_capture = nullptr;
-        m_adm_get_index_frame = nullptr;
-        m_lastFrameStartStateSeq = 0;
-        m_stateCaptureArmed = false;
-        m_restorableStateRequested = false;
-        m_adm_get_display_geometry = nullptr;
-        m_adm_get_dma_record = nullptr;
-        m_adm_get_dma_record_live = nullptr;
-        m_adm_set_debug_dma = nullptr;
-        m_adm_get_debug_dma = nullptr;
-        m_adm_get_disk_write_events = nullptr;
-        m_adm_clear_disk_write_events = nullptr;
-        m_adm_read_disk_track = nullptr;
-        m_adm_set_drive_bridge_config = nullptr;
-        m_adm_clear_drive_bridge_config = nullptr;
-        m_adm_get_bridge_driver_list = nullptr;
-        m_adm_enum_bridge_com_ports = nullptr;
-        m_adm_get_drive_bridge_status = nullptr;
-        m_adm_shutdown_drive_bridges = nullptr;
-        m_adm_set_floppy_write_protect = nullptr;
-        m_adm_get_floppy_write_protect = nullptr;
+        m_coreCputest = false;
+        m_coreFeatures = 0;
+        m_coreStepOver = false;
+        m_condMask = 0;
+        m_mediaMask = 0;
+        m_coreMediaFlags = false;
+        m_coreDriveTypes = false;
+        m_coreDriveBridges = false;
+        m_coreHostPorts = false;
+        m_coreHdActivity = false;
+        m_coreMidi = false;
+        m_coreBlitData = false;
+        m_coreDebugCommand = false;
+        m_coreAssemble = false;
+        m_knobMask = 0;
+        m_streamMask = 0;
+        m_snapshotMask = 0;
+        m_actionMask = 0;
+        m_coreClipboard = m_coreClipboardIff = false;
+        m_coreIdentifyRom = m_coreExtractArchive = false;
+        m_coreReverse = false;
         // The core is gone, so no slot is bridged any more.
         for (bool& b : m_bridgeDrive)
             b = false;
-        // Drift counts a core's behaviour, so it belongs to the core that produced it.
-        for (uint32_t& d : m_floppyWriteProtectDrift)
-            d = 0;
-        m_warnedNoWriteProtectSupport = false;
-        m_adm_get_disk_dma_events = nullptr;
-        m_adm_clear_disk_dma_events = nullptr;
-        m_adm_get_disk_dma_payload = nullptr;
-        m_adm_arm_disk_break = nullptr;
-        m_adm_is_disk_break_armed = nullptr;
-        m_adm_get_disk_break_hit = nullptr;
-        m_diskDmaEventCount = 0;
-        m_adm_get_debug_resources = nullptr;
-        m_adm_get_debug_resource_generation = nullptr;
-        m_adm_clear_debug_resources = nullptr;
-        m_adm_get_debug_draw = nullptr;
-        m_adm_clear_debug_draw = nullptr;
-        m_adm_rev_supported = nullptr;
-        m_adm_rev_set_ring = nullptr;
-        m_adm_rev_get_icount = nullptr;
-        m_adm_rev_set_icount = nullptr;
-        m_adm_rev_ring_pc = nullptr;
-        m_adm_rev_ring_find = nullptr;
-        m_adm_rev_arm_stop = nullptr;
-        m_adm_rev_cancel_stop = nullptr;
-        m_adm_rev_get_status = nullptr;
-        m_adm_rev_set_quiet = nullptr;
-        m_adm_rev_frame_start_icount = nullptr;
-        m_adm_rev_set_wlog = nullptr;
-        m_adm_rev_get_wlog = nullptr;
-        m_adm_set_force_boot_rom = nullptr;
-        m_adm_get_debug_gate_info = nullptr;
-        m_diskWriteEventCount = 0;
-        m_frameStartCycle = 0;
-        ResetDemoPerformance();
 
 #ifndef ADM_NO_GL
         if (m_textureID) {
@@ -1301,15 +625,7 @@ void AmigaEmulator::UnloadCore()
         m_presentedFrame.clear();
         m_presentedFrameW = m_presentedFrameH = 0;
     }
-
-    if (m_libHandle) {
-#ifdef _WIN32
-        FreeLibrary((HMODULE)m_libHandle);
-#else
-        dlclose(m_libHandle);
-#endif
-        m_libHandle = nullptr;
-    }
+    m_coreLoaded = false;
 
     RemoveTempDiskImage(m_tempAdfPath);
 
@@ -1324,50 +640,41 @@ void AmigaEmulator::UnloadCore()
 
 bool AmigaEmulator::ReinitCore()
 {
-    ActiveInstanceScope _g(this);
-
-    if (!m_coreLoaded || !m_libHandle || !m_retro_init || !m_retro_deinit)
+    if (!m_coreLoaded || !m_libHandle || !m_core)
         return false;
 
-    // Drop any loaded game and tear down the core's runtime state, then re-init the
-    // *same* dylib. This clears the per-reload state PuAE accumulates (which wedges
-    // the emulator after ~9 in-place reloads) without dlclose/dlopen of a fresh
-    // dylib copy, which leaks file descriptors on macOS.
-
-    // Same reason as UnloadCore(): retro_deinit() below tears the core's runtime state
-    // down, and a live drive's worker thread is not part of that state.
-    ShutdownBridgeDrives();
-
-    if (m_retro_unload_game && m_gameLoaded) {
-        m_retro_unload_game();
-        m_gameLoaded = false;
-    }
+    // Drop the machine and the core, then make the core again. A core that can build machine
+    // after machine in its loaded image (PKC_CAP_RECONFIGURE) keeps the image; one that can't
+    // (WinUAE's state is global) gets a fresh image of its library. Either way the core is a new
+    // one, with none of the last one's stops, latches or toggles: the same drop UnloadCore()
+    // makes, with off-thread callers fenced off until CreateCore() has made the new one.
 
     // NOTE: deliberately do NOT ShutdownAudio() here. The host ma_device is
     // independent of the core; leaving it running lets the next LoadADF reuse it via
     // InitAudio()'s idempotent guard instead of churning a CoreAudio device per load.
 
-    m_retro_deinit();
+    // A native core that can't build a second machine in a loaded image (no
+    // PKC_CAP_RECONFIGURE: WinUAE's state is global, and it starts once) gets a fresh image of
+    // its library, as a stop and a start give it. Without this a model change left the machine
+    // stopped: configure() refused the next one.
+    DropCoreImage(!m_coreReconfigure);
+    if (!m_coreReconfigure) {
+        std::string openError;
+        m_libHandle = pkc::OpenCoreLibrary(m_corePath, &openError);
+        if (!m_libHandle) {
+            core::Logger::Error("Emulator: ReinitCore: {}", openError);
+            UnloadCore();
+            return false;
+        }
+    }
+    if (!CreateCore()) {
+        UnloadCore();
+        return false;
+    }
+    UnblockOffThreadCoreCalls();
 
-    // Re-install callbacks and re-initialise. The dylib handle and all resolved
-    // symbol/data pointers stay valid (same image), so they need not be re-resolved.
-    m_retro_set_environment(EnvironmentCallback);
-    m_retro_set_video_refresh(VideoRefreshCallback);
-    m_retro_set_audio_sample(AudioSampleCallback);
-    m_retro_set_audio_sample_batch(AudioSampleBatchCallback);
-    m_retro_set_input_poll(InputPollCallback);
-    m_retro_set_input_state(InputStateCallback);
-
-    m_retro_init();
-
-    if (m_retro_set_controller_port_device) {
-        unsigned device;
-        if (m_controllerType == ControllerType::CD32Controller)
-            device = (m_cd32DeviceId != 0) ? m_cd32DeviceId
-                                           : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
-        else
-            device = RETRO_DEVICE_JOYPAD;
-        m_retro_set_controller_port_device(0, device);
+    if (m_core) {
+        SetCorePortDevice(1, JoystickPortDevice());
         m_joypadPortActive[0] = true;
         m_joypadPortActive[1] = false; // re-registered on demand by set_joystick
         m_hostClaimedPort1 = false;
@@ -1377,41 +684,69 @@ bool AmigaEmulator::ReinitCore()
     }
 
     SetModel(m_currentModel);
+    // A fresh image (above) has none of the toggles LoadCore gave the last one (phase 4, E4).
+    if (!m_coreReconfigure) {
+        PushHostMirrors();
+        ArmFaults();
+    }
     return true;
 }
 
+bool AmigaEmulator::TakeMachineDown()
+{
+    if (!m_gameLoaded)
+        return true;
+    // F26: the fork builds one machine per loaded image (F23), so unconfiguring it in place left
+    // the next configure refused ("a machine already exists") and the machine stopped. It gets
+    // the fresh image a model change gives it.
+    if (!m_coreReconfigure)
+        return ReinitCore();
+    (void)m_core.Unconfigure();
+    m_gameLoaded = false;
+    return true;
+}
+
+namespace {
+
+// The memory map as the core reports it (PKC_SNAP_MEMORY_MAP, group 6b), into a fixed buffer.
+constexpr size_t kMaxMemoryRegions = 32;
+using MemoryMap = std::array<PkcMemRegion, kMaxMemoryRegions>;
+
+size_t ReadMemoryMap(const pkc::Core& core, MemoryMap& out)
+{
+    size_t got = 0;
+    if (!core.SnapshotInto(PKC_SNAP_MEMORY_MAP, 0, out.data(), sizeof(out), got))
+        return 0;
+    return got / sizeof(PkcMemRegion);
+}
+
+uint64_t MemoryMapSignature(const MemoryMap& map, size_t count)
+{
+    uint64_t sig = 1469598103934665603ull; // FNV-1a offset basis
+    const auto mix = [&](uint64_t v) {
+        sig = (sig ^ (v + 0x9e3779b97f4a7c15ull)) * 1099511628211ull;
+    };
+    mix(count);
+    for (size_t i = 0; i < count; ++i) {
+        mix(reinterpret_cast<uintptr_t>(map[i].host));
+        mix(map[i].addr);
+        mix(map[i].length);
+    }
+    return sig;
+}
+
+} // namespace
+
 uint64_t AmigaEmulator::GetMemoryRegionsSignature() const
 {
-    // Cheap signature over the raw bank descriptors (no allocation). Callers that only need to know
-    // whether the bank layout changed (e.g. to avoid rebuilding derived data every frame) can poll
-    // this instead of fetching the full region vector. Returns 0 when no game/core is loaded.
+    // A signature over the regions (no allocation). Callers that only need to know whether the
+    // layout changed (e.g. to avoid rebuilding derived data every frame) can poll this instead
+    // of fetching the full region vector. Returns 0 when no game/core is loaded.
     if (!m_coreLoaded || !m_gameLoaded)
         return 0;
-
-    uint64_t sig = 1469598103934665603ull; // FNV-1a offset basis
-    auto mix = [&](uint64_t v) { sig = (sig ^ (v + 0x9e3779b97f4a7c15ull)) * 1099511628211ull; };
-    auto hashBanks = [&](void* bankPtr, int maxEntries) {
-        if (!bankPtr) {
-            mix(0);
-            return;
-        }
-        for (int i = 0; i < maxEntries; i++) {
-            auto* bank = reinterpret_cast<UAEAddrBank*>(static_cast<uint8_t*>(bankPtr) +
-                                                        i * sizeof(UAEAddrBank));
-            mix(reinterpret_cast<uintptr_t>(bank->baseaddr));
-            mix(static_cast<uint64_t>(bank->start));
-            mix(static_cast<uint64_t>(bank->allocated_size));
-        }
-    };
-    hashBanks(m_chipMemBankPtr, 1);
-    hashBanks(m_bogoMemBankPtr, 1);
-    hashBanks(m_fastMemBankPtr, 4);
-    hashBanks(m_z3FastMemBankPtr, 4);
-    hashBanks(m_z3ChipMemBankPtr, 1);
-    hashBanks(m_kickMemBankPtr, 1);
-    hashBanks(m_extendedKickMemBankPtr, 1);
-    hashBanks(m_gfxMemBankPtr, 1);
-    return sig;
+    MemoryMap map;
+    const size_t count = ReadMemoryMap(m_core, map);
+    return MemoryMapSignature(map, count);
 }
 
 std::vector<AmigaEmulator::MemoryRegion> AmigaEmulator::GetMemoryRegions() const
@@ -1421,164 +756,29 @@ std::vector<AmigaEmulator::MemoryRegion> AmigaEmulator::GetMemoryRegions() const
         return {};
     }
 
-    // If the bank-descriptor signature matches the last build, hand back the cached vector — its
-    // friendly names ("Chip RAM", "Fast RAM", ...) are all short enough for std::string SSO, so the
-    // return copy doesn't heap-allocate either.
+    // The core builds the map (names, the Z2 wrap, the overlay fix: the adapter, 6b). If its
+    // signature matches the last one, hand back the cached vector - its names are all short
+    // enough for std::string SSO, so the return copy doesn't heap-allocate either.
+    MemoryMap map;
+    const size_t count = ReadMemoryMap(m_core, map);
     {
-        const uint64_t sig = GetMemoryRegionsSignature();
+        const uint64_t sig = MemoryMapSignature(map, count);
         if (m_cachedRegionsValid && sig == m_cachedRegionsSig)
             return m_cachedRegions;
         m_cachedRegionsSig = sig;
     }
 
     std::vector<MemoryRegion> regions;
-
-    // Helper: iterate up to maxEntries consecutive UAEAddrBank entries starting at bankPtr.
-    // Adds any entry where allocated_size > 0 and baseaddr != null.
-    // forceName: use fallbackName even when the bank carries a label. mapped_malloc_dynamic()
-    // labels every bank it allocates "*" when the caller passes none, which is how the RTG
-    // board's VRAM came out as a third "Fast RAM (*)" row instead of itself.
-    auto addBanks = [&](void* bankPtr, const char* fallbackName, bool writable, int maxEntries = 1,
-                        bool forceName = false) {
-        if (!bankPtr)
-            return;
-        for (int i = 0; i < maxEntries; i++) {
-            auto* bank = reinterpret_cast<UAEAddrBank*>(static_cast<uint8_t*>(bankPtr) +
-                                                        i * sizeof(UAEAddrBank));
-            // Ignore regions that have a size of 1 byte (or 0/null)
-            if (bank->allocated_size <= 1 || bank->baseaddr == nullptr)
-                continue;
-
-            // Skip placeholder/invalid banks: UAE marks unused banks with a name
-            // starting with 'H' followed by a non-ASCII byte (e.g. "Hï...").
-            // These show up as "H?" in some renderers but the second byte is NOT
-            // ASCII '?' (0x3F) — it is a high byte (> 0x7F).
-            auto isUaePlaceholder = [](const char* s) {
-                return s && s[0] == 'H' && (unsigned char)s[1] > 0x7F;
-            };
-
-            if (isUaePlaceholder(bank->name) || isUaePlaceholder(bank->label))
-                continue;
-
-            // Determine name: prefer bank label, fall back to our name
-            std::string name =
-                (!forceName && bank->label && bank->label[0]) ? bank->label : fallbackName;
-
-            MemoryRegion r;
-            // `baseaddr` is NOT uniformly biased to the bank's own start. Chip, Slow and
-            // Kickstart are, so `baseaddr[addr - start]` reads them correctly; the Z2 fast
-            // bank is biased to address 0 instead, and the same arithmetic then lands
-            // `start` bytes short and reads back zeros. That silently broke every host-side
-            // reader on a machine with Fast RAM -- including the AmigaDOS seglist walk the
-            // VS Code debugger waits on, which needs ExecBase and finds it in Fast RAM.
-            //
-            // UAE's own translator is the authority on where a bank really lives, so ask it
-            // instead of assuming. `check` first: memory.h documents it as the guard that
-            // keeps `xlateaddr` from calling abort() on a bank that cannot translate.
-            uint8_t* hostBase = bank->baseaddr;
-            // Bytes of the allocation before the one the bank's start translates to; see below.
-            uint32_t wrapLead = 0;
-            bool dropTail = false;
-            if (bank->xlateaddr && bank->check) {
-                auto checkFn = reinterpret_cast<int (*)(uint32_t, uint32_t)>(bank->check);
-                auto xlateFn = reinterpret_cast<uint8_t* (*)(uint32_t)>(bank->xlateaddr);
-                if (checkFn(bank->start, 1)) {
-                    if (uint8_t* translated = xlateFn(bank->start))
-                        hostBase = translated;
-                }
-                // A Z2 board is allocated before autoconfig gives it an address, so UAE fixes
-                // the bank's `startaccessmask` (start & mask) at 0 and later maps the board at
-                // $200000: the bank translates addr to baseaddr + (addr & mask). For a 4 or 8 MB
-                // board that stores the board rotated - $200000 lands 2 MB into the block and
-                // the top of the board wraps round to its first byte. Reading the whole size
-                // from the translated start runs off the end of the allocation (it crashed the
-                // Memory Map), so the tail is reported as a second region once the translator
-                // confirms where it wrapped - and left out, not guessed, if it does not.
-                const uint32_t lead = static_cast<uint32_t>(hostBase - bank->baseaddr);
-                if (hostBase > bank->baseaddr && lead < bank->allocated_size) {
-                    const uint32_t tailStart = bank->start + (bank->allocated_size - lead);
-                    const bool wraps =
-                        checkFn(tailStart, 1) && xlateFn(tailStart) == bank->baseaddr;
-                    wrapLead = lead;
-                    dropTail = !wraps;
-                }
-            }
-            r.hostPtr = hostBase;
-            r.amigaAddr = bank->start;
-            r.size = bank->allocated_size;
-            r.writable = writable;
-
-            // Apply lookup table for prettier names
-            if (name == "chip")
-                name = "Chip RAM";
-            else if (name == "kick")
-                name = "Kickstart ROM";
-            else if (name == "fast")
-                name = "Fast RAM";
-            else if (name == "slow")
-                name = "Slow RAM";
-            else if (name == "bogo")
-                name = "Slow RAM (bogo)";
-            else if (name == "chip memory")
-                name = "Chip RAM";
-            else if (name == "kickstart ROM")
-                name = "Kickstart ROM";
-            else if (name == "fast memory")
-                name = "Fast RAM";
-            else if (name == "*")
-                name = "Fast RAM (*)";
-            else if (name == "slow memory")
-                name = "Slow RAM";
-            else if (name == "z3 fast memory")
-                name = "Z3 Fast RAM";
-            else if (name == "z3 chip memory")
-                name = "Z3 Chip RAM";
-            // The extended ROM sits at $E00000 on a CD32 and $F00000 on a CDTV, and UAE labels
-            // the bank after wherever it landed.
-            else if (name == "extended ROM" || name == "rom_e0" || name == "rom_f0")
-                name = "Extended ROM";
-
-            // Fix for Kickstart ROM showing at 0x000000 due to boot overlay
-            if (name == "Kickstart ROM" && r.amigaAddr == 0) {
-                if (r.size == 512 * 1024) {
-                    r.amigaAddr = 0xF80000;
-                } else if (r.size == 256 * 1024) {
-                    r.amigaAddr = 0xFC0000;
-                }
-            }
-
-            r.name = name;
-            if (wrapLead != 0) {
-                MemoryRegion tail = r;
-                r.size = bank->allocated_size - wrapLead;
-                tail.amigaAddr = r.amigaAddr + r.size;
-                tail.size = wrapLead;
-                tail.hostPtr = bank->baseaddr;
-                regions.push_back(r);
-                if (!dropTail)
-                    regions.push_back(tail);
-                continue;
-            }
-            regions.push_back(r);
-        }
-    };
-
-    addBanks(m_chipMemBankPtr, "chip memory", true);
-    addBanks(m_bogoMemBankPtr, "slow memory", true);
-    addBanks(m_fastMemBankPtr, "fast memory", true, 4);
-    addBanks(m_z3FastMemBankPtr, "z3 fast memory", true, 4);
-    addBanks(m_z3ChipMemBankPtr, "z3 chip memory", true);
-    addBanks(m_kickMemBankPtr, "kickstart ROM", false);
-    // Only a CD32 or CDTV has one; on every other machine the bank is empty and
-    // addBanks contributes nothing.
-    addBanks(m_extendedKickMemBankPtr, "extended ROM", false);
-    // The uaegfx board. Empty unless puae_gfxcard_size fitted one, so like the extended ROM
-    // above this normally contributes nothing.
-    addBanks(m_gfxMemBankPtr, "RTG VRAM", true, 1, /*forceName=*/true);
-
-    std::sort(regions.begin(), regions.end(), [](const MemoryRegion& a, const MemoryRegion& b) {
-        return a.amigaAddr < b.amigaAddr;
-    });
+    regions.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        MemoryRegion r;
+        r.hostPtr = map[i].host;
+        r.amigaAddr = map[i].addr;
+        r.size = map[i].length;
+        r.name = map[i].name;
+        r.writable = (map[i].flags & PKC_REGION_WRITABLE) != 0;
+        regions.push_back(r);
+    }
 
     m_cachedRegions = regions;
     m_cachedRegionsValid = true;
@@ -1587,11 +787,16 @@ std::vector<AmigaEmulator::MemoryRegion> AmigaEmulator::GetMemoryRegions() const
 
 bool AmigaEmulator::GetCpuExtState(core::CpuExtendedState& out) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_cpu_ext_state)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCpuExtState())
         return false;
+    const auto ext = m_core.Snapshot<PkcCpuExtState>(PKC_SNAP_CPU_EXT);
+    if (!ext)
+        return false;
+    static_assert(sizeof(core::CpuExtRaw) == sizeof(PkcCpuExtState),
+                  "PkcCpuExtState is core::CpuExtRaw's layout");
     core::CpuExtRaw raw{};
-    const int n = m_adm_get_cpu_ext_state(&raw, static_cast<int>(sizeof(raw)));
-    auto parsed = core::ParseCpuExtState(raw, n);
+    std::memcpy(&raw, &*ext, sizeof(raw));
+    auto parsed = core::ParseCpuExtState(raw, static_cast<int>(sizeof(raw)));
     if (!parsed)
         return false;
     out = std::move(*parsed);
@@ -1603,12 +808,14 @@ bool AmigaEmulator::GetCpuState(CpuState& outState) const
     if (!m_coreLoaded || !m_gameLoaded)
         return false;
 
-    uint32_t regs[16];
-    m_adm_get_cpu_state(regs, &outState.pc, &outState.sr);
-
+    const auto cpu = m_core.Snapshot<PkcCpuState>(PKC_SNAP_CPU);
+    if (!cpu)
+        return false;
+    outState.pc = cpu->pc;
+    outState.sr = cpu->sr;
     for (int i = 0; i < 8; i++) {
-        outState.d[i] = regs[i];
-        outState.a[i] = regs[i + 8];
+        outState.d[i] = cpu->d[i];
+        outState.a[i] = cpu->a[i];
     }
 
     return true;
@@ -1619,26 +826,62 @@ bool AmigaEmulator::Disassemble(uint32_t pc, char* mnemo, int mnemoSz, char* hex
 {
     if (!m_coreLoaded || !m_gameLoaded)
         return false;
-    nextPc = m_adm_disasm_one(pc, mnemo, mnemoSz, hex, hexSz);
+    const auto line = m_core.DisassembleOne(pc);
+    if (!line) {
+        nextPc = pc;
+        return false;
+    }
+    // As the core copies them: cut to the caller's buffer, always terminated.
+    const auto copy = [](char* out, int size, const char* text) {
+        if (out && size > 0) {
+            std::strncpy(out, text, static_cast<size_t>(size) - 1);
+            out[size - 1] = '\0';
+        }
+    };
+    copy(mnemo, mnemoSz, line->text);
+    copy(hex, hexSz, line->hex);
+    nextPc = pc + line->length;
     return nextPc != pc; // nextPc == pc indicates disasm failure
 }
 
 int AmigaEmulator::Assemble(const std::string& src, uint32_t addr, uint16_t* words,
                             int maxWords) const
 {
-    if (!m_adm_asm_one || !m_coreLoaded || !m_gameLoaded)
+    if (!m_coreAssemble || !m_coreLoaded || !m_gameLoaded)
         return -2;
-    return m_adm_asm_one(src.c_str(), addr, words, maxWords);
+    const size_t cap = maxWords > 0 ? size_t(maxWords) : 0;
+    size_t count = 0;
+    const pkc::Status s = m_core.Assemble(addr, src.c_str(), words, cap, count);
+    if (s)
+        return static_cast<int>(count);
+    switch (s.status()) {
+        case PKC_E_PARSE:
+            return 0;
+        case PKC_E_ARGUMENT:
+            return -1;
+        case PKC_E_BUFFER: {
+            // The words that fit, and the whole count, as the core always answered.
+            std::vector<uint16_t> all(count);
+            if (!m_core.Assemble(addr, src.c_str(), all.data(), all.size(), count))
+                return -2;
+            if (words)
+                std::copy_n(all.begin(), std::min(cap, count), words);
+            return static_cast<int>(count);
+        }
+        default:
+            return -2;
+    }
 }
 
 void AmigaEmulator::PushDisplayMasks()
 {
     // Both exports are optional (older cores / no core loaded yet) — the host-side masks are
     // still remembered and re-pushed once a core that has them is loaded.
-    if (m_adm_set_bitplane_mask)
-        m_adm_set_bitplane_mask(core::EffectiveBitplaneMask(m_displayMasks));
-    if (m_adm_set_sprite_mask)
-        m_adm_set_sprite_mask(m_displayMasks.sprites);
+    if (HasKnob(PKC_KNOB_BITPLANE_MASK))
+        (void)m_core.KnobSet(PKC_KNOB_BITPLANE_MASK, 0,
+                             core::EffectiveBitplaneMask(m_displayMasks));
+    if (HasKnob(PKC_KNOB_SPRITE_MASK))
+        (void)m_core.KnobSet(PKC_KNOB_SPRITE_MASK, 0, m_displayMasks.sprites);
     // Re-render the buffered frame so the new masking is visible immediately, including while
     // paused — this is what makes screenshots (MCP `screenshot`) reflect the current masks.
     RequestRedraw();
@@ -1648,19 +891,26 @@ void AmigaEmulator::PushDisplayOptions()
 {
     // Optional exports, same as the masks: remembered host-side and pushed once a core that has
     // them is loaded.
-    if (m_adm_set_palette_vis)
-        m_adm_set_palette_vis(m_paletteVisEnabled ? 1 : 0);
-    if (m_adm_set_bplcon1_scroll)
-        m_adm_set_bplcon1_scroll(m_bplcon1ScrollEnabled ? 1 : 0);
-    if (m_adm_set_copper_block) {
-        m_adm_set_copper_block(m_copperBlock.enabled ? 1 : 0, m_copperBlock.startLine,
-                               m_copperBlock.endLine);
+    if (HasKnob(PKC_KNOB_PALETTE_VIS))
+        (void)m_core.KnobSet(PKC_KNOB_PALETTE_VIS, 0, m_paletteVisEnabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_BPLCON1_SCROLL))
+        (void)m_core.KnobSet(PKC_KNOB_BPLCON1_SCROLL, 0, m_bplcon1ScrollEnabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_COPPER_BLOCK)) {
+        auto range = pkc::Sized<PkcLineRange>();
+        range.value = m_copperBlock.enabled ? 1 : 0;
+        range.first_line = m_copperBlock.startLine;
+        range.last_line = m_copperBlock.endLine;
+        (void)m_core.KnobSetBlock(PKC_KNOB_COPPER_BLOCK, 0, range);
     }
-    if (m_adm_set_bplptr_block) {
-        m_adm_set_bplptr_block(m_bplPtrBlock.mask, m_bplPtrBlock.startLine, m_bplPtrBlock.endLine);
+    if (HasKnob(PKC_KNOB_BPLPTR_BLOCK)) {
+        auto range = pkc::Sized<PkcLineRange>();
+        range.value = m_bplPtrBlock.mask;
+        range.first_line = m_bplPtrBlock.startLine;
+        range.last_line = m_bplPtrBlock.endLine;
+        (void)m_core.KnobSetBlock(PKC_KNOB_BPLPTR_BLOCK, 0, range);
     }
-    if (m_adm_set_blitter_writes)
-        m_adm_set_blitter_writes(m_blitterWritesEnabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_BLITTER_WRITES))
+        (void)m_core.KnobSet(PKC_KNOB_BLITTER_WRITES, 0, m_blitterWritesEnabled ? 1 : 0);
     // The palette ramp is applied in the drawing stage, so re-rendering the buffered frame shows
     // it straight away. The BPLCON1 override is applied during bitplane fetch, so that one only
     // takes effect on the next emulated frame — the redraw costs nothing and is harmless.
@@ -1669,32 +919,32 @@ void AmigaEmulator::PushDisplayOptions()
 
 void AmigaEmulator::FlushSerialLogLine()
 {
-    if (m_serialLogLine.empty())
+    if (m_image.serialLogLine.empty())
         return;
 
-    core::Logger::LogMessage(core::LogLevel::Debug, "KPrintF: " + m_serialLogLine);
+    core::Logger::LogMessage(core::LogLevel::Debug, "KPrintF: " + m_image.serialLogLine);
 
     // Break-on-KPrintF-text: offer the completed line to the traps. Matching is line-based, so
     // the break lands at the end of the line (or, for output with no newline, up to one frame
     // later when the fragment is flushed) rather than inside the KPrintF call itself.
-    if (auto hit = m_kprintfBreakpoints.MatchLine(m_serialLogLine)) {
+    if (auto hit = m_kprintfBreakpoints.MatchLine(m_image.serialLogLine)) {
         m_kprintfHit = std::move(*hit);
-        m_hasKprintfHit = true;
-        m_hasLatchedKprintf = true;
-        m_kprintfBreakPending = true;
+        m_image.hasKprintfHit = true;
+        m_image.hasLatchedKprintf = true;
+        m_image.kprintfBreakPending = true;
         core::Logger::LogMessage(core::LogLevel::Info,
                                  "KPrintF breakpoint hit: \"" + m_kprintfHit.text + "\"");
     }
 
-    m_serialLines.emplace_back(++m_serialLineSeq, m_serialLogLine);
+    m_serialLines.emplace_back(++m_serialLineSeq, m_image.serialLogLine);
     while (m_serialLines.size() > 256)
         m_serialLines.pop_front();
-    m_serialLogLine.clear();
+    m_image.serialLogLine.clear();
 }
 
 void AmigaEmulator::DrainSerialOutput()
 {
-    if (!m_adm_drain_serial_output)
+    if (!HasStream(PKC_STREAM_SERIAL_OUT))
         return;
 
     constexpr int kDrainSize = 4096;
@@ -1703,7 +953,9 @@ void AmigaEmulator::DrainSerialOutput()
     bool receivedBytes = false;
 
     while (true) {
-        int count = m_adm_drain_serial_output(bytes, kDrainSize);
+        uint64_t cursor = 0;
+        const auto read = m_core.StreamRead(PKC_STREAM_SERIAL_OUT, 0, cursor, bytes, kDrainSize);
+        int count = read ? static_cast<int>(read->count) : 0;
         if (count <= 0)
             break;
 
@@ -1716,39 +968,40 @@ void AmigaEmulator::DrainSerialOutput()
             // empty entry for CRLF pairs, including pairs split across two drains.
             if (c == '\r') {
                 FlushSerialLogLine();
-                m_serialLastWasCr = true;
+                m_image.serialLastWasCr = true;
                 continue;
             }
             if (c == '\n') {
-                if (!m_serialLastWasCr)
+                if (!m_image.serialLastWasCr)
                     FlushSerialLogLine();
-                m_serialLastWasCr = false;
+                m_image.serialLastWasCr = false;
                 continue;
             }
-            m_serialLastWasCr = false;
+            m_image.serialLastWasCr = false;
 
             if (c == '\b') {
-                if (!m_serialLogLine.empty()) {
+                if (!m_image.serialLogLine.empty()) {
                     bool removeUtf8Sequence =
-                        (static_cast<unsigned char>(m_serialLogLine.back()) & 0xc0) == 0x80;
-                    m_serialLogLine.pop_back();
-                    while (removeUtf8Sequence && !m_serialLogLine.empty() &&
-                           (static_cast<unsigned char>(m_serialLogLine.back()) & 0xc0) == 0x80) {
-                        m_serialLogLine.pop_back();
+                        (static_cast<unsigned char>(m_image.serialLogLine.back()) & 0xc0) == 0x80;
+                    m_image.serialLogLine.pop_back();
+                    while (removeUtf8Sequence && !m_image.serialLogLine.empty() &&
+                           (static_cast<unsigned char>(m_image.serialLogLine.back()) & 0xc0) ==
+                               0x80) {
+                        m_image.serialLogLine.pop_back();
                     }
-                    if (removeUtf8Sequence && !m_serialLogLine.empty())
-                        m_serialLogLine.pop_back();
+                    if (removeUtf8Sequence && !m_image.serialLogLine.empty())
+                        m_image.serialLogLine.pop_back();
                 }
             } else if (c == '\t' || (c >= 0x20 && c < 0x7f)) {
-                m_serialLogLine.push_back(static_cast<char>(c));
+                m_image.serialLogLine.push_back(static_cast<char>(c));
             } else if (c >= 0x80) {
                 // ImGui expects UTF-8. Amiga serial output is normally Latin-1, so
                 // convert extended bytes rather than passing invalid UTF-8 through.
-                m_serialLogLine.push_back(static_cast<char>(c < 0xc0 ? 0xc2 : 0xc3));
-                m_serialLogLine.push_back(static_cast<char>(c < 0xc0 ? c : c - 0x40));
+                m_image.serialLogLine.push_back(static_cast<char>(c < 0xc0 ? 0xc2 : 0xc3));
+                m_image.serialLogLine.push_back(static_cast<char>(c < 0xc0 ? c : c - 0x40));
             }
 
-            if (m_serialLogLine.size() >= kMaxLineSize)
+            if (m_image.serialLogLine.size() >= kMaxLineSize)
                 FlushSerialLogLine();
         }
 
@@ -1829,13 +1082,13 @@ void AmigaEmulator::SetBlitterWritesEnabled(bool enabled)
 
 void AmigaEmulator::RequestRedraw()
 {
-    if (m_adm_redraw_frame)
-        m_adm_redraw_frame();
+    if (m_coreCanRedraw)
+        (void)RedrawCoreFrame();
 }
 
 int AmigaEmulator::GetBplptEvents(BplptEvent* out, int maxEvents) const
 {
-    int count = std::min(m_bplptEventCount, maxEvents);
+    int count = std::min(m_image.bplptEventCount, maxEvents);
     if (out && count > 0)
         std::memcpy(out, m_bplptEvents, static_cast<size_t>(count) * sizeof(BplptEvent));
     return count;
@@ -1843,7 +1096,7 @@ int AmigaEmulator::GetBplptEvents(BplptEvent* out, int maxEvents) const
 
 int AmigaEmulator::GetSprptEvents(SprptEvent* out, int maxEvents) const
 {
-    int count = std::min(m_sprptEventCount, maxEvents);
+    int count = std::min(m_image.sprptEventCount, maxEvents);
     if (out && count > 0)
         std::memcpy(out, m_sprptEvents, static_cast<size_t>(count) * sizeof(SprptEvent));
     return count;
@@ -1851,41 +1104,49 @@ int AmigaEmulator::GetSprptEvents(SprptEvent* out, int maxEvents) const
 
 int AmigaEmulator::GetBlitEvents(BlitEvent* out, int maxEvents) const
 {
-    int count = std::min(m_blitEventCount, maxEvents);
+    int count = std::min(m_image.blitEventCount, maxEvents);
     if (out && count > 0)
         std::memcpy(out, m_blitEvents, static_cast<size_t>(count) * sizeof(BlitEvent));
     return count;
 }
 
 static_assert(sizeof(AmigaEmulator::BlitVisSpan) == 12,
-              "BlitVisSpan must match adm_blitvis_span_t ABI (12 bytes)");
+              "BlitVisSpan must match the core's span record (12 bytes)");
 
 static_assert(sizeof(AmigaEmulator::BlitWord) == 8,
               "BlitWord must match adm_blit_word_t ABI (8 bytes)");
 
 void AmigaEmulator::SetBlitDataCaptureEnabled(bool enabled)
 {
-    if (!m_adm_set_blit_data_enabled)
+    if (!HasBlitDataCapture())
         return; // core predates the destination-data capture
 
     // Deliberately not short-circuited on the mirror: this is also the path that re-arms
     // capture after a core reload, where the mirror and the core have gone out of step.
-    m_adm_set_blit_data_enabled(enabled ? 1 : 0);
-    m_blitDataCaptureEnabled = enabled;
+    (void)m_core.StreamConfig(PKC_STREAM_BLIT, 0,
+                              PKC_STREAM_ENABLE | (enabled ? PKC_STREAM_BLIT_DATA : 0u));
+    m_image.blitDataCaptureEnabled = enabled;
 }
 
 bool AmigaEmulator::IsBlitDataCaptureEnabled() const
 {
-    if (m_adm_get_blit_data_enabled)
-        return m_adm_get_blit_data_enabled() != 0;
-    return m_blitDataCaptureEnabled;
+    // A BLIT read of no records answers it: `extra` is 1 while the words are captured.
+    if (HasBlitDataCapture()) {
+        uint64_t cursor = 0;
+        if (const auto read = m_core.StreamRead(PKC_STREAM_BLIT, 0, cursor, nullptr, 0))
+            return read->extra != 0;
+    }
+    return m_image.blitDataCaptureEnabled;
 }
 
 int AmigaEmulator::GetBlitData(uint32_t off, uint32_t count, BlitWord* out) const
 {
-    if (!m_coreLoaded || !m_adm_get_blit_data || !out || count == 0)
+    if (!m_coreLoaded || !HasBlitDataCapture() || !out || count == 0)
         return 0;
-    return m_adm_get_blit_data(off, count, out);
+    size_t written = 0;
+    if (!m_core.StreamPayload(PKC_STREAM_BLIT, off, out, count, written))
+        return 0;
+    return static_cast<int>(written);
 }
 
 void AmigaEmulator::SetBlitterVisEnabled(bool enabled)
@@ -1904,51 +1165,56 @@ void AmigaEmulator::SetBlitterVisForCapture(bool enabled)
 // told, which an unloaded core resets: a request outliving a core reload arms the next one.
 void AmigaEmulator::ApplyBlitterVis()
 {
-    if (!m_adm_set_blitter_vis_enabled)
+    if (!HasStream(PKC_STREAM_BLIT_VIS))
         return; // core predates the provenance patch
     const bool enabled = m_blitVisRequested || m_blitVisForCapture;
-    if (m_blitVisEnabled == enabled)
+    if (m_image.blitVisEnabled == enabled)
         return;
 
-    m_adm_set_blitter_vis_enabled(enabled ? 1 : 0);
-    m_blitVisEnabled = enabled;
+    // What the core was told, only once it took it: a refusal is tried again (a new machine's
+    // first run, ArmOnceMachineBuilt).
+    if (!m_core.StreamConfig(PKC_STREAM_BLIT_VIS, 0, enabled ? PKC_STREAM_ENABLE : 0u))
+        return;
+    m_image.blitVisEnabled = enabled;
 
     if (enabled) {
-        m_blitVisSpans.resize(kMaxBlitVisSpans);
+        m_image.blitVisSpans.resize(kMaxBlitVisSpans);
     } else {
-        m_blitVisSpans.clear();
-        m_blitVisSpans.shrink_to_fit();
+        m_image.blitVisSpans.clear();
+        m_image.blitVisSpans.shrink_to_fit();
     }
-    m_blitVisSpanCount = 0;
+    m_image.blitVisSpanCount = 0;
 }
 
 int AmigaEmulator::GetBlitVisSpans(BlitVisSpan* out, int maxSpans) const
 {
-    int count = std::min(m_blitVisSpanCount, maxSpans);
+    int count = std::min(m_image.blitVisSpanCount, maxSpans);
     if (out && count > 0)
-        std::memcpy(out, m_blitVisSpans.data(), static_cast<size_t>(count) * sizeof(BlitVisSpan));
+        std::memcpy(out, m_image.blitVisSpans.data(),
+                    static_cast<size_t>(count) * sizeof(BlitVisSpan));
     return count;
 }
 
 void AmigaEmulator::ClearBlitterVisMap()
 {
     // Re-arming the enabled state clears the map without reallocating its ~50 MB of tables.
-    if (m_blitVisEnabled && m_adm_set_blitter_vis_enabled)
-        m_adm_set_blitter_vis_enabled(1);
-    m_blitVisSpanCount = 0;
+    if (m_image.blitVisEnabled && HasStream(PKC_STREAM_BLIT_VIS))
+        ClearStream(PKC_STREAM_BLIT_VIS);
+    m_image.blitVisSpanCount = 0;
 }
 
 AmigaEmulator::BlitVisStats AmigaEmulator::GetBlitVisStats() const
 {
     BlitVisStats stats;
-    if (!m_adm_get_blitter_vis_stats)
+    if (!HasSnapshot(PKC_SNAP_BLITTER_VIS_STATS))
         return stats;
-    int enabled = 0, writes = 0, tags = 0, spans = 0;
-    m_adm_get_blitter_vis_stats(&enabled, &writes, &tags, &spans);
-    stats.enabled = enabled != 0;
-    stats.writes = writes;
-    stats.tags = tags;
-    stats.spans = spans;
+    const auto got = m_core.Snapshot<PkcBlitterVisStats>(PKC_SNAP_BLITTER_VIS_STATS);
+    if (!got)
+        return stats;
+    stats.enabled = got->enabled != 0;
+    stats.writes = got->writes;
+    stats.tags = got->tags;
+    stats.spans = got->spans;
     return stats;
 }
 
@@ -1957,7 +1223,7 @@ static_assert(sizeof(AmigaEmulator::IdleEvent) == 12,
 
 int AmigaEmulator::GetIdleEvents(IdleEvent* out, int maxEvents) const
 {
-    int count = std::min(m_idleEventCount, maxEvents);
+    int count = std::min(m_image.idleEventCount, maxEvents);
     if (out && count > 0)
         std::memcpy(out, m_idleEvents, static_cast<size_t>(count) * sizeof(IdleEvent));
     return count;
@@ -1987,7 +1253,7 @@ void AmigaEmulator::ResetDemoPerformance()
 
 void AmigaEmulator::UpdateDemoPerformance(uint32_t frameStart, uint32_t frameEnd)
 {
-    if (!m_cpuTraceEnabled || !m_bartmanDebugEnabled || !m_adm_get_idle_events)
+    if (!m_cpuTraceEnabled || !m_bartmanDebugEnabled || !HasStream(PKC_STREAM_IDLE))
         return;
 
     const uint32_t frameCycles = frameEnd - frameStart;
@@ -1999,7 +1265,7 @@ void AmigaEmulator::UpdateDemoPerformance(uint32_t frameStart, uint32_t frameEnd
     ++m_demoTimingFrames;
 
     IdleEvent events[kMaxIdleEvents];
-    int eventCount = m_adm_get_idle_events(events, kMaxIdleEvents);
+    int eventCount = ReadFrameRing(PKC_STREAM_IDLE, events, kMaxIdleEvents);
     eventCount = std::min(eventCount, kMaxIdleEvents);
 
     bool haveFrameEndMarker = false;
@@ -2065,7 +1331,7 @@ void AmigaEmulator::UpdateDemoPerformance(uint32_t frameStart, uint32_t frameEnd
 
 int AmigaEmulator::GetCopperExecEvents(CopperExecEvent* out, int maxEvents) const
 {
-    int count = std::min(m_copperExecEventCount, maxEvents);
+    int count = std::min(m_image.copperExecEventCount, maxEvents);
     if (out && count > 0)
         std::memcpy(out, m_copperExecEvents, static_cast<size_t>(count) * sizeof(CopperExecEvent));
     return count;
@@ -2073,28 +1339,28 @@ int AmigaEmulator::GetCopperExecEvents(CopperExecEvent* out, int maxEvents) cons
 
 int AmigaEmulator::GetRegWriteEvents(RegWriteEvent* out, int maxEvents) const
 {
-    int count = std::min(m_regWriteEventCount, maxEvents);
+    int count = std::min(m_image.regWriteEventCount, maxEvents);
     if (out && count > 0)
-        std::memcpy(out, m_regWriteEvents.data(),
+        std::memcpy(out, m_image.regWriteEvents.data(),
                     static_cast<size_t>(count) * sizeof(RegWriteEvent));
     return count;
 }
 
 bool AmigaEmulator::GetBeamPosition(int& outVpos, int& outHpos) const
 {
-    if (!m_adm_get_beampos)
+    if (!HasSnapshot(PKC_SNAP_BEAM))
         return false;
-    uint32_t cycle = 0;
-    int vpos = 0, hpos = 0;
-    m_adm_get_beampos(&cycle, &vpos, &hpos);
-    outVpos = vpos;
-    outHpos = hpos;
+    const auto beam = m_core.Snapshot<PkcBeam>(PKC_SNAP_BEAM);
+    if (!beam)
+        return false;
+    outVpos = beam->vpos;
+    outHpos = beam->hpos;
     return true;
 }
 
 int AmigaEmulator::GetCpuTrace(CpuTraceEntry* out, int max) const
 {
-    int count = std::min(m_cpuTraceCount, max);
+    int count = std::min(m_image.cpuTraceCount, max);
     if (out && count > 0)
         std::memcpy(out, m_cpuTrace, static_cast<size_t>(count) * sizeof(CpuTraceEntry));
     return count;
@@ -2108,76 +1374,113 @@ void AmigaEmulator::ReapplyCoreDebugState() const
     // profiler, the frame scrubber, trace history and COV all report "no trace" with no
     // indication why, and toggling the setting off and on again is the only cure. Push the
     // mirrored state back into the core after every load instead.
-    if (m_adm_set_cpu_trace_enabled)
-        m_adm_set_cpu_trace_enabled(m_cpuTraceEnabled ? 1 : 0);
+    if (HasStream(PKC_STREAM_CPU_TRACE))
+        (void)m_core.StreamConfig(PKC_STREAM_CPU_TRACE, 0,
+                                  m_cpuTraceEnabled ? PKC_STREAM_ENABLE : 0u);
     // The channel mask is core state too, back to all four on a fresh core.
-    if (m_forceSilent && m_adm_set_audio_channel_mask)
-        m_adm_set_audio_channel_mask(0);
+    if (m_forceSilent && HasKnob(PKC_KNOB_AUDIO_CHANNEL_MASK))
+        (void)m_core.KnobSet(PKC_KNOB_AUDIO_CHANNEL_MASK, 0, 0);
     // A fixed clock restarts from its time with each machine, before Kickstart reads it.
-    if (m_adm_set_rtc_fixed)
-        m_adm_set_rtc_fixed(static_cast<long long>(m_fixedRtc));
+    if (HasKnob(PKC_KNOB_RTC_FIXED))
+        (void)m_core.KnobSet(PKC_KNOB_RTC_FIXED, 0, m_fixedRtc);
+    // The streams a new machine starts without (December review EMU-07): from its first frame,
+    // now that the core is configured. The SMC detector and the fault rules need the machine
+    // built, at its first run (ArmOnceMachineBuilt).
+    if (HasStream(PKC_STREAM_FRAME_TIMING) && m_frameTimingMode != core::FrameTimingMode::Off)
+        (void)m_core.StreamConfig(PKC_STREAM_FRAME_TIMING, 0, PKC_STREAM_ENABLE,
+                                  static_cast<uint32_t>(m_frameTimingMode));
+    if (m_cpuWaitCapture && HasStream(PKC_STREAM_CPU_WAIT))
+        (void)m_core.StreamConfig(PKC_STREAM_CPU_WAIT, 0, PKC_STREAM_ENABLE);
+    if (m_chipChecks && HasStream(PKC_STREAM_CHIPCHECK))
+        (void)m_core.StreamConfig(PKC_STREAM_CHIPCHECK, 0, PKC_STREAM_ENABLE);
+    m_image.armedOnceBuilt = false;
+}
+
+void AmigaEmulator::ArmOnceMachineBuilt()
+{
+    m_image.armedOnceBuilt = true;
+    // A stream the start could not give (a start that does not pass ReapplyCoreDebugState, a
+    // core that refused it before its machine), and the SMC detector, which needs the machine.
+    const auto arm = [&](uint32_t stream, bool wanted) {
+        if (wanted && HasStream(stream) && !StreamCapturing(stream))
+            (void)m_core.StreamConfig(stream, 0, PKC_STREAM_ENABLE);
+    };
+    arm(PKC_STREAM_CPU_WAIT, m_cpuWaitCapture);
+    arm(PKC_STREAM_CHIPCHECK, m_chipChecks);
+    arm(PKC_STREAM_SMC, m_smc);
+    // Frame timing reports its mode in the state's low bits, not as capturing.
+    const auto mode = static_cast<uint32_t>(m_frameTimingMode);
+    if (m_frameTimingMode != core::FrameTimingMode::Off && HasStream(PKC_STREAM_FRAME_TIMING) &&
+        (FrameTimingState() & 3u) != mode)
+        (void)m_core.StreamConfig(PKC_STREAM_FRAME_TIMING, 0, PKC_STREAM_ENABLE, mode);
+    // The blitter-vis map a new image has not been given (its record of what it was told
+    // starts at off).
+    ApplyBlitterVis();
+    ArmFaults();
+}
+
+bool AmigaEmulator::StreamCapturing(uint32_t stream) const
+{
+    if (!m_coreLoaded || !HasStream(stream))
+        return false;
+    uint64_t cursor = 0;
+    const auto read = m_core.StreamRead(stream, 0, cursor, nullptr, 0);
+    return read && (read->flags & PKC_STREAM_CAPTURING) != 0;
 }
 
 bool AmigaEmulator::SetFixedRtc(int64_t seconds)
 {
     m_fixedRtc = seconds < 0 ? 0 : seconds;
-    if (!m_adm_set_rtc_fixed)
+    if (!HasKnob(PKC_KNOB_RTC_FIXED))
         return !m_coreLoaded; // applied when a core that can is loaded
-    m_adm_set_rtc_fixed(static_cast<long long>(m_fixedRtc));
+    (void)m_core.KnobSet(PKC_KNOB_RTC_FIXED, 0, m_fixedRtc);
     return true;
 }
 
 void AmigaEmulator::SetClipboardSharing(bool on)
 {
     m_clipboardSharing = on;
-    if (m_adm_clipboard_set_sharing)
-        m_adm_clipboard_set_sharing(on ? 1 : 0);
+    if (HasKnob(PKC_KNOB_CLIPBOARD_SHARING))
+        (void)m_core.KnobSet(PKC_KNOB_CLIPBOARD_SHARING, 0, on ? 1 : 0);
 }
 
 AmigaEmulator::ClipboardStatus AmigaEmulator::GetClipboardStatus() const
 {
     ClipboardStatus s;
     s.sharing = m_clipboardSharing;
-    if (m_adm_clipboard_get_status) {
-        const int bits = m_adm_clipboard_get_status();
-        s.amigaReady = (bits & 2) != 0;
-        s.hostTextWaiting = (bits & 4) != 0;
-    }
-    if (m_adm_clipboard_get_guest_text) {
-        unsigned int seq = 0;
-        m_adm_clipboard_get_guest_text(nullptr, 0, &seq);
-        s.amigaWrites = seq;
-    }
-    if (m_adm_clipboard_get_delivered)
-        s.delivered = m_adm_clipboard_get_delivered();
-    if (m_adm_clipboard_get_guest_kind)
-        s.amigaPicture = m_adm_clipboard_get_guest_kind(nullptr) == 2;
+    if (!m_coreLoaded || !m_coreClipboard)
+        return s;
+    const auto c = m_core.Snapshot<PkcClipboardState>(PKC_SNAP_CLIPBOARD);
+    if (!c)
+        return s;
+    s.amigaReady = (c->status & 2) != 0;
+    s.hostTextWaiting = (c->status & 4) != 0;
+    s.amigaWrites = c->guest_seq;
+    s.delivered = c->delivered_seq;
+    s.amigaPicture = c->guest_kind == PKC_CLIP_IFF;
     return s;
 }
 
 bool AmigaEmulator::PutAmigaClipboardText(const std::string& utf8)
 {
-    if (!m_adm_clipboard_set_host_text)
+    if (!m_coreLoaded || !m_coreClipboard)
         return false;
-    return m_adm_clipboard_set_host_text(core::Utf8ToLatin1(utf8).c_str()) != 0;
+    const std::string latin1 = core::Utf8ToLatin1(utf8);
+    return static_cast<bool>(m_core.ClipboardPut(PKC_CLIP_TEXT, latin1.data(), latin1.size()));
 }
 
 bool AmigaEmulator::GetAmigaClipboardText(std::string& utf8, uint32_t* writes) const
 {
     if (writes)
         *writes = 0;
-    if (!m_adm_clipboard_get_guest_text)
+    if (!m_coreLoaded || !m_coreClipboard)
         return false;
-    unsigned int seq = 0;
-    const int len = m_adm_clipboard_get_guest_text(nullptr, 0, &seq);
     if (writes)
-        *writes = seq;
-    if (len < 0)
+        *writes = GetClipboardStatus().amigaWrites;
+    std::vector<uint8_t> latin1;
+    if (!m_core.ClipboardGet(PKC_CLIP_TEXT, latin1))
         return false;
-    std::string latin1(static_cast<size_t>(len) + 1, '\0');
-    m_adm_clipboard_get_guest_text(latin1.data(), len + 1, nullptr);
-    latin1.resize(static_cast<size_t>(len));
-    utf8 = core::Latin1ToUtf8(latin1);
+    utf8 = core::Latin1ToUtf8(std::string(latin1.begin(), latin1.end()));
     return true;
 }
 
@@ -2194,30 +1497,30 @@ std::string PcmciaPathUtf8(const std::filesystem::path& path)
 AmigaEmulator::PcmciaStatus AmigaEmulator::GetPcmciaStatus() const
 {
     PcmciaStatus s;
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_pcmcia_get_state)
+    if (!m_coreLoaded || !m_gameLoaded || !HasPcmciaControl())
         return s;
-    int kind = 0, readOnly = 0, pending = 0, flags = 0;
-    char path[1024] = {};
-    const int slot = m_adm_pcmcia_get_state(&kind, &readOnly, &pending, &flags, path, sizeof(path));
-    s.hasSlot = slot >= 0;
-    s.kind = slot > 0 && kind >= 1 && kind <= 3 ? static_cast<PcmciaCardKind>(kind)
-                                                : PcmciaCardKind::None;
-    s.readOnly = slot > 0 && readOnly != 0;
-    s.insertPending = pending == 1;
-    s.ejectPending = pending == 2;
-    s.lastInsertFailed = (flags & 1) != 0;
-    s.memoryHidden = slot > 0 && (flags & 2) != 0;
-    if (path[0])
+    const auto info = m_core.MediaGet(PKC_MEDIA_PCMCIA);
+    if (!info)
+        return s;
+    s.hasSlot = info->slot_present != 0;
+    // The API's card kinds are PuAE's, and the host's: 1 SRAM, 2 CompactFlash (ATA), 3 other.
+    s.kind = static_cast<PcmciaCardKind>(info->kind);
+    s.readOnly = (info->flags & PKC_MEDIA_WRITE_PROTECT) != 0;
+    s.insertPending = info->busy == 1;
+    s.ejectPending = info->busy == 2;
+    s.lastInsertFailed = (info->flags & PKC_MEDIA_INSERT_FAILED) != 0;
+    s.memoryHidden = (info->flags & PKC_MEDIA_HIDDEN) != 0;
+    if (info->path[0])
         s.image = std::filesystem::path(
-            std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
+            std::u8string(reinterpret_cast<const char8_t*>(info->path), std::strlen(info->path)));
     return s;
 }
 
 bool AmigaEmulator::InsertPcmciaCard(PcmciaCardKind kind, const std::filesystem::path& image,
                                      bool readOnly, std::string& error)
 {
-    if (!m_adm_pcmcia_insert) {
-        error = "this core cannot change PCMCIA cards (needs core 1.135.0)";
+    if (!HasPcmciaControl()) {
+        error = core::CoreWords("this core cannot change PCMCIA cards (needs core 1.135.0)");
         return false;
     }
     if (!m_coreLoaded || !m_gameLoaded) {
@@ -2243,15 +1546,20 @@ bool AmigaEmulator::InsertPcmciaCard(PcmciaCardKind kind, const std::filesystem:
         return false;
     }
     const std::string path = PcmciaPathUtf8(image);
-    const int rc = m_adm_pcmcia_insert(static_cast<int>(kind), path.c_str(), readOnly ? 1 : 0);
-    if (rc == -1) {
+    const pkc::Status inserted = m_core.MediaInsert(
+        PKC_MEDIA_PCMCIA, path.c_str(), readOnly ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u,
+        kind == PcmciaCardKind::Sram ? PKC_MEDIA_KIND_PCMCIA_SRAM : PKC_MEDIA_KIND_PCMCIA_ATA);
+    if (inserted.status() == PKC_E_NOT_FOUND) {
         error = "this machine has no PCMCIA slot (the A600 and A1200 have one)";
         return false;
     }
-    if (rc != 0) {
+    if (!inserted) {
         error = "the core refused the card (path too long?)";
         return false;
     }
+    m_nativePcmcia = {kind == PcmciaCardKind::Sram ? uint32_t{PKC_MEDIA_KIND_PCMCIA_SRAM}
+                                                   : uint32_t{PKC_MEDIA_KIND_PCMCIA_ATA},
+                      path, readOnly};
     core::Logger::Info("Emulator: PCMCIA: {} card '{}' going in{}", PcmciaCardKindName(kind), path,
                        readOnly ? " (read-only)" : "");
     return true;
@@ -2259,18 +1567,19 @@ bool AmigaEmulator::InsertPcmciaCard(PcmciaCardKind kind, const std::filesystem:
 
 bool AmigaEmulator::EjectPcmciaCard(std::string& error)
 {
-    if (!m_adm_pcmcia_eject) {
-        error = "this core cannot change PCMCIA cards (needs core 1.135.0)";
+    if (!HasPcmciaControl()) {
+        error = core::CoreWords("this core cannot change PCMCIA cards (needs core 1.135.0)");
         return false;
     }
     if (!m_coreLoaded || !m_gameLoaded) {
         error = "no machine is running";
         return false;
     }
-    if (m_adm_pcmcia_eject() != 0) {
+    if (!m_core.MediaEject(PKC_MEDIA_PCMCIA)) {
         error = "this machine has no PCMCIA slot (the A600 and A1200 have one)";
         return false;
     }
+    m_nativePcmcia = {};
     core::Logger::Info("Emulator: PCMCIA: card coming out");
     return true;
 }
@@ -2298,14 +1607,17 @@ bool AmigaEmulator::CreateBlankSramCard(const std::filesystem::path& image, size
 
 int AmigaEmulator::PutAmigaClipboardIff(const std::vector<uint8_t>& form)
 {
-    if (!m_adm_clipboard_set_host_iff || form.size() > 10000000)
+    if (!HasClipboardPictures() || form.size() > 10000000)
         return -1;
-    return m_adm_clipboard_set_host_iff(form.data(), static_cast<int>(form.size()));
+    const auto put = m_core.ClipboardPut(PKC_CLIP_IFF, form.data(), form.size());
+    if (put)
+        return 1;
+    return put.status() == PKC_E_STATE ? 0 : -1; // busy, or not a FORM
 }
 
 int AmigaEmulator::PutAmigaClipboardPicture(const uint8_t* rgb, int width, int height)
 {
-    if (!m_adm_clipboard_set_host_iff)
+    if (!HasClipboardPictures())
         return -1;
     const auto form = core::EncodeIlbm(rgb, width, height);
     return form.empty() ? -1 : PutAmigaClipboardIff(form);
@@ -2315,18 +1627,11 @@ bool AmigaEmulator::GetAmigaClipboardIff(std::vector<uint8_t>& form, uint32_t* w
 {
     if (writes)
         *writes = 0;
-    if (!m_adm_clipboard_get_guest_iff || !m_adm_clipboard_get_guest_kind)
+    if (!HasClipboardPictures())
         return false;
-    unsigned int seq = 0;
-    m_adm_clipboard_get_guest_kind(&seq);
     if (writes)
-        *writes = seq;
-    const int len = m_adm_clipboard_get_guest_iff(nullptr, 0);
-    if (len < 0)
-        return false;
-    form.resize(static_cast<size_t>(len));
-    m_adm_clipboard_get_guest_iff(form.data(), len);
-    return true;
+        *writes = GetClipboardStatus().amigaWrites;
+    return static_cast<bool>(m_core.ClipboardGet(PKC_CLIP_IFF, form));
 }
 
 bool AmigaEmulator::GetAmigaClipboardPicture(core::IlbmImage& picture, std::string& error,
@@ -2345,64 +1650,72 @@ void AmigaEmulator::SetCpuTraceEnabled(bool enabled)
     if (m_cpuTraceEnabled != enabled)
         ResetDemoPerformance();
     m_cpuTraceEnabled = enabled;
-    m_adm_set_cpu_trace_enabled(enabled ? 1 : 0);
+    if (HasStream(PKC_STREAM_CPU_TRACE))
+        (void)m_core.StreamConfig(PKC_STREAM_CPU_TRACE, 0, enabled ? PKC_STREAM_ENABLE : 0u);
 }
 
 AmigaEmulator::DisplayGeometry AmigaEmulator::GetDisplayGeometry() const
 {
     DisplayGeometry g;
-    if (m_adm_get_display_geometry)
-        m_adm_get_display_geometry(&g.fullW, &g.fullH, &g.cropX, &g.cropY, &g.visibleLeftBorder,
-                                   &g.frameYAdjust);
+    if (const auto geometry = m_core.Snapshot<PkcDisplayGeometry>(PKC_SNAP_DISPLAY_GEOMETRY)) {
+        g.fullW = geometry->full_w;
+        g.fullH = geometry->full_h;
+        g.cropX = geometry->crop_x;
+        g.cropY = geometry->crop_y;
+        g.visibleLeftBorder = geometry->visible_left_border;
+        g.frameYAdjust = geometry->frame_y_adjust;
+    }
     return g;
 }
 
-bool AmigaEmulator::GetDmaRecord(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount) const
+bool AmigaEmulator::ReadDmaRecord(uint32_t index, DmaSlotRecord** outPtr, int& outHposCount,
+                                  int& outVposCount, int* outUsedLines) const
 {
-    if (!m_adm_get_dma_record) {
-        if (outPtr)
-            *outPtr = nullptr;
-        outHposCount = 0;
-        outVposCount = 0;
-        return false;
-    }
-    void* ptr = nullptr;
-    int count = m_adm_get_dma_record(&ptr, &outHposCount, &outVposCount);
     if (outPtr)
-        *outPtr = reinterpret_cast<DmaSlotRecord*>(ptr);
-    return count > 0;
+        *outPtr = nullptr;
+    outHposCount = 0;
+    outVposCount = 0;
+    if (outUsedLines)
+        *outUsedLines = 0;
+    if (!HasSnapshot(PKC_SNAP_DMA_RECORD))
+        return false;
+    const auto ref = m_core.Snapshot<PkcDmaRecordRef>(PKC_SNAP_DMA_RECORD, index);
+    if (!ref || ref->record_size != sizeof(DmaSlotRecord))
+        return false; // debug_dma off, or a core with another record layout
+    if (outPtr)
+        *outPtr = static_cast<DmaSlotRecord*>(const_cast<void*>(ref->records));
+    outHposCount = ref->hpos;
+    outVposCount = ref->vpos;
+    // A core that predates `lines` leaves it 0, as an empty table does: the whole table then.
+    if (outUsedLines)
+        *outUsedLines = ref->lines > 0 && ref->lines <= ref->vpos ? ref->lines : ref->vpos;
+    return true;
 }
 
-bool AmigaEmulator::GetDmaRecordLive(DmaSlotRecord** outPtr, int& outHposCount,
-                                     int& outVposCount) const
+bool AmigaEmulator::GetDmaRecord(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount,
+                                 int* outUsedLines) const
 {
-    // Fall back to the completed-frame record on cores without the live export.
-    auto fn = m_adm_get_dma_record_live ? m_adm_get_dma_record_live : m_adm_get_dma_record;
-    if (!fn) {
-        if (outPtr)
-            *outPtr = nullptr;
-        outHposCount = 0;
-        outVposCount = 0;
-        return false;
-    }
-    void* ptr = nullptr;
-    int count = fn(&ptr, &outHposCount, &outVposCount);
-    if (outPtr)
-        *outPtr = reinterpret_cast<DmaSlotRecord*>(ptr);
-    return count > 0;
+    return ReadDmaRecord(0, outPtr, outHposCount, outVposCount, outUsedLines);
+}
+
+bool AmigaEmulator::GetDmaRecordLive(DmaSlotRecord** outPtr, int& outHposCount, int& outVposCount,
+                                     int* outUsedLines) const
+{
+    return ReadDmaRecord(1, outPtr, outHposCount, outVposCount, outUsedLines);
 }
 
 void AmigaEmulator::SetDebugDma(int mode)
 {
-    if (m_adm_set_debug_dma)
-        m_adm_set_debug_dma(mode);
+    if (HasKnob(PKC_KNOB_DEBUG_DMA))
+        (void)m_core.KnobSet(PKC_KNOB_DEBUG_DMA, 0, mode);
 }
 
 int AmigaEmulator::GetDebugDma() const
 {
-    if (m_adm_get_debug_dma)
-        return m_adm_get_debug_dma();
-    return 0;
+    if (!HasKnob(PKC_KNOB_DEBUG_DMA))
+        return 0;
+    const auto mode = m_core.KnobGet(PKC_KNOB_DEBUG_DMA);
+    return mode ? static_cast<int>(*mode) : 0;
 }
 
 void AmigaEmulator::ArmDebugDmaForCapture()
@@ -2498,14 +1811,14 @@ void AmigaEmulator::PumpWaveform()
         f.hposCount = hc;
         f.vposCount = vc;
     }
-    f.haveCycles = m_prevFrameStartCycle != 0 && m_frameStartCycle != 0;
+    f.haveCycles = m_prevFrameStartCycle != 0 && m_image.frameStartCycle != 0;
     f.startCycle = m_prevFrameStartCycle;
-    f.endCycle = m_frameStartCycle;
+    f.endCycle = m_image.frameStartCycle;
     f.trace = m_cpuTrace;
-    f.traceCount = m_cpuTraceCount;
-    f.traceOverflow = m_cpuTraceOverflow;
-    f.writes = m_regWriteEvents.empty() ? nullptr : m_regWriteEvents.data();
-    f.writeCount = m_regWriteEvents.empty() ? 0 : m_regWriteEventCount;
+    f.traceCount = m_image.cpuTraceCount;
+    f.traceOverflow = m_image.cpuTraceOverflow;
+    f.writes = m_image.regWriteEvents.empty() ? nullptr : m_image.regWriteEvents.data();
+    f.writeCount = m_image.regWriteEvents.empty() ? 0 : m_image.regWriteEventCount;
     m_waveform->OnFrame(f);
 
     if (!m_waveform->Active()) {
@@ -2529,39 +1842,81 @@ void AmigaEmulator::PumpWaveform()
 
 int AmigaEmulator::ReadDiskTrack(int drive, int track, uint8_t* buf, int buflen) const
 {
-    if (!m_adm_read_disk_track)
+    if (drive < 0 || drive > 3 || track < 0 || !buf || buflen <= 0)
         return -1;
-    return m_adm_read_disk_track(drive, track, buf, buflen);
+    const uint32_t slot = PKC_MEDIA_DF0 + static_cast<uint32_t>(drive);
+    size_t needed = 0;
+    const pkc::Status s =
+        m_core.MediaReadTrack(slot, static_cast<uint32_t>(track), buf, size_t(buflen), needed);
+    if (s)
+        return static_cast<int>(needed);
+    if (s.status() != PKC_E_BUFFER)
+        return -1;
+    // A buffer smaller than the track gets the track's first bytes, as the core's read always
+    // gave.
+    std::vector<uint8_t> whole(needed);
+    if (!m_core.MediaReadTrack(slot, static_cast<uint32_t>(track), whole.data(), whole.size(),
+                               needed))
+        return -1;
+    std::memcpy(buf, whole.data(), size_t(buflen));
+    return buflen;
+}
+
+int AmigaEmulator::DiskTrackBytes(int drive) const
+{
+    if (drive < 0 || drive > 3)
+        return -1;
+    size_t needed = 0;
+    const pkc::Status s =
+        m_core.MediaReadTrack(PKC_MEDIA_DF0 + static_cast<uint32_t>(drive), 0, nullptr, 0, needed);
+    return s || s.status() == PKC_E_BUFFER ? static_cast<int>(needed) : -1;
 }
 
 bool AmigaEmulator::WriteDiskBytes(int drive, uint32_t diskByteOffset, const uint8_t* data,
                                    uint32_t numBytes)
 {
-    if (!m_adm_read_disk_track)
-        return false;
-    if (drive < 0 || drive > 3)
+    if (!m_core || drive < 0 || drive > 3 || (numBytes > 0 && !data))
         return false;
 
-    // A track read hands back as many sectors as the image has a track - 11 on a DD disk,
-    // 22 on an HD one - so track 0 says which this is. Rebuilding an HD disk at DD size
-    // would cut it in half.
-    constexpr int kMaxTrackSize = 22 * 512;
+    // The disk is rebuilt from the core's own tracks, patched, and put back in. A track is as
+    // many sectors as the image has - 11 on a DD disk, 22 on an HD one - and media_read_track
+    // says how many track 0 has. Nothing is rebuilt from a drive the core can't read: an empty
+    // or live drive, or a disk change still going in, which WinUAE takes about two seconds of
+    // emulated time over - the one an earlier write's insert started among them. Those tracks
+    // read nothing, and a disk rebuilt around them went back in as zeros (December review
+    // EMU-08).
+    constexpr int kDdTrackSize = 11 * 512;
+    constexpr int kHdTrackSize = 22 * 512;
     constexpr int kNumTracks = 160;
-    std::vector<uint8_t> probe(kMaxTrackSize);
-    const int trackSize =
-        m_adm_read_disk_track(drive, 0, probe.data(), kMaxTrackSize) >= kMaxTrackSize
-            ? kMaxTrackSize
-            : 11 * 512;
-    const uint32_t diskTotal = static_cast<uint32_t>(kNumTracks) * trackSize;
-
-    if (diskByteOffset + numBytes > diskTotal)
+    const int trackSize = DiskTrackBytes(drive);
+    if (trackSize < 0) {
+        core::Logger::Error("Emulator: WriteDiskBytes: DF{} reads no disk: empty, a live drive, "
+                            "or a disk change still going in (about two seconds of running)",
+                            drive);
+        return false;
+    }
+    if (trackSize != kDdTrackSize && trackSize != kHdTrackSize) {
+        core::Logger::Error("Emulator: WriteDiskBytes: DF{}'s tracks are {} bytes, not an ADF's",
+                            drive, trackSize);
+        return false;
+    }
+    const uint32_t diskTotal = static_cast<uint32_t>(kNumTracks * trackSize);
+    if (diskByteOffset > diskTotal || numBytes > diskTotal - diskByteOffset)
         return false;
 
-    std::vector<uint8_t> adf(diskTotal, 0);
-    for (int t = 0; t < kNumTracks; t++)
-        m_adm_read_disk_track(drive, t, adf.data() + t * trackSize, trackSize);
+    std::vector<uint8_t> adf(diskTotal);
+    for (int t = 0; t < kNumTracks; t++) {
+        if (ReadDiskTrack(drive, t, adf.data() + size_t(t) * size_t(trackSize), trackSize) !=
+            trackSize) {
+            core::Logger::Error("Emulator: WriteDiskBytes: DF{} track {} did not read whole; the "
+                                "disk is left as it is",
+                                drive, t);
+            return false;
+        }
+    }
 
-    memcpy(adf.data() + diskByteOffset, data, numBytes);
+    if (numBytes > 0)
+        memcpy(adf.data() + diskByteOffset, data, numBytes);
     return InsertDisk(drive, adf);
 }
 
@@ -2570,7 +1925,7 @@ bool AmigaEmulator::WriteDiskBytes(int drive, uint32_t diskByteOffset, const uin
 std::string AmigaEmulator::BuildBridgeConfigString(const BridgeConfig& cfg)
 {
     // Upstream's own serialisation, matching BridgeConfig::toString() in
-    // patches/floppybridge/floppybridge_lib.cpp, so a string written here is
+    // the fork's od-peekaboo/floppybridge_lib.cpp, so a string written here is
     // interchangeable with one written by WinUAE's FloppyBridge.dll:
     //     [bridgeIndex|flags|comPort|bridgeMode|bridgeDensity]
     // flags packs autoCache (1), driveCable low bit (2), autoDetectComPort (4),
@@ -2581,7 +1936,7 @@ std::string AmigaEmulator::BuildBridgeConfigString(const BridgeConfig& cfg)
     // that bit free, so a string written here still reads correctly in WinUAE's
     // FloppyBridge.dll (which ignores the bit) and a string from it reads as
     // writes-not-allowed here, which is the safe default. See
-    // patches/floppybridge/floppybridge_lib.cpp, which parses it.
+    // the fork's od-peekaboo/floppybridge_lib.cpp, which parses it.
     const unsigned cable = (unsigned)cfg.driveCable;
     const unsigned flags = (cfg.autoCache ? 1u : 0u) | ((cable & 1u) << 1) | ((cable & 6u) << 3) |
                            (cfg.smartSpeed ? 8u : 0u) | (cfg.allowWrites ? 64u : 0u);
@@ -2602,7 +1957,7 @@ std::string AmigaEmulator::BuildBridgeConfigString(const BridgeConfig& cfg)
 
 bool AmigaEmulator::AttachBridgeDrive(unsigned driveIndex, const BridgeConfig& cfg)
 {
-    if (driveIndex >= 4 || !m_adm_set_drive_bridge_config)
+    if (driveIndex >= 4 || !m_coreDriveBridges)
         return false;
 
     // Require a port. Measured: opening a port that does not exist fails in ~12 ms,
@@ -2617,7 +1972,8 @@ bool AmigaEmulator::AttachBridgeDrive(unsigned driveIndex, const BridgeConfig& c
     if (config.empty())
         return false;
 
-    if (m_adm_set_drive_bridge_config((int)driveIndex, config.c_str()) == 0)
+    if (!m_core.ApplyConfig("peekaboo.drive." + std::to_string(driveIndex) + ".bridge=" + config +
+                            "\n"))
         return false;
 
     m_bridgeDrive[driveIndex] = true;
@@ -2630,8 +1986,8 @@ void AmigaEmulator::DetachBridgeDrive(unsigned driveIndex)
         return;
 
     m_bridgeDrive[driveIndex] = false;
-    if (m_adm_clear_drive_bridge_config)
-        m_adm_clear_drive_bridge_config((int)driveIndex);
+    if (m_coreDriveBridges)
+        (void)m_core.ApplyConfig("peekaboo.drive." + std::to_string(driveIndex) + ".bridge=\n");
 }
 
 int AmigaEmulator::ShutdownBridgeDrives()
@@ -2639,7 +1995,7 @@ int AmigaEmulator::ShutdownBridgeDrives()
     const bool anyBridged =
         std::any_of(std::begin(m_bridgeDrive), std::end(m_bridgeDrive), [](bool b) { return b; });
 
-    if (!m_adm_shutdown_drive_bridges) {
+    if (!HasAction(PKC_ACTION_DRIVE_BRIDGE_SHUTDOWN)) {
         // Only worth saying when a slot is actually live: on an older core this is
         // the difference between a clean stop and a drive that keeps knocking.
         if (anyBridged)
@@ -2650,7 +2006,14 @@ int AmigaEmulator::ShutdownBridgeDrives()
         return -1;
     }
 
-    const int stopped = m_adm_shutdown_drive_bridges();
+    // The action reports no count: the drives that were open are the ones it stops.
+    int stopped = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        BridgeStatus status;
+        if (GetBridgeStatus(i, status) && status.opened)
+            ++stopped;
+    }
+    (void)m_core.Action(PKC_ACTION_DRIVE_BRIDGE_SHUTDOWN);
     if (stopped > 0)
         core::Logger::Info("Live floppy: stopped {} live drive(s) before unloading the core",
                            stopped);
@@ -2667,57 +2030,33 @@ bool AmigaEmulator::IsBridgeDrive(unsigned driveIndex) const
 bool AmigaEmulator::GetBridgeStatus(unsigned driveIndex, BridgeStatus& out) const
 {
     out = BridgeStatus{};
-    if (driveIndex >= 4 || !m_adm_get_drive_bridge_status)
+    if (driveIndex >= 4 || !HasSnapshot(PKC_SNAP_DRIVE_BRIDGE))
         return false;
-    static_assert(sizeof(BridgeStatus) == 5 * sizeof(int) + 64 + 256,
-                  "BridgeStatus must stay byte-identical to adm_bridge_status_t");
-    return m_adm_get_drive_bridge_status((int)driveIndex, &out) != 0;
+    const auto state = m_core.Snapshot<PkcDriveBridgeState>(PKC_SNAP_DRIVE_BRIDGE, driveIndex);
+    if (!state)
+        return false;
+    out.configured = state->configured;
+    out.opened = state->opened;
+    out.diskInDrive = state->disk_in_drive;
+    out.writeProtected = state->write_protected;
+    out.cylinder = state->cylinder;
+    static_assert(sizeof(out.driverName) == sizeof(state->driver_name) &&
+                  sizeof(out.lastError) == sizeof(state->last_error));
+    std::memcpy(out.driverName, state->driver_name, sizeof(out.driverName));
+    std::memcpy(out.lastError, state->last_error, sizeof(out.lastError));
+    return true;
 }
 
 namespace {
-// Options the environment callback answers from the selected machine or the attached controller,
-// before it ever looks at what the core declared for itself.
-bool IsMachineDerivedVariable(const std::string& key)
-{
-    static const std::unordered_set<std::string> kKeys = {
-        "puae_model",   "puae_chip_memory",  "puae_slow_memory",     "puae_fast_memory",
-        "puae_joyport", "puae_joyport_type", "puae_cd32pad_options", "puae_retropad_options"};
-    return kKeys.count(key) != 0;
-}
-
-// True when Peekaboo supplies this option itself, so remembering the core's own default for it
-// would only be misleading - ResolveCoreVariable() never gets that far.
-bool IsCoreVariableOverridden(const std::string& key)
-{
-    return IsMachineDerivedVariable(key) || !core::EmulatorOptionDefault(key).empty() ||
-           !core::AnalogMouseCoreValue(core::AnalogMouseConfig{}, key).empty();
-}
-
 // Split the core's newline-separated list export into a vector, dropping the
 // trailing empty element the final '\n' produces.
-std::vector<std::string> SplitBridgeList(const char* buf)
-{
-    std::vector<std::string> out;
-    const char* p = buf;
-    while (*p) {
-        const char* nl = strchr(p, '\n');
-        if (!nl) {
-            out.emplace_back(p);
-            break;
-        }
-        if (nl != p)
-            out.emplace_back(p, (size_t)(nl - p));
-        p = nl + 1;
-    }
-    return out;
-}
 } // namespace
 
 std::vector<std::string> AmigaEmulator::GetKnownBridgeDriverList()
 {
     // Only a fallback for when the core is not loaded - GetBridgeDriverList()
     // asks the core itself whenever it can. The index order is fixed by
-    // staticDriverInfo() in patches/floppybridge/floppybridge_lib.cpp, and the
+    // staticDriverInfo() in the fork's od-peekaboo/floppybridge_lib.cpp, and the
     // names are each driver's own staticBridgeInformation().
     //
     // 0-2 are upstream FloppyDriveBridge. 3 and 4 are ours, and both are
@@ -2739,13 +2078,10 @@ std::vector<std::string> AmigaEmulator::GetBridgeDriverList() const
     if (!m_coreLoaded)
         return GetKnownBridgeDriverList();
 
-    if (!m_adm_get_bridge_driver_list)
+    std::vector<std::string> out;
+    if (!m_core.DriveBridgeDrivers(out))
         return {};
-
-    char buf[1024] = {0};
-    if (m_adm_get_bridge_driver_list(buf, (int)sizeof(buf)) < 0)
-        return {};
-    return SplitBridgeList(buf);
+    return out;
 }
 
 std::vector<std::string> AmigaEmulator::EnumBridgeComPorts() const
@@ -2753,15 +2089,15 @@ std::vector<std::string> AmigaEmulator::EnumBridgeComPorts() const
     // Same reasoning as the driver list, except the fallback is a real host-side
     // enumeration rather than a fixed table: the ports exist whether or not the
     // core is loaded, and the user has to be able to pick one before starting.
-    if (!m_adm_enum_bridge_com_ports)
+    if (!m_coreLoaded)
         return EnumHostSerialPorts();
 
     // Enumeration walks the OS device list, not the serial link, so this does
     // not block on USB even with a device attached.
-    char buf[4096] = {0};
-    if (m_adm_enum_bridge_com_ports(buf, (int)sizeof(buf)) < 0)
+    std::vector<std::string> out;
+    if (!m_core.DriveBridgePorts(out))
         return {};
-    return SplitBridgeList(buf);
+    return out;
 }
 
 std::vector<std::string> AmigaEmulator::EnumHostSerialPorts()
@@ -2828,18 +2164,12 @@ bool AmigaEmulator::GetCustomRegisters(core::Custom& outCustom) const
     uint16_t buffer[256];
     std::memset(buffer, 0, sizeof(buffer));
 
-    // Read from custom_storage to avoid side effects of reading write-only registers
-    {
-        struct CustomStore
-        {
-            uint16_t value;
-            uint32_t pc;
-        };
-        auto* store = reinterpret_cast<CustomStore*>(m_customStoragePtr);
-        for (int i = 0; i < 256; i++) {
-            buffer[i] = store[i].value;
-        }
-    }
+    // The registers as last written (PKC_SNAP_CUSTOM), so reading a write-only one has no side
+    // effects.
+    size_t got = 0;
+    if (!m_core.SnapshotInto(PKC_SNAP_CUSTOM, 0, buffer, sizeof(buffer), got) ||
+        got != sizeof(buffer))
+        return false;
 
     // The registers only hardware writes, where the read value is the one worth showing. Core
     // 1.139.0 peeks them without side effects. The bank's wget is the CPU's own read: on OCS it
@@ -2861,18 +2191,33 @@ bool AmigaEmulator::GetCustomRegisters(core::Custom& outCustom) const
         0x07C, // DENISEID (ECS Denise and AGA)
         0x1DA, // HHPOSR (ECS Agnus)
     };
-    if (m_adm_peek_custom_word) {
+    bool peeked = false;
+    for (uint32_t offset : kReadable) {
+        uint8_t word[2] = {};
+        const auto read = m_core.ReadMemory(PKC_SPACE_CUSTOM, offset, word, 2, PKC_MEM_PEEK);
+        if (read.status() == PKC_E_UNSUPPORTED)
+            break; // a core that can't peek: the bank's read below
+        peeked = true;
+        if (read)
+            buffer[offset / 2] = static_cast<uint16_t>(word[0] << 8 | word[1]);
+    }
+    if (!peeked) {
         for (uint32_t offset : kReadable) {
-            uint16_t v = 0;
-            if (m_adm_peek_custom_word(offset, &v))
-                buffer[offset / 2] = v;
+            uint8_t word[2] = {};
+            if (offset != 0x07C && offset != 0x1DA &&
+                m_core.ReadMemory(PKC_SPACE_CUSTOM, offset, word, 2, PKC_MEM_BUS))
+                buffer[offset / 2] = static_cast<uint16_t>(word[0] << 8 | word[1]);
         }
-    } else if (auto* bank = reinterpret_cast<UAEAddrBank*>(m_customBankPtr); bank && bank->wget) {
-        typedef uint32_t (*uae_wget_t)(uint32_t);
-        uae_wget_t uae_wget = reinterpret_cast<uae_wget_t>(bank->wget);
-        for (uint32_t offset : kReadable)
-            if (offset != 0x07C && offset != 0x1DA)
-                buffer[offset / 2] = static_cast<uint16_t>(uae_wget(0xDFF000 + offset));
+    }
+    // SPRxPOS/CTL/DATA/DATB: sprite DMA loads them past the write shadow, so ask the sprite
+    // (PuAE core 1.140.0). Only a peek: the CPU's read of these write-only registers is the
+    // write-only path. A core that can't peek them keeps the shadow.
+    if (peeked) {
+        for (uint32_t offset = 0x140; offset < 0x180; offset += 2) {
+            uint8_t word[2] = {};
+            if (m_core.ReadMemory(PKC_SPACE_CUSTOM, offset, word, 2, PKC_MEM_PEEK))
+                buffer[offset / 2] = static_cast<uint16_t>(word[0] << 8 | word[1]);
+        }
     }
 
     std::memcpy(&outCustom, buffer, sizeof(core::Custom));
@@ -2892,20 +2237,18 @@ bool AmigaEmulator::ReadCustomRegisterWord(uint32_t offset, uint16_t& out) const
 
 bool AmigaEmulator::ExecuteDebugCommand(const std::string& cmd, std::string& output) const
 {
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-
     output.clear();
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_debug_command || cmd.empty())
+    if (!m_coreLoaded || !m_gameLoaded || !HasDebugCommand() || cmd.empty())
         return false;
 
-    constexpr int kMaxOut = 256 * 1024;
-    std::vector<char> out(static_cast<size_t>(kMaxOut), '\0');
-    int written = m_adm_debug_command(cmd.c_str(), out.data(), kMaxOut);
-    if (written < 0)
+    constexpr size_t kMaxOut = 256 * 1024;
+    std::vector<char> out(kMaxOut, '\0');
+    size_t written = 0;
+    if (!m_core.DebugCommand(cmd.c_str(), out.data(), out.size(), written))
         return false;
 
-    out[static_cast<size_t>(kMaxOut - 1)] = '\0';
-    const size_t len = std::min(static_cast<size_t>(written), static_cast<size_t>(kMaxOut - 1));
+    out[kMaxOut - 1] = '\0';
+    const size_t len = std::min(written, kMaxOut - 1);
     output.assign(out.data(), len);
     if (written >= kMaxOut - 1) {
         output.append("\n[warn] Debug output truncated by host buffer.\n");
@@ -2919,16 +2262,18 @@ bool AmigaEmulator::IsDebugBreakPending() const
     // read-and-clear flag is still consumed below so a breakpoint that fired in the same frame
     // doesn't stop us a second time on resume.
     // An Exocet row breakpoint (RequestHostBreak) is reported the same way.
-    const bool kprintfBreak = m_kprintfBreakPending || m_hostBreakPending;
-    m_kprintfBreakPending = false;
-    m_hostBreakPending = false;
+    const bool kprintfBreak = m_image.kprintfBreakPending || m_image.hostBreakPending;
+    m_image.kprintfBreakPending = false;
+    m_image.hostBreakPending = false;
 
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_debug_break_pending)
+    if (!m_coreLoaded || !m_gameLoaded || !m_core)
         return kprintfBreak;
     // Update() may already have taken the core's flag to end a catch-up batch.
-    const bool latched = m_coreBreakLatched;
-    m_coreBreakLatched = false;
-    if (m_adm_get_debug_break_pending() == 0 && !latched) {
+    const bool latched = m_image.coreBreakLatched;
+    m_image.coreBreakLatched = false;
+    const bool pending = m_image.coreBreakPending;
+    m_image.coreBreakPending = false;
+    if (!pending && !latched) {
         // Nothing from the core: a KPrintF match is the whole reason for this break, so clear
         // any stale watchpoint details that would otherwise be reported alongside it.
         if (kprintfBreak)
@@ -2940,35 +2285,34 @@ bool AmigaEmulator::IsDebugBreakPending() const
     // it so the console banner and the Breakpoints window can both read it while
     // paused. Refresh every break so a later PC break clears any stale watch hit.
     m_hasLatchedMemwatch = false;
-    if (m_adm_get_last_memwatch2) {
+    // The run that stopped took the core's watch hit (PKC_SNAP_STOP_HIT's watch fields).
+    if (const auto hit = m_core.Snapshot<PkcStopHit>(PKC_SNAP_STOP_HIT); hit && hit->watch_valid) {
         MemwatchHit h{};
-        if (m_adm_get_last_memwatch2(&h.pc, &h.addr, &h.val, &h.rwi, &h.size, &h.accessMask,
-                                     &h.reg) != 0) {
-            m_latchedMemwatch = h;
-            m_hasLatchedMemwatch = true;
-        }
-    } else if (m_adm_get_last_memwatch) {
-        MemwatchHit h{};
-        if (m_adm_get_last_memwatch(&h.pc, &h.addr, &h.val, &h.rwi, &h.size) != 0) {
-            m_latchedMemwatch = h;
-            m_hasLatchedMemwatch = true;
-        }
+        h.pc = hit->watch_pc;
+        h.addr = hit->watch_addr;
+        h.val = hit->watch_value;
+        h.rwi = static_cast<int>(hit->watch_access);
+        h.size = static_cast<int>(hit->watch_width);
+        h.accessMask = hit->watch_source;
+        h.reg = hit->watch_reg;
+        m_latchedMemwatch = h;
+        m_hasLatchedMemwatch = true;
     }
     return true;
 }
 
 bool AmigaEmulator::ConsumeKprintfHit(core::KprintfHit& out) const
 {
-    if (!m_hasKprintfHit)
+    if (!m_image.hasKprintfHit)
         return false;
     out = m_kprintfHit;
-    m_hasKprintfHit = false;
+    m_image.hasKprintfHit = false;
     return true;
 }
 
 bool AmigaEmulator::GetLastKprintfHit(core::KprintfHit& out) const
 {
-    if (!m_hasLatchedKprintf)
+    if (!m_image.hasLatchedKprintf)
         return false;
     out = m_kprintfHit;
     return true;
@@ -2976,31 +2320,125 @@ bool AmigaEmulator::GetLastKprintfHit(core::KprintfHit& out) const
 
 void AmigaEmulator::CancelDebugTrace() const
 {
-    if (m_coreLoaded && m_gameLoaded && m_adm_cancel_trace)
-        m_adm_cancel_trace();
+    if (!m_coreLoaded || !m_gameLoaded || !HasAction(PKC_ACTION_CANCEL_TRACE))
+        return;
+    // An arm not yet run goes too: arming and then cancelling left nothing armed.
+    m_image.stepOverNextRun = false;
+    (void)m_core.Action(PKC_ACTION_CANCEL_TRACE);
 }
 
 void AmigaEmulator::ArmDebugTrace() const
 {
-    // adm_arm_debug() clears the core's pending break; a latched copy of it goes too.
-    m_coreBreakLatched = false;
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_debug)
+    // The next run resumes over the debugger's stop (PKC_RUN_STEP_OVER), which clears the
+    // core's pending break; a latched copy of it goes now, as it always did.
+    m_image.coreBreakLatched = false;
+    if (!m_coreLoaded || !m_gameLoaded || !m_coreStepOver)
         return;
-    m_adm_arm_debug();
+    m_image.coreBreakPending = false;
+    m_image.stepOverNextRun = true;
+}
+
+// Stop conditions (group 2b). Each kind has at most one live condition, the host's; arming
+// replaces it. The core's hit latches reach the host through run()'s PkcStop (TakeStop) and are
+// kept here until asked for, as the core kept them.
+void AmigaEmulator::RemoveStop(uint32_t& id) const
+{
+    if (id == 0)
+        return;
+    (void)m_core.StopRemove(id); // PKC_E_NOT_FOUND: a one-shot that fired is already gone
+    id = 0;
+}
+
+namespace {
+PkcStopCond MakeStopCond(uint32_t kind, uint32_t flags)
+{
+    auto cond = pkc::Sized<PkcStopCond>();
+    cond.kind = kind;
+    cond.flags = flags;
+    return cond;
+}
+} // namespace
+
+void AmigaEmulator::TakeStop(const PkcStop& stop)
+{
+    if (stop.debug_break)
+        m_image.coreBreakPending = true;
+    if (stop.fired == 0)
+        return;
+    const auto hit = m_core.Snapshot<PkcStopHit>(PKC_SNAP_STOP_HIT);
+    if (!hit)
+        return;
+    const auto fired = [&](uint32_t kind) { return (stop.fired >> kind) & 1u; };
+    if (fired(PKC_COND_INSTRUCTIONS)) {
+        m_image.stopInstructions = 0; // one-shot
+        m_image.oneShotStopPc = hit->pc;
+        m_image.oneShotExecuted = hit->value;
+        m_image.oneShotStatus =
+            static_cast<int>(hit->pc == hit->addr ? OneShotBreakpointStatus::Hit
+                                                  : OneShotBreakpointStatus::BudgetExpired);
+    }
+    if (fired(PKC_COND_BOOTBLOCK)) {
+        m_image.stopBootblock = 0; // one-shot
+        m_image.fbHit = true;
+        m_image.fbEntry = hit->entry;
+    }
+    if (fired(PKC_COND_EXCEPTION)) {
+        m_image.exceptionHit = true;
+        m_image.exceptionVector = static_cast<int>(hit->vector);
+    }
+    if (fired(PKC_COND_BEAM)) {
+        m_image.stopBeam = 0; // one-shot
+        m_image.beamHit = true;
+    }
+    if (fired(PKC_COND_DISK)) {
+        m_image.diskBreakHit = true;
+        std::memcpy(m_image.diskBreakEvent, hit->disk_event, sizeof(m_image.diskBreakEvent));
+    }
+    if (fired(PKC_COND_ICOUNT)) {
+        m_image.stopIcount = 0; // one-shot
+        m_image.revStopHit = true;
+    }
+    if (fired(PKC_COND_COPPER)) {
+        m_image.stopCopper = 0; // one-shot
+        m_image.copperStepHit = true;
+        m_image.copperStepIp = hit->copper_ip;
+        m_image.copperStepIr0 = hit->copper_ir0;
+        m_image.copperStepIr1 = hit->copper_ir1;
+        m_image.copperStepVpos = static_cast<uint16_t>(hit->vpos);
+        m_image.copperStepHpos = static_cast<uint16_t>(hit->hpos);
+    }
 }
 
 bool AmigaEmulator::ArmOneShotBreakpoint(uint32_t address, uint32_t instructionBudget) const
 {
     if (!m_coreLoaded || !m_gameLoaded || !HasOneShotBreakpoint() || instructionBudget == 0)
         return false;
-    return m_adm_arm_oneshot_breakpoint(address, instructionBudget) != 0;
+    RemoveStop(m_image.stopInstructions);
+    auto cond = MakeStopCond(PKC_COND_INSTRUCTIONS, PKC_COND_ONE_SHOT);
+    cond.addr = address;
+    cond.count = instructionBudget;
+    const auto id = m_core.StopAdd(cond);
+    if (!id)
+        return false;
+    m_image.stopInstructions = *id;
+    m_image.oneShotStatus = static_cast<int>(OneShotBreakpointStatus::Armed);
+    m_image.oneShotStopPc = 0;
+    m_image.oneShotExecuted = 0;
+    m_image.oneShotBudget = instructionBudget;
+    return true;
 }
 
 void AmigaEmulator::CancelOneShotBreakpoint() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_cancel_oneshot_breakpoint)
+    if (!m_coreLoaded || !m_gameLoaded || !HasOneShotBreakpoint())
         return;
-    m_adm_cancel_oneshot_breakpoint();
+    if (m_image.stopInstructions != 0) {
+        if (const auto live = m_core.StopFind(m_image.stopInstructions))
+            m_image.oneShotExecuted = m_image.oneShotBudget - static_cast<uint32_t>(live->count);
+        RemoveStop(m_image.stopInstructions);
+    }
+    if (m_image.oneShotStatus != static_cast<int>(OneShotBreakpointStatus::Idle))
+        m_image.oneShotStatus = static_cast<int>(OneShotBreakpointStatus::Cancelled);
 }
 
 AmigaEmulator::OneShotBreakpointStatus
@@ -3010,139 +2448,196 @@ AmigaEmulator::GetOneShotBreakpointStatus(uint32_t* stopPc, uint32_t* executed) 
         *stopPc = 0;
     if (executed)
         *executed = 0;
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_oneshot_breakpoint_status)
+    if (!m_coreLoaded || !m_gameLoaded || !HasOneShotBreakpoint())
         return OneShotBreakpointStatus::Unavailable;
-    return static_cast<OneShotBreakpointStatus>(
-        m_adm_get_oneshot_breakpoint_status(stopPc, executed));
+    const auto status = static_cast<OneShotBreakpointStatus>(m_image.oneShotStatus);
+    if (status == OneShotBreakpointStatus::Armed) {
+        // Still running: the progress is the core's (stop_list gives the budget left).
+        if (executed && m_image.stopInstructions != 0) {
+            if (const auto live = m_core.StopFind(m_image.stopInstructions))
+                *executed = m_image.oneShotBudget - static_cast<uint32_t>(live->count);
+        }
+        return status;
+    }
+    if (stopPc)
+        *stopPc = m_image.oneShotStopPc;
+    if (executed)
+        *executed = m_image.oneShotExecuted;
+    return status;
 }
 
 void AmigaEmulator::ArmBreakOnBootblock(bool on) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_fb)
+    if (!m_coreLoaded || !m_gameLoaded || !HasFb())
         return;
-    m_adm_arm_fb(on ? 1 : 0);
+    RemoveStop(m_image.stopBootblock);
+    if (!on)
+        return;
+    m_image.fbHit = false;
+    if (const auto id = m_core.StopAdd(MakeStopCond(PKC_COND_BOOTBLOCK, PKC_COND_ONE_SHOT)))
+        m_image.stopBootblock = *id;
 }
 
 bool AmigaEmulator::IsBootblockArmed() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_is_fb_armed)
+    if (!m_coreLoaded || !m_gameLoaded || !HasFb())
         return false;
-    return m_adm_is_fb_armed() != 0;
+    return m_image.stopBootblock != 0;
 }
 
 uint32_t AmigaEmulator::BootblockEntry() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_fb_entry)
+    if (!m_coreLoaded || !m_gameLoaded || !HasFb())
         return 0;
-    return m_adm_get_fb_entry();
+    return m_image.fbEntry;
 }
 
 bool AmigaEmulator::ConsumeBootblockHit() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_fb_hit)
+    if (!m_coreLoaded || !m_gameLoaded || !HasFb())
         return false;
-    return m_adm_get_fb_hit() != 0;
+    return std::exchange(m_image.fbHit, false);
 }
 
 void AmigaEmulator::ArmExceptionBreak(uint64_t mask) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_exception)
+    if (!m_coreLoaded || !m_gameLoaded || !HasExceptionBreak())
         return;
-    m_adm_arm_exception(static_cast<uint32_t>(mask & 0xFFFFFFFFu),
-                        static_cast<uint32_t>(mask >> 32));
+    RemoveStop(m_image.stopException);
+    m_image.exceptionHit = false;
+    if (mask == 0)
+        return;
+    auto cond = MakeStopCond(PKC_COND_EXCEPTION, 0);
+    cond.vectors = mask;
+    if (const auto id = m_core.StopAdd(cond))
+        m_image.stopException = *id;
 }
 
 bool AmigaEmulator::ConsumeExceptionHit(int& outVector) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_exception_hit)
+    if (!m_coreLoaded || !m_gameLoaded || !HasExceptionBreak() || !m_image.exceptionHit)
         return false;
-    int nr = -1;
-    if (m_adm_get_exception_hit(&nr) != 0) {
-        outVector = nr;
-        return true;
-    }
-    return false;
+    m_image.exceptionHit = false;
+    outVector = m_image.exceptionVector;
+    return true;
 }
 
 void AmigaEmulator::ArmBeamBreak(int vpos, int hpos) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_beam_break)
+    if (!m_coreLoaded || !m_gameLoaded || !HasBeamBreak())
         return;
-    m_adm_arm_beam_break(vpos, hpos);
+    RemoveStop(m_image.stopBeam);
+    m_image.beamHit = false;
+    if (vpos < 0)
+        return;
+    auto cond = MakeStopCond(PKC_COND_BEAM, PKC_COND_ONE_SHOT);
+    cond.vpos = static_cast<uint32_t>(vpos);
+    cond.hpos = static_cast<uint32_t>(hpos);
+    if (const auto id = m_core.StopAdd(cond))
+        m_image.stopBeam = *id;
 }
 
 int AmigaEmulator::GetDiskDmaPayload(uint32_t off, uint32_t len, uint8_t* out) const
 {
-    if (!m_coreLoaded || !m_adm_get_disk_dma_payload || !out || len == 0)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_DISK_DMA) || !out || len == 0)
         return 0;
-    return m_adm_get_disk_dma_payload(off, len, out);
+    size_t written = 0;
+    if (!m_core.StreamPayload(PKC_STREAM_DISK_DMA, off, out, len, written))
+        return 0;
+    return static_cast<int>(written);
 }
 
 void AmigaEmulator::ArmDiskBreak(int access, int cyl, int side, int sector, uint32_t addrLo,
                                  uint32_t addrHi) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_arm_disk_break)
+    if (!m_coreLoaded || !m_gameLoaded || !HasDiskBreak())
         return;
-    m_adm_arm_disk_break(access, cyl, side, sector, addrLo, addrHi);
+    RemoveStop(m_image.stopDisk);
+    m_image.diskBreakHit = false;
+    if (access < 0)
+        return;
+    auto cond = MakeStopCond(PKC_COND_DISK, 0);
+    cond.event = static_cast<uint32_t>(access);
+    cond.vpos = static_cast<uint32_t>(cyl);
+    cond.hpos = static_cast<uint32_t>(side);
+    cond.value = static_cast<uint32_t>(sector);
+    cond.addr = addrLo;
+    cond.end = addrHi;
+    if (const auto id = m_core.StopAdd(cond))
+        m_image.stopDisk = *id;
 }
 
 bool AmigaEmulator::IsDiskBreakArmed() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_is_disk_break_armed)
+    if (!m_coreLoaded || !m_gameLoaded || !HasDiskBreak())
         return false;
-    return m_adm_is_disk_break_armed() != 0;
+    return m_image.stopDisk != 0;
 }
 
 bool AmigaEmulator::ConsumeDiskBreakHit(DiskDmaEvent& outEvent) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_disk_break_hit)
+    if (!m_coreLoaded || !m_gameLoaded || !HasDiskBreak() || !m_image.diskBreakHit)
         return false;
-    return m_adm_get_disk_break_hit(&outEvent) != 0;
+    m_image.diskBreakHit = false;
+    static_assert(sizeof(DiskDmaEvent) <= sizeof(m_image.diskBreakEvent));
+    std::memcpy(&outEvent, m_image.diskBreakEvent, sizeof(DiskDmaEvent));
+    return true;
 }
 
 bool AmigaEmulator::ConsumeBeamHit() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_beam_hit)
+    if (!m_coreLoaded || !m_gameLoaded || !HasBeamBreak())
         return false;
-    return m_adm_get_beam_hit() != 0;
+    return std::exchange(m_image.beamHit, false);
 }
 
 void AmigaEmulator::ArmCopperStep(bool on) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_copper_step_arm)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCopperStep())
         return;
-    m_adm_copper_step_arm(on ? 1 : 0);
+    RemoveStop(m_image.stopCopper);
+    m_image.copperStepHit = false;
+    if (!on)
+        return;
+    if (const auto id = m_core.StopAdd(MakeStopCond(PKC_COND_COPPER, PKC_COND_ONE_SHOT)))
+        m_image.stopCopper = *id;
 }
 
 bool AmigaEmulator::IsCopperHeld() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_copper_hold)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCopperStep())
         return false;
-    return m_adm_get_copper_hold() != 0;
+    const auto state = m_core.Snapshot<PkcCopperState>(PKC_SNAP_COPPER);
+    return state && state->held != 0;
 }
 
 void AmigaEmulator::SetCpuWaitCapture(bool on)
 {
     m_cpuWaitCapture = on;
-    if (m_coreLoaded && m_adm_set_cpu_wait)
-        m_adm_set_cpu_wait(on ? 1 : 0);
+    if (m_coreLoaded && HasStream(PKC_STREAM_CPU_WAIT))
+        (void)m_core.StreamConfig(PKC_STREAM_CPU_WAIT, 0, on ? PKC_STREAM_ENABLE : 0u);
 }
 
 bool AmigaEmulator::IsCpuWaitCycleExact() const
 {
-    return m_coreLoaded && m_adm_get_cpu_wait_state && (m_adm_get_cpu_wait_state() & 4) != 0;
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_CPU_WAIT))
+        return false;
+    uint64_t cursor = 0; // a read of no records: `extra` is the state, 4 a cycle-exact CPU
+    const auto read = m_core.StreamRead(PKC_STREAM_CPU_WAIT, 0, cursor, nullptr, 0);
+    return read && (read->extra & 4) != 0;
 }
 
 std::optional<core::CpuWaitReport> AmigaEmulator::GetCpuWaits(bool live, size_t maxPcs) const
 {
-    if (!m_coreLoaded || !m_adm_get_cpu_wait_frame)
+    if (!m_coreLoaded || !HasSnapshot(PKC_SNAP_CPU_WAIT_FRAME))
         return std::nullopt;
     // 83 KB: on the heap, not the stack (see the AmigaEmulator stack-size note).
     auto raw = std::make_unique<core::cpuwait::RawFrame>();
-    const int n = m_adm_get_cpu_wait_frame(live ? 1 : 0, raw.get(),
-                                           static_cast<int>(sizeof(core::cpuwait::RawFrame)));
-    if (n != static_cast<int>(sizeof(core::cpuwait::RawFrame)))
-        return std::nullopt; // nothing yet, or a core built with another layout (n < 0)
+    size_t got = 0;
+    if (!m_core.SnapshotInto(PKC_SNAP_CPU_WAIT_FRAME, live ? 1 : 0, raw.get(),
+                             sizeof(core::cpuwait::RawFrame), got) ||
+        got != sizeof(core::cpuwait::RawFrame))
+        return std::nullopt; // nothing yet, or a core built with another layout
     core::CpuWaitReport report;
     if (!core::SummarizeCpuWaits(*raw, maxPcs, report))
         return std::nullopt;
@@ -3152,70 +2647,79 @@ std::optional<core::CpuWaitReport> AmigaEmulator::GetCpuWaits(bool live, size_t 
 void AmigaEmulator::SetChipChecks(bool on)
 {
     m_chipChecks = on;
-    if (m_coreLoaded && m_adm_set_chipcheck)
-        m_adm_set_chipcheck(on ? 1 : 0);
+    if (m_coreLoaded && HasStream(PKC_STREAM_CHIPCHECK))
+        (void)m_core.StreamConfig(PKC_STREAM_CHIPCHECK, 0, on ? PKC_STREAM_ENABLE : 0u);
 }
 
 bool AmigaEmulator::GetChipChecks(core::chipcheck::Report& out) const
 {
     out = {};
-    if (!m_coreLoaded || !m_adm_get_chipcheck)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_CHIPCHECK))
         return false;
-    out.on = m_adm_get_chipcheck_state && (m_adm_get_chipcheck_state() & 1) != 0;
     out.entries.resize(core::chipcheck::kMaxEntries);
-    const int n =
-        m_adm_get_chipcheck(out.entries.data(), core::chipcheck::kMaxEntries,
-                            static_cast<int>(sizeof(core::chipcheck::RawEntry)), &out.dropped);
-    if (n < 0) { // a core built with another entry layout
-        out.entries.clear();
+    uint64_t cursor = 0;
+    const auto read =
+        m_core.StreamRead(PKC_STREAM_CHIPCHECK, 0, cursor, out.entries.data(), out.entries.size());
+    if (!read || read->record_size != sizeof(core::chipcheck::RawEntry)) {
+        out.entries.clear(); // a core built with another entry layout
         return false;
     }
-    out.entries.resize(static_cast<size_t>(n));
+    out.on = (read->flags & PKC_STREAM_CAPTURING) != 0;
+    out.dropped = static_cast<uint32_t>(read->lost);
+    out.entries.resize(read->count);
     return true;
 }
 
 void AmigaEmulator::SetSmc(bool on)
 {
     m_smc = on;
-    if (m_coreLoaded && m_adm_set_smc)
-        m_adm_set_smc(on ? 1 : 0);
+    if (m_coreLoaded && HasStream(PKC_STREAM_SMC))
+        (void)m_core.StreamConfig(PKC_STREAM_SMC, 0, on ? PKC_STREAM_ENABLE : 0u);
 }
 
 bool AmigaEmulator::GetSmc(core::smc::Report& out) const
 {
     out = {};
-    if (!m_coreLoaded || !m_adm_get_smc)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_SMC))
         return false;
-    out.on = m_adm_get_smc_state && (m_adm_get_smc_state() & 1) != 0;
     out.entries.resize(core::smc::kMaxEntries);
-    const int n =
-        m_adm_get_smc(out.entries.data(), core::smc::kMaxEntries,
-                      static_cast<int>(sizeof(core::smc::RawEntry)), &out.dropped, &out.codeWords);
-    if (n < 0) { // a core built with another entry layout
-        out.entries.clear();
+    uint64_t cursor = 0;
+    const auto read =
+        m_core.StreamRead(PKC_STREAM_SMC, 0, cursor, out.entries.data(), out.entries.size());
+    if (!read || read->record_size != sizeof(core::smc::RawEntry)) {
+        out.entries.clear(); // a core built with another entry layout
         return false;
     }
-    out.entries.resize(static_cast<size_t>(n));
+    out.on = (read->flags & PKC_STREAM_CAPTURING) != 0;
+    out.dropped = static_cast<uint32_t>(read->lost);
+    out.codeWords = read->extra;
+    out.entries.resize(read->count);
     return true;
 }
 
 void AmigaEmulator::ClearSmc()
 {
-    if (m_coreLoaded && m_adm_clear_smc)
-        m_adm_clear_smc();
+    if (m_coreLoaded)
+        ClearStream(PKC_STREAM_SMC);
 }
 
 void AmigaEmulator::ClearChipChecks()
 {
-    if (m_coreLoaded && m_adm_clear_chipcheck)
-        m_adm_clear_chipcheck();
+    if (m_coreLoaded)
+        ClearStream(PKC_STREAM_CHIPCHECK);
 }
 
 bool AmigaEmulator::ConsumeCopperStepHit(CopperStepHit& out) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_copper_step_hit)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCopperStep() || !m_image.copperStepHit)
         return false;
-    return m_adm_get_copper_step_hit(&out.ip, &out.ir0, &out.ir1, &out.vpos, &out.hpos) != 0;
+    m_image.copperStepHit = false;
+    out.ip = m_image.copperStepIp;
+    out.ir0 = m_image.copperStepIr0;
+    out.ir1 = m_image.copperStepIr1;
+    out.vpos = m_image.copperStepVpos;
+    out.hpos = m_image.copperStepHpos;
+    return true;
 }
 
 bool AmigaEmulator::GetLastMemwatchHit(MemwatchHit& out) const
@@ -3228,59 +2732,58 @@ bool AmigaEmulator::GetLastMemwatchHit(MemwatchHit& out) const
 
 bool AmigaEmulator::WriteCustomRegister(uint32_t addr, uint16_t value) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_customBankPtr)
+    if (!m_coreLoaded || !m_gameLoaded)
         return false;
     if (addr < 0xDFF000 || addr > 0xDFF1FE || (addr & 1u) != 0u)
         return false;
 
-    auto* bank = reinterpret_cast<UAEAddrBank*>(m_customBankPtr);
-    if (!bank->wput)
-        return false;
-
-    // Intentional live write: calls UAE's chip register handler directly between
-    // retro_run() calls. This is the expected behaviour for debug register poking
-    // and works correctly in the single-threaded execution model.
-    typedef void (*uae_wput_t)(uint32_t, uint32_t);
-    uae_wput_t uae_wput = reinterpret_cast<uae_wput_t>(bank->wput);
-    uae_wput(addr, value);
-    return true;
+    // Intentional live write: the register's write handler runs between runs, as a CPU write
+    // would (write_memory). This is the expected behaviour for debug register poking.
+    const uint8_t word[2] = {static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
+    return static_cast<bool>(
+        m_core.WriteMemory(PKC_SPACE_CUSTOM, addr - 0xDFF000u, word, 2, PKC_MEM_BUS));
 }
 
 bool AmigaEmulator::WriteCIARegister(uint32_t addr, uint8_t value) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_ciaBankPtr)
+    if (!m_coreLoaded || !m_gameLoaded)
         return false;
     // CIA space, matching ArMemoryAccess::kCiaBase/kCiaEnd. Literals rather than that
     // header, so this file keeps no dependency on the console's memory facade.
     if (addr < 0xBFD000 || addr >= 0xBFF000)
         return false;
 
-    auto* bank = reinterpret_cast<UAEAddrBank*>(m_ciaBankPtr);
-    if (!bank->bput)
-        return false;
-
-    // Same contract as WriteCustomRegister: a live write straight into UAE's CIA handler
-    // between retro_run() calls. cia_bput decodes the chip select from the address itself,
-    // so no chip/register split is needed here.
-    typedef void (*uae_bput_t)(uint32_t, uint32_t);
-    uae_bput_t uae_bput = reinterpret_cast<uae_bput_t>(bank->bput);
-    uae_bput(addr, value);
-    return true;
+    // Same contract as WriteCustomRegister: a live write into the CIA's handler between runs
+    // (write_memory). $BFD000-$BFDFFF selects CIA-B alone and $BFE000-$BFEFFF CIA-A alone; the
+    // register is address bits 8-11.
+    const uint32_t chip = (addr & 0x1000u) != 0 ? 1u : 0u;
+    const uint32_t reg = (addr >> 8) & 0x0Fu;
+    return static_cast<bool>(
+        m_core.WriteMemory(PKC_SPACE_CIA, chip * 0x100u + reg, &value, 1, PKC_MEM_BUS));
 }
 
 bool AmigaEmulator::SetProtections(const std::vector<ProtectEntry>& entries) const
 {
-    if (!m_coreLoaded || !m_adm_protect_set)
+    if (!m_coreLoaded || !SupportsProtections())
         return false;
-    // The core copies out of this buffer, so a temporary is fine; passing an empty list
-    // through the same call disarms the table (adm_protect_set treats count<=0 as clear).
-    m_adm_protect_set(entries.empty() ? nullptr : entries.data(), static_cast<int>(entries.size()));
-    return true;
+    // The core copies out of this buffer, so a temporary is fine; an empty block disarms the
+    // table.
+    static_assert(sizeof(ProtectEntry) == sizeof(PkcProtect));
+    return static_cast<bool>(m_core.KnobSetBytes(PKC_KNOB_PROTECT, 0,
+                                                 entries.empty() ? nullptr : entries.data(),
+                                                 entries.size() * sizeof(ProtectEntry)));
+}
+
+int AmigaEmulator::GetProtectionCount() const
+{
+    if (!m_coreLoaded || !SupportsProtections())
+        return -1;
+    return static_cast<int>(m_core.KnobGet(PKC_KNOB_PROTECT).value_or(-1));
 }
 
 namespace {
 
-// adm_fault_bus_t / adm_fault_disk_t in patches/adm_fault.inc.
+// PKC_KNOB_FAULT_BUS / PKC_KNOB_FAULT_DISK's records (the fork's od-peekaboo/fault.cpp).
 struct AdmBusFault
 {
     uint32_t start, end, kinds, hits;
@@ -3299,7 +2802,7 @@ static_assert(sizeof(AdmDiskFault) == 28, "AdmDiskFault must match adm_fault_dis
 
 void AmigaEmulator::ArmFaults()
 {
-    if (!m_adm_fault_bus_set)
+    if (!HasFaultInjection())
         return;
     std::string ignored;
     if (!m_busFaults.empty())
@@ -3310,8 +2813,8 @@ void AmigaEmulator::ArmFaults()
 
 bool AmigaEmulator::SetBusFaults(const std::vector<core::BusFaultRule>& rules, std::string& error)
 {
-    if (!m_coreLoaded || !m_adm_fault_bus_set) {
-        error = "the loaded core has no fault injection (PuAE 1.131.2 or later)";
+    if (!m_coreLoaded || !HasFaultInjection()) {
+        error = core::CoreWords("the loaded core has no fault injection (PuAE 1.131.2 or later)");
         return false;
     }
     if (rules.size() > core::kMaxBusFaults) {
@@ -3329,15 +2832,19 @@ bool AmigaEmulator::SetBusFaults(const std::vector<core::BusFaultRule>& rules, s
     m_busFaults = rules;
     for (auto& r : m_busFaults)
         r.hits = 0;
-    m_adm_fault_bus_set(table.empty() ? nullptr : table.data(), static_cast<int>(table.size()));
-    return true;
+    const pkc::Status set =
+        m_core.KnobSetBytes(PKC_KNOB_FAULT_BUS, 0, table.empty() ? nullptr : table.data(),
+                            table.size() * sizeof(AdmBusFault));
+    if (!set)
+        error = set.error(); // the core's reason, which the MCP reply passes on
+    return static_cast<bool>(set);
 }
 
 bool AmigaEmulator::SetDiskFaults(const std::vector<core::DiskFaultRule>& rules, uint64_t seed,
                                   std::string& error)
 {
-    if (!m_coreLoaded || !m_adm_fault_disk_set || !m_adm_fault_bus_set) {
-        error = "the loaded core has no fault injection (PuAE 1.131.2 or later)";
+    if (!m_coreLoaded || !HasFaultInjection()) {
+        error = core::CoreWords("the loaded core has no fault injection (PuAE 1.131.2 or later)");
         return false;
     }
     if (rules.size() > core::kMaxDiskFaults) {
@@ -3358,9 +2865,16 @@ bool AmigaEmulator::SetDiskFaults(const std::vector<core::DiskFaultRule>& rules,
     for (auto& r : m_diskFaults)
         r.hits = 0;
     m_faultSeed = seed;
-    m_adm_fault_disk_set(table.empty() ? nullptr : table.data(), static_cast<int>(table.size()),
-                         seed);
-    return true;
+    // The block is the seed, then the rules (F10).
+    std::vector<uint8_t> block(sizeof(uint64_t) + table.size() * sizeof(AdmDiskFault));
+    std::memcpy(block.data(), &seed, sizeof(uint64_t));
+    if (!table.empty())
+        std::memcpy(block.data() + sizeof(uint64_t), table.data(),
+                    table.size() * sizeof(AdmDiskFault));
+    const pkc::Status set = m_core.KnobSetBytes(PKC_KNOB_FAULT_DISK, 0, block.data(), block.size());
+    if (!set)
+        error = set.error();
+    return static_cast<bool>(set);
 }
 
 core::FaultStatus AmigaEmulator::GetFaultStatus() const
@@ -3369,29 +2883,61 @@ core::FaultStatus AmigaEmulator::GetFaultStatus() const
     s.bus = m_busFaults;
     s.disk = m_diskFaults;
     s.seed = m_faultSeed;
-    s.supported = m_coreLoaded && m_adm_fault_bus_set;
+    s.supported = m_coreLoaded && HasFaultInjection();
     if (!s.supported)
         return s;
-    AdmBusFault bus[core::kMaxBusFaults];
-    const int nb = m_adm_fault_bus_get(bus, static_cast<int>(core::kMaxBusFaults));
-    for (int i = 0; i < nb && i < static_cast<int>(s.bus.size()); ++i)
+    // The hits are the core's, from the tables as it holds them (F10).
+    std::vector<core::BusFaultRule> bus;
+    std::vector<core::DiskFaultRule> disk;
+    uint64_t seed = 0;
+    ReadCoreFaultTables(bus, disk, seed);
+    for (size_t i = 0; i < bus.size() && i < s.bus.size(); ++i)
         s.bus[i].hits = bus[i].hits;
-    AdmDiskFault disk[core::kMaxDiskFaults];
-    const int nd = m_adm_fault_disk_get(disk, static_cast<int>(core::kMaxDiskFaults));
-    for (int i = 0; i < nd && i < static_cast<int>(s.disk.size()); ++i)
+    for (size_t i = 0; i < disk.size() && i < s.disk.size(); ++i)
         s.disk[i].hits = disk[i].hits;
     uint32_t last[4] = {};
-    m_adm_fault_bus_last(last);
+    size_t got = 0;
+    (void)m_core.SnapshotInto(PKC_SNAP_FAULT_LAST, 0, last, sizeof(last), got);
     s.last = {last[0], last[1], last[2], last[3]};
     return s;
 }
 
+bool AmigaEmulator::ReadCoreFaultTables(std::vector<core::BusFaultRule>& bus,
+                                        std::vector<core::DiskFaultRule>& disk,
+                                        uint64_t& seed) const
+{
+    bus.clear();
+    disk.clear();
+    seed = 0;
+    if (!m_coreLoaded || !HasFaultInjection())
+        return false;
+    std::vector<uint8_t> block;
+    if (!m_core.KnobGetBytes(PKC_KNOB_FAULT_BUS, 0, block))
+        return false;
+    for (size_t at = 0; at + sizeof(AdmBusFault) <= block.size(); at += sizeof(AdmBusFault)) {
+        AdmBusFault r;
+        std::memcpy(&r, block.data() + at, sizeof(r));
+        bus.push_back({r.start, r.end, r.kinds, r.hits});
+    }
+    // The disk block: the seed, then the rules.
+    if (!m_core.KnobGetBytes(PKC_KNOB_FAULT_DISK, 0, block) || block.size() < sizeof(uint64_t))
+        return false;
+    std::memcpy(&seed, block.data(), sizeof(uint64_t));
+    for (size_t at = sizeof(uint64_t); at + sizeof(AdmDiskFault) <= block.size();
+         at += sizeof(AdmDiskFault)) {
+        AdmDiskFault r;
+        std::memcpy(&r, block.data() + at, sizeof(r));
+        disk.push_back({r.drive, static_cast<core::DiskFaultKind>(r.kind), r.rate, r.cylLo, r.cylHi,
+                        r.side, r.hits});
+    }
+    return true;
+}
+
 bool AmigaEmulator::ClearProtections() const
 {
-    if (!m_coreLoaded || !m_adm_protect_clear)
+    if (!m_coreLoaded || !SupportsProtections())
         return false;
-    m_adm_protect_clear();
-    return true;
+    return static_cast<bool>(m_core.KnobSetBytes(PKC_KNOB_PROTECT, 0, nullptr, 0));
 }
 
 bool AmigaEmulator::ReadCIARegisterByte(bool chipB, int reg, uint8_t& out) const
@@ -3456,8 +3002,15 @@ bool AmigaEmulator::GetCIARegisters(core::CIAState& outCIA) const
     if (!m_coreLoaded || !m_gameLoaded)
         return false;
 
-    adm_cia_state_t raw{};
-    m_adm_get_cia_state(&raw);
+    const auto ciaA = m_core.Snapshot<PkcCiaState>(PKC_SNAP_CIA, 0);
+    const auto ciaB = m_core.Snapshot<PkcCiaState>(PKC_SNAP_CIA, 1);
+    if (!ciaA || !ciaB)
+        return false;
+    const struct
+    {
+        const PkcCiaState& a;
+        const PkcCiaState& b;
+    } raw{*ciaA, *ciaB};
 
     outCIA.a.pra = raw.a.pra;
     outCIA.a.prb = raw.a.prb;
@@ -3504,107 +3057,152 @@ static_assert(sizeof(AmigaEmulator::DebugResource) == 56,
 
 int AmigaEmulator::GetDebugResources(DebugResource* out, int max) const
 {
-    if (!m_adm_get_debug_resources || !out || max <= 0)
+    if (!HasSnapshot(PKC_SNAP_DEBUG_RESOURCES) || !out || max <= 0)
         return 0;
-    return m_adm_get_debug_resources(out, max);
+    // A PkcSnapHeader, then as many entries as there is room for.
+    std::vector<uint8_t> buf(sizeof(PkcSnapHeader) +
+                             static_cast<size_t>(max) * sizeof(DebugResource));
+    size_t got = 0;
+    if (!m_core.SnapshotInto(PKC_SNAP_DEBUG_RESOURCES, 0, buf.data(), buf.size(), got))
+        return 0;
+    PkcSnapHeader head{};
+    std::memcpy(&head, buf.data(), sizeof(head));
+    if (head.record_size != sizeof(DebugResource))
+        return 0;
+    const int n = std::min(static_cast<int>(head.count), max);
+    std::memcpy(out, buf.data() + sizeof(head), static_cast<size_t>(n) * sizeof(DebugResource));
+    return n;
 }
 
 uint32_t AmigaEmulator::GetDebugResourceGeneration() const
 {
-    return m_adm_get_debug_resource_generation ? m_adm_get_debug_resource_generation() : 0;
+    if (!HasSnapshot(PKC_SNAP_DEBUG_RESOURCES))
+        return 0;
+    PkcSnapHeader head{}; // the header alone: the generation, no entries
+    size_t got = 0;
+    if (!m_core.SnapshotInto(PKC_SNAP_DEBUG_RESOURCES, 0, &head, sizeof(head), got))
+        return 0;
+    return head.generation;
 }
 
 void AmigaEmulator::ClearDebugResources() const
 {
-    if (m_adm_clear_debug_resources)
-        m_adm_clear_debug_resources();
+    if (HasAction(PKC_ACTION_CLEAR_DEBUG_RESOURCES))
+        (void)m_core.Action(PKC_ACTION_CLEAR_DEBUG_RESOURCES);
 }
 
 int AmigaEmulator::RefreshDebugDraw(core::bartdraw::Snapshot& s) const
 {
-    if (!m_coreLoaded || !m_adm_get_debug_draw)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_DEBUG_DRAW))
         return -1;
-    constexpr int kSize = static_cast<int>(sizeof(core::bartdraw::RawCmd));
-    uint32_t gen = 0, dropped = 0, calls = 0;
-    if (m_adm_get_debug_draw(nullptr, 0, kSize, &gen, &dropped, &calls) < 0)
+    uint64_t cursor = 0; // a read of no records: the generation
+    const auto probe = m_core.StreamRead(PKC_STREAM_DEBUG_DRAW, 0, cursor, nullptr, 0);
+    if (!probe || probe->record_size != sizeof(core::bartdraw::RawCmd))
         return -1; // a core built with another entry layout
-    if (gen == s.generation)
+    if (probe->generation == s.generation)
         return 0;
     s.cmds.resize(core::bartdraw::kMaxCmds);
-    const int n = m_adm_get_debug_draw(s.cmds.data(), core::bartdraw::kMaxCmds, kSize,
-                                       &s.generation, &s.dropped, &s.calls);
-    s.cmds.resize(static_cast<size_t>(std::max(n, 0)));
+    cursor = 0;
+    const auto read =
+        m_core.StreamRead(PKC_STREAM_DEBUG_DRAW, 0, cursor, s.cmds.data(), s.cmds.size());
+    if (read) {
+        s.generation = read->generation;
+        s.dropped = static_cast<uint32_t>(read->lost);
+        s.calls = read->extra;
+    }
+    s.cmds.resize(read ? read->count : 0);
     return 1;
 }
 
 void AmigaEmulator::ClearDebugDraw() const
 {
-    if (m_coreLoaded && m_adm_clear_debug_draw)
-        m_adm_clear_debug_draw();
+    if (m_coreLoaded)
+        ClearStream(PKC_STREAM_DEBUG_DRAW);
 }
 
 // --- Reverse execution (patch 1530) ----------------------------------------------------------
 
 bool AmigaEmulator::IsReverseSupported() const
 {
-    return m_coreLoaded && m_gameLoaded && HasReverse() && m_adm_rev_supported &&
-           m_adm_rev_supported() != 0;
+    if (!m_coreLoaded || !m_gameLoaded || !HasReverse())
+        return false;
+    // The caps are read once, before a machine. The core counts on some CPUs only (the
+    // cycle-exact 68000, 68010 and 68020) and refuses the position on the others; before its
+    // machine is built it can't tell yet.
+    const auto icount = m_core.RevGetIcount();
+    return icount || icount.status() != PKC_E_UNSUPPORTED;
+}
+
+std::string AmigaEmulator::ReverseRefusal() const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !HasReverse())
+        return {};
+    const auto icount = m_core.RevGetIcount();
+    return !icount && icount.status() == PKC_E_UNSUPPORTED ? icount.error() : std::string{};
 }
 
 uint64_t AmigaEmulator::GetReversePosition() const
 {
-    return m_coreLoaded && m_adm_rev_get_icount ? m_adm_rev_get_icount() : 0;
+    if (!m_coreLoaded || !m_coreReverse)
+        return 0;
+    return m_core.RevGetIcount().value_or(0);
 }
 
 void AmigaEmulator::SetReversePosition(uint64_t pos) const
 {
-    if (m_coreLoaded && m_adm_rev_set_icount)
-        m_adm_rev_set_icount(pos);
+    if (m_coreLoaded && m_coreReverse)
+        (void)m_core.RevSetIcount(pos);
 }
 
 bool AmigaEmulator::GetFrameStartPosition(uint64_t& pos) const
 {
-    if (!m_coreLoaded || !m_adm_rev_frame_start_icount || !m_lastRestoreStateFromCapture)
+    if (!m_coreLoaded || !m_lastRestoreStateFromCapture)
         return false;
-    uint64_t seq = 0;
-    const uint64_t at = m_adm_rev_frame_start_icount(&seq);
+    const auto start = m_core.Snapshot<PkcFrameStart>(PKC_SNAP_FRAME_START);
     // The position belongs to one capture; it describes the state handed out only if that
     // state was the same capture.
-    if (seq == 0 || seq != m_lastFrameStartStateSeq)
+    if (!start || start->seq == 0 || start->seq != m_image.lastFrameStartStateSeq)
         return false;
-    pos = at;
+    pos = start->icount;
     return true;
 }
 
 void AmigaEmulator::ArmReverseStop(uint64_t pos) const
 {
-    if (m_coreLoaded && m_adm_rev_arm_stop)
-        m_adm_rev_arm_stop(pos);
+    if (!m_coreLoaded || !HasCondition(PKC_COND_ICOUNT))
+        return;
+    // One at a time: arming again moves it, and a hit not yet taken goes, as the core's did.
+    RemoveStop(m_image.stopIcount);
+    m_image.revStopHit = false;
+    PkcStopCond cond = MakeStopCond(PKC_COND_ICOUNT, PKC_COND_ONE_SHOT);
+    cond.count = pos;
+    if (const auto id = m_core.StopAdd(cond))
+        m_image.stopIcount = *id;
 }
 
 bool AmigaEmulator::TakeReverseStopHit() const
 {
-    if (!m_coreLoaded || !m_adm_rev_get_status || !m_adm_rev_cancel_stop)
+    if (!m_coreLoaded || !HasCondition(PKC_COND_ICOUNT))
         return false;
-    const bool hit = m_adm_rev_get_status() == 2;
-    m_adm_rev_cancel_stop();
+    const bool hit = m_image.revStopHit;
+    m_image.revStopHit = false;
+    RemoveStop(m_image.stopIcount); // not reached: disarmed now
     return hit;
 }
 
 bool AmigaEmulator::GetRecordedPc(uint64_t pos, uint32_t& pc) const
 {
-    return m_coreLoaded && m_adm_rev_ring_pc && m_adm_rev_ring_pc(pos, &pc) != 0;
+    return m_coreLoaded && m_coreReverse && m_core.RevRingPc(pos, pc);
 }
 
 bool AmigaEmulator::FindRecordedPc(uint64_t from, uint64_t lo, const std::vector<uint32_t>& pcs,
                                    uint64_t& found, uint64_t& covered) const
 {
     covered = from;
-    if (!m_coreLoaded || !m_adm_rev_ring_find || pcs.empty())
+    if (!m_coreLoaded || !m_coreReverse || pcs.empty())
         return false;
     uint64_t at = from;
-    const bool hit =
-        m_adm_rev_ring_find(from, lo, pcs.data(), static_cast<int>(pcs.size()), &at) != 0;
+    const bool hit = static_cast<bool>(m_core.RevRingFind(from, lo, pcs.data(), pcs.size(), at));
     if (hit)
         found = at;
     else
@@ -3614,27 +3212,32 @@ bool AmigaEmulator::FindRecordedPc(uint64_t from, uint64_t lo, const std::vector
 
 void AmigaEmulator::SetReverseQuiet(bool quiet) const
 {
-    if (m_coreLoaded && m_adm_rev_set_quiet)
-        m_adm_rev_set_quiet(quiet ? 1 : 0);
+    if (m_coreLoaded && HasKnob(PKC_KNOB_REV_QUIET))
+        (void)m_core.KnobSet(PKC_KNOB_REV_QUIET, 0, quiet ? 1 : 0);
 }
 
 void AmigaEmulator::SetWriteWatch(uint32_t lo, uint32_t hi) const
 {
-    if (m_coreLoaded && m_adm_rev_set_wlog)
-        m_adm_rev_set_wlog(lo, hi);
+    if (!m_coreLoaded || !HasKnob(PKC_KNOB_REV_WLOG))
+        return;
+    PkcAddrRange range{};
+    range.size = sizeof(range);
+    range.lo = lo;
+    range.hi = hi;
+    (void)m_core.KnobSetBlock(PKC_KNOB_REV_WLOG, 0, range);
 }
 
 std::vector<core::WriteRecord> AmigaEmulator::TakeWrites() const
 {
     std::vector<core::WriteRecord> out;
-    if (!m_coreLoaded || !m_adm_rev_get_wlog)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_REV_WRITES))
         return out;
-    constexpr int kMax = 4096; // the core keeps the newest 4096
+    static_assert(sizeof(core::WriteRecord) == 24, "PKC_STREAM_REV_WRITES's record");
+    constexpr size_t kMax = 4096; // the core keeps the newest 4096
     out.resize(kMax);
-    uint32_t total = 0;
-    const int n =
-        m_adm_rev_get_wlog(out.data(), kMax, static_cast<int>(sizeof(core::WriteRecord)), &total);
-    out.resize(static_cast<size_t>(std::max(n, 0)));
+    uint64_t cursor = 0; // from the oldest it still holds
+    const auto read = m_core.StreamRead(PKC_STREAM_REV_WRITES, 0, cursor, out.data(), kMax);
+    out.resize(read ? read->count : 0);
     return out;
 }
 
@@ -3650,16 +3253,16 @@ const core::CrassProfileStats& AmigaEmulator::GetCrassProfileStats() const
     m_crassProfileRun = m_totalRunCount;
     m_crassProfile = core::CrassProfileStats{};
 
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_debug_resources)
+    if (!m_coreLoaded || !m_gameLoaded || !HasSnapshot(PKC_SNAP_DEBUG_RESOURCES))
         return m_crassProfile;
 
     // Re-scan the registry only when it has actually changed. The generation also moves on the
     // clear a program load performs, so a stale address from the previous program is dropped
     // rather than followed into whatever now occupies that memory.
     const uint32_t gen = GetDebugResourceGeneration();
-    if (!m_crassProfileResourceGenValid || gen != m_crassProfileResourceGen) {
-        m_crassProfileResourceGen = gen;
-        m_crassProfileResourceGenValid = true;
+    if (!m_image.crassProfileResourceGenValid || gen != m_image.crassProfileResourceGen) {
+        m_image.crassProfileResourceGen = gen;
+        m_image.crassProfileResourceGenValid = true;
         m_crassProfileAddr = 0;
         std::vector<DebugResource> resources(kMaxDebugResources);
         const int count = GetDebugResources(resources.data(), kMaxDebugResources);
@@ -3719,11 +3322,11 @@ const core::ExocetBlockState& AmigaEmulator::GetExocetBlock() const
 
     // The registry moves on every clear a program load performs, so an address from the
     // previous program is dropped rather than followed into whatever holds that memory now.
-    if (m_adm_get_debug_resources) {
+    if (HasSnapshot(PKC_SNAP_DEBUG_RESOURCES)) {
         const uint32_t gen = GetDebugResourceGeneration();
-        if (!m_exocetResourceGenValid || gen != m_exocetResourceGen) {
-            m_exocetResourceGen = gen;
-            m_exocetResourceGenValid = true;
+        if (!m_image.exocetResourceGenValid || gen != m_image.exocetResourceGen) {
+            m_image.exocetResourceGen = gen;
+            m_image.exocetResourceGenValid = true;
             m_exocetBlockAddr = 0;
             std::vector<DebugResource> resources(kMaxDebugResources);
             const int count = GetDebugResources(resources.data(), kMaxDebugResources);
@@ -3875,8 +3478,8 @@ void AmigaEmulator::SetBartmanDebugSupport(bool enabled)
     if (m_bartmanDebugEnabled != enabled)
         ResetDemoPerformance();
     m_bartmanDebugEnabled = enabled;
-    if (m_adm_set_force_boot_rom)
-        m_adm_set_force_boot_rom(enabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_FORCE_BOOT_ROM))
+        (void)m_core.KnobSet(PKC_KNOB_FORCE_BOOT_ROM, 0, enabled ? 1 : 0);
 }
 
 bool AmigaEmulator::GetDebugGateInfo(DebugGateInfo& out) const
@@ -3884,30 +3487,37 @@ bool AmigaEmulator::GetDebugGateInfo(DebugGateInfo& out) const
     // The export reads the gate's opcode out of Amiga memory, which only exists once a machine has
     // been built: a core that is loaded but never ran (Preferences or the setup wizard load one to
     // identify ROMs) crashed in memory_get_word with the Bartman window open.
-    if (!m_adm_get_debug_gate_info || !m_coreLoaded || !m_gameLoaded)
+    if (!HasSnapshot(PKC_SNAP_DEBUG_GATE) || !m_coreLoaded || !m_gameLoaded)
         return false;
-    m_adm_get_debug_gate_info(&out.gateAddr, &out.opcode, &out.bootRomType, &out.force);
+    const auto gate = m_core.Snapshot<PkcDebugGate>(PKC_SNAP_DEBUG_GATE);
+    if (!gate)
+        return false;
+    out.gateAddr = gate->gate_addr;
+    out.opcode = gate->opcode;
+    out.bootRomType = gate->boot_rom_type;
+    out.force = gate->force;
     return true;
 }
 
 std::vector<std::string> AmigaEmulator::GetMissingBartmanSymbols() const
 {
     std::vector<std::string> missing;
-    if (!m_adm_get_debug_resources)
+    if (!HasSnapshot(PKC_SNAP_DEBUG_RESOURCES)) {
         missing.emplace_back("adm_get_debug_resources");
-    if (!m_adm_get_debug_resource_generation)
         missing.emplace_back("adm_get_debug_resource_generation");
-    if (!m_adm_clear_debug_resources)
+    }
+    if (!HasAction(PKC_ACTION_CLEAR_DEBUG_RESOURCES))
         missing.emplace_back("adm_clear_debug_resources");
-    if (!m_adm_set_force_boot_rom)
+    if (!HasKnob(PKC_KNOB_FORCE_BOOT_ROM))
         missing.emplace_back("adm_set_force_boot_rom");
-    if (!m_adm_get_debug_gate_info)
+    if (!HasSnapshot(PKC_SNAP_DEBUG_GATE))
         missing.emplace_back("adm_get_debug_gate_info");
     return missing;
 }
 
 void AmigaEmulator::SetSystemDirectory(const std::string& path)
 {
+    // The core takes the folders at create(), so a change reaches it at the next load.
     m_systemDir = path;
 
     // PuAE keys content-specific configuration and redirected floppy writes by the
@@ -3926,7 +3536,7 @@ void AmigaEmulator::SetSystemDirectory(const std::string& path)
         const auto nonce = std::chrono::system_clock::now().time_since_epoch().count();
         for (int attempt = 0; attempt < 4; ++attempt) {
             const auto candidate =
-                tempDirectory / ("adm_puae_session_" + std::to_string(nonce) + "_" +
+                tempDirectory / ("peekaboo_session_" + std::to_string(nonce) + "_" +
                                  std::to_string(m_instanceId) + "_" + std::to_string(attempt));
             ec.clear();
             if (std::filesystem::create_directory(candidate, ec)) {
@@ -3940,10 +3550,9 @@ void AmigaEmulator::SetSystemDirectory(const std::string& path)
     }
 
     // Falling back keeps the emulator usable on systems whose temp directory is
-    // unavailable, although PuAE write redirects will once again be persistent.
+    // unavailable, although the core's write redirects will once again be persistent.
     m_saveDir = path;
-    core::Logger::Warn("Emulator: could not create an isolated PuAE save directory; using '{}'",
-                       path);
+    core::Logger::Warn("Emulator: could not create an isolated save directory; using '{}'", path);
 }
 
 void AmigaEmulator::SetModel(AmigaModel model)
@@ -4019,7 +3628,7 @@ bool AmigaEmulator::SelectModelPreset(AmigaModel model)
 
     m_currentModel = model;
 
-    // A legacy saved puae_model value would otherwise take priority in EnvironmentCallback.
+    // A legacy saved puae_model value would otherwise take priority in the core's answers.
     m_userVariables.erase("puae_model");
     m_userVariables.erase("puae_chip_memory");
     m_userVariables.erase("puae_slow_memory");
@@ -4060,20 +3669,209 @@ void AmigaEmulator::SetDriveEnabled(int drive, bool enabled)
         m_driveEnabled[drive] = enabled;
 }
 
-void AmigaEmulator::PutDriveEnv() const
+std::string AmigaEmulator::NativeMachineText(const char* contentPath) const
 {
-    for (int i = 0; i < 4; i++) {
-        const std::string enabledName = "ADM_DRIVE" + std::to_string(i) + "_ENABLED";
-        const std::string typeName = "ADM_DRIVE" + std::to_string(i) + "_TYPE";
-        const std::string type = std::to_string(GetEffectiveFloppyDriveType(i));
-#ifdef _WIN32
-        _putenv_s(enabledName.c_str(), m_driveEnabled[i] ? "1" : "0");
-        _putenv_s(typeName.c_str(), type.c_str());
-#else
-        setenv(enabledName.c_str(), m_driveEnabled[i] ? "1" : "0", 1);
-        setenv(typeName.c_str(), type.c_str(), 1);
-#endif
+    const auto& info = GetAmigaModelInfo(m_currentModel);
+    pkc::NativeMachine machine;
+    machine.modelId = info.id;
+    // A model without a row in the native table boots as WinUAE's default machine (a 68000 A500)
+    // whatever its Kickstart needs: CD32FR did, until 21 Dec 2026.
+    if (pkc::NativeKickstartName(info.id).empty())
+        core::Logger::Error("Emulator: the native core has no machine for model {}; WinUAE's "
+                            "default A500 is built instead",
+                            info.id);
+    // The preset's ROM (or the user's), in the ROM folder; none found, the core's own.
+    std::string rom = ResolveCoreVariable("puae_kickstart");
+    if (rom.empty() || rom == "auto")
+        rom = std::string(pkc::NativeKickstartName(info.id));
+    if (!rom.empty()) {
+        std::filesystem::path path = std::filesystem::u8path(rom);
+        if (path.is_relative())
+            path = std::filesystem::u8path(m_systemDir) / path;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec))
+            machine.kickstartPath = path.string();
+        else
+            core::Logger::Warn("Emulator: no Kickstart at {}; the core boots its own ROM",
+                               path.string());
     }
+    // A CD32's or CDTV's extended ROM, under any of the names PuAE found it by, unless the
+    // Kickstart is the 1 MB CD32 dump that holds both; and its NVRAM in the save folder.
+    // Every CD machine (CD32, CD32FR, CDTV) by MachineRoms' list, not by name here.
+    const bool cdtv = info.id == std::string_view("CDTV");
+    if (core::MachineRoms::IsCdMachine(info.id) && !machine.kickstartPath.empty()) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(machine.kickstartPath, ec);
+        if (cdtv || (!ec && size <= 512u * 1024u + 11u)) {
+            for (const auto& requirement : core::MachineRoms::ExtraRequirements(info.id)) {
+                if (requirement.role != "extended ROM")
+                    continue;
+                for (const auto& name : requirement.names) {
+                    const auto candidate =
+                        std::filesystem::u8path(m_systemDir) / std::filesystem::u8path(name);
+                    if (std::filesystem::is_regular_file(candidate, ec)) {
+                        machine.extendedRomPath = candidate.string();
+                        break;
+                    }
+                }
+            }
+            if (machine.extendedRomPath.empty())
+                core::Logger::Warn("Emulator: no {} extended ROM in {}", info.id, m_systemDir);
+        }
+        if (!m_saveDir.empty())
+            machine.flashPath = NvramPath(std::filesystem::u8path(m_saveDir), cdtv).string();
+    }
+    // The MMU (core-api.md F52 (c)): only an explicit "full" or "ec". PuAE's "auto" (the CPU's
+    // own MMU) stays none on the fork, so the A4030 and A4040 keep the loops it is checked on.
+    if (const std::string mmu = ResolveCoreVariable("puae_mmu_model"); mmu == "full" || mmu == "ec")
+        machine.mmuModel = mmu;
+    // The chipset revisions (PuAE's 1190): any value but auto, by the option's own name, which is
+    // WinUAE's.
+    const auto revision = [&](const char* key, std::string& out) {
+        if (const std::string value = ResolveCoreVariable(key); !value.empty() && value != "auto")
+            out = value;
+    };
+    revision("puae_chipset", machine.chipset);
+    revision("puae_chipset_compatible", machine.chipsetCompatible);
+    revision("puae_agnus_model", machine.agnusModel);
+    revision("puae_agnus_size", machine.agnusSize);
+    revision("puae_denise_model", machine.deniseModel);
+    // The CPU's emulation (PuAE's rows for normal, compatible and memory; "exact", the default,
+    // keeps the model row's).
+    if (const std::string cpu = ResolveCoreVariable("puae_cpu_compatibility");
+        cpu == "normal" || cpu == "compatible" || cpu == "memory")
+        machine.cpuCompatibility = cpu;
+    // The network (PuAE's 1230/1240), where the core has it.
+    machine.bsdsocket = (m_coreFeatures & PKC_FEATURE_BSDSOCKET) != 0 &&
+                        ResolveCoreVariable("puae_bsdsocket") == "enabled";
+    if ((m_coreFeatures & PKC_FEATURE_A2065) != 0) {
+        if (const std::string card = ResolveCoreVariable("puae_a2065");
+            card == "slirp" || card == "slirp_inbound")
+            machine.a2065 = card;
+        machine.sana2 = ResolveCoreVariable("puae_sana2") == "enabled";
+    }
+    // Zorro III Fast RAM, as PuAE writes it: any value but auto (0 too) with the CPU off 24-bit
+    // addressing.
+    if (const std::string z3 = ResolveCoreVariable("puae_z3mem_size"); !z3.empty() && z3 != "auto")
+        machine.z3Memory = z3;
+    // The RTG board (PuAE's 1730): uaegfx or an emulated card, by the names WinUAE's own rows
+    // take; 0 MB is none. The A4040RTG preset sets 8 MB of uaegfx on Zorro III.
+    const std::string rtgSize = ResolveCoreVariable("puae_gfxcard_size");
+    if (!rtgSize.empty() && rtgSize != "auto" && rtgSize != "0") {
+        machine.rtgSize = rtgSize;
+        machine.rtgType = ResolveCoreVariable("puae_gfxcard_type");
+    }
+    // The extended ROM the user chose (Preferences, System > Extended ROM; PuAE's 1290), on any
+    // model, in place of the model's own: a path as it is, a name in the ROM folder. "auto"
+    // leaves the model's.
+    const std::string extendedRom = ResolveCoreVariable("puae_kickstart_ext");
+    if (!extendedRom.empty() && extendedRom != "auto") {
+        std::filesystem::path path = std::filesystem::u8path(extendedRom);
+        if (path.is_relative())
+            path = std::filesystem::u8path(m_systemDir) / path;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec))
+            machine.extendedRomPath = path.string();
+        else
+            core::Logger::Warn("Emulator: no extended ROM at {}", path.string());
+    }
+    const auto memory = [this](const char* key) {
+        const std::string value = ResolveCoreVariable(key);
+        return value == "auto" ? std::string{} : value;
+    };
+    // The freezer cartridge, as PuAE's own lines for it (patch 1600): the built-in Action
+    // Replay 5 is its ROM image given as a file; a missing image is no cartridge
+    // (FreezeCartridge says why).
+    const std::string cartridge = ResolveCoreVariable("puae_cartridge");
+    if (cartridge == "hrtmon") {
+        machine.cartridge = "hrtmon";
+    } else if (cartridge == "ar5") {
+        machine.cartridge = BuiltinCartridgeRomPath();
+    } else if (cartridge == "file") {
+        const std::string file = ResolveCoreVariable("puae_cartridge_file");
+        if (!file.empty() && file != "none")
+            machine.cartridge = file;
+    }
+    machine.chipMemory = memory("puae_chipmem_size");
+    machine.slowMemory = memory("puae_bogomem_size");
+    machine.fastMemory = memory("puae_fastmem_size");
+    machine.picture = NativePictureFromOptions();
+    for (int i = 0; i < 4; i++)
+        machine.floppyTypes[static_cast<size_t>(i)] =
+            m_driveEnabled[i] ? GetEffectiveFloppyDriveType(i) : -1;
+    if (contentPath && pkc::IsFloppyImagePath(contentPath)) {
+        machine.df0 = contentPath;
+    } else if (contentPath && pkc::IsUaeConfigPath(contentPath)) {
+        // The .uae HostMountService wrote (hard drives, host directories, a CD image) or the
+        // user's own: its hardware lines, before the machine's, which win (Q6).
+        std::ifstream in(std::filesystem::u8path(contentPath), std::ios::binary);
+        if (in) {
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                machine.uaeText += line + "\n";
+            }
+        } else {
+            core::Logger::Warn("Emulator: can't read {} for the native core", contentPath);
+        }
+    } else if (contentPath) {
+        core::Logger::Warn("Emulator: a native core boots floppies and .uae files only so far, "
+                           "not {}",
+                           contentPath);
+    }
+    std::string unmapped;
+    std::string text = pkc::NativeMachineLines(machine, &unmapped);
+    if (!unmapped.empty())
+        core::Logger::Warn("Emulator: no .uae row for {}; the core's defaults stand", unmapped);
+    return text;
+}
+
+bool AmigaEmulator::ConfigureMachine(const char* contentPath)
+{
+    // The machine as .uae lines (NativeMachine.h), from the options as the host has them now,
+    // the drives, and what to boot. The core never sees the puae_* keys themselves (F21).
+    m_nativePictureSent = pkc::NativePictureKeys(NativePictureFromOptions());
+    m_cartridgeAtStart = ResolveCoreVariable("puae_cartridge"); // the machine's at power-on
+    if (m_cartridgeAtStart == "ar5" && BuiltinCartridgeRomPath().empty())
+        core::Logger::Warn("Freezer cartridge: the built-in Action Replay 5 ROM "
+                           "(assets/cartridges/action-replay-5.rom) is missing; "
+                           "starting with no cartridge");
+    std::string text = NativeMachineText(contentPath);
+    for (int i = 0; i < 4; i++) {
+        const std::string drive = "peekaboo.drive." + std::to_string(i);
+        text += drive + ".enabled=" + (m_driveEnabled[i] ? "1" : "0") + "\n";
+        text += drive + ".type=" + std::to_string(GetEffectiveFloppyDriveType(i)) + "\n";
+    }
+    const pkc::Status status = m_core.Configure(text);
+    m_startError.clear();
+    if (!status) {
+        core::Logger::Warn("Emulator: configure: {}", status.error());
+        m_startError = "the core refused the machine: " + status.error();
+    }
+    if (status && m_nativePcmcia.kind != 0 && HasMediaSlot(PKC_MEDIA_PCMCIA))
+        (void)m_core.MediaInsert(PKC_MEDIA_PCMCIA, m_nativePcmcia.path.c_str(),
+                                 m_nativePcmcia.readOnly ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u,
+                                 m_nativePcmcia.kind);
+    return status.has_value();
+}
+
+void AmigaEmulator::ApplyCoreAvInfo()
+{
+    const auto av = m_core.GetAvInfo();
+    if (!av)
+        return;
+    m_maxWidth = av->max_width;
+    m_maxHeight = av->max_height;
+    if (av->aspect > 0.0f)
+        m_aspectRatio = m_fullFrameAspect = av->aspect;
+    m_geometryPictureW = m_geometryPictureH = 0; // a new machine: no picture announced yet
+    if (av->fps > 0.0)
+        m_targetFps = av->fps;
+    m_refreshHz = m_refreshHzLogged = m_targetFps; // a new machine: no frame has run yet
+    m_frameCckSeen = 0;
+    if (av->sample_rate > 0.0)
+        m_coreSampleRate = av->sample_rate;
 }
 
 bool AmigaEmulator::IsHdFloppyImage(const std::vector<uint8_t>& data, const std::string& fileExt)
@@ -4105,15 +3903,17 @@ int AmigaEmulator::GetEffectiveFloppyDriveType(int drive) const
 
 int AmigaEmulator::GetMachineFloppyDriveType(int drive) const
 {
-    if (!m_adm_get_drive_type || !m_gameLoaded || drive < 0 || drive > 3)
+    if (!m_coreDriveTypes || !m_gameLoaded || drive < 0 || drive > 3)
         return -1;
-    return m_adm_get_drive_type(drive);
+    const auto state = m_core.Snapshot<PkcDriveState>(PKC_SNAP_DRIVE, static_cast<uint32_t>(drive));
+    return state && state->present ? static_cast<int>(state->type) : -1;
 }
 
 void AmigaEmulator::ApplyFloppyDriveType(int drive) const
 {
-    if (m_adm_set_drive_type && m_gameLoaded && drive >= 0 && drive <= 3)
-        m_adm_set_drive_type(drive, GetEffectiveFloppyDriveType(drive));
+    if (m_coreDriveTypes && m_gameLoaded && drive >= 0 && drive <= 3)
+        (void)m_core.ApplyConfig("peekaboo.drive." + std::to_string(drive) + ".type=" +
+                                 std::to_string(GetEffectiveFloppyDriveType(drive)) + "\n");
 }
 
 float AmigaEmulator::VolumeGain() const
@@ -4143,9 +3943,8 @@ void AmigaEmulator::SetFloppySoundVolume(int percent)
     if (percent > 0)
         m_floppySoundVolume = percent;
 
-    // A user variable rather than a core one. PreferencesView pushes its whole page into the user
-    // map and that map outranks m_coreVariables in EnvironmentCallback, so a core-side write here
-    // would be silently outvoted by the last Apply.
+    // A user variable: PreferencesView pushes its whole page into the user map, which the
+    // machine's options are read from.
     m_userVariables["puae_floppy_sound"] = std::to_string(100 - percent);
     // The only sample set guaranteed to exist is the one compiled into the core. Any other value
     // sends PuAE hunting for drive_click_<name>.wav under <system>/uae_data, and a miss doesn't
@@ -4203,12 +4002,6 @@ AmigaEmulator::VideoResolution AmigaEmulator::GetVideoResolution() const
 
 std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
 {
-    // The light pen's activation nudge (InputStateCallback) is one mouse step, which must move
-    // the pen by exactly core::kPenNudgeLead pixels: the mouse speed stays at 100% while a pen
-    // or gun is plugged in. There is no Amiga mouse to speed up then - the mouse is the pen.
-    if (key == "puae_mouse_speed" && HasLightPen())
-        return "100";
-
     // 0. This session's override (MCP set_core_option) beats even the user's setting.
     if (auto it = m_sessionVariables.find(key); it != m_sessionVariables.end())
         return it->second;
@@ -4216,27 +4009,6 @@ std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
     // 1. A user override beats everything else.
     if (auto it = m_userVariables.find(key); it != m_userVariables.end())
         return it->second;
-
-    // 2. Values derived from the selected machine or the attached controller. Guarded by the
-    //    same predicate SET_VARIABLES uses, so the two cannot disagree about the membership.
-    if (IsMachineDerivedVariable(key)) {
-        const auto& info = GetAmigaModelInfo(m_currentModel);
-        if (key == "puae_model")
-            return info.coreId;
-        // Legacy option names. The current core declares none of these three - it reads
-        // puae_chipmem_size and friends, which SelectModelPreset() writes as user variables -
-        // but an older core still understands them and answering costs nothing.
-        if (key == "puae_chip_memory")
-            return info.chipMemory;
-        if (key == "puae_slow_memory")
-            return info.slowMemory;
-        if (key == "puae_fast_memory")
-            return info.fastMemory;
-        // Joystick port type - tells PuAE what controller is on port 0.
-        if (key == "puae_joyport" || key == "puae_joyport_type")
-            return m_controllerType == ControllerType::CD32Controller ? "cd32pad" : "joystick";
-        return "disabled"; // puae_cd32pad_options, puae_retropad_options
-    }
 
     // 2b. The analog stick mouse, from the input configuration.
     if (std::string v = core::AnalogMouseCoreValue(m_inputConfig.analogMouse, key); !v.empty())
@@ -4247,27 +4019,7 @@ std::string AmigaEmulator::ResolveCoreVariable(const std::string& key) const
     if (const auto def = core::EmulatorOptionDefault(key); !def.empty())
         return std::string(def);
 
-    // 4. Whatever the core declared for itself in SET_VARIABLES.
-    if (auto it = m_coreVariables.find(key); it != m_coreVariables.end())
-        return it->second;
-
     return {};
-}
-
-std::string AmigaEmulator::AnswerCoreVariable(const std::string& key) const
-{
-    // The built-in Action Replay 5 is Peekaboo's choice, not the core's: the core plugs in an
-    // Action Replay from a ROM image file, so that is what it is told, with the shipped image.
-    // A missing image is "none", the core's word for no image, and the machine starts with no
-    // cartridge (FreezeCartridge says why).
-    if ((key == "puae_cartridge" || key == "puae_cartridge_file") &&
-        ResolveCoreVariable("puae_cartridge") == "ar5") {
-        if (key == "puae_cartridge")
-            return "file";
-        const std::string rom = BuiltinCartridgeRomPath();
-        return rom.empty() ? "none" : rom;
-    }
-    return ResolveCoreVariable(key);
 }
 
 void AmigaEmulator::SetUserVariable(const std::string& key, const std::string& value)
@@ -4303,330 +4055,291 @@ void AmigaEmulator::ClearAllUserVariables()
     m_variablesUpdated = true;
 }
 
-void AmigaEmulator::LedStateCallback(int led, int state)
+bool AmigaEmulator::CreateCore()
 {
-    if (!s_instance)
-        return;
-    // LED 0 = power (not functional — PuAE's gui_led() is a stub in libretro builds)
-    // LED 1 = DF0 drive activity
-    if (led == 1) {
-        s_instance->m_driveLedState = (state != 0);
-        if (state != 0)
-            s_instance->m_driveActiveLatch = true;
+    PkcHost host{};
+    host.size = sizeof(host);
+    host.log = &CoreHostLog;
+    host.system_dir = m_systemDir.c_str();
+    host.save_dir = m_saveDir.c_str();
+
+    // The core's ABI is checked here as well as in VerifyCore: LoadCore's callers don't all
+    // verify first.
+    const std::string problem = pkc::CheckCoreLibrary(m_libHandle, pkc::CoreKind::Native);
+    if (!problem.empty()) {
+        core::Logger::Error("Emulator: core {} can't be used: {}", m_corePath, problem);
+        return false;
     }
-    // Libretro LED 7 is PuAE's aggregate hard-drive indicator. Older cores only expose this;
-    // newer cores additionally provide adm_drain_hd_activity() for per-filesystem units.
-    if (led == 7 && state != 0) {
-        const int status = state == 2 ? 2 : 1;
-        s_instance->m_aggregateHdActivityLatch =
-            std::max(s_instance->m_aggregateHdActivityLatch, status);
-        ++s_instance->m_aggregateHdActivityCount;
+    pkc::MadeCore made;
+    std::string makeError;
+    if (pkc::MakeCore(m_libHandle, pkc::CoreKind::Native, &host, made, &makeError) != PKC_OK) {
+        core::Logger::Error("Emulator: Failed to load required symbols from core ({}).", makeError);
+        return false;
+    }
+    const PkcApi* api = made.api;
+    PkcCore* handle = made.core;
+    m_core = pkc::Core(api, handle);
+    ++m_coreImageGeneration; // a new image: none of the last one's stops, its ids from 1 again
+    // A core without the frame-start capture says so whatever the machine; one with it has
+    // nothing to give before a machine exists (PKC_E_STATE / PKC_E_NOT_FOUND).
+    {
+        std::vector<uint8_t> probe;
+        m_coreHasFrameStartState =
+            m_core.SnapshotBytes(PKC_SNAP_FRAME_START_STATE, 0, probe).status() !=
+            PKC_E_UNSUPPORTED;
+    }
+    if (const auto caps = m_core.GetCaps()) {
+        m_coreCanRedraw = (caps->flags & PKC_CAP_REDRAW) != 0;
+        m_coreReconfigure = (caps->flags & PKC_CAP_RECONFIGURE) != 0;
+        m_condMask = caps->cond_mask;
+        m_mediaMask = caps->media_mask;
+        m_coreMediaFlags = (caps->flags & PKC_CAP_MEDIA_FLAGS) != 0;
+        m_coreDriveTypes = (caps->flags & PKC_CAP_DRIVE_TYPES) != 0;
+        m_coreDriveBridges = (caps->flags & PKC_CAP_DRIVE_BRIDGES) != 0;
+        m_coreHostPorts = (caps->flags & PKC_CAP_HOST_PORTS) != 0;
+        m_coreHdActivity = ((caps->event_mask >> PKC_EVENT_HD_ACTIVITY) & 1u) != 0;
+        m_coreMidi = (caps->flags & PKC_CAP_MIDI) != 0;
+        m_coreBlitData = (caps->flags & PKC_CAP_BLIT_DATA) != 0;
+        m_coreDebugCommand = (caps->flags & PKC_CAP_DEBUG_COMMAND) != 0;
+        m_coreAssemble = (caps->flags & PKC_CAP_ASSEMBLE) != 0;
+        m_coreStepOver = (caps->flags & PKC_CAP_STEP_OVER) != 0;
+        m_coreReverse = (caps->flags & PKC_CAP_REVERSE) != 0;
+        m_coreClipboard = (caps->flags & PKC_CAP_CLIPBOARD) != 0;
+        m_coreClipboardIff = (caps->flags & PKC_CAP_CLIPBOARD_IFF) != 0;
+        m_coreCputest = (caps->flags & PKC_CAP_CPUTEST) != 0;
+        m_coreFeatures = caps->features;
+        m_coreIdentifyRom = (caps->flags & PKC_CAP_IDENTIFY_ROM) != 0;
+        // ExtractArchive reads this off the UI thread, but only once LoadCore has unblocked it.
+        m_coreExtractArchive = (caps->flags & PKC_CAP_EXTRACT_ARCHIVE) != 0;
+        m_snapshotMask = caps->snapshot_mask;
+        m_actionMask = caps->action_mask;
+        m_knobMask = caps->knob_mask;
+        m_streamMask = caps->stream_mask;
+        m_inputMask = caps->input_mask;
+    }
+
+    // No init step: create() made the core, configure() builds the machine.
+    return true;
+}
+
+void AmigaEmulator::NativeStickMouse(int32_t dx[2], int32_t dy[2])
+{
+    // libretro-mapper.c: with an analog joystick in either port the left sticks are the pots';
+    // otherwise puae_analogmouse left / both moves the mouse with them, and right / both with
+    // the right sticks, whatever is in the ports. Libretro port j's sticks (the Amiga's port
+    // 1 - j) move mouse j, the Amiga's port j - except port 0's while an analog joystick is in
+    // it (retro_mouse_port_taken).
+    const core::AnalogMouseConfig& cfg = m_inputConfig.analogMouse;
+    const bool anyAnalog = m_inputConfig.portDevices[0] == core::PortDevice::Analog ||
+                           m_inputConfig.portDevices[1] == core::PortDevice::Analog;
+    const bool left = !anyAnalog && (cfg.stick == core::AnalogMouseStick::Left ||
+                                     cfg.stick == core::AnalogMouseStick::Both);
+    const bool right =
+        cfg.stick == core::AnalogMouseStick::Right || cfg.stick == core::AnalogMouseStick::Both;
+    const int deadzone = core::SnapAnalogDeadzone(cfg.deadzone);
+    // The speeds as PuAE reads them: atof of the option's text.
+    const auto speed = [&](const char* key) {
+        return static_cast<float>(std::atof(core::AnalogMouseCoreValue(cfg, key).c_str()));
+    };
+    const float speeds[2] = {speed("puae_analogmouse_speed"),
+                             speed("puae_analogmouse_speed_right")};
+    for (int mouse = 0; mouse < 2; ++mouse) {
+        dx[mouse] = dy[mouse] = 0;
+        const int sticksPort = 1 - mouse; // libretro pad `mouse` is the Amiga's port 1 - mouse
+        for (int stick = 0; stick < 2; ++stick) {
+            if (!(stick == 0 ? left : right))
+                continue;
+            const core::MouseStep step = core::PuaeAnalogMouse(
+                GetAnalogAxis(sticksPort, stick * 2), GetAnalogAxis(sticksPort, stick * 2 + 1),
+                deadzone, speeds[stick], m_stickMouseRemainder[mouse][stick]);
+            dx[mouse] += step.dx;
+            dy[mouse] += step.dy;
+        }
+    }
+    if (m_inputConfig.portDevices[0] == core::PortDevice::Analog)
+        dx[0] = dy[0] = 0;
+}
+
+pkc::NativePicture AmigaEmulator::NativePictureFromOptions() const
+{
+    pkc::NativePicture picture;
+    picture.resolution = ResolveCoreVariable("puae_video_resolution");
+    picture.vresolution = ResolveCoreVariable("puae_video_vresolution");
+    picture.crop = ResolveCoreVariable("puae_crop");
+    picture.cropMode = ResolveCoreVariable("puae_crop_mode");
+    picture.cropDelay = ResolveCoreVariable("puae_crop_delay");
+    picture.horizontalPos = ResolveCoreVariable("puae_horizontal_pos");
+    picture.verticalPos = ResolveCoreVariable("puae_vertical_pos");
+    return picture;
+}
+
+void AmigaEmulator::PushCoreOptionsIfChanged()
+{
+    if (!m_variablesUpdated || !m_core)
+        return;
+    m_variablesUpdated = false;
+    // The core is given .uae lines at configure, and while it runs only what changes the
+    // picture (crop, position, the auto resolutions).
+    const std::string keys = pkc::NativePictureKeys(NativePictureFromOptions());
+    if (keys == m_nativePictureSent)
+        return;
+    const auto applied = m_core.ApplyConfig(keys);
+    if (!applied)
+        core::Logger::Warn("Emulator: picture options: {}", applied.error());
+    else
+        m_nativePictureSent = keys;
+}
+
+void AmigaEmulator::DrainCoreEvents()
+{
+    // "Any drive" is PuAE's own lamp 1, which is exactly DF0-DF3 together: it changes, at most
+    // once a run, when they do between two polls. So the four are taken whole first and
+    // compared after, never one event at a time (DF0 going off as DF1 comes on is no change).
+    const auto anyFloppy = [this] {
+        return m_image.floppyLamp[0] || m_image.floppyLamp[1] || m_image.floppyLamp[2] ||
+               m_image.floppyLamp[3];
+    };
+    const bool floppyWas = anyFloppy();
+    PkcEvent events[32];
+    for (;;) {
+        const size_t n = m_core.PollEvents(events);
+        for (size_t i = 0; i < n; ++i) {
+            const PkcEvent& e = events[i];
+            if (e.kind == PKC_EVENT_LED) {
+                if (e.index >= PKC_LED_DF0 && e.index < PKC_LED_DF0 + 4) {
+                    m_image.floppyLamp[e.index - PKC_LED_DF0] = e.value != 0;
+                } else if (e.index == PKC_LED_HD && e.value != 0) {
+                    // The aggregate hard-drive lamp; a core with PKC_EVENT_HD_ACTIVITY also
+                    // reports each filesystem unit.
+                    const int status = e.value == 2 ? 2 : 1;
+                    m_aggregateHdActivityLatch = std::max(m_aggregateHdActivityLatch, status);
+                    ++m_aggregateHdActivityCount;
+                }
+            } else if (e.kind == PKC_EVENT_HD_ACTIVITY) {
+                // One filesystem unit's reads or writes since the last poll (group 3d).
+                m_hostMountService.RecordActivity(static_cast<int>(e.index), e.value,
+                                                  static_cast<uint32_t>(e.x));
+            } else if (e.kind == PKC_EVENT_GEOMETRY) {
+                // The picture's new shape; UpdatePictureAspect turns it into the aspect.
+                m_geometryPictureW = static_cast<unsigned>(e.x);
+                m_geometryPictureH = static_cast<unsigned>(e.y);
+            }
+        }
+        if (n < std::size(events))
+            break;
+    }
+    UpdatePictureAspect();
+    const bool floppyNow = anyFloppy();
+    if (floppyNow != floppyWas) {
+        m_driveLedState = floppyNow;
+        if (floppyNow)
+            m_driveActiveLatch = true;
+    }
+}
+
+// The frame's size already arrives with every get_frame; what would be lost is the shape, and a
+// cropped picture drawn at the whole frame's aspect is stretched (a 320x240 crop of a 360x287
+// frame by 6%).
+//
+// The core's own aspect_ratio is NOT taken: at load it reported the frame with square lores
+// pixels (720/574 for PAL), and that is what the window has always drawn, while every later
+// announcement carries the 26:25 PAL pixel - 4% wider. Adopting it would change every uncropped
+// PAL picture. So the start-up aspect is scaled by the picture's shape against the whole frame's:
+// 1 with no crop, whatever the resolution.
+//
+// Worked out after every drain, from the last announced picture and the frame's size now. Only
+// when the event came, it took a frame's size that had not caught up: the CD32's boot screen
+// going laced announced 1440x574 while the frame was still 1440x287, and the picture was drawn
+// at half its width from then on.
+void AmigaEmulator::UpdatePictureAspect()
+{
+    const unsigned w = m_geometryPictureW;
+    const unsigned h = m_geometryPictureH;
+    const float full = m_fullFrameAspect;
+    if (full <= 0.0f || w == 0 || h == 0)
+        return;
+    const DisplayGeometry frame = GetDisplayGeometry();
+    if (frame.fullW <= 0 || frame.fullH <= 0)
+        return;
+    const float aspect = full * (static_cast<float>(w) / static_cast<float>(h)) /
+                         (static_cast<float>(frame.fullW) / static_cast<float>(frame.fullH));
+    if (aspect != m_aspectRatio) {
+        core::Logger::Debug("Emulator: picture {}x{} of {}x{}, aspect {:.4f} (was {:.4f})", w, h,
+                            frame.fullW, frame.fullH, aspect, m_aspectRatio);
+        m_aspectRatio = aspect;
     }
 }
 
 void AmigaEmulator::PollHostMountActivity()
 {
-    if (m_adm_drain_hd_activity) {
-        struct WireEvent
-        {
-            int unit;
-            int status;
-            uint32_t count;
-        };
-        WireEvent events[32]{};
-        const int count = std::clamp(m_adm_drain_hd_activity(events, 32), 0, 32);
-        for (int index = 0; index < count; ++index)
-            m_hostMountService.RecordActivity(events[index].unit, events[index].status,
-                                              events[index].count);
-    }
-    if (m_adm_get_active_filesystem_units) {
-        int units[32]{};
-        const int count = std::clamp(m_adm_get_active_filesystem_units(units, 32), 0, 32);
-        m_hostMountService.ConfirmActiveUnits(std::vector<int>(units, units + count));
+    // Each unit's activity arrives as PKC_EVENT_HD_ACTIVITY in DrainCoreEvents (group 3d),
+    // which runs just before this.
+    if (HasSnapshot(PKC_SNAP_FILESYSTEM_UNITS)) {
+        int32_t units[32]{};
+        size_t got = 0;
+        (void)m_core.SnapshotInto(PKC_SNAP_FILESYSTEM_UNITS, 0, units, sizeof(units), got);
+        m_hostMountService.ConfirmActiveUnits(
+            std::vector<int>(units, units + std::min(got / sizeof(int32_t), std::size(units))));
     }
     m_hostMountService.CheckConfirmationTimeout();
 }
 
-bool AmigaEmulator::EnvironmentCallback(unsigned cmd, void* data)
-{
-    if (!s_instance)
-        return false;
-
-    // Strip experimental flag for matching
-    unsigned baseCmd = cmd & 0xFFFF;
-
-    switch (baseCmd) {
-        case RETRO_ENVIRONMENT_GET_CAN_DUPE: {
-            if (data)
-                *(bool*)data = true;
-            return true;
-        }
-        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
-            const enum retro_pixel_format* fmt = (const enum retro_pixel_format*)data;
-            if (*fmt == RETRO_PIXEL_FORMAT_RGB565 || *fmt == RETRO_PIXEL_FORMAT_XRGB8888 ||
-                *fmt == RETRO_PIXEL_FORMAT_0RGB1555) {
-                s_instance->m_pixelFormat = *fmt;
-                return true;
-            }
-            return false;
-        }
-        case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: {
-            const char** dir = (const char**)data;
-            *dir = s_instance->m_systemDir.c_str();
-            return true;
-        }
-        case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: {
-            const char** dir = (const char**)data;
-            *dir = s_instance->m_saveDir.c_str();
-            return true;
-        }
-        case RETRO_ENVIRONMENT_GET_VARIABLE: {
-            struct retro_variable* var = (struct retro_variable*)data;
-            if (!var || !var->key)
-                return false;
-
-            s_instance->m_variableScratch = s_instance->AnswerCoreVariable(var->key);
-            // No machine yet means retro_load_game is starting one, and the cartridge is mapped
-            // from what it reads now: keep the choice for GetCartridgeName().
-            if (!s_instance->m_gameLoaded && std::strcmp(var->key, "puae_cartridge") == 0) {
-                s_instance->m_cartridgeAtStart = s_instance->ResolveCoreVariable(var->key);
-                if (s_instance->m_cartridgeAtStart == "ar5" && BuiltinCartridgeRomPath().empty()) {
-                    core::Logger::Warn("Freezer cartridge: the built-in Action Replay 5 ROM "
-                                       "(assets/cartridges/action-replay-5.rom) is missing; "
-                                       "starting with no cartridge");
-                }
-            }
-            if (s_instance->m_variableScratch.empty())
-                return false;
-
-            var->value = s_instance->m_variableScratch.c_str();
-            return true;
-        }
-        case RETRO_ENVIRONMENT_SET_VARIABLES: {
-            const struct retro_variable* vars = (const struct retro_variable*)data;
-            if (vars) {
-                for (; vars->key && vars->value; vars++) {
-                    // "Description; default|other|other" - the core puts the default first.
-                    std::string val = vars->value;
-                    auto semi = val.find(';');
-                    if (semi == std::string::npos)
-                        continue;
-                    std::string options = val.substr(semi + 1);
-                    auto start = options.find_first_not_of(' ');
-                    if (start != std::string::npos)
-                        options = options.substr(start);
-
-                    const std::string key = vars->key;
-                    CoreOptionDeclaration declaration;
-                    for (size_t pos = 0; pos <= options.size();) {
-                        const auto pipe = options.find('|', pos);
-                        const auto end = (pipe == std::string::npos) ? options.size() : pipe;
-                        declaration.values.push_back(options.substr(pos, end - pos));
-                        if (pipe == std::string::npos)
-                            break;
-                        pos = pipe + 1;
-                    }
-                    if (!declaration.values.empty())
-                        declaration.defaultValue = declaration.values.front();
-                    // Kept whole, overridden keys included: this is the record of what the
-                    // loaded core will actually parse, which is what EmulatorOptions.h is
-                    // validated against.
-                    s_instance->m_coreOptionDeclarations[key] = declaration;
-
-                    // A key Peekaboo has its own default for is answered from the option table,
-                    // so storing the core's default here would only be misleading.
-                    if (!IsCoreVariableOverridden(key))
-                        s_instance->m_coreVariables[key] = declaration.defaultValue;
-                }
-            }
-            s_instance->m_variablesUpdated = true;
-            return true;
-        }
-        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: {
-            if (data) {
-                *(bool*)data = s_instance->m_variablesUpdated;
-                s_instance->m_variablesUpdated = false;
-            }
-            return true;
-        }
-        case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: {
-            struct retro_log_callback* cb = (struct retro_log_callback*)data;
-            cb->log = CoreLog;
-            return true;
-        }
-        case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: {
-            if (data)
-                *(unsigned*)data = 0;
-            return true;
-        }
-        case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
-            return true;
-
-        // The core re-announces its picture whenever crop, position, line mode or resolution
-        // change what it hands video_cb(). The frame's size already arrives with every
-        // video_cb(); what would be lost is the shape, and a cropped picture drawn at the whole
-        // frame's aspect is stretched (a 320x240 crop of a 360x287 frame by 6%).
-        //
-        // The core's own aspect_ratio is NOT taken: at load it reported the frame with square
-        // lores pixels (720/574 for PAL), and that is what the window has always drawn, while
-        // every later announcement carries the 26:25 PAL pixel - 4% wider. Adopting it would
-        // change every uncropped PAL picture. So the start-up aspect is scaled by the picture's
-        // shape against the whole frame's: 1 with no crop, whatever the resolution.
-        //
-        // The timing half of SET_SYSTEM_AV_INFO is not taken either: a video-standard change
-        // reloads the machine, which reads the timing again.
-        case RETRO_ENVIRONMENT_SET_GEOMETRY:
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
-            if (!data)
-                return false;
-            // retro_game_geometry is the first member of retro_system_av_info, so one cast
-            // reads the geometry of either.
-            const auto* info = static_cast<const retro_system_av_info*>(data);
-            const unsigned w = info->geometry.width;
-            const unsigned h = info->geometry.height;
-            const DisplayGeometry frame = s_instance->GetDisplayGeometry();
-            const float full = s_instance->m_fullFrameAspect;
-            if (full > 0.0f && w > 0 && h > 0 && frame.fullW > 0 && frame.fullH > 0) {
-                const float aspect =
-                    full * (static_cast<float>(w) / static_cast<float>(h)) /
-                    (static_cast<float>(frame.fullW) / static_cast<float>(frame.fullH));
-                if (aspect != s_instance->m_aspectRatio) {
-                    core::Logger::Debug("Emulator: picture {}x{} of {}x{}, aspect {:.4f} (was "
-                                        "{:.4f})",
-                                        w, h, frame.fullW, frame.fullH, aspect,
-                                        s_instance->m_aspectRatio);
-                    s_instance->m_aspectRatio = aspect;
-                }
-            }
-            return baseCmd == RETRO_ENVIRONMENT_SET_GEOMETRY;
-        }
-
-        case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: {
-            if (data)
-                *(unsigned*)data = 1;
-            return true;
-        }
-
-        case RETRO_ENVIRONMENT_GET_LED_INTERFACE: {
-            struct retro_led_interface* iface = (struct retro_led_interface*)data;
-            if (iface) {
-                iface->set_led_state = LedStateCallback;
-            }
-            return true;
-        }
-
-        case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: {
-            const auto* cb = static_cast<const retro_disk_control_callback*>(data);
-            if (cb) {
-                s_instance->m_diskControl = *cb;
-            }
-            return true;
-        }
-
-        case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: {
-            const auto* cb = static_cast<const retro_disk_control_ext_callback*>(data);
-            if (cb) {
-                s_instance->m_diskControlExt = *cb;
-            }
-            return true;
-        }
-
-        case RETRO_ENVIRONMENT_SET_MESSAGE:
-        case RETRO_ENVIRONMENT_SET_MESSAGE_EXT:
-            return true;
-
-        case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: {
-            struct retro_keyboard_callback
-            {
-                retro_keyboard_event_t callback;
-            };
-            auto* kb = static_cast<retro_keyboard_callback*>(data);
-            if (kb) {
-                s_instance->m_keyboardCallback = kb->callback;
-            }
-            return true;
-        }
-
-        case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
-            struct retro_controller_description
-            {
-                const char* desc;
-                unsigned id;
-            };
-            struct retro_controller_info
-            {
-                const struct retro_controller_description* types;
-                unsigned num_types;
-            };
-            const struct retro_controller_info* info = (const struct retro_controller_info*)data;
-            if (info) {
-                for (unsigned t = 0; t < info[0].num_types; t++) {
-                    const auto& type = info[0].types[t];
-                    if (type.desc && std::string(type.desc).find("CD32") != std::string::npos) {
-                        s_instance->m_cd32DeviceId = type.id;
-                        break;
-                    }
-                }
-                core::Logger::Info("Emulator: Controller info: CD32 device ID={}",
-                                   s_instance->m_cd32DeviceId);
-            }
-            return true;
-        }
-
-        default:
-            return false;
-    }
-}
-
-void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsigned height,
-                                         size_t pitch)
+void AmigaEmulator::PresentCoreFrame(const void* data, unsigned width, unsigned height,
+                                     size_t pitch)
 {
     // PuAE may announce its framebuffer during retro_init() with a non-null data pointer but
     // zero dimensions. There is no frame to upload in that case, and touching OpenGL here also
     // makes core initialization unnecessarily dependent on a current rendering context.
-    if (!s_instance || !data || width == 0 || height == 0)
+    if (!data || width == 0 || height == 0)
         return;
 
-    if (width != s_instance->m_width || height != s_instance->m_height) {
-        s_instance->m_width = width;
-        s_instance->m_height = height;
+    if (width != m_width || height != m_height) {
+        m_width = width;
+        m_height = height;
     }
 
     // Digest first. Everything below this point is presentation, and a headless stepper
     // turns presentation off (m_acceptVideoRefresh = presentFrame) - hashing after the
     // early-out would produce no digest at all for exactly the runs that need one.
-    if (s_instance->m_frameDigestEnabled) {
+    if (m_frameDigestEnabled) {
         unsigned bytesPerPixel = 2;
-        if (s_instance->m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888)
+        if (m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888)
             bytesPerPixel = 4;
         // Several refreshes in one frame fold together rather than the last one winning.
-        s_instance->m_videoDigestPending = core::Fnv1a64Value(
+        m_videoDigestPending = core::Fnv1a64Value(
             core::HashFramebuffer(data, width, height, pitch, bytesPerPixel,
-                                  static_cast<uint32_t>(s_instance->m_pixelFormat),
-                                  s_instance->m_digestExclusions),
-            s_instance->m_videoDigestPending);
+                                  static_cast<uint32_t>(m_pixelFormat), m_digestExclusions),
+            m_videoDigestPending);
     }
 
     // A/V capture reads the core's framebuffer directly, and like the digest above it sits
     // ABOVE the presentation early-out: a run that is not presenting still has to record.
-    if (s_instance->IsVideoRecording())
-        s_instance->CaptureVideoFrame(data, width, height, pitch);
+    if (IsVideoRecording())
+        CaptureVideoFrame(data, width, height, pitch);
 
-    if (!s_instance->m_acceptVideoRefresh)
+    if (!m_acceptVideoRefresh)
         return;
 
     // Sample the scrub-preview thumbnail before anything touches OpenGL: it is a straight
     // read of the core's framebuffer, so it costs nothing on the GPU and still works when
     // there is no GL context at all.
-    if (s_instance->m_thumbEnabled && --s_instance->m_thumbCountdown <= 0) {
-        s_instance->m_thumbCountdown = s_instance->m_thumbInterval;
-        s_instance->CaptureThumbnail(data, width, height, pitch);
+    if (m_thumbEnabled && --m_thumbCountdown <= 0) {
+        m_thumbCountdown = m_thumbInterval;
+        CaptureThumbnail(data, width, height, pitch);
+    }
+
+    // Below the presentation early-out, unlike the digest: the count describes the picture on
+    // screen, and a frame that is not presented never reaches the screen.
+    if (m_colourCountEnabled) {
+        m_frameColours.count = m_colourCounter.Count(
+            data, width, height, pitch, m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? 4u : 2u);
+        m_frameColours.black = m_colourCounter.SawBlack();
     }
 
 #ifdef ADM_NO_GL
     // No OpenGL in this build: the frame is kept in memory instead, for CaptureScreenshotPNG
     // and CaptureFrameRGBA.
-    s_instance->KeepPresentedFrame(data, width, height, pitch);
+    KeepPresentedFrame(data, width, height, pitch);
 #else
     // Everything below uploads the frame into an OpenGL texture. glad only resolves the GL
     // entry points once a context has been made current, so a headless embedder (unit tests,
@@ -4634,32 +4347,32 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
     // still tracked; only the upload is skipped, and the frame is kept in memory instead so a
     // screenshot still has a picture to return.
     if (!glad_glGenTextures) {
-        s_instance->KeepPresentedFrame(data, width, height, pitch);
+        KeepPresentedFrame(data, width, height, pitch);
         return;
     }
 
-    if (s_instance->m_textureID == 0) {
-        glGenTextures(1, &s_instance->m_textureID);
-        glBindTexture(GL_TEXTURE_2D, s_instance->m_textureID);
+    if (m_textureID == 0) {
+        glGenTextures(1, &m_textureID);
+        glBindTexture(GL_TEXTURE_2D, m_textureID);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        s_instance->m_texAllocW = s_instance->m_texAllocH = 0; // new texture has no storage yet
+        m_texAllocW = m_texAllocH = 0; // new texture has no storage yet
     }
 
-    glBindTexture(GL_TEXTURE_2D, s_instance->m_textureID);
+    glBindTexture(GL_TEXTURE_2D, m_textureID);
 
     GLenum format = GL_BGRA;
     GLenum type = GL_UNSIGNED_SHORT_1_5_5_5_REV;
 
-    if (s_instance->m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
+    if (m_pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
         format = GL_BGRA;
         type = GL_UNSIGNED_BYTE;
-    } else if (s_instance->m_pixelFormat == RETRO_PIXEL_FORMAT_RGB565) {
+    } else if (m_pixelFormat == RETRO_PIXEL_FORMAT_RGB565) {
         format = GL_RGB;
         type = GL_UNSIGNED_SHORT_5_6_5;
-    } else if (s_instance->m_pixelFormat == RETRO_PIXEL_FORMAT_0RGB1555) {
+    } else if (m_pixelFormat == RETRO_PIXEL_FORMAT_0RGB1555) {
         format = GL_BGRA;
         type = GL_UNSIGNED_SHORT_1_5_5_5_REV;
     }
@@ -4669,19 +4382,59 @@ void AmigaEmulator::VideoRefreshCallback(const void* data, unsigned width, unsig
     // Reallocate texture storage only when the size or pixel format actually changed; otherwise
     // update in place. glTexImage2D reallocates the GPU texture every call — wasteful for the
     // hottest texture in the app, which keeps the same dimensions frame after frame.
-    if (static_cast<int>(width) != s_instance->m_texAllocW ||
-        static_cast<int>(height) != s_instance->m_texAllocH ||
-        format != s_instance->m_texAllocFormat || type != s_instance->m_texAllocType) {
+    if (static_cast<int>(width) != m_texAllocW || static_cast<int>(height) != m_texAllocH ||
+        format != m_texAllocFormat || type != m_texAllocType) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, format, type, data);
-        s_instance->m_texAllocW = static_cast<int>(width);
-        s_instance->m_texAllocH = static_cast<int>(height);
-        s_instance->m_texAllocFormat = format;
-        s_instance->m_texAllocType = type;
+        m_texAllocW = static_cast<int>(width);
+        m_texAllocH = static_cast<int>(height);
+        m_texAllocFormat = format;
+        m_texAllocType = type;
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, data);
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 #endif // ADM_NO_GL
+}
+
+// What the last run or redraw handed over: the picture as PuAE's video callback used to bring
+// it, from inside retro_run.
+void AmigaEmulator::DeliverCoreFrame()
+{
+    const auto frame = m_core.GetFrame();
+    if (!frame)
+        return;
+    switch (frame->format) {
+        case PKC_PIXEL_XRGB8888:
+            m_pixelFormat = RETRO_PIXEL_FORMAT_XRGB8888;
+            break;
+        case PKC_PIXEL_RGB565:
+            m_pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
+            break;
+        default:
+            m_pixelFormat = RETRO_PIXEL_FORMAT_0RGB1555;
+            break;
+    }
+    PresentCoreFrame((frame->flags & PKC_FRAME_REPEAT) ? nullptr : frame->pixels, frame->width,
+                     frame->height, frame->pitch);
+}
+
+// The sound the last run made, in one block as retro_run delivered it - an empty one too (a run
+// stopped early), since the audio taps and the push cushion have always seen those.
+void AmigaEmulator::DeliverCoreAudio()
+{
+    const size_t waiting = m_core.AudioWaiting();
+    if (m_coreAudio.size() < std::max<size_t>(waiting * 2, 2))
+        m_coreAudio.resize(std::max<size_t>(waiting * 2, 2));
+    const size_t frames = m_core.ReadAudio(m_coreAudio);
+    WriteAudioSamples(m_coreAudio.data(), frames);
+}
+
+bool AmigaEmulator::RedrawCoreFrame()
+{
+    if (!m_core.Redraw())
+        return false;
+    DeliverCoreFrame();
+    return true;
 }
 
 // The frame as the core delivered it, rows packed to the width. Converting it is left to the
@@ -4926,42 +4679,157 @@ bool AmigaEmulator::CaptureFrameRGBA(std::vector<uint8_t>& out, int& w, int& h) 
 #endif
 }
 
-void AmigaEmulator::AudioSampleCallback(int16_t left, int16_t right)
+void AmigaEmulator::PrepareFrameInput()
 {
-    if (!s_instance)
-        return;
-    int16_t pair[2] = {left, right};
-    s_instance->WriteAudioSamples(pair, 1);
-}
-
-size_t AmigaEmulator::AudioSampleBatchCallback(const int16_t* data, size_t frames)
-{
-    if (!s_instance || !data)
-        return frames;
-    s_instance->WriteAudioSamples(data, frames);
-    return frames;
-}
-
-void AmigaEmulator::InputPollCallback()
-{
-    if (!s_instance)
-        return;
-
-    // libretro polls once per frame and then queries; this is the one moment where the
-    // input the core is about to see is fully resolved, so it is where a frame's input is
-    // both captured and, during a replay, substituted.
-    if (s_instance->m_replayActive) {
+    // The core takes its input once a run, at the start, and the host pushes it just before:
+    // this is the one moment where the input the core is about to see is fully resolved, so it
+    // is where a frame's input is both captured and, during a replay, substituted. (PuAE's
+    // input poll inside retro_run did this until group 3b.)
+    if (m_replayActive) {
         // A replayed frame with no input set runs with nothing held rather than with
         // whatever the host happens to be doing.
-        s_instance->ApplyInputState(s_instance->m_replayFramePending ? s_instance->m_replayInput
-                                                                     : core::FrameInput{});
-        s_instance->m_replayFramePending = false;
+        ApplyInputState(m_replayFramePending ? m_replayInput : core::FrameInput{});
+        m_replayFramePending = false;
         return;
     }
 
-    s_instance->PollGamepad();
-    if (s_instance->m_inputCaptureEnabled)
-        s_instance->CaptureFrameInput();
+    PollGamepad();
+    if (m_inputCaptureEnabled)
+        CaptureFrameInput();
+}
+
+void AmigaEmulator::QueueCoreKey(bool down, int retroKey)
+{
+    if (m_coreLoaded)
+        m_image.coreKeyEvents.emplace_back(retroKey, down);
+}
+
+void AmigaEmulator::PushFrameInput()
+{
+    m_inputPush.clear();
+    auto add = [this](uint32_t kind) -> PkcInput& {
+        PkcInput& e = m_inputPush.emplace_back(pkc::Sized<PkcInput>());
+        e.kind = kind;
+        return e;
+    };
+
+    // Key edges in the order they happened.
+    for (const auto& [key, down] : m_image.coreKeyEvents) {
+        PkcInput& e = add(PKC_INPUT_KEY);
+        e.code = pkc::AmigaKeyFromRetroKey(static_cast<unsigned>(key));
+        e.value = down ? 1 : 0;
+    }
+    m_image.coreKeyEvents.clear();
+
+    // The analog stick mouse, as motion (PuAE's mapping, which the host now makes).
+    int32_t stickX[2] = {0, 0}, stickY[2] = {0, 0};
+    NativeStickMouse(stickX, stickY);
+    if (stickX[1] || stickY[1]) {
+        PkcInput& e = add(PKC_INPUT_MOUSE);
+        e.port = 1;
+        e.dx = stickX[1];
+        e.dy = stickY[1];
+    }
+
+    // The mouse (the Amiga's port 0): all the motion the core has not taken yet.
+    {
+        PkcInput& e = add(PKC_INPUT_MOUSE);
+        e.port = 0;
+        e.dx = m_mouseDeltaX + stickX[0];
+        e.dy = m_mouseDeltaY + stickY[0];
+        if (m_mouseLeft || m_injectedMouseLeft)
+            e.buttons |= PKC_MOUSE_LEFT;
+        if (m_mouseRight || m_injectedMouseRight)
+            e.buttons |= PKC_MOUSE_RIGHT;
+        if (m_mouseMiddle)
+            e.buttons |= PKC_MOUSE_MIDDLE;
+    }
+
+    // The pads, Amiga numbering. The host's own pad and injection slot 0 drive the Amiga's
+    // port 1; slot 1 and the host's port-1 buttons drive its port 0.
+    for (uint32_t amigaPort = 0; amigaPort < 2; ++amigaPort) {
+        uint32_t bits = 0;
+        for (int i = 0; i < 16; ++i) {
+            const bool held = amigaPort == 1
+                                  ? (m_joypadButtons[i] || m_injectedJoyButtons[0][i])
+                                  : (m_injectedJoyButtons[1][i] || m_hostPort1Buttons[i]);
+            if (held)
+                bits |= 1u << i;
+        }
+        PkcInput& e = add(PKC_INPUT_JOYSTICK);
+        e.port = amigaPort;
+        e.buttons = pkc::JoyFromRetroPad(bits);
+    }
+
+    // The sticks. With an analog joystick in either port PuAE turns every left stick into pot
+    // input (and a deflected one switches that port's mouse off), so a port without one gets
+    // none.
+    for (int amigaPort = 0; amigaPort < 2; ++amigaPort) {
+        const bool analog = m_inputConfig.portDevices[amigaPort] == core::PortDevice::Analog;
+        const bool noLeft =
+            !analog && m_inputConfig.portDevices[1 - amigaPort] == core::PortDevice::Analog;
+        // A native core takes the stick as the pots' value: PuAE's deadzone is applied here, and
+        // an axis PuAE wouldn't send isn't pushed (the core keeps the last). The right stick is
+        // PuAE's analog stick mouse, sent as motion above.
+        if (analog) {
+            const core::AnalogPots pots = core::PuaeAnalogDeadzone(
+                GetAnalogAxis(amigaPort, 0), GetAnalogAxis(amigaPort, 1),
+                core::SnapAnalogDeadzone(m_inputConfig.analogMouse.deadzone));
+            for (int axis = 0; axis < 2; ++axis) {
+                if (!(axis == 0 ? pots.sendX : pots.sendY))
+                    continue;
+                PkcInput& e = add(PKC_INPUT_ANALOG);
+                e.port = static_cast<uint32_t>(amigaPort);
+                e.code = static_cast<uint32_t>(axis);
+                e.value = axis == 0 ? pots.x : pots.y;
+            }
+            continue;
+        }
+        for (int axis = 0; axis < kAnalogAxes; ++axis) {
+            PkcInput& e = add(PKC_INPUT_ANALOG);
+            e.port = static_cast<uint32_t>(amigaPort);
+            e.code = static_cast<uint32_t>(axis);
+            e.value = (axis < 2 && noLeft) ? 0 : GetAnalogAxis(amigaPort, axis);
+        }
+    }
+
+    // The light pen on the Amiga's port 1, as the pixel of the picture last shown (the core
+    // places it on the frame it hands over: see core/PortDeviceInput.h).
+    {
+        PkcInput& e = add(PKC_INPUT_LIGHTPEN);
+        e.port = 1;
+        if (HasLightPen()) {
+            const LightPenState pen = GetLightPen();
+            e.code = 1;
+            e.x = core::PenPixel(pen.point.u, static_cast<int>(m_width));
+            e.y = core::PenPixel(pen.point.v, static_cast<int>(m_height));
+            e.dx = static_cast<int32_t>(m_width);
+            e.dy = static_cast<int32_t>(m_height);
+            e.buttons = pen.trigger ? 1u : 0u;
+            e.value = pen.point.inside ? 1 : 0;
+        }
+    }
+
+    // Only the kinds the core takes. Said once, not every frame, when the rest are left out.
+    const std::vector<PkcInput>* push = &m_inputPush;
+    bool cut = false;
+    for (const PkcInput& e : m_inputPush)
+        cut |= e.kind >= 32 || ((m_inputMask >> e.kind) & 1u) == 0;
+    if (cut) {
+        m_inputTaken.clear();
+        for (const PkcInput& e : m_inputPush)
+            if (e.kind < 32 && ((m_inputMask >> e.kind) & 1u) != 0)
+                m_inputTaken.push_back(e);
+        push = &m_inputTaken;
+        if (!m_inputCutLogged) {
+            m_inputCutLogged = true;
+            core::Logger::Info("Emulator: the core takes input kinds {:#x} only; the rest are "
+                               "not pushed",
+                               m_inputMask);
+        }
+    }
+    if (pkc::Status s = m_core.PushInput(*push); !s)
+        core::Logger::Warn("Emulator: push_input: {}", s.error());
 }
 
 void AmigaEmulator::SetTotalFrameCount(uint64_t frame)
@@ -4997,6 +4865,30 @@ void AmigaEmulator::SetFrameDigestEnabled(bool enabled)
     m_videoDigestPending = 0;
     m_audioDigestPending.Reset();
     m_lastFrameDigest = FrameDigest{};
+}
+
+void AmigaEmulator::SetFrameColourCountEnabled(bool enabled)
+{
+    if (m_colourCountEnabled == enabled)
+        return;
+    m_colourCountEnabled = enabled;
+    m_frameColours = FrameColours{};
+    if (!enabled) {
+        m_colourCounter.Release();
+        return;
+    }
+    // The frame on screen now, so a paused machine has a figure before the next one. Read back
+    // from the display texture (or the copy kept without one) in RGBA: a different byte order
+    // from the core's, the same number of distinct colours.
+    std::vector<uint8_t> rgba;
+    int w = 0;
+    int h = 0;
+    if (CaptureFrameRGBA(rgba, w, h) && w > 0 && h > 0) {
+        m_frameColours.count =
+            m_colourCounter.Count(rgba.data(), static_cast<unsigned>(w), static_cast<unsigned>(h),
+                                  static_cast<size_t>(w) * 4, 4);
+        m_frameColours.black = m_colourCounter.SawBlack();
+    }
 }
 
 void AmigaEmulator::SetStableFrameStop(int frames)
@@ -5070,7 +4962,7 @@ void AmigaEmulator::CaptureFrameInput()
     in.keyEvents.swap(m_pendingKeyEvents);
     m_pendingKeyEvents.clear();
 
-    // The sticks and the pen as InputStateCallback will answer them this frame: the core asks
+    // The sticks and the pen as PushFrameInput will hand them over this frame: the core asks
     // for every axis of both ports each poll, and for the pen at the end of the frame.
     for (int port = 0; port < core::FrameInput::kAnalogPorts; ++port)
         for (int axis = 0; axis < kAnalogAxes; ++axis)
@@ -5107,10 +4999,8 @@ void AmigaEmulator::ApplyInputState(const core::FrameInput& in)
     for (uint16_t k : in.keysDown)
         m_pressedKeys.insert(static_cast<int>(k));
 
-    if (m_keyboardCallback) {
-        for (const auto& ev : in.keyEvents)
-            m_keyboardCallback(ev.down, static_cast<unsigned>(ev.key), 0, 0);
-    }
+    for (const auto& ev : in.keyEvents)
+        QueueCoreKey(ev.down, ev.key);
 
     // The recorded sticks and pen become the host's, with nothing injected over them, as the
     // joypad does. PollGamepad (which rebuilds the host sticks) does not run on a replayed
@@ -5178,127 +5068,15 @@ void AmigaEmulator::SetReplayInput(const core::FrameInput& input)
     m_replayFramePending = true;
 }
 
-int16_t AmigaEmulator::InputStateCallback(unsigned port, unsigned device, unsigned index,
-                                          unsigned id)
-{
-    if (!s_instance)
-        return 0;
-
-    // Analog sticks, both ports: PuAE reads them every poll, for the analog joystick device and
-    // the analog stick mouse. Libretro port 0 is the Amiga's port 1.
-    if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG && port < 2) {
-        if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y)
-            return 0;
-        const int amigaPort = port == 0 ? 1 : 0;
-        // With an analog joystick in either port PuAE turns every left stick into pot input
-        // (and a deflected one switches that port's mouse off), so a port without one gets none.
-        if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT &&
-            s_instance->m_inputConfig.portDevices[amigaPort] != core::PortDevice::Analog &&
-            s_instance->m_inputConfig.portDevices[1 - amigaPort] == core::PortDevice::Analog)
-            return 0;
-        return s_instance->GetAnalogAxis(amigaPort, static_cast<int>(index * 2 + id));
-    }
-
-    // The light pen / lightgun on the Amiga's port 1. PuAE asks for its position at the end of
-    // each frame (retro_lightpen_update); see core/PortDeviceInput.h for the mapping.
-    if (port == 0 && s_instance->HasLightPen()) {
-        const LightPenState pen = s_instance->GetLightPen();
-        if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) {
-            switch (id) {
-                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X:
-                    return core::LightgunAxisForPen(
-                        pen.point.u, static_cast<int>(s_instance->m_width), core::kPenNudgeLead);
-                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y:
-                    return core::LightgunAxisForPen(pen.point.v,
-                                                    static_cast<int>(s_instance->m_height));
-                case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER:
-                    return pen.trigger ? 1 : 0;
-                default: // IS_OFFSCREEN included: the core would put the pen mid-screen
-                    return 0;
-            }
-        }
-        // The core takes the pen's trigger from this port's mouse button, and only switches
-        // the pen on when it sees this port's mouse move - and every input reconfiguration or
-        // reset switches it off again. So the mouse moves one step right every poll (the
-        // position answered above is short by what that step moves the pen), and host mouse
-        // motion is dropped: the pen's position is absolute.
-        if (device == RETRO_DEVICE_MOUSE) {
-            switch (id) {
-                case RETRO_DEVICE_ID_MOUSE_X:
-                    s_instance->m_mouseDeltaX = 0;
-                    s_instance->m_mouseDeltaY = 0;
-                    return 1;
-                case RETRO_DEVICE_ID_MOUSE_LEFT:
-                    return pen.trigger ? 1 : 0;
-                default:
-                    return 0;
-            }
-        }
-    }
-
-    // Libretro port 1 carries a second joypad only (mouse/keyboard stay on port 0).
-    // PuAE maps it to the Amiga's port 0 - the mouse port - see AmigaEmulator.h.
-    if (port == 1) {
-        if (device == RETRO_DEVICE_JOYPAD && id < 16)
-            return (s_instance->m_injectedJoyButtons[1][id] || s_instance->m_hostPort1Buttons[id])
-                       ? 1
-                       : 0;
-        return 0;
-    }
-
-    // Port 0: mouse + keyboard + joypad (PuAE uses port 0 for all input)
-    if (port == 0) {
-        if (device == RETRO_DEVICE_MOUSE) {
-            switch (id) {
-                case RETRO_DEVICE_ID_MOUSE_X: {
-                    int16_t dx = s_instance->m_mouseDeltaX;
-                    s_instance->m_mouseDeltaX = 0;
-                    return dx;
-                }
-                case RETRO_DEVICE_ID_MOUSE_Y: {
-                    int16_t dy = s_instance->m_mouseDeltaY;
-                    s_instance->m_mouseDeltaY = 0;
-                    return dy;
-                }
-                case RETRO_DEVICE_ID_MOUSE_LEFT:
-                    return (s_instance->m_mouseLeft || s_instance->m_injectedMouseLeft) ? 1 : 0;
-                case RETRO_DEVICE_ID_MOUSE_RIGHT:
-                    return (s_instance->m_mouseRight || s_instance->m_injectedMouseRight) ? 1 : 0;
-                case RETRO_DEVICE_ID_MOUSE_MIDDLE:
-                    return s_instance->m_mouseMiddle ? 1 : 0;
-                default:
-                    return 0;
-            }
-        } else if (device == RETRO_DEVICE_KEYBOARD) {
-            return (s_instance->m_pressedKeys.count(id) > 0 ||
-                    s_instance->m_injectedKeys.count(id) > 0)
-                       ? 1
-                       : 0;
-        } else if (device == RETRO_DEVICE_JOYPAD) {
-            if (id < 16) {
-                return (s_instance->m_joypadButtons[id] || s_instance->m_injectedJoyButtons[0][id])
-                           ? 1
-                           : 0;
-            }
-        }
-    }
-
-    return 0;
-}
-
 bool AmigaEmulator::StartEmpty()
 {
-    ActiveInstanceScope _g(this);
-
     if (!m_coreLoaded)
         return false;
     for (bool& hd : m_floppyHdDisk)
         hd = false;
 
-    if (m_gameLoaded) {
-        m_retro_unload_game();
-        m_gameLoaded = false;
-    }
+    if (!TakeMachineDown())
+        return false;
 
     m_totalFrameCount = 0;
     m_frameCountedEarly = false;
@@ -5306,29 +5084,17 @@ bool AmigaEmulator::StartEmpty()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
-    // Pass drive enabled state to PuAE patch via environment variables
-    PutDriveEnv();
-
-    if (m_retro_load_game(nullptr)) {
+    if (ConfigureMachine(nullptr)) {
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
         ReapplyCoreDebugState();
         ApplyPortDevices(true);
 
-        struct retro_system_av_info av_info;
-        m_retro_get_system_av_info(&av_info);
-        m_maxWidth = av_info.geometry.max_width;
-        m_maxHeight = av_info.geometry.max_height;
-        if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
-        if (av_info.timing.fps > 0.0)
-            m_targetFps = av_info.timing.fps;
-        if (av_info.timing.sample_rate > 0.0)
-            m_coreSampleRate = av_info.timing.sample_rate;
+        ApplyCoreAvInfo();
 
         m_lastFrameTime = std::chrono::steady_clock::now();
         m_frameAccumulator = 0.0;
-        m_frameStartCycle = 0;
+        m_image.frameStartCycle = 0;
         m_prevFrameStartCycle = 0;
         // Start every game with the vpos-0 capture OFF and nothing latched. Arming it is
         // Application::UpdateFrameHistory()'s decision, re-made every redraw, because the
@@ -5336,33 +5102,25 @@ bool AmigaEmulator::StartEmpty()
         // cost - see SetStateCaptureEnabled(). Told to the core explicitly rather than
         // assumed: a first load never goes through UnloadCore(), so the core would otherwise
         // keep whatever the previous session left armed.
-        m_lastFrameStartStateSeq = 0;
-        m_restorableStateRequested = false;
-        m_stateCaptureArmed = false;
-        if (m_adm_set_state_capture)
-            m_adm_set_state_capture(0);
-        m_frameStartsSinceRestore = 0;
+        m_image.lastFrameStartStateSeq = 0;
+        m_image.restorableStateRequested = false;
+        m_image.stateCaptureArmed = false;
+        if (m_coreHasFrameStartState)
+            (void)m_core.KnobSet(PKC_KNOB_STATE_CAPTURE, 0, 0);
+        m_image.frameStartsSinceRestore = 0;
         m_restoreAnchorPending = false;
 
         // Flush stale ring buffer data from previous session
-        if (m_adm_clear_bplpt_events)
-            m_adm_clear_bplpt_events();
-        if (m_adm_clear_sprpt_events)
-            m_adm_clear_sprpt_events();
+        ClearStream(PKC_STREAM_BPLPT);
+        ClearStream(PKC_STREAM_SPRPT);
         ClearAudioTrace();
-        if (m_adm_clear_blit_events)
-            m_adm_clear_blit_events();
+        ClearStream(PKC_STREAM_BLIT);
         ClearBlitterVisMap();
-        if (m_adm_clear_disk_dma_events)
-            m_adm_clear_disk_dma_events();
-        if (m_adm_clear_idle_events)
-            m_adm_clear_idle_events();
-        if (m_adm_clear_copper_events)
-            m_adm_clear_copper_events();
-        if (m_adm_clear_reg_write_events)
-            m_adm_clear_reg_write_events();
-        if (m_adm_clear_cpu_trace)
-            m_adm_clear_cpu_trace();
+        ClearStream(PKC_STREAM_DISK_DMA);
+        ClearStream(PKC_STREAM_IDLE);
+        ClearStream(PKC_STREAM_COPPER);
+        ClearStream(PKC_STREAM_REG_WRITE);
+        ClearStream(PKC_STREAM_CPU_TRACE);
 
         InitAudio();
 
@@ -5374,8 +5132,6 @@ bool AmigaEmulator::StartEmpty()
 
 bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
 {
-    ActiveInstanceScope _g(this);
-
     if (!m_coreLoaded)
         return false;
     for (bool& hd : m_floppyHdDisk)
@@ -5386,10 +5142,8 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         return false;
     }
 
-    if (m_gameLoaded) {
-        m_retro_unload_game();
-        m_gameLoaded = false;
-    }
+    if (!TakeMachineDown())
+        return false;
 
     m_totalFrameCount = 0;
     m_frameCountedEarly = false;
@@ -5397,35 +5151,21 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
-    // Pass drive enabled state to PuAE patch via environment variables
-    PutDriveEnv();
-
     // Pass the .uae file directly to the core — PuAE natively parses UAE config files
-    struct retro_game_info info = {};
-    info.path = configPath.c_str();
-
-    if (m_retro_load_game(&info)) {
+    if (ConfigureMachine(configPath.c_str())) {
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
         m_uaeConfigHasCdDrive = false; // StartHostMountProfile sets it after this returns
         ReapplyCoreDebugState();
         ApplyPortDevices(true);
         m_uaeConfigPath = configPath;
+        m_uaeConfigChosenPath = configPath; // StartHostMountProfile corrects a generated one's
 
-        struct retro_system_av_info av_info;
-        m_retro_get_system_av_info(&av_info);
-        m_maxWidth = av_info.geometry.max_width;
-        m_maxHeight = av_info.geometry.max_height;
-        if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
-        if (av_info.timing.fps > 0.0)
-            m_targetFps = av_info.timing.fps;
-        if (av_info.timing.sample_rate > 0.0)
-            m_coreSampleRate = av_info.timing.sample_rate;
+        ApplyCoreAvInfo();
 
         m_lastFrameTime = std::chrono::steady_clock::now();
         m_frameAccumulator = 0.0;
-        m_frameStartCycle = 0;
+        m_image.frameStartCycle = 0;
         m_prevFrameStartCycle = 0;
         // Start every game with the vpos-0 capture OFF and nothing latched. Arming it is
         // Application::UpdateFrameHistory()'s decision, re-made every redraw, because the
@@ -5433,40 +5173,30 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
         // cost - see SetStateCaptureEnabled(). Told to the core explicitly rather than
         // assumed: a first load never goes through UnloadCore(), so the core would otherwise
         // keep whatever the previous session left armed.
-        m_lastFrameStartStateSeq = 0;
-        m_restorableStateRequested = false;
-        m_stateCaptureArmed = false;
-        if (m_adm_set_state_capture)
-            m_adm_set_state_capture(0);
-        m_frameStartsSinceRestore = 0;
+        m_image.lastFrameStartStateSeq = 0;
+        m_image.restorableStateRequested = false;
+        m_image.stateCaptureArmed = false;
+        if (m_coreHasFrameStartState)
+            (void)m_core.KnobSet(PKC_KNOB_STATE_CAPTURE, 0, 0);
+        m_image.frameStartsSinceRestore = 0;
         m_restoreAnchorPending = false;
 
-        if (m_adm_clear_bplpt_events)
-            m_adm_clear_bplpt_events();
-        if (m_adm_clear_sprpt_events)
-            m_adm_clear_sprpt_events();
+        ClearStream(PKC_STREAM_BPLPT);
+        ClearStream(PKC_STREAM_SPRPT);
         ClearAudioTrace();
-        if (m_adm_clear_blit_events)
-            m_adm_clear_blit_events();
+        ClearStream(PKC_STREAM_BLIT);
         ClearBlitterVisMap();
-        if (m_adm_clear_disk_dma_events)
-            m_adm_clear_disk_dma_events();
-        if (m_adm_clear_idle_events)
-            m_adm_clear_idle_events();
-        if (m_adm_clear_copper_events)
-            m_adm_clear_copper_events();
-        if (m_adm_clear_reg_write_events)
-            m_adm_clear_reg_write_events();
-        if (m_adm_clear_cpu_trace)
-            m_adm_clear_cpu_trace();
+        ClearStream(PKC_STREAM_DISK_DMA);
+        ClearStream(PKC_STREAM_IDLE);
+        ClearStream(PKC_STREAM_COPPER);
+        ClearStream(PKC_STREAM_REG_WRITE);
+        ClearStream(PKC_STREAM_CPU_TRACE);
         // The registry is a static in the core, so neither retro_unload_game nor the ReinitCore
         // that precedes a host-mount launch empties it. Without this, an F5 run through the 7474
         // /api/run path inherits the previous program's Bartman resources - pointers into memory
         // the new program now owns. LoadADF has always cleared it; this path had not.
-        if (m_adm_clear_debug_resources)
-            m_adm_clear_debug_resources();
-        if (m_adm_clear_debug_draw)
-            m_adm_clear_debug_draw();
+        ClearDebugResources();
+        ClearStream(PKC_STREAM_DEBUG_DRAW);
 
         InitAudio();
 
@@ -5477,13 +5207,17 @@ bool AmigaEmulator::LoadUaeConfig(const std::string& configPath)
     return false;
 }
 
-void AmigaEmulator::ClearUaeConfig() { m_uaeConfigPath.clear(); }
+void AmigaEmulator::ClearUaeConfig()
+{
+    m_uaeConfigPath.clear();
+    m_uaeConfigChosenPath.clear();
+}
 
 std::string AmigaEmulator::GetUaeConfigName() const
 {
-    if (m_uaeConfigPath.empty())
+    if (m_uaeConfigPath.empty() || m_uaeConfigChosenPath.empty())
         return {};
-    return std::filesystem::path(m_uaeConfigPath).stem().string();
+    return std::filesystem::path(m_uaeConfigChosenPath).stem().string();
 }
 
 void AmigaEmulator::SetCapsImgEnv()
@@ -5491,9 +5225,15 @@ void AmigaEmulator::SetCapsImgEnv()
     // The core resolves capsimg from retro_system_directory + "capsimg.so", but we
     // ship "capsimg.dylib" (and the system dir may be a custom kickstart folder).
     // Probe the likely locations and export the first that exists as an absolute
-    // path; the build_puae.sh patch makes load_capslib() honour ADM_CAPSIMG_PATH.
+    // path; the core's load_capslib() honours ADM_CAPSIMG_PATH.
     namespace fs = std::filesystem;
     std::vector<fs::path> candidates;
+#ifdef _WIN32
+    // On Windows it is capsimg.dll.
+    if (!m_systemDir.empty())
+        candidates.emplace_back(fs::path(m_systemDir) / "capsimg.dll");
+    candidates.emplace_back("./emulation/capsimg.dll");
+#endif
     if (!m_systemDir.empty()) {
         candidates.emplace_back(fs::path(m_systemDir) / "capsimg.dylib");
         candidates.emplace_back(fs::path(m_systemDir) / "capsimg.so");
@@ -5551,8 +5291,6 @@ bool AmigaEmulator::RunBootBlock(const std::vector<uint8_t>& sector0,
 
 bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::string& fileExt)
 {
-    ActiveInstanceScope _g(this);
-
     if (!m_coreLoaded)
         return false;
     // DF0 boots this disk; the other drives are filled after the load, through InsertDisk.
@@ -5570,10 +5308,8 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
     // (need_fullpath) and keeps a handle on it; on Windows that handle can hold a
     // write lock on the temp path, so we must release it before rewriting the
     // same file below — otherwise the ofstream open fails with "permission denied".
-    if (m_gameLoaded) {
-        m_retro_unload_game();
-        m_gameLoaded = false;
-    }
+    if (!TakeMachineDown())
+        return false;
 
     // PUAE requires need_fullpath — write the image to a temp file. The extension
     // mirrors the source format; PuAE detects IPF by the "CAPS" magic regardless,
@@ -5609,11 +5345,6 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
         return false;
     }
 
-    struct retro_game_info info = {};
-    info.path = m_tempAdfPath.c_str();
-    info.data = nullptr;
-    info.size = 0;
-
     m_totalFrameCount = 0;
     m_frameCountedEarly = false;
     ++m_sessionId; // frame numbering just rebased; see GetSessionId()
@@ -5622,34 +5353,22 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
     m_driveLedState = false;
     m_driveActiveLatch = false;
 
-    // Pass drive enabled state to PuAE patch via environment variables
-    PutDriveEnv();
-
     // Bartman debug support: (re)assert force-boot-rom before the machine boots so the uaelib
     // gate ($F0FF60) is installed when rtarea is set up during load.
-    if (m_adm_set_force_boot_rom)
-        m_adm_set_force_boot_rom(m_bartmanDebugEnabled ? 1 : 0);
+    if (HasKnob(PKC_KNOB_FORCE_BOOT_ROM))
+        (void)m_core.KnobSet(PKC_KNOB_FORCE_BOOT_ROM, 0, m_bartmanDebugEnabled ? 1 : 0);
 
-    if (m_retro_load_game(&info)) {
+    if (ConfigureMachine(m_tempAdfPath.c_str())) {
         m_gameLoaded = true;
         m_cdDriveInMachine = IsCdMachine();
         ReapplyCoreDebugState();
         ApplyPortDevices(true);
 
-        struct retro_system_av_info av_info;
-        m_retro_get_system_av_info(&av_info);
-        m_maxWidth = av_info.geometry.max_width;
-        m_maxHeight = av_info.geometry.max_height;
-        if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
-        if (av_info.timing.fps > 0.0)
-            m_targetFps = av_info.timing.fps;
-        if (av_info.timing.sample_rate > 0.0)
-            m_coreSampleRate = av_info.timing.sample_rate;
+        ApplyCoreAvInfo();
 
         m_lastFrameTime = std::chrono::steady_clock::now();
         m_frameAccumulator = 0.0;
-        m_frameStartCycle = 0;
+        m_image.frameStartCycle = 0;
         m_prevFrameStartCycle = 0;
         // Start every game with the vpos-0 capture OFF and nothing latched. Arming it is
         // Application::UpdateFrameHistory()'s decision, re-made every redraw, because the
@@ -5657,37 +5376,27 @@ bool AmigaEmulator::LoadADF(const std::vector<uint8_t>& adfData, const std::stri
         // cost - see SetStateCaptureEnabled(). Told to the core explicitly rather than
         // assumed: a first load never goes through UnloadCore(), so the core would otherwise
         // keep whatever the previous session left armed.
-        m_lastFrameStartStateSeq = 0;
-        m_restorableStateRequested = false;
-        m_stateCaptureArmed = false;
-        if (m_adm_set_state_capture)
-            m_adm_set_state_capture(0);
-        m_frameStartsSinceRestore = 0;
+        m_image.lastFrameStartStateSeq = 0;
+        m_image.restorableStateRequested = false;
+        m_image.stateCaptureArmed = false;
+        if (m_coreHasFrameStartState)
+            (void)m_core.KnobSet(PKC_KNOB_STATE_CAPTURE, 0, 0);
+        m_image.frameStartsSinceRestore = 0;
         m_restoreAnchorPending = false;
 
         // Flush stale ring buffer data from previous session
-        if (m_adm_clear_bplpt_events)
-            m_adm_clear_bplpt_events();
-        if (m_adm_clear_sprpt_events)
-            m_adm_clear_sprpt_events();
+        ClearStream(PKC_STREAM_BPLPT);
+        ClearStream(PKC_STREAM_SPRPT);
         ClearAudioTrace();
-        if (m_adm_clear_blit_events)
-            m_adm_clear_blit_events();
+        ClearStream(PKC_STREAM_BLIT);
         ClearBlitterVisMap();
-        if (m_adm_clear_disk_dma_events)
-            m_adm_clear_disk_dma_events();
-        if (m_adm_clear_idle_events)
-            m_adm_clear_idle_events();
-        if (m_adm_clear_copper_events)
-            m_adm_clear_copper_events();
-        if (m_adm_clear_reg_write_events)
-            m_adm_clear_reg_write_events();
-        if (m_adm_clear_cpu_trace)
-            m_adm_clear_cpu_trace();
-        if (m_adm_clear_debug_resources)
-            m_adm_clear_debug_resources();
-        if (m_adm_clear_debug_draw)
-            m_adm_clear_debug_draw();
+        ClearStream(PKC_STREAM_DISK_DMA);
+        ClearStream(PKC_STREAM_IDLE);
+        ClearStream(PKC_STREAM_COPPER);
+        ClearStream(PKC_STREAM_REG_WRITE);
+        ClearStream(PKC_STREAM_CPU_TRACE);
+        ClearDebugResources();
+        ClearStream(PKC_STREAM_DEBUG_DRAW);
 
         InitAudio();
 
@@ -5706,12 +5415,23 @@ bool AmigaEmulator::RunExecutable(const std::vector<uint8_t>& exeData, const std
     return LoadADF(adfData);
 }
 
+std::filesystem::path AmigaEmulator::NvramPath(const std::filesystem::path& saveDir, bool cdtv)
+{
+    const auto nvram = saveDir / (cdtv ? "cdtv.nvr" : "cd32.nvr");
+    // PuAE kept it under its own name: the machine's saved settings carry over, once.
+    const auto puae = saveDir / (cdtv ? "puae_libretro_cdtv.nvr" : "puae_libretro.nvr");
+    std::error_code ec;
+    if (!std::filesystem::exists(nvram, ec) && std::filesystem::is_regular_file(puae, ec) &&
+        std::filesystem::copy_file(puae, nvram, ec))
+        core::Logger::Info("Emulator: carried PuAE's {} over to {}", puae.string(), nvram.string());
+    return nvram;
+}
+
 bool AmigaEmulator::RunHostExecutable(const std::string& programPath, std::string& outError)
 {
-    ActiveInstanceScope _g(this);
     outError.clear();
     if (!m_coreLoaded) {
-        outError = "PuAE core is not loaded";
+        outError = "the core is not loaded";
         return false;
     }
 
@@ -5763,27 +5483,33 @@ AmigaEmulator::CreateLaunchProfile(const std::optional<std::filesystem::path>& b
 
 std::optional<core::MachineConfig> AmigaEmulator::GetMachineConfig() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_machine_config)
+    if (!m_coreLoaded || !m_gameLoaded || !HasMachineConfig())
         return std::nullopt;
-    int values[core::kMachineConfigValueCount]{};
-    const int count = m_adm_get_machine_config(values, core::kMachineConfigValueCount);
-    return core::ParseMachineConfig(values, count);
+    const auto machine = m_core.Snapshot<PkcMachine>(PKC_SNAP_MACHINE);
+    if (!machine)
+        return std::nullopt;
+    static_assert(core::kMachineConfigValueCount == 10, "PkcMachine has ten values");
+    const int values[core::kMachineConfigValueCount] = {
+        machine->chipset_mask, machine->compatible,      machine->agnus_model, machine->agnus_size,
+        machine->denise_model, machine->cpu_model,       machine->fpu_model,   machine->mmu_model,
+        machine->mmu_ec,       machine->address_space_24};
+    return core::ParseMachineConfig(values, core::kMachineConfigValueCount);
 }
 
 void AmigaEmulator::SetSerialPort(const core::SerialPortTarget& target)
 {
     m_serialPort = target;
     m_serialPortSet = true;
-    if (m_coreLoaded && m_adm_serial_set_port)
-        m_adm_serial_set_port(target.ToCoreName().c_str());
+    if (m_coreLoaded)
+        ApplyHostPorts(false, true, false);
 }
 
 void AmigaEmulator::SetParallelOutput(const std::filesystem::path& path)
 {
     m_parallelOutput = path;
     m_parallelOutputSet = true;
-    if (m_coreLoaded && m_adm_parallel_set_output)
-        m_adm_parallel_set_output(reinterpret_cast<const char*>(path.u8string().c_str()));
+    if (m_coreLoaded)
+        ApplyHostPorts(false, false, true);
 }
 
 void AmigaEmulator::SetMidiDevices(int outDevice, int inDevice)
@@ -5791,17 +5517,39 @@ void AmigaEmulator::SetMidiDevices(int outDevice, int inDevice)
     m_midiOutDevice = std::max(outDevice, -2);
     m_midiInDevice = std::max(inDevice, -1);
     m_midiDevicesSet = true;
-    if (m_coreLoaded && m_adm_midi_set_devices)
-        m_adm_midi_set_devices(m_midiOutDevice, m_midiInDevice);
+    if (m_coreLoaded)
+        ApplyHostPorts(true, false, false);
+}
+
+void AmigaEmulator::ApplyHostPorts(bool midi, bool serial, bool parallel)
+{
+    std::string lines;
+    if (midi && m_coreMidi)
+        lines += "peekaboo.midi.out=" + std::to_string(m_midiOutDevice) +
+                 "\npeekaboo.midi.in=" + std::to_string(m_midiInDevice) + "\n";
+    if (serial && m_coreHostPorts)
+        lines += "peekaboo.serial.port=" + m_serialPort.ToCoreName() + "\n";
+    if (parallel && m_coreHostPorts) {
+        const auto path = m_parallelOutput.u8string();
+        lines += "peekaboo.parallel.output=" +
+                 std::string(reinterpret_cast<const char*>(path.c_str()), path.size()) + "\n";
+    }
+    if (lines.empty())
+        return;
+    if (const auto applied = m_core.ApplyConfig(lines); !applied)
+        core::Logger::Warn("Emulator: the host ports: {}", applied.error());
 }
 
 std::optional<core::HostPortsStatus> AmigaEmulator::GetHostPortsStatus() const
 {
-    if (!m_coreLoaded || !m_adm_hostio_get_status)
+    if (!m_coreLoaded || !HasSnapshot(PKC_SNAP_HOSTIO))
         return std::nullopt;
-    std::array<uint8_t, core::kHostPortsStatusWireSizeMidi> wire{};
-    const int full = m_adm_hostio_get_status(wire.data(), static_cast<int>(wire.size()));
-    return core::ParseHostPortsStatus(wire.data(), std::min(full, static_cast<int>(wire.size())));
+    std::vector<uint8_t> wire; // the core's struct, whatever its size
+    if (!m_core.SnapshotBytes(PKC_SNAP_HOSTIO, 0, wire))
+        return std::nullopt;
+    const size_t known =
+        std::min(wire.size(), static_cast<size_t>(core::kHostPortsStatusWireSizeMidi));
+    return core::ParseHostPortsStatus(wire.data(), static_cast<int>(known));
 }
 
 bool AmigaEmulator::IsCdMachine() const
@@ -5820,10 +5568,9 @@ bool AmigaEmulator::NeedsGeneratedConfig() const
 bool AmigaEmulator::StartHostMountProfile(const core::EmulatorLaunchProfile& profile,
                                           std::string& outError)
 {
-    ActiveInstanceScope _g(this);
     outError.clear();
     if (!m_coreLoaded) {
-        outError = "PuAE core is not loaded";
+        outError = "the core is not loaded";
         return false;
     }
     if (m_hostLaunchWorkspacePath.empty()) {
@@ -5869,28 +5616,31 @@ bool AmigaEmulator::StartHostMountProfile(const core::EmulatorLaunchProfile& pro
     // established stable cold-start path and is required whenever a generated mount profile is
     // applied, including repeated Bartman F5 runs.
     if (m_gameLoaded && !ReinitCore()) {
-        outError = "unable to reinitialise PuAE for the host mount profile";
+        outError = "unable to reinitialise the core for the host mount profile";
         m_hostMountService.MarkFailed(outError);
         return false;
     }
     if (!LoadUaeConfig(configPath.string())) {
-        outError = "PuAE rejected the generated host-directory configuration";
-        core::Logger::Error("Host mounts: PuAE rejected generated config '{}'",
+        outError = "the core rejected the generated host-directory configuration";
+        core::Logger::Error("Host mounts: the core rejected generated config '{}'",
                             configPath.string());
         m_hostMountService.MarkFailed(outError, false);
         return false;
     }
-    core::Logger::Info("Host mounts: PuAE accepted generated config '{}'", configPath.string());
+    core::Logger::Info("Host mounts: the core accepted generated config '{}'", configPath.string());
+    // The generated file is Peekaboo's, not a .uae the user chose: that is its base, if any.
+    m_uaeConfigChosenPath =
+        launchProfile.baseUaeConfig ? launchProfile.baseUaeConfig->string() : std::string{};
     m_hostMountService.MarkEffective(effectiveProfile);
     m_cdDriveInMachine = !effectiveProfile.cdImage.empty() ||
                          core::MachineRoms::IsCdMachine(effectiveProfile.modelId.empty()
                                                             ? GetAmigaModelInfo(m_currentModel).id
                                                             : effectiveProfile.modelId);
     m_uaeConfigHasCdDrive = m_cdDriveInMachine;
-    if (!m_adm_get_active_filesystem_units && !m_reportedAggregateHdFallback) {
-        core::Logger::Warn("Host mounts: this PuAE core cannot confirm active filesystem units; "
+    if (!HasSnapshot(PKC_SNAP_FILESYSTEM_UNITS) && !m_image.reportedAggregateHdFallback) {
+        core::Logger::Warn("Host mounts: this core cannot confirm active filesystem units; "
                            "using generated-config state and aggregate HD activity");
-        m_reportedAggregateHdFallback = true;
+        m_image.reportedAggregateHdFallback = true;
     }
     m_aggregateHdActivityLatch = 0;
     m_aggregateHdActivityCount = 0;
@@ -6060,23 +5810,22 @@ AmigaEmulator::CreateBootableADF(const std::vector<uint8_t>& exeData, const std:
 
 void AmigaEmulator::HarvestDiskEventsAndState()
 {
-    m_diskWriteEventCount = 0;
-    if (m_adm_get_disk_write_events) {
-        m_diskWriteEventCount =
-            m_adm_get_disk_write_events(m_diskWriteEventCache, kMaxDiskWriteEvents);
-        m_diskWriteEventCount =
-            std::min(m_diskWriteEventCount, kMaxDiskWriteEvents); // guard against ABI/version skew
-        if (m_adm_clear_disk_write_events)
-            m_adm_clear_disk_write_events();
+    m_image.diskWriteEventCount = 0;
+    if (HasStream(PKC_STREAM_DISK_WRITE)) {
+        m_image.diskWriteEventCount =
+            ReadFrameRing(PKC_STREAM_DISK_WRITE, m_diskWriteEventCache, kMaxDiskWriteEvents);
+        m_image.diskWriteEventCount = std::min(
+            m_image.diskWriteEventCount, kMaxDiskWriteEvents); // guard against ABI/version skew
+        ClearStream(PKC_STREAM_DISK_WRITE);
     }
     // The disk DMA ring is deliberately NOT drained per frame: it is a session log,
     // and its payload arena must stay addressable until the profiler has copied the
     // bytes out. Events carry a monotonic seq, so the profiler dedups on that and
     // the ring is only rewound by an explicit clear (start / disk change / reset).
-    m_diskDmaEventCount = 0;
-    if (m_adm_get_disk_dma_events) {
-        const int n = m_adm_get_disk_dma_events(m_diskDmaEventCache, kMaxDiskDmaEvents);
-        m_diskDmaEventCount = std::clamp(n, 0, kMaxDiskDmaEvents); // guard ABI/version skew
+    m_image.diskDmaEventCount = 0;
+    if (HasStream(PKC_STREAM_DISK_DMA)) {
+        const int n = ReadFrameRing(PKC_STREAM_DISK_DMA, m_diskDmaEventCache, kMaxDiskDmaEvents);
+        m_image.diskDmaEventCount = std::clamp(n, 0, kMaxDiskDmaEvents); // guard ABI/version skew
     }
     PollDiskState();
 }
@@ -6085,11 +5834,12 @@ void AmigaEmulator::HarvestDiskEventsAndState()
 void AmigaEmulator::HarvestAudioTrace(bool doFilter, uint32_t winLo, uint32_t winHi)
 {
     SyncAudioTraceEnabled();
-    if (AudioTraceWanted() && m_adm_get_audio_trace) {
+    if (AudioTraceWanted() && HasStream(PKC_STREAM_AUDIO)) {
         for (int ch = 0; ch < kAudioChannels; ++ch) {
             if (m_audioTrace[ch].size() < static_cast<size_t>(kMaxAudioSamples))
                 m_audioTrace[ch].resize(kMaxAudioSamples);
-            int rawCount = m_adm_get_audio_trace(ch, m_audioTrace[ch].data(), kMaxAudioSamples);
+            int rawCount = ReadFrameRing(PKC_STREAM_AUDIO, m_audioTrace[ch].data(),
+                                         kMaxAudioSamples, nullptr, static_cast<uint32_t>(ch));
             rawCount = std::min(rawCount, kMaxAudioSamples); // guard against ABI/version skew
             if (rawCount < 0)
                 rawCount = 0;
@@ -6100,35 +5850,26 @@ void AmigaEmulator::HarvestAudioTrace(bool doFilter, uint32_t winLo, uint32_t wi
                     if (cyc >= winLo && cyc < winHi)
                         m_audioTrace[ch][n++] = m_audioTrace[ch][i];
                 }
-                m_audioTraceCount[ch] = n;
+                m_image.audioTraceCount[ch] = n;
             } else {
-                m_audioTraceCount[ch] = rawCount;
+                m_image.audioTraceCount[ch] = rawCount;
             }
         }
     } else {
         for (int ch = 0; ch < kAudioChannels; ++ch)
-            m_audioTraceCount[ch] = 0;
+            m_image.audioTraceCount[ch] = 0;
     }
 }
 
-bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool harvestFrame)
+bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool harvestFrame,
+                                     uint32_t runFlags)
 {
-    if (m_cpuTestOn)
+    if (m_image.cpuTestOn)
         return false; // the CPU test mode has the memory map: no frame may run
-    ActiveInstanceScope _g(this);
     ++m_totalRunCount;
+    m_lastRunFieldCck = 0; // set below if this run ends a field that can be measured
 
-    m_prevFrameStartCycle = m_frameStartCycle;
-
-    // Where the machine stands before this call, so the vsync anchor read back afterwards can
-    // be tested for having been stamped *during* it. See the boundary test below.
-    uint32_t runFromCycle = 0;
-    bool haveRunFromCycle = false;
-    if (m_adm_get_beampos) {
-        int bvpos = 0, bhpos = 0;
-        m_adm_get_beampos(&runFromCycle, &bvpos, &bhpos);
-        haveRunFromCycle = true;
-    }
+    m_prevFrameStartCycle = m_image.frameStartCycle;
 
     // Before the frame, not after: the guest can sample /WPRO at any point inside
     // retro_run(), so the flag has to be right going in.
@@ -6136,31 +5877,59 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
     // Held silence: not every way of starting a machine passes ReapplyCoreDebugState(), and a
     // fresh core comes up with all four voices on.
-    if (m_forceSilent && m_adm_get_audio_channel_mask && m_adm_set_audio_channel_mask &&
-        m_adm_get_audio_channel_mask() != 0)
-        m_adm_set_audio_channel_mask(0);
+    if (m_forceSilent && HasKnob(PKC_KNOB_AUDIO_CHANNEL_MASK)) {
+        if (const auto mask = m_core.KnobGet(PKC_KNOB_AUDIO_CHANNEL_MASK); mask && *mask != 0)
+            (void)m_core.KnobSet(PKC_KNOB_AUDIO_CHANNEL_MASK, 0, 0);
+    }
 
     // DMA recording is switched between runs, never during one, so its state now holds for
     // the whole run. See IsDmaRecordWholeFrame().
-    const bool dmaRecording = m_adm_get_debug_dma && m_adm_get_debug_dma() != 0;
+    const bool dmaRecording = GetDebugDma() != 0;
     if (!dmaRecording)
         m_dmaFrameArmedFromStart = false;
 
-    // A finished Copper step holds the Copper only while the machine stands still. This is the
-    // one place the core runs, so releasing here covers every path: a resume, a step, a
-    // frame-history replay or scrub.
-    if (m_adm_copper_release)
-        m_adm_copper_release();
+    PushCoreOptionsIfChanged();
+
+    // A finished Copper step holds the Copper only while the machine stands still: run()
+    // releases it, and this is the one place the core runs, so that covers every path - a
+    // resume, a step, a frame-history replay or scrub.
 
     auto frameStart = std::chrono::steady_clock::now();
     m_acceptVideoRefresh = presentFrame;
     const uint64_t frameIndex = m_totalFrameCount;
-    m_retro_run();
+    PrepareFrameInput();
+    PushFrameInput();
+    // An ArmDebugTrace since the last run makes this one resume over the debugger's stop.
+    if (m_image.stepOverNextRun) {
+        runFlags |= PKC_RUN_STEP_OVER;
+        m_image.stepOverNextRun = false;
+    }
+    // Resuming over a stop clears the core's break flag before it runs.
+    if (runFlags & PKC_RUN_STEP_OVER)
+        m_image.coreBreakPending = false;
+    const auto stop = m_core.RunFrame(runFlags);
+    m_image.machineBuilt = true;
+    if (!m_image.armedOnceBuilt)
+        ArmOnceMachineBuilt();
+    if (stop)
+        TakeStop(*stop);
+    // The core takes all the mouse motion it is given.
+    if (m_core)
+        m_mouseDeltaX = m_mouseDeltaY = 0;
+    // The picture, then the sound: the order retro_run handed them over in, at its end. Inside
+    // the timed window and before presentation is switched back on, as the callbacks were.
+    // The lamps and the picture's shape changed inside the run, before the picture was handed
+    // over: take them first.
+    DrainCoreEvents();
+    if (stop) {
+        DeliverCoreFrame();
+        DeliverCoreAudio();
+    }
     m_acceptVideoRefresh = true;
     auto frameEnd = std::chrono::steady_clock::now();
-    if (m_tapIrq || m_tapRegs)
+    if (m_image.tapIrq || m_image.tapRegs)
         PumpEventTaps(frameIndex);
-    if (m_tapCd || m_tapBus)
+    if (m_image.tapCd || m_image.tapBus)
         PumpCdBusTaps(frameIndex);
 
     // A bounded one-shot returns directly from the CPU dispatch loop at an arbitrary
@@ -6168,14 +5937,13 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     // and calls draw_frame(); that is only safe for debugger-staged stops and can
     // dereference incomplete drawing state after a direct pre-instruction stop.
     bool boundedOneShotStop = false;
-    if (m_adm_get_oneshot_breakpoint_status) {
-        const auto status = static_cast<OneShotBreakpointStatus>(
-            m_adm_get_oneshot_breakpoint_status(nullptr, nullptr));
+    if (HasOneShotBreakpoint()) {
+        const auto status = static_cast<OneShotBreakpointStatus>(m_image.oneShotStatus);
         boundedOneShotStop = status == OneShotBreakpointStatus::Hit ||
                              status == OneShotBreakpointStatus::BudgetExpired;
     }
     // A reverse-execution stop (patch 1530) returns from the same place, before an instruction.
-    if (!boundedOneShotStop && m_adm_rev_get_status && m_adm_rev_get_status() == 2)
+    if (!boundedOneShotStop && m_image.revStopHit)
         boundedOneShotStop = true;
 
     DrainSerialOutput();
@@ -6184,35 +5952,19 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     float coreMs = std::chrono::duration<float, std::milli>(frameEnd - frameStart).count();
     m_lastCoreMs = coreMs;
 
-    // Capture the frame-start cycle anchor set by adm_record_frame_start() inside retro_run()
-    m_frameStartCycle = m_adm_get_frame_start_cycles();
+    // The frame-start cycle anchor the core stamped inside the run.
+    if (const auto start = m_core.Snapshot<PkcFrameStart>(PKC_SNAP_FRAME_START))
+        m_image.frameStartCycle = start->cycle;
 
-    // A real frame boundary occurred if the vsync anchor was stamped during this call, i.e.
-    // it lands inside the cycle window this retro_run() covered.
-    //
-    // Comparing the anchor against the previous call's anchor instead — the obvious test, and
-    // what this used to do — is wrong across a LoadState. The anchor is a cycle count, and
-    // cycle counts are restored with the save state, so re-running the same frame from the
-    // same restored state stamps the *same* anchor every time. Restore frame N-1 and re-run N
-    // twice in a row and the second run reported no boundary crossed, marked a whole frame
-    // partial, and failed the seek with "did not re-run cleanly" — reproducible in Peekaboo by
-    // seeking to the frame the playhead is already parked on. Timeline playback now restores a
-    // state every frame, so this path runs constantly.
-    //
-    // Modular subtraction throughout, so the uint32 cycle counter wrapping (~20 minutes of
-    // emulated time) costs nothing.
-    bool frameBoundaryCrossed;
-    if (haveRunFromCycle && m_adm_get_beampos) {
-        uint32_t nowCycle = 0;
-        int bvpos = 0, bhpos = 0;
-        m_adm_get_beampos(&nowCycle, &bvpos, &bhpos);
-        const uint32_t span = nowCycle - runFromCycle;
-        const uint32_t offset = m_frameStartCycle - runFromCycle;
-        frameBoundaryCrossed = offset <= span;
-    } else {
-        // Core too old to report the beam. Keep the original test rather than guess.
-        frameBoundaryCrossed = (m_prevFrameStartCycle != m_frameStartCycle);
-    }
+    // A real frame boundary occurred if the vsync anchor was stamped during this run, which
+    // run() reports. Not "the anchor moved", the obvious test and what this used to do: the
+    // anchor is a cycle count, and cycle counts are restored with the save state, so re-running
+    // the same frame from the same restored state stamps the *same* anchor every time. Restore
+    // frame N-1 and re-run N twice in a row and the second run reported no boundary crossed,
+    // marked a whole frame partial, and failed the seek with "did not re-run cleanly" -
+    // reproducible in Peekaboo by seeking to the frame the playhead is already parked on.
+    // Timeline playback restores a state every frame, so this path runs constantly.
+    const bool frameBoundaryCrossed = stop && stop->frame_ended != 0;
     // A restored machine that has not crossed a frame start of its own: the core's anchor
     // (not in a save state) still names the timeline that was left. Its frame began where the
     // restore put it.
@@ -6220,7 +5972,7 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         if (frameBoundaryCrossed)
             m_restoreAnchorPending = false;
         else
-            m_frameStartCycle = m_restoreAnchor;
+            m_image.frameStartCycle = m_restoreAnchor;
     }
 
     // Frame length in colour clocks, straight from the core's vpos=0 anchor. A PAL frame is
@@ -6230,8 +5982,8 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     m_diagRetroRunCalls.fetch_add(1, std::memory_order_relaxed);
     if (frameBoundaryCrossed) {
         m_diagFrameBoundaries.fetch_add(1, std::memory_order_relaxed);
-        if (m_prevFrameStartCycle != 0 && m_frameStartCycle > m_prevFrameStartCycle) {
-            const uint32_t cck = m_frameStartCycle - m_prevFrameStartCycle;
+        if (m_prevFrameStartCycle != 0 && m_image.frameStartCycle > m_prevFrameStartCycle) {
+            const uint32_t cck = m_image.frameStartCycle - m_prevFrameStartCycle;
             m_diagFrameCckTotal.fetch_add(cck, std::memory_order_relaxed);
             m_diagFrameCckCount.fetch_add(1, std::memory_order_relaxed);
             uint32_t prevMin = m_diagFrameCckMin.load(std::memory_order_relaxed);
@@ -6242,27 +5994,35 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
             while (cck > prevMax && !m_diagFrameCckMax.compare_exchange_weak(
                                         prevMax, cck, std::memory_order_relaxed)) {
             }
+            NoteFrameLength(cck);
+            m_lastRunFieldCck = cck;
         }
     }
 
     if (frameBoundaryCrossed)
-        UpdateDemoPerformance(m_prevFrameStartCycle, m_frameStartCycle);
+        UpdateDemoPerformance(m_prevFrameStartCycle, m_image.frameStartCycle);
 
     // Each frame is counted once. A run that a breakpoint stops partway through a frame counts
     // it at the stop, so the stop reports the frame it is in, and the boundary that later ends
     // that frame does not count it again: it used to, and a stop advanced the count by 2 while
     // the program saw one frame.
+    // The first run after a native core's load counts a stop partway through the frame the same
+    // way, even a step's or a replay's: that load ran on to the frame end itself, so the run
+    // reports none and the stop would name the frame before (core-api.md F54). PuAE applies a
+    // load inside its next run, which reports the frame end, so its count never takes this path.
+    const bool countLoadedFrame = m_loadRanOn && stop && !frameBoundaryCrossed;
+    m_loadRanOn = false;
     if (frameBoundaryCrossed) {
         if (!m_frameCountedEarly)
             m_totalFrameCount++;
         m_frameCountedEarly = false;
-    } else if (countFrame && !m_frameCountedEarly) {
+    } else if ((countFrame || countLoadedFrame) && !m_frameCountedEarly) {
         m_totalFrameCount++;
         m_frameCountedEarly = true;
     }
 
     if (frameBoundaryCrossed)
-        ++m_frameStartsSinceRestore;
+        ++m_image.frameStartsSinceRestore;
     if (frameBoundaryCrossed) {
         // The frame that just ended was recorded whole only if recording was on when it began
         // and stayed on; the one that just began, if it is on now.
@@ -6297,7 +6057,7 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
             if (m_stableRun >= m_stableStopFrames) {
                 m_stableStopFrames = 0;
                 m_stableStopHit = true;
-                m_hostBreakPending = true;
+                m_image.hostBreakPending = true;
             }
         }
     }
@@ -6350,7 +6110,7 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
         // A composed film draws each frame's scopes, the catch-up frames' too: their samples
         // are gone once the next retro_run() starts.
         if (m_audioTraceForCapture && IsVideoRecording())
-            HarvestAudioTrace(true, m_prevFrameStartCycle, m_frameStartCycle);
+            HarvestAudioTrace(true, m_prevFrameStartCycle, m_image.frameStartCycle);
         // An intermediate catch-up frame is still a whole frame, and the frame-history
         // recorder has to see it: this is the only moment its machine state can be
         // serialized before the next retro_run() overwrites it.
@@ -6364,8 +6124,8 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
     // Suppressed presentation is only requested for expected whole intermediate frames. If a
     // breakpoint stopped the core early, redraw its buffered partial image before returning.
-    if (!presentFrame && !frameBoundaryCrossed && !boundedOneShotStop && m_adm_redraw_frame)
-        m_adm_redraw_frame();
+    if (!presentFrame && !frameBoundaryCrossed && !boundedOneShotStop && m_coreCanRedraw)
+        (void)RedrawCoreFrame();
 
     // Determine the CCK window the harvested events are filtered to.
     //  - Normal frame boundary crossed: the just-completed whole frame [prevStart, start).
@@ -6375,14 +6135,18 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     //    boundary, so they keep showing whole frames — only breakpoints land here.)
     bool doFilter = frameBoundaryCrossed;
     uint32_t winLo = m_prevFrameStartCycle;
-    uint32_t winHi = m_frameStartCycle;
+    uint32_t winHi = m_image.frameStartCycle;
     m_partialFrame = false;
-    if (!frameBoundaryCrossed && m_frameStartCycle != 0 && m_adm_get_beampos) {
+    if (!frameBoundaryCrossed && m_image.frameStartCycle != 0) {
         uint32_t nowCycle = 0;
         int bvpos = 0, bhpos = 0;
-        m_adm_get_beampos(&nowCycle, &bvpos, &bhpos);
-        if (nowCycle > m_frameStartCycle) {
-            winLo = m_frameStartCycle;
+        if (const auto beam = m_core.Snapshot<PkcBeam>(PKC_SNAP_BEAM)) {
+            nowCycle = beam->cycle;
+            bvpos = beam->vpos;
+            bhpos = beam->hpos;
+        }
+        if (nowCycle > m_image.frameStartCycle) {
+            winLo = m_image.frameStartCycle;
             winHi = nowCycle + 1; // inclusive of the break cycle
             doFilter = true;
             m_partialFrame = true;
@@ -6398,23 +6162,23 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
     // machine is running flat out, so fetching/filtering it every host frame is cost paid for
     // nobody to look at.
     if (m_debugHarvestSuppressed && !harvestAll) {
-        m_bplptEventCount = 0;
-        m_sprptEventCount = 0;
-        m_blitEventCount = 0;
-        m_blitVisSpanCount = 0;
-        m_idleEventCount = 0;
+        m_image.bplptEventCount = 0;
+        m_image.sprptEventCount = 0;
+        m_image.blitEventCount = 0;
+        m_image.blitVisSpanCount = 0;
+        m_image.idleEventCount = 0;
         for (int ch = 0; ch < kAudioChannels; ++ch)
-            m_audioTraceCount[ch] = 0;
-        m_copperExecEventCount = 0;
-        m_copperExecOverflow = false;
-        m_regWriteEventCount = 0;
-        m_regWriteOverflow = false;
-        m_cpuTraceCount = 0;
-        m_cpuTraceOverflow = false;
+            m_image.audioTraceCount[ch] = 0;
+        m_image.copperExecEventCount = 0;
+        m_image.copperExecOverflow = false;
+        m_image.regWriteEventCount = 0;
+        m_image.regWriteOverflow = false;
+        m_image.cpuTraceCount = 0;
+        m_image.cpuTraceOverflow = false;
     } else {
         // Fetch and CCK-window-filter bplpt events
         {
-            int rawCount = m_adm_get_bplpt_events(m_bplptEvents, kMaxBplptEvents);
+            int rawCount = ReadFrameRing(PKC_STREAM_BPLPT, m_bplptEvents, kMaxBplptEvents);
             rawCount = std::min(rawCount, kMaxBplptEvents); // guard against ABI/version skew
             if (doFilter) {
                 int n = 0;
@@ -6423,40 +6187,17 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_bplptEvents[n++] = m_bplptEvents[i];
                 }
-                m_bplptEventCount = n;
+                m_image.bplptEventCount = n;
             } else {
-                m_bplptEventCount = rawCount;
+                m_image.bplptEventCount = rawCount;
             }
         }
 
-        // Fetch and CCK-window-filter sprpt events.
-        // Use member scratch buffers (m_sprptWireBuf / m_sprptColorSnapBuf) instead of
-        // stack-allocated arrays to avoid blowing the 8 MB main-thread stack — UAE's own
-        // emulation loop already uses most of that budget before we get here.
+        // Fetch and CCK-window-filter sprpt events. The adapter joins each pointer write to the
+        // colours at it.
         {
-            // m_sprptWireBuf is a SprptWireScratch[kMaxSprptEvents] member: 12 bytes × 256 = 3 KB
-            int rawCount = m_adm_get_sprpt_events(m_sprptWireBuf, kMaxSprptEvents);
+            int rawCount = ReadFrameRing(PKC_STREAM_SPRPT, m_sprptEvents, kMaxSprptEvents);
             rawCount = std::min(rawCount, kMaxSprptEvents); // guard against ABI/version skew
-
-            // Expand wire events → SprptEvent (colours zeroed initially)
-            for (int i = 0; i < rawCount; i++) {
-                m_sprptEvents[i].vpos = m_sprptWireBuf[i].vpos;
-                m_sprptEvents[i].spriteIdx = m_sprptWireBuf[i].spriteIdx;
-                m_sprptEvents[i].pad = m_sprptWireBuf[i].pad;
-                m_sprptEvents[i].ptr = m_sprptWireBuf[i].ptr;
-                m_sprptEvents[i].cycle = m_sprptWireBuf[i].cycle;
-                std::memset(m_sprptEvents[i].colors, 0, sizeof(m_sprptEvents[i].colors));
-            }
-
-            // Merge colour snapshots if the new DLL is loaded.
-            // m_sprptColorSnapBuf is a SprptColorSnap[kMaxSprptEvents] member: 32 bytes × 256 = 8
-            // KB
-            if (m_adm_get_sprpt_color_snaps && rawCount > 0) {
-                int snapCount = m_adm_get_sprpt_color_snaps(m_sprptColorSnapBuf, rawCount);
-                for (int i = 0; i < snapCount; i++)
-                    std::memcpy(m_sprptEvents[i].colors, m_sprptColorSnapBuf[i].colors,
-                                sizeof(m_sprptColorSnapBuf[i].colors));
-            }
 
             if (doFilter) {
                 int n = 0;
@@ -6465,15 +6206,15 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_sprptEvents[n++] = m_sprptEvents[i];
                 }
-                m_sprptEventCount = n;
+                m_image.sprptEventCount = n;
             } else {
-                m_sprptEventCount = rawCount;
+                m_image.sprptEventCount = rawCount;
             }
         }
 
         // Fetch and CCK-window-filter blit events
         {
-            int rawCount = m_adm_get_blit_events(m_blitEvents, kMaxBlitEvents);
+            int rawCount = ReadFrameRing(PKC_STREAM_BLIT, m_blitEvents, kMaxBlitEvents);
             rawCount = std::min(rawCount, kMaxBlitEvents); // guard against ABI/version skew
             if (doFilter) {
                 int n = 0;
@@ -6482,27 +6223,30 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_blitEvents[n++] = m_blitEvents[i];
                 }
-                m_blitEventCount = n;
+                m_image.blitEventCount = n;
             } else {
-                m_blitEventCount = rawCount;
+                m_image.blitEventCount = rawCount;
             }
         }
 
         // Fetch blitter-vis provenance spans. Unlike the event rings these describe the whole
         // frame that was just drawn, so there is no CCK window to filter them against.
-        if (m_blitVisEnabled && m_adm_get_blitter_vis_spans && !m_blitVisSpans.empty()) {
-            int rawCount = m_adm_get_blitter_vis_spans(m_blitVisSpans.data(), kMaxBlitVisSpans);
-            m_blitVisSpanCount = std::min(rawCount, kMaxBlitVisSpans); // guard against ABI skew
+        if (m_image.blitVisEnabled && HasStream(PKC_STREAM_BLIT_VIS) &&
+            !m_image.blitVisSpans.empty()) {
+            int rawCount =
+                ReadFrameRing(PKC_STREAM_BLIT_VIS, m_image.blitVisSpans.data(), kMaxBlitVisSpans);
+            m_image.blitVisSpanCount =
+                std::min(rawCount, kMaxBlitVisSpans); // guard against ABI skew
         } else {
-            m_blitVisSpanCount = 0;
+            m_image.blitVisSpanCount = 0;
         }
 
         // Fetch and CCK-window-filter idle-region events (Bartman debug_start_idle/stop_idle).
         // Optional: only present when the loaded core exports idle profiling. A start/stop pair can
         // straddle the frame boundary (idle usually brackets the vblank wait), so the scrubber
         // pairs the windowed events and treats a lone start/stop as running to the frame edge.
-        if (m_adm_get_idle_events) {
-            int rawCount = m_adm_get_idle_events(m_idleEvents, kMaxIdleEvents);
+        if (HasStream(PKC_STREAM_IDLE)) {
+            int rawCount = ReadFrameRing(PKC_STREAM_IDLE, m_idleEvents, kMaxIdleEvents);
             rawCount = std::min(rawCount, kMaxIdleEvents); // guard against ABI/version skew
             if (doFilter) {
                 int n = 0;
@@ -6511,12 +6255,12 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_idleEvents[n++] = m_idleEvents[i];
                 }
-                m_idleEventCount = n;
+                m_image.idleEventCount = n;
             } else {
-                m_idleEventCount = rawCount;
+                m_image.idleEventCount = rawCount;
             }
         } else {
-            m_idleEventCount = 0;
+            m_image.idleEventCount = 0;
         }
 
         // Fetch and CCK-window-filter the Paula channel trace. Same window as every other event
@@ -6525,9 +6269,9 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
 
         // Fetch and CCK-window-filter copper events
         {
-            int overflow = 0;
-            int rawCount =
-                m_adm_get_copper_events(m_copperExecEvents, kMaxCopperExecEvents, &overflow);
+            bool overflow = false;
+            int rawCount = ReadFrameRing(PKC_STREAM_COPPER, m_copperExecEvents,
+                                         kMaxCopperExecEvents, &overflow);
             rawCount = std::min(rawCount, kMaxCopperExecEvents); // guard against ABI/version skew
             if (doFilter) {
                 int n = 0;
@@ -6536,47 +6280,46 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_copperExecEvents[n++] = m_copperExecEvents[i];
                 }
-                m_copperExecEventCount = n;
+                m_image.copperExecEventCount = n;
             } else {
-                m_copperExecEventCount = rawCount;
+                m_image.copperExecEventCount = rawCount;
             }
-            m_copperExecOverflow = (overflow != 0);
+            m_image.copperExecOverflow = overflow;
         }
 
         // Fetch and CCK-window-filter custom-register writes. Optional export: a core predating
         // the register-log patch leaves the pointer null and the log simply stays empty.
-        if (m_adm_get_reg_write_events) {
-            int overflow = 0;
-            if (m_regWriteEvents.empty())
-                m_regWriteEvents.resize(kMaxRegWriteEvents);
-            int rawCount =
-                m_adm_get_reg_write_events(m_regWriteEvents.data(), kMaxRegWriteEvents, &overflow);
+        if (HasStream(PKC_STREAM_REG_WRITE)) {
+            bool overflow = false;
+            if (m_image.regWriteEvents.empty())
+                m_image.regWriteEvents.resize(kMaxRegWriteEvents);
+            int rawCount = ReadFrameRing(PKC_STREAM_REG_WRITE, m_image.regWriteEvents.data(),
+                                         kMaxRegWriteEvents, &overflow);
             rawCount = std::min(rawCount, kMaxRegWriteEvents); // guard against ABI/version skew
             if (doFilter) {
                 int n = 0;
                 for (int i = 0; i < rawCount; i++) {
-                    uint32_t cyc = m_regWriteEvents[i].absolute_cycle;
+                    uint32_t cyc = m_image.regWriteEvents[i].absolute_cycle;
                     if (cyc >= winLo && cyc < winHi)
-                        m_regWriteEvents[n++] = m_regWriteEvents[i];
+                        m_image.regWriteEvents[n++] = m_image.regWriteEvents[i];
                 }
-                m_regWriteEventCount = n;
+                m_image.regWriteEventCount = n;
             } else {
-                m_regWriteEventCount = rawCount;
+                m_image.regWriteEventCount = rawCount;
             }
-            m_regWriteOverflow = (overflow != 0);
+            m_image.regWriteOverflow = overflow;
         } else {
-            m_regWriteEventCount = 0;
-            m_regWriteOverflow = false;
+            m_image.regWriteEventCount = 0;
+            m_image.regWriteOverflow = false;
         }
 
         // Fetch and CCK-window-filter CPU trace
         {
-            int overflow = 0;
-            const bool exactCompletedFrame = frameBoundaryCrossed && m_adm_get_cpu_trace_frame;
-            int rawCount =
-                exactCompletedFrame
-                    ? m_adm_get_cpu_trace_frame(m_cpuTrace, kMaxCpuTraceEntries, &overflow)
-                    : m_adm_get_cpu_trace(m_cpuTrace, kMaxCpuTraceEntries, &overflow);
+            bool overflow = false;
+            // Index 1 is the exact completed hardware frame; index 0 the whole ring, filtered.
+            const bool exactCompletedFrame = frameBoundaryCrossed;
+            int rawCount = ReadFrameRing(PKC_STREAM_CPU_TRACE, m_cpuTrace, kMaxCpuTraceEntries,
+                                         &overflow, exactCompletedFrame ? 1u : 0u);
             rawCount = std::min(rawCount, kMaxCpuTraceEntries); // guard against ABI/version skew
             if (doFilter && !exactCompletedFrame) {
                 int n = 0;
@@ -6585,11 +6328,11 @@ bool AmigaEmulator::RunOneRetroFrame(bool countFrame, bool presentFrame, bool ha
                     if (cyc >= winLo && cyc < winHi)
                         m_cpuTrace[n++] = m_cpuTrace[i];
                 }
-                m_cpuTraceCount = n;
+                m_image.cpuTraceCount = n;
             } else {
-                m_cpuTraceCount = rawCount;
+                m_image.cpuTraceCount = rawCount;
             }
-            m_cpuTraceOverflow = (overflow != 0);
+            m_image.cpuTraceOverflow = overflow;
         }
 
     } // !m_debugHarvestSuppressed
@@ -6714,7 +6457,10 @@ void AmigaEmulator::Update()
     // via the presentFrame flag — so the bound only needs to stop a slow host spiralling.
     static constexpr double kMaxCatchUpFrames = 12.0;
 
-    double frameDuration = 1.0 / m_targetFps;
+    // The machine's live field rate, not the one it was configured with: a program that switches
+    // a PAL machine to NTSC fields runs 59.3 of them a second, and paced at 49.92 makes 16% too
+    // little sound, far past what the +-0.6% audio pace below can take up.
+    const double frameDuration = 1.0 / (m_refreshHz > 1.0 ? m_refreshHz : m_targetFps);
     const double maxElapsed = kMaxCatchUpFrames * frameDuration;
 
     // Cap large time gaps (e.g. window was minimized) to avoid an unbounded burst of frames.
@@ -6759,11 +6505,11 @@ void AmigaEmulator::Update()
     // A run-until-frame target caps the batch: at warp speed the accumulator is worth tens of
     // frames, and running the whole batch sails past the target before anyone can look at it.
     bool capped = false;
-    if (m_frameBreakTarget && m_frameBreakTarget <= m_totalFrameCount)
-        m_frameBreakTarget = 0;
+    if (m_image.frameBreakTarget && m_image.frameBreakTarget <= m_totalFrameCount)
+        m_image.frameBreakTarget = 0;
     uint64_t stopTarget = m_frameStopTarget > m_totalFrameCount ? m_frameStopTarget : 0;
-    if (m_frameBreakTarget && (!stopTarget || m_frameBreakTarget < stopTarget))
-        stopTarget = m_frameBreakTarget;
+    if (m_image.frameBreakTarget && (!stopTarget || m_image.frameBreakTarget < stopTarget))
+        stopTarget = m_image.frameBreakTarget;
     if (stopTarget) {
         const uint64_t remaining = stopTarget - m_totalFrameCount;
         if (remaining < static_cast<uint64_t>(framesDue)) {
@@ -6798,9 +6544,17 @@ void AmigaEmulator::Update()
         }
         // Older compatible cores without the redraw export keep their original presentation
         // cadence so a mid-frame breakpoint can never hide its last video callback.
-        const bool presentFrame = finalFrame || !m_adm_redraw_frame;
+        const bool presentFrame = finalFrame || !m_coreCanRedraw;
         const bool completed = RunOneRetroFrame(true, presentFrame, finalFrame);
-        m_frameAccumulator -= frameDuration;
+        // The emulated time the run covered: the field's own length when it ended a measured one,
+        // else a field at the current rate. A long field (a mode switch made a 131 ms one) holds
+        // the next run back for the time its sound covers - the rest of its batch too, below -
+        // and fields of any length leave the emulated clock on the wall clock. Clamped, so a
+        // field that never ended can't stall the machine for its length.
+        const double ran = m_lastRunFieldCck
+                               ? std::clamp(m_lastRunFieldCck / ColourClockHz(), 1.0 / 300.0, 0.25)
+                               : frameDuration;
+        m_frameAccumulator -= ran;
         if (!completed || finalFrame)
             break;
         // A breakpoint can stop the core in a call that ALSO crossed a frame boundary - a
@@ -6809,24 +6563,90 @@ void AmigaEmulator::Update()
         // the breakpoint before anyone saw the stop, which was reported one instruction late
         // (1 stop in 10 on Kickstart's level-3 handler, 22 Nov 2026). Take the core's flag
         // here, keep it for IsDebugBreakPending(), and end the batch on the frame it stopped in.
-        if (m_adm_get_debug_break_pending && m_adm_get_debug_break_pending() != 0) {
-            m_coreBreakLatched = true;
-            if (m_adm_redraw_frame)
-                m_adm_redraw_frame();
+        if (m_image.coreBreakPending) {
+            m_image.coreBreakPending = false;
+            m_image.coreBreakLatched = true;
+            if (m_coreCanRedraw)
+                (void)RedrawCoreFrame();
             break;
         }
         // A host break raised by a frame the batch did not expect to stop on: stop anyway, and
         // show the frame it stopped on, which the batch had not presented.
-        if (m_hostBreakPending) {
-            if (m_adm_redraw_frame)
-                m_adm_redraw_frame();
+        if (m_image.hostBreakPending) {
+            if (m_coreCanRedraw)
+                (void)RedrawCoreFrame();
+            break;
+        }
+        // A field long enough to cover the time the rest of the batch was for (a mode switch
+        // made a 131 ms one) ends the batch on itself, shown as the breaks above are. The batch
+        // was sized before any field ran; running on would make the next fields' sound ahead of
+        // the clock, on top of the long field's, and the audio cushion cuts sound that far
+        // ahead. Half a field of slack, so fields that merely alternate in length (interlace,
+        // NTSC's long and short lines) never end a batch early.
+        if (m_frameAccumulator < 0.5 * frameDuration) {
+            if (m_coreCanRedraw)
+                (void)RedrawCoreFrame();
             break;
         }
     }
     // Wall time we deliberately declined to spend, so it must not burst out on the next call.
+    // A debt is kept: a long field the batch ran still holds the next run back.
     if (capped) {
         RecordDiscardedEmulatedTime(m_frameAccumulator, 2);
-        m_frameAccumulator = 0.0;
+        m_frameAccumulator = std::min(m_frameAccumulator, 0.0);
+    }
+}
+
+// The field rate the machine is running at: its crystal over the length of the frame that just
+// ended, counted between two of the core's vpos-0 anchors. The frame's length follows the program,
+// and a pace that doesn't follow it makes the wrong amount of sound: Super Street Fighter II
+// Turbo's CD32 intro clears BEAMCON0's PAL bit, and its 263-line fields (59,832.5 colour clocks,
+// 59.28 Hz) ran 49.92 a second - 16% of its sound never made, its picture slowed to match.
+// WinUAE's vblank_hz, which the core hands over as PkcFrame::refresh_hz, is not this: after that
+// switch it is worked out from the NTSC crystal on a PAL machine and a line count that wanders,
+// 59.02 to 59.92 Hz, which is more than the +-0.6% audio pace can take up.
+void AmigaEmulator::NoteFrameLength(uint32_t cck)
+{
+    // The mean of the last few fields, less any far from their median: one odd field is not a
+    // rate. The machine coming up measured a 236,105-clock first field (15 Hz), and a reset or a
+    // restore part-way through a frame cuts one short. A mean, not the median itself, because
+    // fields mix: interlace alternates 313 and 312 lines, NTSC 227- and 228-clock lines, and
+    // the game above runs mostly 71,051-clock fields with a 70,790 among them, where a median of
+    // three paced 50.10 Hz against 49.93 and made 0.3% too much sound. A switch is blended in
+    // over the window, 8 fields; PAL to NTSC (84%) is inside the band and blends.
+    constexpr size_t kWindow = std::tuple_size_v<decltype(m_frameCckRecent)>;
+    m_frameCckRecent[m_frameCckSeen % kWindow] = cck;
+    ++m_frameCckSeen;
+    const size_t n = std::min<size_t>(m_frameCckSeen, kWindow); // the first n are filled
+    if (n < 3)
+        return;
+    std::array<uint32_t, kWindow> sorted = m_frameCckRecent;
+    std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n));
+    const double median = sorted[n / 2];
+    double sum = 0.0;
+    size_t used = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (sorted[i] >= median * 0.8 && sorted[i] <= median * 1.25) {
+            sum += sorted[i];
+            ++used;
+        }
+    }
+    const double meanCck = sum / static_cast<double>(used); // the median itself is always used
+    const double hz = ColourClockHz() / meanCck;
+    // WinUAE's own bounds for a field rate.
+    if (!(hz >= 10.0 && hz <= 300.0))
+        return;
+    m_refreshHz = hz;
+    // Interlace alternates 49.92 and 50.08 Hz fields, so only a real change is told, and a program
+    // that changes its frame every field is told once a second.
+    const auto now = std::chrono::steady_clock::now();
+    if (std::abs(hz - m_refreshHzLogged) >= 0.5 &&
+        now - m_refreshHzLoggedAt >= std::chrono::seconds(1)) {
+        core::Logger::Info("Emulator: field rate {:.3f} Hz ({:.0f} colour clocks a field; was "
+                           "{:.3f})",
+                           hz, meanCck, m_refreshHzLogged);
+        m_refreshHzLogged = hz;
+        m_refreshHzLoggedAt = now;
     }
 }
 
@@ -6863,44 +6683,39 @@ void AmigaEmulator::RunToFrameEnd()
         return;
     // retro_run() returns at the next frame boundary (vpos==0) OR when a breakpoint stops
     // it early. To guarantee the partial frame completes, loop until a real boundary is
-    // crossed, re-arming the debug trace each time so the instruction at any breakpoint we
-    // land on is stepped over rather than re-firing forever. Capped so a pathological
-    // breakpoint (e.g. one that hits every scanline) can't spin indefinitely.
+    // crossed, each run stepping over the instruction at any breakpoint we land on rather
+    // than re-firing it forever. Capped so a pathological breakpoint (e.g. one that hits every
+    // scanline) can't spin indefinitely.
     constexpr int kMaxIters = 600; // a PAL frame is ~313 lines; this comfortably clears one
     for (int i = 0; i < kMaxIters; ++i) {
-        if (m_adm_arm_debug)
-            m_adm_arm_debug();
-        if (RunOneRetroFrame(false))
+        if (RunOneRetroFrame(false, true, true, PKC_RUN_STEP_OVER))
             break; // crossed a real frame boundary — the frame is complete
     }
     // Intermediate iterations latched debug-break-pending in the core; clear it so the next
     // Play/Resume doesn't immediately re-pause on a stale flag.
-    if (m_adm_get_debug_break_pending)
-        (void)m_adm_get_debug_break_pending();
-    m_coreBreakLatched = false;
+    m_image.coreBreakPending = false;
+    m_image.coreBreakLatched = false;
     m_lastFrameTime = std::chrono::steady_clock::now();
     m_frameAccumulator = 0.0;
 }
 
 size_t AmigaEmulator::GetStateSize() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_retro_serialize_size)
+    if (!m_coreLoaded || !m_gameLoaded)
         return 0;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    return m_retro_serialize_size();
+    return m_core.StateSize().value_or(0);
 }
 
 std::vector<uint8_t> AmigaEmulator::SaveState() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_retro_serialize_size || !m_retro_serialize)
+    if (!m_coreLoaded || !m_gameLoaded)
         return {};
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    size_t size = m_retro_serialize_size();
+    const size_t size = m_core.StateSize().value_or(0);
     if (size == 0)
         return {};
     std::vector<uint8_t> data(size);
-    if (!m_retro_serialize(data.data(), data.size())) {
-        core::Logger::Error("Emulator: SaveState: retro_serialize failed");
+    if (const auto saved = m_core.StateSave(data); !saved) {
+        core::Logger::Error("Emulator: SaveState: {}", saved.error());
         return {};
     }
     return data;
@@ -6908,28 +6723,31 @@ std::vector<uint8_t> AmigaEmulator::SaveState() const
 
 bool AmigaEmulator::LoadState(const std::vector<uint8_t>& data) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_retro_unserialize || data.empty())
+    if (!m_coreLoaded || !m_gameLoaded || data.empty())
         return false;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
     // Note: we deliberately do NOT pre-check retro_serialize_size() against data.size().
     // PUAE computes that size from currprefs, which can still be stale immediately after
     // retro_load_game (before the first frame reconfigures memory), so the sizes legitimately
     // differ even for a compatible snapshot. retro_unserialize() uses the data's own length
     // and validates the state internally, returning false if it cannot apply it.
-    if (m_retro_serialize_size && m_retro_serialize_size() != data.size()) {
+    if (const auto size = m_core.StateSize(); size && *size != data.size()) {
         core::Logger::Warn("Emulator: LoadState: state size differs (core reports {}, snapshot is "
                            "{}) — attempting restore anyway",
-                           m_retro_serialize_size(), data.size());
+                           *size, data.size());
     }
-    if (!m_retro_unserialize(data.data(), data.size()))
+    // A native core's load of a frame-start capture runs on to the stop that ended the frame
+    // before, a few lines into the replayed one (core-api.md F31): what its rings record there is
+    // the replayed frame's, so they are emptied before the load rather than after it.
+    ClearCoreEventRings();
+    if (!m_core.StateLoad(data))
         return false;
+    ++m_stateRestoreCount;
 
-    // retro_unserialize() completes the restore before it returns (it pumps m68k_go() until
-    // savestate_state clears), so the chipset is settled by the time we get here and the
-    // shadow can be rebuilt straight away.
-    RebuildCustomStorage(data);
-    m_frameStartsSinceRestore = 0;
+    // The state carries the custom registers' write shadow, so PKC_SNAP_CUSTOM reads the
+    // restored machine.
+    m_image.frameStartsSinceRestore = 0;
     m_frameCountedEarly = false;
+    m_loadRanOn = true;
     m_dmaRecordWholeFrame = 0;
     m_dmaFrameArmedFromStart = false;
 
@@ -6939,21 +6757,30 @@ bool AmigaEmulator::LoadState(const std::vector<uint8_t>& data) const
     // timeline's copies of the frame along with the re-run's (goto_frame logged a frame three
     // times over). Empty them, and start the next window where the restored machine stands -
     // the anchor from before the restore lies after it on a step back, and that window was
-    // empty (rewind logged nothing).
-    ClearCoreEventRings();
+    // empty (rewind logged nothing). (The rings were emptied before the load, above.)
     uint32_t restoredAt = 0;
-    if (m_adm_get_beampos) {
-        int vp = 0, hp = 0;
-        m_adm_get_beampos(&restoredAt, &vp, &hp);
+    if (HasSnapshot(PKC_SNAP_BEAM)) {
+        PkcBeam beam{};
+        if (const auto got = m_core.Snapshot<PkcBeam>(PKC_SNAP_BEAM))
+            beam = *got;
+        restoredAt = beam.cycle;
+        const int vp = beam.vpos, hp = beam.hpos;
         // A frame-start state is on line 0, a few clocks in: the frame began hpos clocks before
         // it, where the vsync anchor is stamped. Measured from there, the re-run frame is a
         // whole frame long (the blitter log's bus share divides by it).
         if (vp == 0 && hp > 0 && static_cast<uint32_t>(hp) <= restoredAt)
             restoredAt -= static_cast<uint32_t>(hp);
+        // Run on past line 0, the replayed frame began where the core's load says it did.
+        constexpr uint32_t kLongFrameCck = 313u * 228u;
+        if (vp > 0) {
+            if (const auto start = m_core.Snapshot<PkcFrameStart>(PKC_SNAP_FRAME_START);
+                start && start->cycle <= restoredAt && restoredAt - start->cycle < kLongFrameCck)
+                restoredAt = start->cycle;
+        }
     }
-    m_frameStartCycle = m_prevFrameStartCycle = restoredAt;
+    m_image.frameStartCycle = m_prevFrameStartCycle = restoredAt;
     m_restoreAnchor = restoredAt;
-    m_restoreAnchorPending = m_adm_get_beampos != nullptr;
+    m_restoreAnchorPending = HasSnapshot(PKC_SNAP_BEAM);
     return true;
 }
 
@@ -6961,51 +6788,57 @@ void AmigaEmulator::ClearCoreEventRings() const
 {
     // The rings RunOneRetroFrame filters to a frame's cycle window. The CPU trace is read by
     // frame (adm_get_cpu_trace_frame) and the disk and interrupt logs by position, so they stay.
-    for (auto clear : {m_adm_clear_bplpt_events, m_adm_clear_sprpt_events, m_adm_clear_blit_events,
-                       m_adm_clear_idle_events, m_adm_clear_copper_events,
-                       m_adm_clear_reg_write_events, m_adm_clear_audio_trace}) {
-        if (clear)
-            clear();
-    }
+    static constexpr uint32_t kRings[] = {PKC_STREAM_BPLPT,  PKC_STREAM_SPRPT,
+                                          PKC_STREAM_BLIT,   PKC_STREAM_IDLE,
+                                          PKC_STREAM_COPPER, PKC_STREAM_REG_WRITE};
+    for (const uint32_t kind : kRings)
+        ClearStream(kind);
+    ClearStream(PKC_STREAM_AUDIO);
     // The register tap reads that ring by position, which the clear put back to 0.
-    if (m_adm_clear_reg_write_events)
-        m_tapRegPos = 0;
+    if (HasStream(PKC_STREAM_REG_WRITE))
+        m_image.tapRegPos = 0;
 }
 
 void AmigaEmulator::SetStateCaptureEnabled(bool enable)
 {
-    if (!m_adm_set_state_capture)
+    if (!m_coreHasFrameStartState)
         return;
-    if (enable == m_stateCaptureArmed)
+    if (enable == m_image.stateCaptureArmed)
         return;
-    ActiveInstanceScope _g(this);
-    m_adm_set_state_capture(enable ? 1 : 0);
-    m_stateCaptureArmed = enable;
+    (void)m_core.KnobSet(PKC_KNOB_STATE_CAPTURE, 0, enable ? 1 : 0);
+    m_image.stateCaptureArmed = enable;
     // The reverse-execution PC ring goes with it: a position is only restorable while
     // frame-start states are being taken, and the ring verifies every landing.
-    if (m_adm_rev_set_ring)
-        m_adm_rev_set_ring(enable ? 1 : 0);
+    if (HasKnob(PKC_KNOB_REV_RING))
+        (void)m_core.KnobSet(PKC_KNOB_REV_RING, 0, enable ? 1 : 0);
     // Disarming drops whatever the core was holding, so the next reader must not be able to
     // mistake the stale sequence for a fresh capture.
     if (!enable)
-        m_lastFrameStartStateSeq = 0;
+        m_image.lastFrameStartStateSeq = 0;
+}
+
+// The savestate the core took at the newest frame start, and the capture it belongs to.
+bool AmigaEmulator::ReadFrameStartState(std::vector<uint8_t>& out, uint64_t& seq) const
+{
+    if (!m_core.SnapshotBytes(PKC_SNAP_FRAME_START_STATE, 0, out))
+        return false;
+    const auto start = m_core.Snapshot<PkcFrameStart>(PKC_SNAP_FRAME_START);
+    if (!start)
+        return false;
+    seq = start->seq;
+    return true;
 }
 
 bool AmigaEmulator::SaveStateForRestoreInto(std::vector<uint8_t>& out)
 {
     if (!m_coreLoaded || !m_gameLoaded)
         return false;
-    if (m_stateCaptureArmed && m_adm_get_frame_start_state) {
-        ActiveInstanceScope _g(this);
-        uint64_t seq = 0;
-        const size_t need = m_adm_get_frame_start_state(nullptr, 0, &seq);
-        if (need > 0) {
-            out.resize(need); // no-op once the buffer has the size: the core overwrites it all
-            if (m_adm_get_frame_start_state(out.data(), out.size(), &seq) == need) {
-                m_lastFrameStartStateSeq = seq;
-                m_lastRestoreStateFromCapture = true;
-                return true;
-            }
+    if (m_image.stateCaptureArmed && m_coreHasFrameStartState) {
+        // resize() inside is a no-op once the buffer has the size: the core overwrites it all.
+        if (uint64_t seq = 0; ReadFrameStartState(out, seq)) {
+            m_image.lastFrameStartStateSeq = seq;
+            m_lastRestoreStateFromCapture = true;
+            return true;
         }
     }
     // Anything less usual - capture unarmed, nothing captured yet - goes the long way, which
@@ -7027,21 +6860,15 @@ std::vector<uint8_t> AmigaEmulator::SaveStateForRestore(bool* fromFrameStart)
     // the next one should not be. An ask that the capture was already serving proves nothing
     // and must not latch - otherwise the timeline recorder, which asks once a frame, would
     // pin the capture on for the rest of the session the first time a debugger window opened.
-    if (!m_stateCaptureArmed)
-        m_restorableStateRequested = true;
-    if (m_adm_get_frame_start_state) {
-        ActiveInstanceScope _g(this);
-        uint64_t seq = 0;
-        const size_t need = m_adm_get_frame_start_state(nullptr, 0, &seq);
-        if (need > 0) {
-            std::vector<uint8_t> out(need);
-            const size_t got = m_adm_get_frame_start_state(out.data(), out.size(), &seq);
-            if (got == need) {
-                m_lastFrameStartStateSeq = seq;
-                if (fromFrameStart)
-                    *fromFrameStart = true;
-                return out;
-            }
+    if (!m_image.stateCaptureArmed)
+        m_image.restorableStateRequested = true;
+    if (m_coreHasFrameStartState) {
+        std::vector<uint8_t> out;
+        if (uint64_t seq = 0; ReadFrameStartState(out, seq)) {
+            m_image.lastFrameStartStateSeq = seq;
+            if (fromFrameStart)
+                *fromFrameStart = true;
+            return out;
         }
         // Capture is compiled in but nothing has been taken yet - it is off, or no frame
         // boundary has gone past since it was turned on. Fall through rather than fail.
@@ -7052,31 +6879,87 @@ std::vector<uint8_t> AmigaEmulator::SaveStateForRestore(bool* fromFrameStart)
             "Emulator: no vpos-0 save state available ({}); falling back to a mid-field "
             "serialize. Restoring it rewinds the chipset behind the CPU, so a program that "
             "races the beam may not resume cleanly.",
-            m_adm_get_frame_start_state ? "capture not armed yet" : "core predates the capture");
+            m_coreHasFrameStartState ? "capture not armed yet" : "core predates the capture");
     }
     return SaveState();
 }
 
+uint32_t AmigaEmulator::AddDebuggerStop(const PkcStopCond& cond, std::string* error) const
+{
+    if (!m_coreLoaded || !m_gameLoaded || !HasDebuggerStops()) {
+        if (error)
+            *error = "no machine, or the core has no breakpoint nodes";
+        return 0;
+    }
+    const auto id = m_core.StopAdd(cond);
+    if (!id) {
+        if (error)
+            *error = id.error();
+        return 0;
+    }
+    return *id;
+}
+
+bool AmigaEmulator::RemoveDebuggerStop(uint32_t id) const
+{
+    if (id == 0 || !m_coreLoaded || !m_gameLoaded || !HasDebuggerStops())
+        return false;
+    const auto s = m_core.StopRemove(id);
+    return s || s.status() == PKC_E_NOT_FOUND;
+}
+
+std::vector<AmigaEmulator::DebuggerStop> AmigaEmulator::ListDebuggerStops() const
+{
+    std::vector<DebuggerStop> out;
+    if (!m_coreLoaded || !m_gameLoaded || !HasDebuggerStops())
+        return out;
+    const auto list = m_core.StopList();
+    if (!list)
+        return out;
+    for (const auto& [id, cond] : *list) {
+        if (cond.kind == PKC_COND_PC || cond.kind == PKC_COND_MEMORY)
+            out.push_back({id, cond});
+    }
+    return out;
+}
+
 bool AmigaEmulator::SetMemwatchExt(int slot, const core::MemwatchExt& ext)
 {
-    if (!m_adm_memwatch_set_ext)
+    if (!HasMemwatchExt() || slot < 0)
         return false;
-    return m_adm_memwatch_set_ext(slot, ext.flags, ext.value, ext.oldValue, ext.valueMask,
-                                  ext.addrMask, ext.addrCompare, ext.size) != 0;
+    // core::MemwatchExt's flags are PKC_WATCH_*'s.
+    static_assert(core::MemwatchExt::kValue == PKC_WATCH_VALUE &&
+                  core::MemwatchExt::kOld == PKC_WATCH_OLD &&
+                  core::MemwatchExt::kSize == PKC_WATCH_WIDTH &&
+                  core::MemwatchExt::kAddrMask == PKC_WATCH_ADDR_MASK);
+    PkcWatchExt x{};
+    x.size = sizeof(x);
+    x.flags = ext.flags;
+    x.value = ext.value;
+    x.old_value = ext.oldValue;
+    x.value_mask = ext.valueMask;
+    x.addr_mask = ext.addrMask;
+    x.addr_compare = ext.addrCompare;
+    x.width = static_cast<uint32_t>(ext.size);
+    return static_cast<bool>(
+        m_core.KnobSetBytes(PKC_KNOB_WATCH_EXT, static_cast<uint32_t>(slot), &x, sizeof(x)));
 }
 
 void AmigaEmulator::DrainMemwatchLog()
 {
-    if (!m_adm_drain_memwatch_log)
+    if (!HasStream(PKC_STREAM_MEMWATCH))
         return;
     if (m_memwatchWire.empty())
         m_memwatchWire.resize(65536);
-    ActiveInstanceScope _g(this);
     for (;;) {
-        uint32_t dropped = 0, frameNow = 0;
-        const int n = m_adm_drain_memwatch_log(
-            m_memwatchWire.data(), static_cast<int>(m_memwatchWire.size()), &dropped, &frameNow);
-        m_memwatchLogDropped += dropped;
+        uint64_t cursor = 0;
+        const auto read = m_core.StreamRead(PKC_STREAM_MEMWATCH, 0, cursor, m_memwatchWire.data(),
+                                            m_memwatchWire.size());
+        if (!read)
+            break;
+        const uint32_t frameNow = read->extra; // the core's vsync count at the drain
+        m_memwatchLogDropped += read->lost;
+        const int n = static_cast<int>(read->count);
         if (n <= 0)
             break;
         for (int i = 0; i < n; ++i) {
@@ -7118,16 +7001,18 @@ std::vector<AmigaEmulator::MemwatchLogHit> AmigaEmulator::TakeMemwatchLog(uint64
 
 void AmigaEmulator::DrainGuestDebugEvents()
 {
-    if (!m_adm_drain_guestdbg_events)
+    if (!HasStream(PKC_STREAM_GUEST_DEBUG))
         return;
     if (m_guestDebugWire.empty())
         m_guestDebugWire.resize(4096);
-    ActiveInstanceScope _g(this);
     for (;;) {
-        uint32_t dropped = 0;
-        const int n = m_adm_drain_guestdbg_events(
-            m_guestDebugWire.data(), static_cast<int>(m_guestDebugWire.size()), &dropped);
-        m_guestDebugDropped += dropped;
+        uint64_t cursor = 0;
+        const auto read = m_core.StreamRead(PKC_STREAM_GUEST_DEBUG, 0, cursor,
+                                            m_guestDebugWire.data(), m_guestDebugWire.size());
+        if (!read)
+            break;
+        m_guestDebugDropped += read->lost;
+        const int n = static_cast<int>(read->count);
         if (n <= 0)
             break;
         for (int i = 0; i < n; ++i) {
@@ -7168,53 +7053,63 @@ std::vector<core::GuestDebugEvent> AmigaEmulator::TakeGuestDebugEvents(uint64_t*
 void AmigaEmulator::SetGuestDebugArgs(const std::array<uint32_t, core::kGuestDebugArgCount>& args)
 {
     m_guestDebugArgs = args;
-    if (!m_adm_guestdbg_set_arg)
+    if (!HasKnob(PKC_KNOB_GUEST_DEBUG_ARG))
         return;
-    ActiveInstanceScope _g(this);
     for (int i = 0; i < core::kGuestDebugArgCount; ++i)
-        m_adm_guestdbg_set_arg(i, m_guestDebugArgs[static_cast<size_t>(i)]);
+        (void)m_core.KnobSet(PKC_KNOB_GUEST_DEBUG_ARG, static_cast<uint32_t>(i),
+                             m_guestDebugArgs[static_cast<size_t>(i)]);
 }
 
 std::string AmigaEmulator::GuestDebugName(bool counter, int index) const
 {
-    if (!m_adm_guestdbg_get_name)
+    if (!HasSnapshot(PKC_SNAP_GUEST_DEBUG_NAME) || index < 0 || index > 0xFF)
         return {};
     char name[64] = {0};
-    const int n = m_adm_guestdbg_get_name(counter ? 1 : 0, index, name, sizeof(name));
-    return n > 0 ? std::string(name, static_cast<size_t>(n)) : std::string{};
+    size_t got = 0;
+    const uint32_t slot = static_cast<uint32_t>(index) | (counter ? 0x100u : 0u);
+    if (!m_core.SnapshotInto(PKC_SNAP_GUEST_DEBUG_NAME, slot, name, sizeof(name), got))
+        return {};
+    return std::string(name, got);
 }
 
 void AmigaEmulator::SetFrameTimingMode(core::FrameTimingMode mode)
 {
     m_frameTimingMode = mode;
-    if (!m_adm_set_frame_timing)
+    if (!HasStream(PKC_STREAM_FRAME_TIMING))
         return;
-    ActiveInstanceScope _g(this);
-    m_adm_set_frame_timing(static_cast<int>(mode));
+    (void)m_core.StreamConfig(PKC_STREAM_FRAME_TIMING, 0,
+                              mode != core::FrameTimingMode::Off ? PKC_STREAM_ENABLE : 0u,
+                              static_cast<uint32_t>(mode));
 }
 
-bool AmigaEmulator::FrameTimingCapturing() const
+uint32_t AmigaEmulator::FrameTimingState() const
 {
-    return m_adm_get_frame_timing_state && (m_adm_get_frame_timing_state() & 4) != 0;
+    // A read of no records: only the info, whose `extra` is the core's timing state.
+    if (!HasStream(PKC_STREAM_FRAME_TIMING))
+        return 0;
+    uint64_t cursor = 0;
+    const auto read = m_core.StreamRead(PKC_STREAM_FRAME_TIMING, 0, cursor, nullptr, 0);
+    return read ? read->extra : 0u;
 }
 
-bool AmigaEmulator::FrameTimingSitesFull() const
-{
-    return m_adm_get_frame_timing_state && (m_adm_get_frame_timing_state() & 8) != 0;
-}
+bool AmigaEmulator::FrameTimingCapturing() const { return (FrameTimingState() & 4) != 0; }
+
+bool AmigaEmulator::FrameTimingSitesFull() const { return (FrameTimingState() & 8) != 0; }
 
 void AmigaEmulator::DrainFrameTiming()
 {
-    if (!m_adm_drain_frame_timing)
+    if (!HasStream(PKC_STREAM_FRAME_TIMING))
         return;
     if (m_frameTimingWire.empty())
         m_frameTimingWire.resize(2048);
-    ActiveInstanceScope _g(this);
     for (;;) {
-        uint32_t dropped = 0;
-        const int n = m_adm_drain_frame_timing(
-            m_frameTimingWire.data(), static_cast<int>(m_frameTimingWire.size()), &dropped);
-        m_frameTimingDropped += dropped;
+        uint64_t cursor = 0;
+        const auto read = m_core.StreamRead(PKC_STREAM_FRAME_TIMING, 0, cursor,
+                                            m_frameTimingWire.data(), m_frameTimingWire.size());
+        if (!read)
+            break;
+        m_frameTimingDropped += read->lost;
+        const int n = static_cast<int>(read->count);
         if (n <= 0)
             break;
         for (int i = 0; i < n; ++i) {
@@ -7261,13 +7156,17 @@ std::vector<core::FrameTimingRecord> AmigaEmulator::TakeFrameTiming(uint64_t* dr
 
 std::vector<core::FrameTimingSite> AmigaEmulator::FrameTimingSites() const
 {
-    if (!m_adm_get_frame_timing_sites)
+    if (!HasSnapshot(PKC_SNAP_FRAME_TIMING_SITES))
         return {};
     std::vector<FrameTimingSiteWire> wire(128);
-    const int n = m_adm_get_frame_timing_sites(wire.data(), static_cast<int>(wire.size()));
+    size_t got = 0;
+    if (!m_core.SnapshotInto(PKC_SNAP_FRAME_TIMING_SITES, 0, wire.data(),
+                             wire.size() * sizeof(FrameTimingSiteWire), got))
+        return {};
+    const size_t n = got / sizeof(FrameTimingSiteWire);
     std::vector<core::FrameTimingSite> out;
-    for (int i = 0; i < n; ++i) {
-        const FrameTimingSiteWire& w = wire[static_cast<size_t>(i)];
+    for (size_t i = 0; i < n; ++i) {
+        const FrameTimingSiteWire& w = wire[i];
         out.push_back({w.pc, static_cast<int>(w.phase), w.count, w.cycles, w.longest});
     }
     return out;
@@ -7275,80 +7174,58 @@ std::vector<core::FrameTimingSite> AmigaEmulator::FrameTimingSites() const
 
 void AmigaEmulator::SetIndexCapture(bool on) const
 {
-    if (!m_coreLoaded || !m_adm_set_index_capture)
+    if (!m_coreLoaded || !HasKnob(PKC_KNOB_INDEX_CAPTURE))
         return;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    m_adm_set_index_capture(on ? 1 : 0);
+    (void)m_core.KnobSet(PKC_KNOB_INDEX_CAPTURE, 0, on ? 1 : 0);
 }
 
 bool AmigaEmulator::IsIndexCaptureOn() const
 {
-    if (!m_coreLoaded || !m_adm_get_index_capture)
+    if (!m_coreLoaded || !HasKnob(PKC_KNOB_INDEX_CAPTURE))
         return false;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    return m_adm_get_index_capture() != 0;
+    const auto on = m_core.KnobGet(PKC_KNOB_INDEX_CAPTURE);
+    return on && *on != 0;
 }
 
 bool AmigaEmulator::GetIndexFrame(std::vector<IndexLineHeader>& headers,
                                   std::vector<uint8_t>& pixels, int& lineShift) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_index_frame)
+    if (!m_coreLoaded || !m_gameLoaded || !HasSnapshot(PKC_SNAP_INDEX_FRAME))
         return false;
-    headers.resize(kIndexMaxLines);
-    pixels.resize(static_cast<size_t>(kIndexMaxLines) * kIndexLineBytes);
     lineShift = 0;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    return m_adm_get_index_frame(headers.data(), kIndexMaxLines, pixels.data(), kIndexLineBytes,
-                                 &lineShift) == kIndexMaxLines;
+    // A PkcIndexFrame, the line headers, then the pixel rows (2.3 MB).
+    std::vector<uint8_t> raw;
+    if (!m_core.SnapshotBytes(PKC_SNAP_INDEX_FRAME, 0, raw) || raw.size() < sizeof(PkcIndexFrame))
+        return false;
+    PkcIndexFrame head{};
+    std::memcpy(&head, raw.data(), sizeof(head));
+    const size_t headerBytes = static_cast<size_t>(kIndexMaxLines) * sizeof(IndexLineHeader);
+    const size_t pixelBytes = static_cast<size_t>(kIndexMaxLines) * kIndexLineBytes;
+    if (head.lines != static_cast<uint32_t>(kIndexMaxLines) ||
+        head.line_header_size != sizeof(IndexLineHeader) ||
+        head.line_bytes != static_cast<uint32_t>(kIndexLineBytes) ||
+        raw.size() < sizeof(head) + headerBytes + pixelBytes)
+        return false; // a core with another layout
+    headers.resize(kIndexMaxLines);
+    std::memcpy(headers.data(), raw.data() + sizeof(head), headerBytes);
+    pixels.resize(pixelBytes);
+    std::memcpy(pixels.data(), raw.data() + sizeof(head) + headerBytes, pixelBytes);
+    lineShift = head.line_shift;
+    return true;
 }
 
 bool AmigaEmulator::GetFrameStartCustom(bool previous, uint16_t (&out)[256]) const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_get_frame_start_custom)
+    if (!m_coreLoaded || !m_gameLoaded || !HasFrameStartCustom())
         return false;
     // The core keeps the two most recent frame starts. Before the first boundary after a load
     // or restore it still holds the previous timeline's, so count them here.
-    if (m_frameStartsSinceRestore < (previous ? 2u : 1u))
+    if (m_image.frameStartsSinceRestore < (previous ? 2u : 1u))
         return false;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    return m_adm_get_frame_start_custom(previous ? 1 : 0, out, 256) == 256;
-}
-
-bool AmigaEmulator::RebuildCustomStorage(const std::vector<uint8_t>& state) const
-{
-    if (!m_customStoragePtr)
-        return false;
-
-    const auto regs = core::ExtractCustomRegisters(state.data(), state.size());
-    if (regs.empty()) {
-        core::Logger::Warn("Emulator: LoadState: could not read custom registers out of the "
-                           "snapshot — write-only registers will read stale until the program "
-                           "writes them again");
-        return false;
-    }
-
-    struct CustomStore
-    {
-        uint16_t value;
-        uint32_t pc;
-    };
-    auto* store = reinterpret_cast<CustomStore*>(m_customStoragePtr);
-
-    // Clear first: anything the savestate does not account for was written by whatever ran
-    // before the restore and is now a lie. A zero there reads as "nothing has written this
-    // register", which is exactly the truth for the restored machine.
-    for (int i = 0; i < 256; ++i)
-        store[i] = CustomStore{0, 0};
-
-    for (const auto& r : regs) {
-        const size_t idx = (r.offset & 0x1FEu) >> 1;
-        store[idx].value = r.value;
-        // pc identifies the instruction that last wrote the register. No instruction wrote
-        // these — they came out of a snapshot — and inventing an address would put a bogus
-        // writer in the Custom Registers window.
-        store[idx].pc = 0;
-    }
-    return true;
+    size_t got = 0;
+    const pkc::Status read =
+        m_core.SnapshotInto(PKC_SNAP_FRAME_START_CUSTOM, previous ? 1u : 0u, out, sizeof(out), got);
+    return read && got == sizeof(out);
 }
 
 AmigaEmulator::PerfStats AmigaEmulator::GetPerfStats() const
@@ -7366,8 +7243,6 @@ const AmigaEmulator::PerfSample* AmigaEmulator::GetPerfHistory(int& outCount, in
 
 bool AmigaEmulator::Reset()
 {
-    ActiveInstanceScope _g(this);
-
     if (!m_coreLoaded)
         return false;
 
@@ -7376,7 +7251,7 @@ bool AmigaEmulator::Reset()
     // the user had booted and hand the boot back to the hard drive. Ctrl+Amiga+Amiga is
     // handled inside UAE's keyboard layer (inputdevice_do_keyboard), not by the running
     // program, so it also works on a machine that has already crashed.
-    if (!m_gameLoaded || !m_keyboardCallback) {
+    if (!m_gameLoaded || !m_coreLoaded) {
         HardReset();
         return false;
     }
@@ -7388,24 +7263,16 @@ bool AmigaEmulator::Reset()
     ResetDemoPerformance();
 
     // Stale ring data belongs to the pre-reset machine.
-    if (m_adm_clear_bplpt_events)
-        m_adm_clear_bplpt_events();
-    if (m_adm_clear_sprpt_events)
-        m_adm_clear_sprpt_events();
+    ClearStream(PKC_STREAM_BPLPT);
+    ClearStream(PKC_STREAM_SPRPT);
     ClearAudioTrace();
-    if (m_adm_clear_blit_events)
-        m_adm_clear_blit_events();
+    ClearStream(PKC_STREAM_BLIT);
     ClearBlitterVisMap();
-    if (m_adm_clear_disk_dma_events)
-        m_adm_clear_disk_dma_events();
-    if (m_adm_clear_idle_events)
-        m_adm_clear_idle_events();
-    if (m_adm_clear_copper_events)
-        m_adm_clear_copper_events();
-    if (m_adm_clear_reg_write_events)
-        m_adm_clear_reg_write_events();
-    if (m_adm_clear_cpu_trace)
-        m_adm_clear_cpu_trace();
+    ClearStream(PKC_STREAM_DISK_DMA);
+    ClearStream(PKC_STREAM_IDLE);
+    ClearStream(PKC_STREAM_COPPER);
+    ClearStream(PKC_STREAM_REG_WRITE);
+    ClearStream(PKC_STREAM_CPU_TRACE);
 
     // UAE holds the CPU in reset while the keys are down and performs the reset itself on
     // release, so the combination must span more than one frame. keyboard_reset_seq only runs
@@ -7425,18 +7292,14 @@ bool AmigaEmulator::Reset()
 
 void AmigaEmulator::HardReset()
 {
-    ActiveInstanceScope _g(this);
-
     if (!m_coreLoaded)
         return;
 
-    // Use unload+reload instead of m_retro_reset() which routes through PuAE's
+    // Use unload+reload instead of reset(PKC_RESET_HARD), which on PuAE routes through
     // retro_reset_hard() → retro_create_config() + uae_reset() path, which intermittently crashes.
     // The unload+reload cycle is the same stable path used by LoadADF/StartEmpty/LoadUaeConfig.
-    if (m_gameLoaded) {
-        m_retro_unload_game();
-        m_gameLoaded = false;
-    }
+    if (!TakeMachineDown())
+        return;
 
     m_totalFrameCount = 0;
     m_frameCountedEarly = false;
@@ -7444,21 +7307,10 @@ void AmigaEmulator::HardReset()
     ResetDemoPerformance();
     ClearInjectedMouseButtons();
 
-    // Re-pass drive enabled state
-    PutDriveEnv();
-
-    struct retro_game_info info = {};
-    bool loaded = false;
-
-    if (!m_uaeConfigPath.empty()) {
-        info.path = m_uaeConfigPath.c_str();
-        loaded = m_retro_load_game(&info);
-    } else if (!m_tempAdfPath.empty()) {
-        info.path = m_tempAdfPath.c_str();
-        loaded = m_retro_load_game(&info);
-    } else {
-        loaded = m_retro_load_game(nullptr);
-    }
+    const char* content = !m_uaeConfigPath.empty() ? m_uaeConfigPath.c_str()
+                          : !m_tempAdfPath.empty() ? m_tempAdfPath.c_str()
+                                                   : nullptr;
+    const bool loaded = ConfigureMachine(content);
 
     if (loaded) {
         m_gameLoaded = true;
@@ -7467,16 +7319,7 @@ void AmigaEmulator::HardReset()
         ReapplyCoreDebugState();
         ApplyPortDevices(true);
 
-        struct retro_system_av_info av_info;
-        m_retro_get_system_av_info(&av_info);
-        m_maxWidth = av_info.geometry.max_width;
-        m_maxHeight = av_info.geometry.max_height;
-        if (av_info.geometry.aspect_ratio > 0.0f)
-            m_aspectRatio = m_fullFrameAspect = av_info.geometry.aspect_ratio;
-        if (av_info.timing.fps > 0.0)
-            m_targetFps = av_info.timing.fps;
-        if (av_info.timing.sample_rate > 0.0)
-            m_coreSampleRate = av_info.timing.sample_rate;
+        ApplyCoreAvInfo();
 
         m_lastFrameTime = std::chrono::steady_clock::now();
         m_frameAccumulator = 0.0;
@@ -7485,57 +7328,21 @@ void AmigaEmulator::HardReset()
     for (int i = 0; i < 4; i++)
         m_currentTracks[i] = 0;
     m_currentSide = 0;
-    m_frameStartCycle = 0;
+    m_image.frameStartCycle = 0;
     m_prevFrameStartCycle = 0;
 
-    if (m_adm_clear_bplpt_events)
-        m_adm_clear_bplpt_events();
-    if (m_adm_clear_sprpt_events)
-        m_adm_clear_sprpt_events();
+    ClearStream(PKC_STREAM_BPLPT);
+    ClearStream(PKC_STREAM_SPRPT);
     ClearAudioTrace();
-    if (m_adm_clear_blit_events)
-        m_adm_clear_blit_events();
+    ClearStream(PKC_STREAM_BLIT);
     ClearBlitterVisMap();
-    if (m_adm_clear_disk_dma_events)
-        m_adm_clear_disk_dma_events();
-    if (m_adm_clear_idle_events)
-        m_adm_clear_idle_events();
-    if (m_adm_clear_copper_events)
-        m_adm_clear_copper_events();
-    if (m_adm_clear_reg_write_events)
-        m_adm_clear_reg_write_events();
-    if (m_adm_clear_cpu_trace)
-        m_adm_clear_cpu_trace();
+    ClearStream(PKC_STREAM_DISK_DMA);
+    ClearStream(PKC_STREAM_IDLE);
+    ClearStream(PKC_STREAM_COPPER);
+    ClearStream(PKC_STREAM_REG_WRITE);
+    ClearStream(PKC_STREAM_CPU_TRACE);
 
     InitAudio();
-}
-
-void AmigaEmulator::EjectDisk()
-{
-    bool ejected = false;
-    if (m_diskControlExt.set_eject_state) {
-        m_diskControlExt.set_eject_state(true);
-        core::Logger::Info("Emulator: Disk ejected via disk control EXT interface");
-        ejected = true;
-    } else if (m_diskControl.set_eject_state) {
-        m_diskControl.set_eject_state(true);
-        core::Logger::Info("Emulator: Disk ejected via disk control interface");
-        ejected = true;
-    }
-
-    if (!ejected) {
-        core::Logger::Warn("Emulator: Cannot eject: disk control interface not available.");
-        // Do not unload game as it shuts down the emulation
-    }
-}
-
-unsigned AmigaEmulator::GetNumDriveSlots() const
-{
-    if (m_diskControlExt.get_num_images)
-        return m_diskControlExt.get_num_images();
-    if (m_diskControl.get_num_images)
-        return m_diskControl.get_num_images();
-    return 0;
 }
 
 bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& adfData,
@@ -7543,21 +7350,11 @@ bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& 
 {
     if (!m_coreLoaded || !m_gameLoaded || driveIndex > 3)
         return false;
-
-    // Need at least the basic disk control interface
-    auto setEject = m_diskControlExt.set_eject_state ? m_diskControlExt.set_eject_state
-                                                     : m_diskControl.set_eject_state;
-    auto setIndex = m_diskControlExt.set_image_index ? m_diskControlExt.set_image_index
-                                                     : m_diskControl.set_image_index;
-    auto replaceImage = m_diskControlExt.replace_image_index ? m_diskControlExt.replace_image_index
-                                                             : m_diskControl.replace_image_index;
-    auto addImage = m_diskControlExt.add_image_index ? m_diskControlExt.add_image_index
-                                                     : m_diskControl.add_image_index;
-    auto getNumImages = m_diskControlExt.get_num_images ? m_diskControlExt.get_num_images
-                                                        : m_diskControl.get_num_images;
-
-    if (!setEject || !setIndex || !replaceImage || !addImage || !getNumImages) {
-        core::Logger::Error("Emulator: InsertDisk: disk control interface not available");
+    // A machine with no floppy drive takes no disk: the CD32 would boot it ahead of the CD.
+    const char* modelId = GetAmigaModelInfo(m_currentModel).id;
+    if (!core::MachineRoms::HasFloppyDrive(modelId)) {
+        core::Logger::Info("Emulator: InsertDisk: the {} has no floppy drive; DF{} stays empty",
+                           modelId, driveIndex);
         return false;
     }
 
@@ -7568,8 +7365,16 @@ bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& 
 
     // Write the image to a temp file (unique per instance + drive). The extension
     // has to mirror the source format or the libretro loader routes the file to
-    // the wrong reader - see LoadADF.
-    auto tempDir = std::filesystem::temp_directory_path();
+    // the wrong reader - see LoadADF. As LoadADF does too, a temp folder that isn't there is a
+    // refusal, not a throw out of the insert, and the file is checked after close(): a full
+    // volume leaves a short file, which the core would mount as the disk (December review
+    // EMU-09).
+    std::error_code tmpEc;
+    const auto tempDir = std::filesystem::temp_directory_path(tmpEc);
+    if (tmpEc) {
+        core::Logger::Error("Emulator: InsertDisk: no temp directory: {}", tmpEc.message());
+        return false;
+    }
     std::string tempPath = (tempDir / ("adm_emulator_" + TempImageTag() + "_df" +
                                        std::to_string(driveIndex) + "." + fileExt))
                                .string();
@@ -7581,35 +7386,24 @@ bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& 
         return false;
     }
     ofs.close();
-    m_tempAdfPaths[driveIndex] = tempPath;
-
-    // Ensure enough image slots exist
-    while (getNumImages() <= driveIndex) {
-        addImage(nullptr);
+    if (ofs.fail()) {
+        core::Logger::Error("Emulator: InsertDisk: failed to flush temp ADF: {}", tempPath);
+        return false;
     }
+    m_tempAdfPaths[driveIndex] = tempPath;
 
     // The drive's type goes in with the disk: an Automatic drive turns HD for an HD image.
     m_floppyHdDisk[driveIndex] = IsHdFloppyImage(adfData, fileExt);
     ApplyFloppyDriveType(static_cast<int>(driveIndex));
 
-    setIndex(driveIndex);
-    setEject(true);
-
-    // Replace image with the new ADF
-    struct retro_game_info info = {};
-    info.path = tempPath.c_str();
-    info.data = nullptr;
-    info.size = 0;
-    replaceImage(driveIndex, &info);
-
-    setEject(false);
-
-    // set_eject_state(false) runs floppy_open_redirect(), which calls
-    // disk_setwriteprotect(..., 0) - so the insert we just did has cleared this
-    // slot's write protection. Put it back.
-    if (m_adm_set_floppy_write_protect)
-        m_adm_set_floppy_write_protect(static_cast<int>(driveIndex),
-                                       m_floppyWriteProtect[driveIndex] ? 1 : 0);
+    // The core puts back the slot's write protection, which the insert clears.
+    const pkc::Status inserted = m_core.MediaInsert(
+        PKC_MEDIA_DF0 + driveIndex, tempPath.c_str(),
+        m_floppyWriteProtect[driveIndex] ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
+    if (!inserted) {
+        core::Logger::Error("Emulator: InsertDisk: {}", inserted.error());
+        return false;
+    }
 
     core::Logger::Info("Emulator: InsertDisk: SUCCESS — mounted ADF in DF{} ({}){}", driveIndex,
                        tempPath, m_floppyWriteProtect[driveIndex] ? " [write-protected]" : "");
@@ -7647,37 +7441,18 @@ bool AmigaEmulator::ReinsertDisk(unsigned driveIndex)
     if (path.empty())
         return false;
 
-    auto setEject = m_diskControlExt.set_eject_state ? m_diskControlExt.set_eject_state
-                                                     : m_diskControl.set_eject_state;
-    auto setIndex = m_diskControlExt.set_image_index ? m_diskControlExt.set_image_index
-                                                     : m_diskControl.set_image_index;
-    auto replaceImage = m_diskControlExt.replace_image_index ? m_diskControlExt.replace_image_index
-                                                             : m_diskControl.replace_image_index;
-    if (!setEject || !setIndex || !replaceImage) {
-        core::Logger::Error("Emulator: ReinsertDisk: disk control interface not available");
+    // Naming the file again rather than trusting the core's own record of the slot, which the
+    // eject has just cleared. The insert clears the slot's protection too, and the core puts it
+    // back now rather than at the next frame's assert, so the value is already right when the
+    // delayed drive_insert() reads changed_prefs two seconds from here.
+    const pkc::Status inserted = m_core.MediaInsert(
+        PKC_MEDIA_DF0 + driveIndex, path.c_str(),
+        PKC_MEDIA_REINSERT |
+            (m_floppyWriteProtect[driveIndex] ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u));
+    if (!inserted) {
+        core::Logger::Error("Emulator: ReinsertDisk: {}", inserted.error());
         return false;
     }
-
-    setIndex(driveIndex);
-    setEject(true);
-
-    // Naming the file again rather than trusting the core's own record of the slot,
-    // which retro_set_eject_state(true) has just cleared.
-    struct retro_game_info info = {};
-    info.path = path.c_str();
-    info.data = nullptr;
-    info.size = 0;
-    replaceImage(driveIndex, &info);
-
-    setEject(false);
-
-    // The insert clears the slot's protection (floppy_open_redirect ->
-    // disk_setwriteprotect(..., 0)); put it back now rather than waiting for the next
-    // frame's assert, so the value is already right when the delayed drive_insert()
-    // reads changed_prefs two seconds from here.
-    if (m_adm_set_floppy_write_protect)
-        m_adm_set_floppy_write_protect(static_cast<int>(driveIndex),
-                                       m_floppyWriteProtect[driveIndex] ? 1 : 0);
 
     core::Logger::Info("Emulator: DF{} re-inserted so the guest re-reads the disk{}", driveIndex,
                        m_floppyWriteProtect[driveIndex] ? " [write-protected]" : " [writable]");
@@ -7690,21 +7465,10 @@ void AmigaEmulator::EjectDisk(unsigned driveIndex)
         return;
     m_floppyHdDisk[driveIndex] = false;
 
-    auto setEject = m_diskControlExt.set_eject_state ? m_diskControlExt.set_eject_state
-                                                     : m_diskControl.set_eject_state;
-    auto setIndex = m_diskControlExt.set_image_index ? m_diskControlExt.set_image_index
-                                                     : m_diskControl.set_image_index;
-    auto replaceImage = m_diskControlExt.replace_image_index ? m_diskControlExt.replace_image_index
-                                                             : m_diskControl.replace_image_index;
-
-    if (!setEject || !setIndex || !replaceImage) {
-        core::Logger::Error("Emulator: EjectDisk: disk control interface not available");
+    if (const pkc::Status ejected = m_core.MediaEject(PKC_MEDIA_DF0 + driveIndex); !ejected) {
+        core::Logger::Error("Emulator: EjectDisk: {}", ejected.error());
         return;
     }
-
-    setEject(true);
-    setIndex(driveIndex);
-    replaceImage(driveIndex, nullptr);
 
     core::Logger::Info("Emulator: EjectDisk: ejected DF{}", driveIndex);
 
@@ -7712,39 +7476,40 @@ void AmigaEmulator::EjectDisk(unsigned driveIndex)
     RemoveTempDiskImage(m_tempAdfPaths[driveIndex]);
 }
 
+bool AmigaEmulator::HasWhdloadSupport() const
+{
+    return m_coreLoaded && !core::WhdloadInstall::FindPayloadDirectory().empty();
+}
+
 bool AmigaEmulator::PrepareWhdloadPayload(bool buttonWait, bool noWriteCache, int prefsMode,
                                           int theme, WhdloadPayload& out, std::string& outError)
 {
-    ActiveInstanceScope _g(this);
     outError.clear();
     if (!m_coreLoaded) {
-        outError = "PuAE core is not loaded";
+        outError = "the core is not loaded";
         return false;
     }
-    if (!m_adm_whdload_prepare) {
-        outError = "this PuAE core cannot prepare WHDLoad (needs core 1.84.0 or later)";
-        return false;
-    }
-    std::array<char, 4096> whdload{};
-    std::array<char, 4096> saves{};
-    const int ok =
-        m_adm_whdload_prepare(buttonWait ? 1 : 0, noWriteCache ? 1 : 0, prefsMode, theme,
-                              whdload.data(), saves.data(), static_cast<int>(whdload.size()));
-    out.whdloadDirectory = std::filesystem::u8path(whdload.data());
-    out.savesDirectory = std::filesystem::u8path(saves.data());
-    if (!ok) {
-        outError = "the core could not install WHDLoad into '" + std::string(whdload.data()) + "'";
-        return false;
-    }
-    return true;
+    // F29 (a): the core has no payload; the host installs Peekaboo's own copy of PuAE's, into
+    // the folders PuAE's export used: <save>/WHDLoad, <save>/WHDSaves, <system>/WHDLoad.prefs.
+    core::WhdloadSettings settings;
+    settings.buttonWait = buttonWait;
+    settings.noWriteCache = noWriteCache;
+    settings.prefsMode = prefsMode;
+    settings.theme = theme;
+    core::WhdloadInstall::Result installed;
+    const bool ok = core::WhdloadInstall::Install(
+        core::WhdloadInstall::FindPayloadDirectory(), std::filesystem::u8path(m_systemDir),
+        std::filesystem::u8path(m_saveDir), settings, installed, outError);
+    out.whdloadDirectory = installed.whdloadDirectory;
+    out.savesDirectory = installed.savesDirectory;
+    return ok;
 }
 
 bool AmigaEmulator::InsertCd(const std::string& imagePath)
 {
-    ActiveInstanceScope _g(this);
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_cd_insert)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCdControl())
         return false;
-    if (!m_adm_cd_insert(imagePath.c_str()))
+    if (!m_core.MediaInsert(PKC_MEDIA_CD0, imagePath.c_str()))
         return false;
     core::Logger::Info("Emulator: CD0 insert requested: {}", imagePath);
     return true;
@@ -7752,84 +7517,147 @@ bool AmigaEmulator::InsertCd(const std::string& imagePath)
 
 void AmigaEmulator::EjectCd()
 {
-    ActiveInstanceScope _g(this);
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_cd_eject)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCdControl())
         return;
-    m_adm_cd_eject();
+    (void)m_core.MediaEject(PKC_MEDIA_CD0);
     core::Logger::Info("Emulator: CD0 eject requested");
 }
 
 std::string AmigaEmulator::GetCdImage() const
 {
-    if (!m_coreLoaded || !m_gameLoaded || !m_adm_cd_get_image)
+    if (!m_coreLoaded || !m_gameLoaded || !HasCdControl())
         return {};
-    std::array<char, 4096> image{};
-    m_adm_cd_get_image(image.data(), static_cast<int>(image.size()));
-    return std::string(image.data());
+    const auto info = m_core.MediaGet(PKC_MEDIA_CD0);
+    return info ? std::string(info->path) : std::string();
 }
 
 int AmigaEmulator::GetCdLed() const
 {
-    if (!m_guiDataPtr || !m_gameLoaded)
+    if (!m_gameLoaded)
         return 0;
-    return static_cast<const puae_gui_info*>(m_guiDataPtr)->cd > 0 ? 1 : 0;
+    const auto info = m_core.MediaGet(PKC_MEDIA_CD0);
+    return info && (info->flags & PKC_MEDIA_ACTIVITY) != 0 ? 1 : 0;
 }
 
-bool AmigaEmulator::ExtractArchive(const std::filesystem::path& archive,
-                                   const std::filesystem::path& destination) const
+// The services are asked for off the UI thread (the system-files scan, the CD Drive window's
+// worker): under the mutex the fence takes, so they read as missing while an image is dropped.
+bool AmigaEmulator::HasArchiveExtraction() const
 {
-    // Counted in, so UnloadCore() cannot free the DLL while this thread is inside it.
+    std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
+    return !m_offThreadCoreBlocked && m_coreExtractArchive;
+}
+
+bool AmigaEmulator::HasRomIdentification() const
+{
+    std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
+    return !m_offThreadCoreBlocked && m_coreIdentifyRom;
+}
+
+// Counted in, so DropCoreImage() cannot free the DLL or replace m_core while this thread is
+// inside it. `service` is one of the library's caps, written only while calls are blocked.
+bool AmigaEmulator::EnterOffThreadCoreCall(const bool& service) const
+{
     {
         std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
-        if (m_offThreadCoreBlocked || !m_adm_extract_archive)
+        if (m_offThreadCoreBlocked || !service)
             return false;
         ++m_offThreadCoreCalls;
     }
-    const auto archiveUtf8 = archive.u8string();
-    const auto destinationUtf8 = destination.u8string();
-    const bool ok =
-        m_adm_extract_archive(reinterpret_cast<const char*>(archiveUtf8.c_str()),
-                              reinterpret_cast<const char*>(destinationUtf8.c_str())) != 0;
+    if (m_offThreadCallHookForTest)
+        m_offThreadCallHookForTest();
+    return true;
+}
+
+void AmigaEmulator::LeaveOffThreadCoreCall() const
+{
     {
         std::lock_guard<std::mutex> lock(m_offThreadCoreMutex);
         --m_offThreadCoreCalls;
     }
     m_offThreadCoreIdle.notify_all();
+}
+
+bool AmigaEmulator::ExtractArchive(const std::filesystem::path& archive,
+                                   const std::filesystem::path& destination) const
+{
+    if (!EnterOffThreadCoreCall(m_coreExtractArchive))
+        return false;
+    const auto archiveUtf8 = archive.u8string();
+    const auto destinationUtf8 = destination.u8string();
+    // A service: the library's table, no machine; m_core stays put while this is counted in.
+    const bool ok = static_cast<bool>(
+        m_core.ExtractArchive(reinterpret_cast<const char*>(archiveUtf8.c_str()),
+                              reinterpret_cast<const char*>(destinationUtf8.c_str())));
+    LeaveOffThreadCoreCall();
     return ok;
+}
+
+bool AmigaEmulator::ListArchive(const std::filesystem::path& archive,
+                                std::vector<pkc::ArchiveFile>& out) const
+{
+    out.clear();
+    if (!EnterOffThreadCoreCall(m_coreExtractArchive))
+        return false;
+    const auto archiveUtf8 = archive.u8string();
+    const bool ok = static_cast<bool>(
+        m_core.ListArchive(reinterpret_cast<const char*>(archiveUtf8.c_str()), out));
+    LeaveOffThreadCoreCall();
+    return ok;
+}
+
+bool AmigaEmulator::ExtractArchiveLimited(const std::filesystem::path& archive,
+                                          const std::filesystem::path& destination,
+                                          uint64_t maxBytes, std::string* error) const
+{
+    if (!EnterOffThreadCoreCall(m_coreExtractArchive)) {
+        if (error)
+            *error = "the emulator core has no archive extraction";
+        return false;
+    }
+    const auto archiveUtf8 = archive.u8string();
+    const auto destinationUtf8 = destination.u8string();
+    const auto extracted = m_core.ExtractArchiveLimit(
+        reinterpret_cast<const char*>(archiveUtf8.c_str()),
+        reinterpret_cast<const char*>(destinationUtf8.c_str()), maxBytes);
+    LeaveOffThreadCoreCall();
+    if (!extracted && error)
+        *error = extracted.error();
+    return static_cast<bool>(extracted);
 }
 
 int AmigaEmulator::IdentifyRom(const std::filesystem::path& file,
                                const std::filesystem::path& keyDirectory,
                                core::RomIdentity& out) const
 {
-    if (!m_adm_identify_rom)
+    // Counted in as ExtractArchive is: the system-files scan calls this on a thread of its own.
+    if (!EnterOffThreadCoreCall(m_coreIdentifyRom))
         return -1;
-
-    char name[256] = {};
-    char model[128] = {};
-    int version = 0, revision = 0, romVersion = 0, romRevision = 0, cloanto = 0;
-    unsigned crc = 0, size = 0, type = 0;
-
     const auto fileUtf8 = file.u8string();
     const auto keyUtf8 = keyDirectory.u8string();
-    const int result = m_adm_identify_rom(
+    PkcRomInfo info{};
+    const auto identified = m_core.IdentifyRom(
         reinterpret_cast<const char*>(fileUtf8.c_str()),
-        keyDirectory.empty() ? nullptr : reinterpret_cast<const char*>(keyUtf8.c_str()), name,
-        static_cast<int>(sizeof(name)), model, static_cast<int>(sizeof(model)), &version, &revision,
-        &romVersion, &romRevision, &crc, &size, &type, &cloanto);
+        keyDirectory.empty() ? nullptr : reinterpret_cast<const char*>(keyUtf8.c_str()), info);
+    LeaveOffThreadCoreCall();
+    int result = -1; // unreadable, or no such service
+    if (identified)
+        result = 1;
+    else if (identified.status() == PKC_E_NOT_FOUND)
+        result = 0;
+    if (identified.status() == PKC_E_UNSUPPORTED || identified.status() == PKC_E_ARGUMENT)
+        return -1;
 
-    out.name = name;
-    out.model = model;
-    out.version = version;
-    out.revision = revision;
-    out.romVersion = romVersion;
-    out.romRevision = romRevision;
-    out.crc32 = crc;
-    out.size = size;
-    out.type = type;
+    out.name = info.name;
+    out.model = info.model;
+    out.version = info.version;
+    out.revision = info.revision;
+    out.romVersion = info.subversion;
+    out.romRevision = info.subrevision;
+    out.crc32 = info.crc32;
+    out.size = info.length;
+    out.type = info.type;
     // The database's cloanto flag says Cloanto distributes this ROM, not that this file is
     // encrypted - Amiga Forever's own ROMs have been plain for years. The file's header says.
-    (void)cloanto;
     char header[11] = {};
     std::ifstream in(file, std::ios::binary);
     out.encrypted = in.read(header, sizeof(header)) && std::memcmp(header, "AMIROMTYPE1", 11) == 0;
@@ -7839,33 +7667,34 @@ int AmigaEmulator::IdentifyRom(const std::filesystem::path& file,
 AmigaEmulator::RtgState AmigaEmulator::GetRtgState() const
 {
     RtgState state;
-    if (!m_adm_get_rtg_state)
+    if (!HasRtg())
         return state;
-
-    uint32_t boardSize = 0, width = 0, height = 0, depth = 0;
-    uint8_t active = 0;
-    m_adm_get_rtg_state(&boardSize, &width, &height, &depth, &active);
-    state.boardSize = boardSize;
-    state.width = width;
-    state.height = height;
-    state.depth = depth;
-    state.active = active != 0;
+    const auto rtg = m_core.Snapshot<PkcRtgState>(PKC_SNAP_RTG);
+    if (!rtg)
+        return state;
+    state.boardSize = rtg->board_size;
+    state.width = rtg->width;
+    state.height = rtg->height;
+    state.depth = rtg->depth;
+    state.active = rtg->active != 0;
     return state;
 }
 
 void AmigaEmulator::PollDiskState()
 {
-    if (!m_guiDataPtr)
+    if (!HasSnapshot(PKC_SNAP_DRIVE))
         return;
 
-    auto* gui = static_cast<puae_gui_info*>(m_guiDataPtr);
-    m_currentSide = gui->drive_side;
     for (int i = 0; i < 4; ++i) {
-        m_currentTracks[i] = gui->drives[i].drive_track;
-        m_driveMotorState[i] = gui->drives[i].drive_motor;
-        m_driveWriteState[i] = gui->drives[i].drive_writing;
-        m_diskInserted[i] = gui->drives[i].floppy_inserted;
-        m_diskWriteProtected[i] = gui->drives[i].floppy_protected;
+        const auto drive = m_core.Snapshot<PkcDriveState>(PKC_SNAP_DRIVE, static_cast<uint32_t>(i));
+        if (!drive)
+            return;
+        m_currentSide = static_cast<int32_t>(drive->side); // one side for every drive
+        m_currentTracks[i] = static_cast<int>(drive->track);
+        m_driveMotorState[i] = drive->motor != 0;
+        m_driveWriteState[i] = drive->writing != 0;
+        m_diskInserted[i] = drive->disk_in != 0;
+        m_diskWriteProtected[i] = drive->write_protected != 0;
 
         // Detector, not the enforcement - AssertFloppyWriteProtect() re-pushes before
         // every retro_run(). Finding the core writable here therefore means a path
@@ -7876,10 +7705,11 @@ void AmigaEmulator::PollDiskState()
         // direction is tested - the core legitimately reports "protected" for an
         // empty drive and under the global floppy_read_only option.
         if (m_floppyWriteProtect[i] && m_diskInserted[i] && !m_diskWriteProtected[i] &&
-            !m_bridgeDrive[i] && m_adm_set_floppy_write_protect) {
-            m_adm_set_floppy_write_protect(i, 1);
+            !m_bridgeDrive[i] && m_coreMediaFlags) {
+            (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(i),
+                                       PKC_MEDIA_WRITE_PROTECT);
             m_diskWriteProtected[i] = true;
-            const uint32_t n = ++m_floppyWriteProtectDrift[i];
+            const uint32_t n = ++m_image.floppyWriteProtectDrift[i];
             if (n == 1 || n % 250 == 0) {
                 core::Logger::Warn("Emulator: DF{} lost its forced write protection inside the "
                                    "core and was writable for a frame (x{}); re-applied",
@@ -7903,14 +7733,16 @@ void AmigaEmulator::PollDiskState()
 // place of a clean "disk is write protected". Re-asserting is four stores per frame.
 void AmigaEmulator::AssertFloppyWriteProtect()
 {
-    if (!m_adm_set_floppy_write_protect)
+    if (!m_coreMediaFlags)
         return;
     for (int i = 0; i < 4; ++i) {
         // A live drive's protection is the tab on the physical disk, reported by the
         // bridge. Forcing the core's flag would override the hardware's own answer.
         if (m_bridgeDrive[i])
             continue;
-        m_adm_set_floppy_write_protect(i, m_floppyWriteProtect[i] ? 1 : 0);
+        (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(i),
+                                   m_floppyWriteProtect[i] ? uint32_t{PKC_MEDIA_WRITE_PROTECT}
+                                                           : 0u);
     }
 }
 
@@ -7919,19 +7751,20 @@ void AmigaEmulator::SetFloppyWriteProtect(int driveIndex, bool writeProtected)
     if (driveIndex < 0 || driveIndex > 3)
         return;
     m_floppyWriteProtect[driveIndex] = writeProtected;
-    if (m_adm_set_floppy_write_protect) {
-        m_adm_set_floppy_write_protect(driveIndex, writeProtected ? 1 : 0);
+    if (m_coreMediaFlags) {
+        (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(driveIndex),
+                                   writeProtected ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
         return;
     }
     // A padlock the emulated machine cannot see is worse than no padlock: the host
     // refuses its own edits, the guest writes happily, and the two disagree in
     // silence. Say so once per core, while a machine is actually running - with none
     // loaded there is nothing to protect yet.
-    if (writeProtected && m_coreLoaded && !m_warnedNoWriteProtectSupport) {
-        m_warnedNoWriteProtectSupport = true;
-        core::Logger::Warn("Emulator: this core has no adm_set_floppy_write_protect "
-                           "(needs PuAE >= 1.78.0) - the padlock protects the host's copy of "
-                           "the image, but the emulated machine still sees a writable disk");
+    if (writeProtected && m_coreLoaded && !m_image.warnedNoWriteProtectSupport) {
+        m_image.warnedNoWriteProtectSupport = true;
+        core::Logger::Warn(
+            "Emulator: this core cannot write-protect a floppy - the padlock protects the "
+            "host's copy of the image, but the emulated machine still sees a writable disk");
     }
 }
 
@@ -8036,10 +7869,10 @@ void AmigaEmulator::ApplyDueScheduledInput()
 
 int AmigaEmulator::GetCartridgeKind() const
 {
-    if (!m_gameLoaded || !m_adm_get_cartridge)
+    if (!m_gameLoaded || !HasCartridgeButton())
         return 0;
-    ActiveInstanceScope _g(const_cast<AmigaEmulator*>(this));
-    return m_adm_get_cartridge();
+    const auto info = m_core.MediaGet(PKC_MEDIA_CARTRIDGE);
+    return info ? static_cast<int>(info->kind) : 0;
 }
 
 const char* AmigaEmulator::CartridgeName(int kind)
@@ -8086,22 +7919,22 @@ std::string AmigaEmulator::GetCartridgeName() const
 
 bool AmigaEmulator::FreezeCartridge(std::string* why)
 {
-    const auto fail = [why](const char* reason) {
+    const auto fail = [why](const std::string& reason) {
         if (why)
             *why = reason;
         return false;
     };
     if (!m_gameLoaded)
         return fail("no machine is running");
-    if (!m_adm_freeze_cartridge)
-        return fail("this core has no freezer cartridge support (needs core 1.124.0)");
+    if (!HasCartridgeButton())
+        return fail(
+            core::CoreWords("this core has no freezer cartridge support (needs core 1.124.0)"));
     if (GetCartridgeKind() == 0 && m_cartridgeAtStart == "ar5")
         return fail("the built-in Action Replay 5 ROM is missing "
                     "(assets/cartridges/action-replay-5.rom next to Peekaboo)");
     if (GetCartridgeKind() == 0)
         return fail("no cartridge is plugged in (Preferences > Freezer Cartridge, then restart)");
-    ActiveInstanceScope _g(this);
-    if (!m_adm_freeze_cartridge())
+    if (!m_core.Action(PKC_ACTION_FREEZE))
         return fail("the cartridge is already active");
     return true;
 }
@@ -8130,54 +7963,58 @@ void AmigaEmulator::SetEventTaps(bool interrupts, bool registers)
     if (!HasEventTaps())
         interrupts = registers = false;
     // A tap turned on starts at the present: read nothing, keep the position.
-    if (interrupts && !m_tapIrq)
-        m_adm_get_irq_events_since(0, nullptr, 0, &m_tapIrqPos, nullptr);
-    if (registers && !m_tapRegs)
-        m_adm_get_reg_writes_since(0, nullptr, 0, &m_tapRegPos, nullptr);
-    m_tapIrq = interrupts;
-    m_tapRegs = registers;
+    if (interrupts && !m_image.tapIrq) {
+        m_image.tapIrqPos = 0;
+        (void)ReadPositionRing(PKC_STREAM_IRQ, m_image.tapIrqPos, nullptr, 0, nullptr);
+    }
+    if (registers && !m_image.tapRegs) {
+        m_image.tapRegPos = 0;
+        (void)ReadPositionRing(PKC_STREAM_REG_WRITE, m_image.tapRegPos, nullptr, 0, nullptr);
+    }
+    m_image.tapIrq = interrupts;
+    m_image.tapRegs = registers;
     if (!interrupts) {
-        m_tappedIrq.clear();
-        m_tapIrqLost = 0;
+        m_image.tappedIrq.clear();
+        m_image.tapIrqLost = 0;
     }
     if (!registers) {
-        m_tappedRegs.clear();
-        m_tapRegLost = 0;
+        m_image.tappedRegs.clear();
+        m_image.tapRegLost = 0;
     }
 }
 
 void AmigaEmulator::PumpEventTaps(uint64_t frame)
 {
     // Up to a whole ring per read; what does not fit the host buffer is counted as lost.
-    if (m_tapIrq && m_adm_get_irq_events_since) {
+    if (m_image.tapIrq && HasStream(PKC_STREAM_IRQ)) {
         constexpr int kMax = 4096;
         m_tapScratch.resize(kMax * sizeof(IrqEvent));
         uint32_t lost = 0;
         const int n =
-            m_adm_get_irq_events_since(m_tapIrqPos, m_tapScratch.data(), kMax, &m_tapIrqPos, &lost);
-        m_tapIrqLost += lost;
+            ReadPositionRing(PKC_STREAM_IRQ, m_image.tapIrqPos, m_tapScratch.data(), kMax, &lost);
+        m_image.tapIrqLost += lost;
         const auto* ev = reinterpret_cast<const IrqEvent*>(m_tapScratch.data());
         for (int i = 0; i < n; ++i) {
-            if (m_tappedIrq.size() >= kMaxTapped) {
-                m_tapIrqLost += static_cast<uint64_t>(n - i);
+            if (m_image.tappedIrq.size() >= kMaxTapped) {
+                m_image.tapIrqLost += static_cast<uint64_t>(n - i);
                 break;
             }
-            m_tappedIrq.push_back({frame, ev[i]});
+            m_image.tappedIrq.push_back({frame, ev[i]});
         }
     }
-    if (m_tapRegs && m_adm_get_reg_writes_since) {
+    if (m_image.tapRegs && HasStream(PKC_STREAM_REG_WRITE)) {
         m_tapScratch.resize(kMaxRegWriteEvents * sizeof(RegWriteEvent));
         uint32_t lost = 0;
-        const int n = m_adm_get_reg_writes_since(m_tapRegPos, m_tapScratch.data(),
-                                                 kMaxRegWriteEvents, &m_tapRegPos, &lost);
-        m_tapRegLost += lost;
+        const int n = ReadPositionRing(PKC_STREAM_REG_WRITE, m_image.tapRegPos, m_tapScratch.data(),
+                                       kMaxRegWriteEvents, &lost);
+        m_image.tapRegLost += lost;
         const auto* ev = reinterpret_cast<const RegWriteEvent*>(m_tapScratch.data());
         for (int i = 0; i < n; ++i) {
-            if (m_tappedRegs.size() >= kMaxTapped) {
-                m_tapRegLost += static_cast<uint64_t>(n - i);
+            if (m_image.tappedRegs.size() >= kMaxTapped) {
+                m_image.tapRegLost += static_cast<uint64_t>(n - i);
                 break;
             }
-            m_tappedRegs.push_back({frame, ev[i]});
+            m_image.tappedRegs.push_back({frame, ev[i]});
         }
     }
 }
@@ -8186,25 +8023,26 @@ void AmigaEmulator::DrainEventTaps(std::vector<TappedIrq>& irqs,
                                    std::vector<TappedRegWrite>& writes, uint64_t& lostIrqs,
                                    uint64_t& lostWrites)
 {
-    irqs.insert(irqs.end(), m_tappedIrq.begin(), m_tappedIrq.end());
-    writes.insert(writes.end(), m_tappedRegs.begin(), m_tappedRegs.end());
-    m_tappedIrq.clear();
-    m_tappedRegs.clear();
-    lostIrqs += m_tapIrqLost;
-    lostWrites += m_tapRegLost;
-    m_tapIrqLost = m_tapRegLost = 0;
+    irqs.insert(irqs.end(), m_image.tappedIrq.begin(), m_image.tappedIrq.end());
+    writes.insert(writes.end(), m_image.tappedRegs.begin(), m_image.tappedRegs.end());
+    m_image.tappedIrq.clear();
+    m_image.tappedRegs.clear();
+    lostIrqs += m_image.tapIrqLost;
+    lostWrites += m_image.tapRegLost;
+    m_image.tapIrqLost = m_image.tapRegLost = 0;
 }
 
 int AmigaEmulator::BeginCpuTest()
 {
     if (!m_coreLoaded || !m_gameLoaded || !HasCpuTestMode())
         return -1;
-    if (m_cpuTestOn)
+    if (m_image.cpuTestOn)
         return 1;
-    ActiveInstanceScope _g(this);
-    const int r = m_adm_cputest_begin();
-    m_cpuTestOn = r == 1;
-    return r;
+    const auto begun = m_core.CputestBegin();
+    m_image.cpuTestOn = static_cast<bool>(begun);
+    if (begun)
+        return 1;
+    return begun.status() == PKC_E_UNSUPPORTED ? 0 : -1; // this CPU can't be, or no memory
 }
 
 bool AmigaEmulator::RunCpuTest(core::CpuTestState& state,
@@ -8212,7 +8050,7 @@ bool AmigaEmulator::RunCpuTest(core::CpuTestState& state,
                                const std::vector<uint32_t>& readAddrs,
                                std::vector<uint8_t>& readOut)
 {
-    if (!m_cpuTestOn || !m_adm_cputest_run)
+    if (!m_image.cpuTestOn)
         return false;
     m_cpuTestRam.resize(ramIn.size() * 2);
     for (size_t i = 0; i < ramIn.size(); ++i) {
@@ -8220,37 +8058,35 @@ bool AmigaEmulator::RunCpuTest(core::CpuTestState& state,
         m_cpuTestRam[2 * i + 1] = ramIn[i].second;
     }
     readOut.assign(readAddrs.size(), 0);
-    ActiveInstanceScope _g(this);
-    return m_adm_cputest_run(&state, m_cpuTestRam.data(), static_cast<int>(ramIn.size()),
-                             readAddrs.data(), readOut.data(),
-                             static_cast<int>(readAddrs.size())) == 0;
+    return static_cast<bool>(m_core.CputestRun(&state, sizeof(state), m_cpuTestRam.data(),
+                                               ramIn.size(), readAddrs.data(), readOut.data(),
+                                               readAddrs.size()));
 }
 
 void AmigaEmulator::EndCpuTest()
 {
-    if (!m_cpuTestOn)
+    if (!m_image.cpuTestOn)
         return;
-    ActiveInstanceScope _g(this);
-    if (m_adm_cputest_end)
-        m_adm_cputest_end();
-    m_cpuTestOn = false;
+    (void)m_core.CputestEnd();
+    m_image.cpuTestOn = false;
 }
 
 std::vector<core::CdTraceRecord> AmigaEmulator::GetCdTrace() const
 {
     std::vector<core::CdTraceRecord> out;
-    if (!m_coreLoaded || !m_adm_cdtrace_get)
+    if (!m_coreLoaded || !HasStream(PKC_STREAM_CD))
         return out;
     out.resize(64);
-    const int n = m_adm_cdtrace_get(out.data(), static_cast<int>(out.size()));
-    out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+    uint64_t cursor = 0;
+    const auto read = m_core.StreamRead(PKC_STREAM_CD, 0, cursor, out.data(), out.size());
+    out.resize(read ? read->count : 0);
     return out;
 }
 
 void AmigaEmulator::ClearCdTrace()
 {
-    if (m_coreLoaded && m_adm_cdtrace_clear)
-        m_adm_cdtrace_clear();
+    if (m_coreLoaded)
+        ClearStream(PKC_STREAM_CD);
 }
 
 double AmigaEmulator::ColourClockHz() const
@@ -8265,26 +8101,28 @@ void AmigaEmulator::SetCdBusTaps(bool cd, bool bus)
     if (!HasBusEvents())
         bus = false;
     // A tap turned on starts at the present.
-    if (cd && !m_tapCd) {
+    if (cd && !m_image.tapCd) {
         const auto now = GetCdTrace();
-        m_tapCdFloor = now.empty() ? 0 : now.back().seq;
-        m_tapCdTaken.clear();
+        m_image.tapCdFloor = now.empty() ? 0 : now.back().seq;
+        m_image.tapCdTaken.clear();
     }
-    if (bus && !m_tapBus)
-        m_adm_get_bus_events_since(0, nullptr, 0, &m_tapBusPos, nullptr);
-    m_tapCd = cd;
-    m_tapBus = bus;
+    if (bus && !m_image.tapBus) {
+        m_image.tapBusPos = 0;
+        (void)ReadPositionRing(PKC_STREAM_BUS, m_image.tapBusPos, nullptr, 0, nullptr);
+    }
+    m_image.tapCd = cd;
+    m_image.tapBus = bus;
     if (!cd)
-        m_tappedCd.clear();
+        m_image.tappedCd.clear();
     if (!bus) {
-        m_tappedBus.clear();
-        m_tapBusLost = 0;
+        m_image.tappedBus.clear();
+        m_image.tapBusLost = 0;
     }
 }
 
 void AmigaEmulator::PumpCdBusTaps(uint64_t frame)
 {
-    if (m_tapCd && m_adm_cdtrace_get) {
+    if (m_image.tapCd && HasStream(PKC_STREAM_CD)) {
         const auto recs = GetCdTrace();
         uint32_t newestCommand = 0;
         for (const auto& r : recs)
@@ -8292,35 +8130,35 @@ void AmigaEmulator::PumpCdBusTaps(uint64_t frame)
                 newestCommand = r.seq;
         const uint32_t newest = recs.empty() ? 0 : recs.back().seq;
         for (const auto& r : recs) {
-            if (r.seq <= m_tapCdFloor || m_tapCdTaken.count(r.seq))
+            if (r.seq <= m_image.tapCdFloor || m_image.tapCdTaken.count(r.seq))
                 continue;
             bool done = r.t[core::kCdReplied].Set();
             if (done && (r.flags & core::kCdTraceDataRead) && !r.t[core::kCdFirstUnit].Set())
                 done = newestCommand > r.seq; // a read waits for its first sector
             if (!done && newest - r.seq < 48)
                 continue; // still in the ring for a while yet
-            m_tapCdTaken.insert(r.seq);
-            if (m_tappedCd.size() < kMaxTapped)
-                m_tappedCd.push_back({frame, r});
+            m_image.tapCdTaken.insert(r.seq);
+            if (m_image.tappedCd.size() < kMaxTapped)
+                m_image.tappedCd.push_back({frame, r});
         }
         // Seqs that can no longer come back from the core.
-        while (!m_tapCdTaken.empty() && newest - *m_tapCdTaken.begin() >= 64)
-            m_tapCdTaken.erase(m_tapCdTaken.begin());
+        while (!m_image.tapCdTaken.empty() && newest - *m_image.tapCdTaken.begin() >= 64)
+            m_image.tapCdTaken.erase(m_image.tapCdTaken.begin());
     }
-    if (m_tapBus && m_adm_get_bus_events_since) {
+    if (m_image.tapBus && HasStream(PKC_STREAM_BUS)) {
         constexpr int kMax = 256; // the core's ring
         m_tapScratch.resize(kMax * sizeof(core::BusEventRecord));
         uint32_t lost = 0;
         const int n =
-            m_adm_get_bus_events_since(m_tapBusPos, m_tapScratch.data(), kMax, &m_tapBusPos, &lost);
-        m_tapBusLost += lost;
+            ReadPositionRing(PKC_STREAM_BUS, m_image.tapBusPos, m_tapScratch.data(), kMax, &lost);
+        m_image.tapBusLost += lost;
         const auto* ev = reinterpret_cast<const core::BusEventRecord*>(m_tapScratch.data());
         for (int i = 0; i < n; ++i) {
-            if (m_tappedBus.size() >= kMaxTapped) {
-                m_tapBusLost += static_cast<uint64_t>(n - i);
+            if (m_image.tappedBus.size() >= kMaxTapped) {
+                m_image.tapBusLost += static_cast<uint64_t>(n - i);
                 break;
             }
-            m_tappedBus.push_back({frame, ev[i]});
+            m_image.tappedBus.push_back({frame, ev[i]});
         }
     }
 }
@@ -8328,12 +8166,12 @@ void AmigaEmulator::PumpCdBusTaps(uint64_t frame)
 void AmigaEmulator::DrainCdBusTaps(std::vector<TappedCd>& cd, std::vector<TappedBus>& bus,
                                    uint64_t& lostBus)
 {
-    cd.insert(cd.end(), m_tappedCd.begin(), m_tappedCd.end());
-    bus.insert(bus.end(), m_tappedBus.begin(), m_tappedBus.end());
-    m_tappedCd.clear();
-    m_tappedBus.clear();
-    lostBus += m_tapBusLost;
-    m_tapBusLost = 0;
+    cd.insert(cd.end(), m_image.tappedCd.begin(), m_image.tappedCd.end());
+    bus.insert(bus.end(), m_image.tappedBus.begin(), m_image.tappedBus.end());
+    m_image.tappedCd.clear();
+    m_image.tappedBus.clear();
+    lostBus += m_image.tapBusLost;
+    m_image.tapBusLost = 0;
 }
 
 std::vector<AmigaEmulator::PendingKeyInfo> AmigaEmulator::GetPendingKeys() const
@@ -8395,8 +8233,7 @@ AmigaEmulator::KeyPress AmigaEmulator::PressKeyAt(int retroKeyCode, uint64_t pre
         if (at <= m_totalFrameCount) {
             auto& frame = m_injectedKeys[code];
             frame = std::max(frame, releaseFrame);
-            if (m_keyboardCallback)
-                m_keyboardCallback(true, static_cast<unsigned>(code), 0, 0);
+            QueueCoreKey(true, code);
         } else {
             m_pendingKeys.push_back({code, at, static_cast<uint32_t>(releaseFrame - at)});
         }
@@ -8416,8 +8253,7 @@ bool AmigaEmulator::IsInjectedKeyHeld(int retroKeyCode) const
 void AmigaEmulator::ClearInjectedKeys()
 {
     for (const auto& [code, frame] : m_injectedKeys) {
-        if (m_keyboardCallback)
-            m_keyboardCallback(false, static_cast<unsigned>(code), 0, 0);
+        QueueCoreKey(false, code);
     }
     m_injectedKeys.clear();
     m_pendingKeys.clear();
@@ -8431,8 +8267,7 @@ void AmigaEmulator::ClearExpiredInjectedKeys()
         if (m_totalFrameCount >= it->pressFrame) {
             auto& frame = m_injectedKeys[it->code];
             frame = std::max(frame, m_totalFrameCount + it->durationFrames);
-            if (m_keyboardCallback)
-                m_keyboardCallback(true, static_cast<unsigned>(it->code), 0, 0);
+            QueueCoreKey(true, it->code);
             it = m_pendingKeys.erase(it);
         } else {
             ++it;
@@ -8441,8 +8276,7 @@ void AmigaEmulator::ClearExpiredInjectedKeys()
 
     for (auto it = m_injectedKeys.begin(); it != m_injectedKeys.end();) {
         if (m_totalFrameCount >= it->second) {
-            if (m_keyboardCallback)
-                m_keyboardCallback(false, static_cast<unsigned>(it->first), 0, 0);
+            QueueCoreKey(false, it->first);
             it = m_injectedKeys.erase(it);
         } else {
             ++it;
@@ -8488,7 +8322,7 @@ bool AmigaEmulator::EnsureJoypadPortDevice(int port)
         return false;
     if (m_joypadPortActive[port])
         return true;
-    if (!m_coreLoaded || !m_retro_set_controller_port_device)
+    if (!m_coreLoaded || !m_core)
         return false;
     // A configured analog joystick or light pen keeps the port; it takes the joypad buttons
     // as its own fire buttons.
@@ -8500,14 +8334,9 @@ bool AmigaEmulator::EnsureJoypadPortDevice(int port)
     // Port 0 mirrors SetControllerType()'s device selection (a CD32 pad is still a
     // joypad as far as injection is concerned); port 1 is always a plain joystick,
     // because the Amiga's port 0 has no CD32 pad variant worth emulating here.
-    unsigned device = RETRO_DEVICE_JOYPAD;
-    if (port == 0 && m_controllerType == ControllerType::CD32Controller) {
-        device =
-            (m_cd32DeviceId != 0) ? m_cd32DeviceId : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
-    }
-    core::Logger::Info("Emulator: Registering joypad on libretro port {} (device {})", port,
-                       device);
-    m_retro_set_controller_port_device(static_cast<unsigned>(port), device);
+    const char* device = port == 0 ? JoystickPortDevice() : "joystick";
+    core::Logger::Info("Emulator: Registering joypad on pad slot {} ({})", port, device);
+    SetCorePortDevice(port == 0 ? 1 : 0, device);
     m_joypadPortActive[port] = true;
     return true;
 }
@@ -8530,38 +8359,19 @@ void AmigaEmulator::SendKeyEvent(bool down, RetroKey key)
         return;
     if (m_inputCaptureEnabled)
         m_pendingKeyEvents.push_back({static_cast<uint16_t>(key), down});
-    if (m_keyboardCallback) {
-        m_keyboardCallback(down, static_cast<unsigned>(key), 0, 0);
-    }
-}
-
-void AmigaEmulator::SendInput(int port, int device, int /*index*/, int id, int16_t value)
-{
-    if (port == 0 && device == RETRO_DEVICE_JOYPAD && id >= 0 && id < 16) {
-        m_joypadButtons[id] = (value != 0);
-    }
+    QueueCoreKey(down, static_cast<int>(key));
 }
 
 void AmigaEmulator::SetControllerType(ControllerType type)
 {
     m_controllerType = type;
-    // Signal PuAE to re-read core options (puae_joyport will return the new type)
-    m_variablesUpdated = true;
 
     // A configured analog joystick or light pen in the joystick port stays there.
-    if (m_coreLoaded && m_retro_set_controller_port_device && PortDeviceRegistration(0) == 0) {
-        unsigned device;
-        if (type == ControllerType::CD32Controller) {
-            // Use the device ID captured from SET_CONTROLLER_INFO if available,
-            // otherwise fall back to RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0) = 257
-            device = (m_cd32DeviceId != 0) ? m_cd32DeviceId
-                                           : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
-        } else {
-            device = RETRO_DEVICE_JOYPAD;
-        }
-        core::Logger::Info("Emulator: Setting controller port 0 to device {} (type: {})", device,
-                           (type == ControllerType::CD32Controller) ? "CD32" : "Joystick");
-        m_retro_set_controller_port_device(0, device);
+    if (m_coreLoaded && m_core && PortDeviceRegistration(0) == 0) {
+        // The adapter knows the CD32 pad's device id (SET_CONTROLLER_INFO).
+        const char* device = JoystickPortDevice();
+        core::Logger::Info("Emulator: the joystick port is a {}", device);
+        SetCorePortDevice(1, device);
     }
 }
 
@@ -8601,10 +8411,10 @@ void AmigaEmulator::SetInputConfig(const core::InputConfig& cfg)
         anyOnPort0 = anyOnPort0 || pad.routing.amigaPort == 0;
     if (!anyOnPort0) {
         std::memset(m_hostPort1Buttons, 0, sizeof(m_hostPort1Buttons));
-        if (m_hostClaimedPort1 && GetInjectedJoypadMask(1) == 0 && m_coreLoaded &&
-            m_retro_set_controller_port_device && PortDeviceRegistration(1) == 0) {
-            core::Logger::Info("Emulator: Releasing libretro port 1 back to the mouse");
-            m_retro_set_controller_port_device(1, RETRO_DEVICE_NONE);
+        if (m_hostClaimedPort1 && GetInjectedJoypadMask(1) == 0 && m_coreLoaded && m_core &&
+            PortDeviceRegistration(1) == 0) {
+            core::Logger::Info("Emulator: Releasing pad slot 1 back to the mouse");
+            SetCorePortDevice(0, "none");
             m_joypadPortActive[1] = false;
         }
         m_hostClaimedPort1 = false;
@@ -8629,6 +8439,34 @@ core::PortDevice AmigaEmulator::GetPortDevice(int amigaPort) const
                                             : core::PortDevice::Default;
 }
 
+// The core API's name for a configured port device (peekaboo.port.<n>.device).
+static const char* PortDeviceApiName(core::PortDevice device)
+{
+    switch (device) {
+        case core::PortDevice::Analog:
+            return "analog";
+        case core::PortDevice::LightPen:
+            return "lightpen";
+        case core::PortDevice::LightGun:
+            return "lightgun";
+        case core::PortDevice::Default:
+            break;
+    }
+    return "joystick";
+}
+
+void AmigaEmulator::SetCorePortDevice(int amigaPort, const char* device)
+{
+    const std::string line = "peekaboo.port." + std::to_string(amigaPort) + ".device=" + device;
+    if (const auto applied = m_core.ApplyConfig(line); !applied)
+        core::Logger::Warn("Emulator: {}: {}", line, applied.error());
+}
+
+const char* AmigaEmulator::JoystickPortDevice() const
+{
+    return m_controllerType == ControllerType::CD32Controller ? "cd32" : "joystick";
+}
+
 unsigned AmigaEmulator::PortDeviceRegistration(int libretroPort) const
 {
     if (libretroPort != 0 && libretroPort != 1)
@@ -8648,32 +8486,29 @@ unsigned AmigaEmulator::PortDeviceRegistration(int libretroPort) const
 
 void AmigaEmulator::ApplyPortDevices(bool force)
 {
-    if (!m_retro_set_controller_port_device || (!m_coreLoaded && !force))
+    if (!m_core || (!m_coreLoaded && !force))
         return;
     for (int lp = 0; lp < kJoypadPorts; ++lp) {
         const unsigned want = PortDeviceRegistration(lp);
         if (want != 0) {
             if (force || m_registeredPortDevice[lp] != want) {
-                core::Logger::Info("Emulator: libretro port {} (Amiga port {}) is a {}", lp,
+                core::Logger::Info("Emulator: pad slot {} (Amiga port {}) is a {}", lp,
                                    lp == 0 ? 1 : 0,
                                    core::PortDeviceName(GetPortDevice(lp == 0 ? 1 : 0)));
-                m_retro_set_controller_port_device(static_cast<unsigned>(lp), want);
+                SetCorePortDevice(lp == 0 ? 1 : 0,
+                                  PortDeviceApiName(GetPortDevice(lp == 0 ? 1 : 0)));
                 m_joypadPortActive[lp] = true;
             }
         } else if (m_registeredPortDevice[lp] != 0) {
             // Back to what the joystick handling gives the port: the joystick or CD32 pad in
-            // the joystick port, the mouse (nothing on libretro port 1) in the mouse port.
+            // the joystick port, the mouse (nothing on pad slot 1) in the mouse port.
             // An injected joystick (set_joystick) in the mouse port keeps it.
-            unsigned device =
-                GetInjectedJoypadMask(1) != 0 ? RETRO_DEVICE_JOYPAD : RETRO_DEVICE_NONE;
+            const char* device = GetInjectedJoypadMask(1) != 0 ? "joystick" : "none";
             if (lp == 0)
-                device = m_controllerType == ControllerType::CD32Controller
-                             ? (m_cd32DeviceId != 0 ? m_cd32DeviceId
-                                                    : RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0))
-                             : RETRO_DEVICE_JOYPAD;
-            core::Logger::Info("Emulator: libretro port {} back to device {}", lp, device);
-            m_retro_set_controller_port_device(static_cast<unsigned>(lp), device);
-            m_joypadPortActive[lp] = device != RETRO_DEVICE_NONE;
+                device = JoystickPortDevice();
+            core::Logger::Info("Emulator: pad slot {} back to {}", lp, device);
+            SetCorePortDevice(lp == 0 ? 1 : 0, device);
+            m_joypadPortActive[lp] = std::strcmp(device, "none") != 0;
             if (lp == 1)
                 m_hostClaimedPort1 = false;
         }
@@ -8754,11 +8589,11 @@ static_assert(GLFW_GAMEPAD_AXIS_LEFT_X == 0 && GLFW_GAMEPAD_AXIS_LEFT_Y == 1 &&
 
 void AmigaEmulator::PollGamepad()
 {
-    if (!s_instance || !m_retro_set_controller_port_device)
+    if (!m_core)
         return;
 
     // Host joystick state per Amiga port, rebuilt from scratch every poll: [0] is the mouse
-    // port (libretro port 1), [1] the joystick port (libretro port 0).
+    // port (pad slot 1), [1] the joystick port (pad slot 0).
     bool port[2][16] = {};
     bool wantPort0 = false;
     const uint64_t frame = m_totalFrameCount;
@@ -9218,8 +9053,11 @@ bool AmigaEmulator::StartVideoRecording(const std::string& path, const VideoCapt
     // A composed picture has square pixels: its own size is its shape, exactly.
     const int aspectNum = composed ? width : static_cast<int>(std::lround(aspect * 10000.0));
     const int aspectDen = composed ? height : 10000;
-    // Round rather than truncate: a 49.92 Hz PAL machine is a 50 fps film, not a 49 fps one.
-    const int fps = static_cast<int>(m_targetFps + 0.5);
+    // A frame a field, so the film runs at the field rate the program runs at as it starts, not
+    // the one the machine was configured with: 263-line fields on a PAL machine are a 59 fps
+    // film, where 50 left the picture 16% behind its sound. Round rather than truncate: a
+    // 49.92 Hz PAL machine is a 50 fps film, not a 49 fps one.
+    const int fps = static_cast<int>(GetRefreshHz() + 0.5);
     // The core's own rate and its native int16 payload, the same lossless stream the Core audio
     // tap records - not the device rate, which is resampled.
     const uint32_t sampleRate = static_cast<uint32_t>(m_coreSampleRate);
@@ -9474,6 +9312,7 @@ AmigaEmulator::AudioStats AmigaEmulator::GetAudioStats() const
     stats.coreSampleRate = m_coreSampleRate;
     stats.deviceSampleRate = m_deviceSampleRate;
     stats.targetFps = m_targetFps;
+    stats.refreshHz = m_refreshHz; // the rate Update() paces by
 
     stats.framesProduced = m_audioFramesProduced.load(std::memory_order_relaxed);
     stats.framesDroppedOverrun = m_audioFramesDroppedOverrun.load(std::memory_order_relaxed);
@@ -9616,7 +9455,7 @@ void AmigaEmulator::SetAudioTraceEnabled(bool enabled)
     SyncAudioTraceEnabled();
     if (!AudioTraceWanted()) {
         for (int i = 0; i < kAudioChannels; ++i)
-            m_audioTraceCount[i] = 0;
+            m_image.audioTraceCount[i] = 0;
     }
 }
 
@@ -9631,20 +9470,20 @@ void AmigaEmulator::SetAudioTraceForCapture(bool enabled)
 // load, reload, session restore - completes a pending request without the caller knowing.
 void AmigaEmulator::SyncAudioTraceEnabled()
 {
-    if (!m_adm_set_audio_trace_enabled)
+    if (!HasStream(PKC_STREAM_AUDIO))
         return;
-    if (m_audioTraceEnabledCore == AudioTraceWanted())
+    if (m_image.audioTraceEnabledCore == AudioTraceWanted())
         return;
-    m_adm_set_audio_trace_enabled(AudioTraceWanted() ? 1 : 0);
-    m_audioTraceEnabledCore = AudioTraceWanted();
+    // Recorded only once the core took it, so a refusal is asked again at the next frame.
+    if (m_core.StreamConfig(PKC_STREAM_AUDIO, 0, AudioTraceWanted() ? PKC_STREAM_ENABLE : 0u))
+        m_image.audioTraceEnabledCore = AudioTraceWanted();
 }
 
 void AmigaEmulator::ClearAudioTrace()
 {
-    if (m_adm_clear_audio_trace)
-        m_adm_clear_audio_trace();
+    ClearStream(PKC_STREAM_AUDIO);
     for (int i = 0; i < kAudioChannels; ++i)
-        m_audioTraceCount[i] = 0;
+        m_image.audioTraceCount[i] = 0;
 }
 
 const AmigaEmulator::AudioSampleEvent* AmigaEmulator::GetAudioTrace(int channel,
@@ -9653,14 +9492,15 @@ const AmigaEmulator::AudioSampleEvent* AmigaEmulator::GetAudioTrace(int channel,
     outCount = 0;
     if (channel < 0 || channel >= kAudioChannels)
         return nullptr;
-    outCount = m_audioTraceCount[channel];
+    outCount = m_image.audioTraceCount[channel];
     return outCount > 0 ? m_audioTrace[channel].data() : nullptr;
 }
 
 void AmigaEmulator::SetAudioChannelMask(uint8_t mask)
 {
-    if (m_adm_set_audio_channel_mask)
-        m_adm_set_audio_channel_mask(m_forceSilent ? 0 : static_cast<uint8_t>(mask & 0x0F));
+    if (HasKnob(PKC_KNOB_AUDIO_CHANNEL_MASK))
+        (void)m_core.KnobSet(PKC_KNOB_AUDIO_CHANNEL_MASK, 0,
+                             m_forceSilent ? 0 : static_cast<uint8_t>(mask & 0x0F));
 }
 
 void AmigaEmulator::SetForceSilent(bool on)
@@ -9668,8 +9508,8 @@ void AmigaEmulator::SetForceSilent(bool on)
     m_forceSilent = on;
     if (on) {
         m_isMuted = true;
-        if (m_adm_set_audio_channel_mask)
-            m_adm_set_audio_channel_mask(0);
+        if (HasKnob(PKC_KNOB_AUDIO_CHANNEL_MASK))
+            (void)m_core.KnobSet(PKC_KNOB_AUDIO_CHANNEL_MASK, 0, 0);
     }
 }
 
@@ -9677,19 +9517,22 @@ uint8_t AmigaEmulator::GetAudioChannelMask() const
 {
     // All four voices audible is the hardware default, and the right answer for a core that
     // cannot report — never tell the UI everything is muted just because the export is missing.
-    if (!m_adm_get_audio_channel_mask)
+    if (!HasKnob(PKC_KNOB_AUDIO_CHANNEL_MASK))
         return 0x0F;
-    return static_cast<uint8_t>(m_adm_get_audio_channel_mask() & 0x0F);
+    const auto mask = m_core.KnobGet(PKC_KNOB_AUDIO_CHANNEL_MASK);
+    return mask ? static_cast<uint8_t>(*mask & 0x0F) : uint8_t{0x0F};
 }
 
 AmigaEmulator::AudioFilterState AmigaEmulator::GetAudioFilterState() const
 {
     AudioFilterState state;
-    if (!m_adm_get_audio_filter_state)
+    if (!HasSnapshot(PKC_SNAP_AUDIO_FILTER))
         return state;
-    const int raw = m_adm_get_audio_filter_state();
-    state.ledFilterOn = (raw & 1) != 0;
-    state.model = raw >> 1;
+    const auto filter = m_core.Snapshot<PkcAudioFilter>(PKC_SNAP_AUDIO_FILTER);
+    if (!filter)
+        return state;
+    state.ledFilterOn = filter->led_filter_on != 0;
+    state.model = static_cast<int>(filter->model);
     return state;
 }
 
@@ -9994,6 +9837,18 @@ void AmigaEmulator::EndPushStream()
     }
     uint32_t written = 0;
     m_pushOut->Write(tail, kFadeFrames, written);
+    // Tap C is everything queued for the sound card, this tail included. Left out, the tap
+    // could not hear the fade that timeline playback once queued behind every replayed frame.
+    if (written && m_tapDevice.IsRecording()) {
+        m_pushTapScratch.resize(static_cast<size_t>(written) * 2);
+        for (size_t i = 0; i < static_cast<size_t>(written) * 2; ++i)
+            m_pushTapScratch[i] = tail[i] / 32768.0f;
+        core::AudioRecorder::BlockInfo block;
+        block.frameIndex = m_audioDeviceCallbacks.load(std::memory_order_relaxed);
+        block.frames = written;
+        m_tapDevice.PushFloat(m_pushTapScratch.data(), written);
+        m_tapDevice.PushBlock(block);
+    }
 }
 
 uint32_t AmigaEmulator::FillUnderrun(AmigaEmulator* emu, float* out, uint32_t validFrames,

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -10,8 +11,6 @@
 #include <nlohmann/json.hpp>
 
 #include "../../core/AmigaEmulator.h"
-#include "../../core/AmigaScreenMap.h"
-#include "../../core/BitplaneLayout.h"
 #include "../../core/BlitProfiler.h"
 #include "../../core/CallStackProfiler.h"
 #include "../../core/CopperDisassembler.h"
@@ -241,12 +240,11 @@ public:
     // pinned blit when nothing is hovered (UINT32_MAX = none). Fires only on change.
     std::function<void(uint32_t lRef)> m_onActiveBlitChanged;
 
-    // Current bitplane layout + screen map, so the pinned detail panel can show whether the
-    // blit maps to a visible emulator overlay (and which buffer). Fed each frame.
-    void SetOverlayContext(const core::BitplaneLayout& layout, const core::AmigaScreenMap& map)
+    // Whether the blit overlay showed a blit's pixels this frame (nullopt while the overlay is
+    // off), so the pinned detail panel's strip can say so.
+    void SetBlitOnScreenQuery(std::function<std::optional<bool>(uint32_t blitId)> query)
     {
-        m_overlayLayout = layout;
-        m_overlayMap = map;
+        m_blitOnScreen = std::move(query);
     }
 
 private:
@@ -463,9 +461,8 @@ private:
     // External copper highlight from CopperView hover (UINT32_MAX = none)
     uint32_t m_highlightedCopperLRef = UINT32_MAX;
 
-    // Overlay context for the pinned detail panel's availability band (fed each frame).
-    core::BitplaneLayout m_overlayLayout;
-    core::AmigaScreenMap m_overlayMap;
+    // The pinned detail panel's strip asks this (see SetBlitOnScreenQuery).
+    std::function<std::optional<bool>(uint32_t blitId)> m_blitOnScreen;
 
     // Renders "what this blit wrote" inside the blit hover tooltip and the pinned panel.
     // Empty unless destination capture is armed in the Blitter Operations window.

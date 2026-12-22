@@ -710,20 +710,22 @@ bool ExocetPack::SetBookmark(const ExocetBookmarkInfo& mark, std::string* error)
     ojson& list = m_doc["bookmarks"];
     if (!list.is_array())
         list = ojson::array();
+    // The list is the file's: read it as Bookmarks() does, with Num, and step over what is not
+    // an object, where value() threw out of the grid's bookmark keys (APP-03).
     const auto place = [](const ojson& b) {
-        return std::make_tuple(b.value("song", 0), b.value("pos", 0), b.value("row", 0),
-                               b.value("pass", 0));
+        return std::make_tuple(Num(b, "song"), Num(b, "pos"), Num(b, "row"), Num(b, "pass"));
     };
-    const auto want = std::make_tuple(mark.song, mark.pos, mark.row, mark.pass);
+    const auto want =
+        std::make_tuple(double(mark.song), double(mark.pos), double(mark.row), double(mark.pass));
     // the slot is this one's alone now
     if (mark.slot)
         for (auto& b : list)
-            if (b.is_object() && place(b) != want && b.value("slot", 0) == mark.slot)
+            if (b.is_object() && place(b) != want && Num(b, "slot") == mark.slot)
                 b.erase("slot");
     size_t at = 0;
-    while (at < list.size() && place(list[at]) < want)
+    while (at < list.size() && (!list[at].is_object() || place(list[at]) < want))
         ++at;
-    if (at < list.size() && place(list[at]) == want)
+    if (at < list.size() && list[at].is_object() && place(list[at]) == want)
         list[at] = entry;
     else
         list.insert(list.begin() + static_cast<std::ptrdiff_t>(at), entry);
@@ -742,8 +744,9 @@ bool ExocetPack::DeleteBookmark(int song, int pos, int row, int pass)
         return false;
     for (size_t i = 0; i < list->size(); ++i) {
         const ojson& b = (*list)[i];
-        if (b.value("song", 0) == song && b.value("pos", -1000) == pos &&
-            b.value("row", -1) == row && b.value("pass", 0) == pass) {
+        // the file's list: Num reads, and no match for what is not an object (APP-03)
+        if (b.is_object() && Num(b, "song") == song && Num(b, "pos", -1000) == pos &&
+            Num(b, "row", -1) == row && Num(b, "pass") == pass) {
             ojson before = m_doc;
             // `list` is into m_doc, which the copy left alone
             list->erase(list->begin() + static_cast<std::ptrdiff_t>(i));

@@ -3,6 +3,7 @@
 #include "SafeReader.h"
 
 #include <cstring>
+#include <string>
 
 namespace adm {
 namespace core {
@@ -273,6 +274,16 @@ HunkParseResult HunkParser::Parse(const std::vector<uint8_t>& data)
             uint32_t tableSize = reader.ReadU32BE();
             result.firstLoadHunk = reader.ReadU32BE();
             result.lastLoadHunk = reader.ReadU32BE();
+            // The load range must be in order and fit the table: unchecked, first 0 and last
+            // $7FFFFFFF made 2^31 hunks, and a last below the first wrapped the count.
+            if (result.lastLoadHunk < result.firstLoadHunk ||
+                result.lastLoadHunk - result.firstLoadHunk >= tableSize) {
+                result.errorMessage = "Corrupted hunk header: load hunks " +
+                                      std::to_string(result.firstLoadHunk) + ".." +
+                                      std::to_string(result.lastLoadHunk) +
+                                      " do not fit a table of " + std::to_string(tableSize);
+                return result;
+            }
             result.numHunks = result.lastLoadHunk - result.firstLoadHunk + 1;
 
             // Read hunk sizes

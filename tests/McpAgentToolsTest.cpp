@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "core/McpAgentTools.h"
@@ -358,4 +359,23 @@ TEST(McpAgentToolsTest, RegionHashSeesOnlyItsRectangle)
     std::vector<uint8_t> flat(6 * 4, 0);
     EXPECT_NE(HashRgbaRegion(flat.data(), 6, 1, 0, 0, 6, 1),
               HashRgbaRegion(flat.data(), 3, 2, 0, 0, 3, 2));
+}
+
+// DBG-12: x + w and y + h were int sums, so a corner near INT_MAX wrapped negative, passed the
+// bounds check and read gigabytes past the picture. A region not inside it hashes its size only,
+// as one just past the edge does.
+TEST(McpAgentToolsTest, HashRgbaRegionRejectsOverflow)
+{
+    const std::vector<uint8_t> img(4 * 4 * 4, 0x55);
+    constexpr int kMax = std::numeric_limits<int>::max();
+    const uint64_t outside = HashRgbaRegion(img.data(), 4, 4, 4, 0, 1, 1);
+    EXPECT_EQ(HashRgbaRegion(img.data(), 4, 4, kMax, 0, 1, 1), outside);
+    EXPECT_EQ(HashRgbaRegion(img.data(), 4, 4, 0, kMax, 1, 1), outside);
+    EXPECT_EQ(HashRgbaRegion(img.data(), 4, 4, 1, 0, kMax, 1),
+              HashRgbaRegion(img.data(), 4, 4, 4, 0, kMax, 1));
+    EXPECT_EQ(HashRgbaRegion(img.data(), 4, 4, 0, 1, 1, kMax),
+              HashRgbaRegion(img.data(), 4, 4, 0, 4, 1, kMax));
+    // The whole picture is still hashed.
+    EXPECT_NE(HashRgbaRegion(img.data(), 4, 4, 0, 0, 4, 4),
+              HashRgbaRegion(img.data(), 4, 4, 4, 4, 4, 4));
 }

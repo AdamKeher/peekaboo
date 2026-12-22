@@ -149,6 +149,7 @@ class WaveformView;
 class FaultInjectionView;
 class CdTraceView;
 class DmaStatsView;
+class CpuWaitsView;
 class PanelView;
 class McpActivityView;
 } // namespace ui
@@ -614,6 +615,7 @@ public:
     core::ExocetSession* GetExocetSession() const { return m_exocet.get(); }
     ui::BlitterMintermView* GetBlitterMintermView() const { return m_blitterMintermView.get(); }
     ui::DmaStatsView* GetDmaStatsView() const { return m_dmaStatsView.get(); }
+    ui::CpuWaitsView* GetCpuWaitsView() const { return m_cpuWaitsView.get(); }
     ui::ChipChecksView* GetChipChecksView() const { return m_chipChecksView.get(); }
 
     /// True while the picture on screen is a Picasso96 (RTG) screen rather than the chipset's.
@@ -956,18 +958,25 @@ private:
 
     // Everything RunFrame draws, between handing out a file drop and opening what nobody took.
     void RunFrameDraw();
-    // RunFrame phases, executed in this order each frame (the fullscreen early-out sits
-    // between the first two).
+    // RunFrame phases, executed in this order each frame. Fullscreen draws none of the workspace:
+    // after the integrations it runs the emulator, the harvest, Exocet's update and the deferred
+    // work (APP-08).
     void RunFramePumpIntegrations();
     void RunFrameDrawWorkspace();
     void RunFrameDrawDocuments();
     void RunFrameDrawSharedViews();
+    // The emulator window, which runs the machine, and that run's floppy writes (the end of
+    // RunFrameDrawSharedViews; all that fullscreen draws).
+    void RunFrameRunEmulator();
     void RunFrameHarvestTelemetry();
     // One run's telemetry into the logs, the debugger views and the trace history. Called as
     // the run ends (the run control's onMachineRan), so a step of several frames feeds every
     // one; RunFrameHarvestTelemetry catches a run that did not go through the run control.
     void HarvestRunTelemetry(AmigaEmulator* emu);
     void RunFrameFinishFrame();
+    // The part of RunFrameFinishFrame that draws nothing: the documents queued to run or close
+    // while a loop over m_documents was live, and finished orphaned identifiers.
+    void RunFrameDeferredWork();
     void SetupDocumentCallbacks(DiskDocument* doc);
     void LoadFonts(ImGuiIO& io, float scale = 1.0f);
     void UpdateDocumentViews(DiskDocument* doc, bool preserveNavigation = false);
@@ -1035,6 +1044,9 @@ private:
     // Per-frame scratch buffers (were function-local statics — process-global state that
     // would break if Application were ever instantiated twice, e.g. in tests).
     std::vector<AmigaEmulator::CopperExecEvent> m_copperEventScratch;
+    // A raster overlay was switched on or changed mode: build the Copper overlay from the frame
+    // already harvested rather than leave it empty until the machine next runs.
+    bool m_copperRasterRebuild = false;
     std::vector<AmigaEmulator::IdleEvent> m_idleEventScratch;
     std::vector<uint8_t> m_trackScratch;
     // Identifiers for closed documents whose identification is still in progress; cleaned up once
@@ -1104,8 +1116,10 @@ private:
     std::unique_ptr<ui::FloppyDiskView> m_floppyDiskView;
     std::unique_ptr<ui::FloppyDrivesView> m_floppyDrivesView;
     // The emulated machine: the emulator, its run control, its breakpoints and DOS breakpoints.
-    // Before the windows that draw it, so it outlives them; Shutdown() destroys it right after
-    // them, while the GL context and the window still exist, and it is null from then on.
+    // Shutdown() destroys it explicitly - after every window, those declared above it too, and
+    // everything else that holds it or calls into it - while the GL context and the window still
+    // exist, and it is null from then on. A new window, or a member that keeps the emulator, is
+    // let go in Shutdown() before it.
     std::unique_ptr<core::Machine> m_machine = std::make_unique<core::Machine>();
     // What Initialize() registered on it: the listeners, in the order they are told, and the
     // application's two break filters.
@@ -1184,6 +1198,7 @@ private:
     // the Blitter Minterm window when its Sync toggle is on. UINT32_MAX = no selection (ignored).
     void SyncMintermToBlit(uint32_t ref);
     std::unique_ptr<ui::DmaStatsView> m_dmaStatsView;
+    std::unique_ptr<ui::CpuWaitsView> m_cpuWaitsView;
     std::unique_ptr<ui::ChipChecksView> m_chipChecksView;
     std::unique_ptr<ui::WaveformView> m_waveformView;
     std::unique_ptr<ui::FaultInjectionView> m_faultInjectionView;
@@ -1289,7 +1304,8 @@ private:
     // SetupSharedCallbacks(); everything above forwards to it.
     core::FrameTimeline m_timeline;
     // Recording is armed from the console and fed by the frame-complete fan-out; it holds
-    // no machine of its own.
+    // no machine of its own, only the emulator while it records (Shutdown() abandons it before
+    // the machine goes).
     core::ScenarioRecorder m_scenarioRecorder;
     std::string m_scenarioPath; // where SCEN STOP will write
     // LVO tables + argument metadata for trace_library_calls and add_dos_breakpoint.
@@ -1428,9 +1444,11 @@ private:
     bool LoadAdfInternal(const std::string& path);
     // The core's archivers, for a .7z floppy set: loads the core first when nothing has
     // yet (extraction needs no running machine). Empty when there is no core to load.
+    // The extractor keeps to the byte budget it is given; the lister unpacks nothing.
     core::floppy_archive::Extractor ArchiveExtractor();
+    core::floppy_archive::Lister ArchiveLister();
     // True when the .7z at `path` is a floppy set rather than a disc set - small enough,
-    // and holding an image the decode pipeline takes. Extracts it to find out.
+    // and naming an image the decode pipeline takes. Lists it to find out (EMU-05).
     bool SevenZipHoldsFloppy(const std::string& path);
 
     // Shared post-mount document setup (services, searcher, identifier, bootblock).

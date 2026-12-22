@@ -9,6 +9,7 @@
 
 #include "DebugLines.h"
 #include "DebugSymbols.h"
+#include "DwarfReader.h"
 #include "HunkParser.h"
 
 namespace adm::core {
@@ -19,60 +20,27 @@ namespace {
 
 constexpr const char* kNoSymbol = "(no symbol)";
 
-struct ElfReader
-{
-    const std::vector<uint8_t>& d;
-    bool be = true;
-
-    uint32_t U32(size_t o) const
-    {
-        if (o + 4 > d.size())
-            return 0;
-        return be ? (static_cast<uint32_t>(d[o]) << 24) | (static_cast<uint32_t>(d[o + 1]) << 16) |
-                        (static_cast<uint32_t>(d[o + 2]) << 8) | d[o + 3]
-                  : (static_cast<uint32_t>(d[o + 3]) << 24) |
-                        (static_cast<uint32_t>(d[o + 2]) << 16) |
-                        (static_cast<uint32_t>(d[o + 1]) << 8) | d[o];
-    }
-    uint16_t U16(size_t o) const
-    {
-        if (o + 2 > d.size())
-            return 0;
-        return be ? static_cast<uint16_t>((d[o] << 8) | d[o + 1])
-                  : static_cast<uint16_t>((d[o + 1] << 8) | d[o]);
-    }
-};
-
-// The allocated sections of an ELF32: what the program occupies once loaded.
+// The allocated sections of an ELF32, of either byte order: what the program occupies once
+// loaded.
 bool ElfSections(const std::vector<uint8_t>& d, std::vector<SizeSection>& out, std::string& error)
 {
     if (d.size() < 52 || d[4] != 1) {
         error = "only 32-bit ELF files are read";
         return false;
     }
-    ElfReader r{d, d[5] != 1};
-    const uint32_t shoff = r.U32(0x20);
-    const uint16_t shentsize = r.U16(0x2E);
-    const uint16_t shnum = r.U16(0x30);
-    const uint16_t shstrndx = r.U16(0x32);
-    if (!shoff || shentsize < 40 || shstrndx >= shnum ||
-        shoff + static_cast<size_t>(shnum) * shentsize > d.size()) {
+    std::vector<dwarf::ElfSection> headers;
+    if (!dwarf::ReadElfSections(d, headers, /*anyByteOrder=*/true)) {
         error = "the ELF's section headers do not fit the file";
         return false;
     }
-    const size_t strtab = r.U32(shoff + static_cast<size_t>(shstrndx) * shentsize + 16);
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t h = shoff + static_cast<size_t>(i) * shentsize;
-        const uint32_t type = r.U32(h + 4);
-        const uint32_t flags = r.U32(h + 8);
-        if (!(flags & 0x2) || type == 0) // SHF_ALLOC
+    for (const dwarf::ElfSection& h : headers) {
+        if (!(h.flags & 0x2) || h.type == 0) // SHF_ALLOC
             continue;
         SizeSection s;
-        for (size_t p = strtab + r.U32(h); p < d.size() && d[p]; ++p)
-            s.name.push_back(static_cast<char>(d[p]));
-        s.address = r.U32(h + 12);
-        s.size = r.U32(h + 20);
-        s.kind = (flags & 0x4) ? "code" : type == 8 ? "bss" : "data"; // SHF_EXECINSTR, NOBITS
+        s.name = h.name;
+        s.address = h.address;
+        s.size = h.size;
+        s.kind = (h.flags & 0x4) ? "code" : h.type == 8 ? "bss" : "data"; // SHF_EXECINSTR, NOBITS
         if (s.size)
             out.push_back(std::move(s));
     }
@@ -310,7 +278,8 @@ std::string SizeProfileSpeedscope(const SizeProfile& p, const std::string& name)
                                         {"endValue", total},
                                         {"samples", samples},
                                         {"weights", weights}}})}};
-    return doc.dump();
+    // Symbol and file names come from the program, which need not be UTF-8.
+    return doc.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 } // namespace adm::core

@@ -72,6 +72,15 @@ public:
     // to save and restore the disassembly view position.
     uint32_t GetNavAddress() const { return m_navAddr; }
     void GoToAddress(uint32_t addr) { NavigateToAddress(addr, true); }
+    // Another window's jump (CPU Waits): open at addr with its line highlighted, as a click on
+    // it would, and come to the front, with the tab of any panel the window is docked in.
+    void Reveal(uint32_t addr)
+    {
+        m_open = true;
+        GoToAddress(addr);
+        m_highlightedAddr = addr;
+        m_focusFrames = 4;
+    }
     // Open a DWARF source path at a line in the configured editor. Public so other
     // debugger windows (the Call Stack) can reuse the same path-resolution logic.
     void OpenSource(const std::string& dwarfPath, uint32_t line)
@@ -143,6 +152,7 @@ private:
     adm::core::Disassembler m_disassembler;
     bool m_open = false;
     bool m_noFocus = false;
+    int m_focusFrames = 0; // frames left to bring the window to the front (Reveal)
     bool m_turboSuppressed = false;
     bool m_profileOpen = false;
     bool m_profileNoFocus = false;

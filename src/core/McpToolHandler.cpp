@@ -1,4 +1,5 @@
 #include "McpToolHandler.h"
+#include "CoreWords.h"
 
 #include <algorithm>
 #include <array>
@@ -157,7 +158,8 @@ bool GetAddrArg(const json& args, const char* key, uint32_t& out)
     return args.contains(key) && ParseAddr(args[key], out);
 }
 
-json Err(const std::string& msg) { return json{{"error", msg}}; }
+// A native core is told what it lacks, not which PuAE version added it (CoreWords.h).
+json Err(const std::string& msg) { return json{{"error", CoreWords(msg)}}; }
 
 // "addr required" for a genuinely absent key, but something that names the offending text when
 // the key *was* supplied and simply didn't parse — a malformed address used to be reported as a
@@ -197,6 +199,19 @@ bool BeamHasOverwrittenTheVisibleField(const adm::AmigaEmulator* emu, int vpos)
     if (!emu || !emu->GetCustomRegisters(custom))
         custom = core::Custom{}; // falls back to the default display window
     return core::BeamHasOverwrittenVisibleField(custom, vpos);
+}
+
+// A whole file, checked to the end: close() writes the last of it, and a full disk or a share
+// that went away shows up there.
+bool WriteFileBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
+{
+    std::ofstream o(path, std::ios::binary | std::ios::trunc);
+    if (!o)
+        return false;
+    o.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    o.close();
+    return !o.fail();
 }
 
 // Why [addr, addr+len) cannot take a program, or "" when one writable RAM region holds all of
@@ -477,8 +492,7 @@ json RegLogToJson(const RegLogSnapshot& snap)
     }
     j["coreSupported"] = snap.coreSupported;
     if (!snap.coreSupported) {
-        j["hint"] = "The loaded PuAE core predates the register-log patch. Rebuild it with "
-                    "scripts/build_puae.ps1 or scripts/build_puae.sh.";
+        j["hint"] = "This core has no register write log.";
         return j;
     }
     j["totalWrites"] = snap.totalWrites;
@@ -518,8 +532,7 @@ json DiskLogToJson(const DiskLogSnapshot& snap)
     json j;
     j["available"] = snap.available;
     if (!snap.available) {
-        j["hint"] = "No disk DMA data. Start the emulator; a core built before PuAE 1.19.0 "
-                    "does not export the disk log (rebuild via scripts/build_puae).";
+        j["hint"] = "No disk DMA data. Start the emulator; this core may not keep the disk log.";
         return j;
     }
     // Two different scopes live in this object, so name them rather than leaving the
@@ -1193,14 +1206,15 @@ void McpToolHandler::Record(const std::string& tool, const json& args, const jso
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     e.time = buf;
     e.tool = tool;
-    e.args = args.is_null() ? "" : args.dump();
+    // Not a strict dump: a tool's strings need not be UTF-8 (McpServer.h, DumpToolJson).
+    e.args = args.is_null() ? "" : DumpToolJson(args);
     if (e.args.size() > 200)
         e.args = e.args.substr(0, 197) + "...";
     e.ok = !(result.is_object() && result.contains("error"));
     if (!e.ok) {
         e.result = result.value("error", std::string("error"));
     } else {
-        std::string r = result.dump();
+        std::string r = DumpToolJson(result);
         e.result = r.size() > 200 ? r.substr(0, 197) + "..." : r;
     }
     e.durationMs = ms;
@@ -1235,16 +1249,19 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
         if (args.contains("memory")) {
             if (!args["memory"].is_array() || args["memory"].empty())
                 return Err("memory must be a non-empty array of {addr, len}");
+            constexpr uint64_t kMaxBytes = 0x1000000;
             uint64_t total = 0;
             for (const auto& r : args["memory"]) {
                 uint32_t a = 0;
                 if (!r.is_object() || !GetAddrArg(r, "addr", a) || !r.contains("len") ||
                     !r["len"].is_number_integer() || r["len"].get<int64_t>() < 1)
                     return Err("each memory range needs addr and a len of at least 1");
-                total += r["len"].get<uint64_t>();
+                // Checked as it grows: a few lens near 2^63 sum past 2^64 to a small total.
+                const uint64_t len = r["len"].get<uint64_t>();
+                if (len > kMaxBytes - total)
+                    return Err("the memory ranges add up to more than 16 MB");
+                total += len;
             }
-            if (total > 0x1000000)
-                return Err("the memory ranges add up to more than 16 MB");
             ArMemoryAccess mem;
             RefreshMem(mem, emu);
             json ranges = json::array();
@@ -1280,23 +1297,28 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
                               {"height", h}};
             if (args.contains("region")) {
                 const json& r = args["region"];
-                auto num = [&](const char* k, int& out) {
+                auto num = [&](const char* k, int64_t& out) {
                     if (!r.is_object() || !r.contains(k) || !r[k].is_number_integer())
                         return false;
-                    out = r[k].get<int>();
+                    out = r[k].get<int64_t>();
                     return true;
                 };
-                int x = 0, y = 0, rw = 0, rh = 0;
+                int64_t x = 0, y = 0, rw = 0, rh = 0;
                 if (!num("x", x) || !num("y", y) || !num("width", rw) || !num("height", rh))
                     return Err("region is {x, y, width, height} in picture pixels");
-                if (x < 0 || y < 0 || rw < 1 || rh < 1 || x + rw > w || y + rh > h)
+                // Not x + rw > w: in int, a corner near INT_MAX wraps the sum negative.
+                if (x < 0 || y < 0 || rw < 1 || rh < 1 || x >= w || y >= h || rw > w - x ||
+                    rh > h - y)
                     return Err(fmt::format("the region is not inside the {}x{} picture", w, h));
-                j["region"] = {{"x", x},
-                               {"y", y},
-                               {"width", rw},
-                               {"height", rh},
-                               {"digest", fmt::format("{:016x}", HashRgbaRegion(rgba.data(), w, h,
-                                                                                x, y, rw, rh))}};
+                j["region"] = {
+                    {"x", x},
+                    {"y", y},
+                    {"width", rw},
+                    {"height", rh},
+                    {"digest", fmt::format("{:016x}",
+                                           HashRgbaRegion(rgba.data(), w, h, static_cast<int>(x),
+                                                          static_cast<int>(y), static_cast<int>(rw),
+                                                          static_cast<int>(rh)))}};
             }
         }
         return j;
@@ -1815,10 +1837,20 @@ McpToolHandler::DispatchStatusTools(const std::string& name, const json& args, A
             ptrs["bplpt"][i] = ToHex(DecodeAmigaPtr(c.bplpt[i]), 6);
         for (int i = 0; i < 8; ++i)
             ptrs["sprpt"][i] = ToHex(DecodeAmigaPtr(c.sprpt[i]), 6);
+        // SPRxPOS/CTL/DATA/DATB as the chip holds them: sprite DMA loads all four (POS and CTL
+        // at a sprite's first fetch, DATA and DATB on each of its lines), the CPU and the copper
+        // can write them too.
+        json sprites = json::array();
+        for (int i = 0; i < 8; ++i)
+            sprites.push_back({{"pos", ToHex(c.spr[i].pos, 4)},
+                               {"ctl", ToHex(c.spr[i].ctl, 4)},
+                               {"data", ToHex(c.spr[i].dataa, 4)},
+                               {"datb", ToHex(c.spr[i].datab, 4)}});
         json colors = json::array();
         for (int i = 0; i < 32; ++i)
             colors.push_back(ToHex(c.color[i], 4));
         r["pointers"] = ptrs;
+        r["sprites"] = sprites;
         r["colors"] = colors;
         // DIWSTRT/DDFSTRT are in lores units regardless of the screen's own resolution, so the
         // raw values above can't be read as a screen size. Decode it once here.
@@ -2425,13 +2457,19 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 bool saved = false;
                 if (ext == ".iff" || ext == ".ilbm" || ext == ".lbm") {
-                    std::ofstream o(std::filesystem::u8path(path), std::ios::binary);
-                    o.write(reinterpret_cast<const char*>(form.data()),
-                            static_cast<std::streamsize>(form.size()));
-                    saved = static_cast<bool>(o);
+                    saved = WriteFileBytes(std::filesystem::u8path(path), form);
                 } else if (!pic.rgb.empty()) {
-                    saved = stbi_write_png(path.c_str(), pic.width, pic.height, 3, pic.rgb.data(),
-                                           pic.width * 3) != 0;
+                    // Encoded here and written through the UTF-8 path: stbi_write_png opens the
+                    // name with a narrow fopen, which reads it in the ANSI code page on Windows.
+                    std::vector<uint8_t> png;
+                    const auto append = [](void* ctx, void* data, int size) {
+                        auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+                        const auto* bytes = static_cast<const uint8_t*>(data);
+                        out->insert(out->end(), bytes, bytes + size);
+                    };
+                    saved = stbi_write_png_to_func(append, &png, pic.width, pic.height, 3,
+                                                   pic.rgb.data(), pic.width * 3) != 0 &&
+                            !png.empty() && WriteFileBytes(std::filesystem::u8path(path), png);
                 }
                 if (!saved)
                     return Err("could not write " + path);
@@ -2452,6 +2490,9 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             out["accepted"] = accepted;
         if (!sent.is_null())
             out["sent"] = sent;
+        if (st.sharing && !st.amigaReady)
+            out["note"] = "the Amiga side starts once the Amiga has booted to DOS; on the WinUAE "
+                          "core only with Kickstart 2.04 or later";
         if (args.contains("sharing"))
             out["note"] = "sharing applies from the next machine start";
         return out;
@@ -2557,7 +2598,19 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
     if (name == "step_over") {
         if (!m_host.stepOver)
             return Err("step_over unavailable");
-        return json{{"ok", m_host.stepOver()}};
+        if (m_host.isRunning && !m_host.isRunning())
+            return Err("emulator not running");
+        if (m_host.isPaused && !m_host.isPaused())
+            return Err("the machine is running: pause it first");
+        // stepOver() answers whether it set the machine running: over a BSR or JSR it runs to the
+        // return address; any other instruction it has already stepped.
+        if (!m_host.stepOver())
+            return json{{"ok", true}, {"stepped", 1}, {"running", false}};
+        return json{{"ok", true},
+                    {"stepped", 0},
+                    {"running", true},
+                    {"note", "a subroutine call: the machine runs to the return address and "
+                             "pauses there (get_status shows paused once it does)"}};
     }
     if (name == "step_out") {
         const bool rom = args.value("rom", false);
@@ -2958,7 +3011,9 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return Err("hpos needs core 1.122.0 or later");
         const uint64_t cur = emu->GetTotalFrameCount();
         std::string which;
-        const uint64_t target = RunUntilFrameTarget(plan, cur, emu->GetTargetFps(), which);
+        // `seconds` from now, at the rate the machine is running now: a program that runs
+        // 59.28 Hz fields on a PAL machine runs that many a second.
+        const uint64_t target = RunUntilFrameTarget(plan, cur, emu->GetRefreshHz(), which);
         std::string out;
         if (plan.pc &&
             !emu->ExecuteDebugCommand(fmt::format("f {:x} {:x}", *plan.pc, *plan.pc + 1), out))
@@ -3096,7 +3151,13 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         m_host.startEmulator();
         if (m_host.onStateChanged)
             m_host.onStateChanged();
-        json j{{"ok", true}, {"running", m_host.isRunning && m_host.isRunning()}};
+        // A start that gave no machine is an error, not "ok" with running false.
+        if (!(m_host.isRunning && m_host.isRunning())) {
+            const std::string why = emu ? emu->GetStartError() : std::string{};
+            return Err("the machine didn't start" +
+                       (why.empty() ? std::string(" (see get_log)") : ": " + why));
+        }
+        json j{{"ok", true}, {"running", true}};
         if (emu) {
             j["frameCount"] = emu->GetTotalFrameCount();
             j["frameSession"] = emu->GetSessionId();
@@ -3857,15 +3918,24 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         const bool wasRunning = !(m_host.isPaused && m_host.isPaused());
         if (wasRunning && m_host.pause)
             m_host.pause();
+        // Every refusal from here on leaves a machine that was running, running; the success
+        // path disarms this and does as `run` says.
+        struct ResumeOnRefusal
+        {
+            const std::function<void()>& resume;
+            bool armed;
+            ~ResumeOnRefusal()
+            {
+                if (armed && resume)
+                    resume();
+            }
+        } resumeOnRefusal{m_host.resume, wasRunning};
 
         json reply{{"ok", true}};
         if (!stateName.empty()) {
             const auto r = m_host.loadState(stateName);
-            if (!r.ok) {
-                if (wasRunning && m_host.resume)
-                    m_host.resume();
+            if (!r.ok)
                 return Err("load_state " + stateName + ": " + r.error);
-            }
             reply["state"] = {{"name", stateName}, {"frame", r.info.frame}};
         }
 
@@ -3952,6 +4022,7 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (!warnings.empty())
             reply["warnings"] = warnings;
 
+        resumeOnRefusal.armed = false;
         if (run && m_host.resume)
             m_host.resume();
         reply["running"] = !(m_host.isPaused && m_host.isPaused());
@@ -4023,19 +4094,65 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
             return AddrArgError(args, "value");
         if (args.contains("mask") && !GetAddrArg(args, "mask", mask))
             return AddrArgError(args, "mask");
+        // The whole condition is checked before the breakpoint already at the address is
+        // touched, so a refusal leaves that one as it was.
+        std::string reg = hasCondition ? UpperTrimmed(args["register"].get<std::string>()) : "";
+        const std::string oper = hasCondition ? args["operator"].get<std::string>() : "";
+        if (hasCondition) {
+            const auto operand = NormalizeConditionOperand(reg);
+            if (!operand)
+                return Err("register must be a CPU register or memory as M$addr.W / [$addr].W");
+            reg = *operand;
+            static const std::array<const char*, 6> kOperators = {"==", "!=", "<", "<=", ">", ">="};
+            if (std::find(kOperators.begin(), kOperators.end(), oper) == kOperators.end())
+                return Err("operator must be one of ==, !=, <, <=, >, >=");
+            auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
+            if (IsMemoryConditionOperand(reg) && emu &&
+                !CoreVersionAtLeast(emu->GetCoreVersion(), 1, 119))
+                return Err("memory in a condition needs core 1.119.0 or later");
+        }
 
         // One already at the address is replaced: the caller asked for THIS condition, count
-        // and one-shot, and leaving the old one armed would quietly stop on the old terms.
+        // and one-shot, and leaving the old one armed would quietly stop on the old terms. Its
+        // terms are kept, to put it back if the new one is refused.
+        std::optional<PcBreakpointInfo> old;
+        if (m_host.listBreakpoints)
+            for (const auto& b : m_host.listBreakpoints())
+                if (b.addr == addr) {
+                    old = b;
+                    break;
+                }
         const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(addr);
         const bool running = m_host.isRunning && m_host.isRunning();
+        // A disabled one is not put back: added again, it would stop.
+        auto restore = [&]() {
+            if (!replaced || !old || !old->enabled)
+                return false;
+            if (old->condEnabled || old->ignoreCount > 0 || old->oneShot)
+                return m_host.addSmartBreakpoint &&
+                       m_host.addSmartBreakpoint(addr, old->condEnabled, old->condReg,
+                                                 old->condOper, old->condValue, old->condMask,
+                                                 old->ignoreCount, old->oneShot);
+            return m_host.addBreakpoint && m_host.addBreakpoint(addr);
+        };
         auto finish = [&](bool ok, json j) {
             j["ok"] = ok;
             j["addr"] = ToHex(addr, 8);
             j["type"] = "PC";
             j["replaced"] = replaced;
-            if (!ok)
-                j["reason"] = "no free breakpoint slot (the core has 20; a conditional "
-                              "breakpoint takes two)";
+            if (!ok) {
+                // Asked before the restore, which is another add.
+                const std::string why =
+                    m_host.breakpointAddError ? m_host.breakpointAddError() : std::string{};
+                j["reason"] = why.empty() ? std::string("the breakpoint was refused") : why;
+                if (replaced) {
+                    j["restored"] = restore();
+                    j["note"] = j["restored"].get<bool>()
+                                    ? "the breakpoint that was at the address is back as it was"
+                                    : "the breakpoint that was at the address could not be put "
+                                      "back";
+                }
+            }
             j["armed"] = ok && running;
             if (ok && !running)
                 j["note"] = "the emulator is not running; the breakpoint is held by the "
@@ -4045,18 +4162,6 @@ std::optional<nlohmann::json> McpToolHandler::DispatchExecutionTools(const std::
         if (!smart)
             return finish(m_host.addBreakpoint(addr), json::object());
 
-        std::string reg = hasCondition ? UpperTrimmed(args["register"].get<std::string>()) : "";
-        if (hasCondition) {
-            const auto operand = NormalizeConditionOperand(reg);
-            if (!operand)
-                return Err("register must be a CPU register or memory as M$addr.W / [$addr].W");
-            reg = *operand;
-            auto* emu = m_host.emulator ? m_host.emulator() : nullptr;
-            if (IsMemoryConditionOperand(reg) && emu &&
-                !CoreVersionAtLeast(emu->GetCoreVersion(), 1, 119))
-                return Err("memory in a condition needs core 1.119.0 or later");
-        }
-        const std::string oper = hasCondition ? args["operator"].get<std::string>() : "";
         const bool ok = m_host.addSmartBreakpoint(addr, hasCondition, reg, oper, value, mask,
                                                   ignoreCount, oneShot);
         return finish(ok, json{{"conditional", hasCondition},
@@ -4584,7 +4689,15 @@ McpToolHandler::DispatchDocumentTools(const std::string& name, const json& args,
             return Err("run_document unavailable");
         if (!args.contains("index") || !args["index"].is_number_integer())
             return Err("index required");
-        m_host.runDocument(args["index"].get<int>());
+        const int idx = args["index"].get<int>();
+        // An index past the list used to answer ok and boot nothing.
+        if (m_host.listDocuments) {
+            const int count = static_cast<int>(m_host.listDocuments().size());
+            if (idx < 0 || idx >= count)
+                return Err(count == 0 ? std::string("no open documents")
+                                      : fmt::format("index out of range (0-{})", count - 1));
+        }
+        m_host.runDocument(idx);
         return json{{"ok", true}};
     }
     if (name == "close_document") {
@@ -5651,7 +5764,15 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
                 if (!m["line"].is_number_integer() ||
                     (m.contains("hpos") && !m["hpos"].is_number_integer()))
                     return fmt::format("{}.line and {}.hpos must be integers", key, key);
-                out = {m["line"].get<int>(), m.value("hpos", 0)};
+                // typeAt indexes the record with these: a line outside it reads memory that is
+                // not the record (a negative one wraps through size_t).
+                const int64_t line = m["line"].get<int64_t>();
+                const int64_t hpos = m.value("hpos", int64_t{0});
+                if (line < 0 || line >= vc)
+                    return fmt::format("{}.line must be 0 to {}", key, vc - 1);
+                if (hpos < 0 || hpos > std::numeric_limits<int>::max())
+                    return fmt::format("{}.hpos must be 0 or more", key);
+                out = {static_cast<int>(line), static_cast<int>(hpos)};
                 described = {{"line", out.line}, {"hpos", out.hpos}};
                 return {};
             }
@@ -6049,6 +6170,9 @@ McpToolHandler::DispatchProfilerTools(const std::string& name, const json& args,
             {"coreSampleRate", s.coreSampleRate},
             {"deviceSampleRate", s.deviceSampleRate},
             {"targetFps", s.targetFps},
+            {"refreshHz", s.refreshHz},
+            {"frameCck",
+             {{"mean", s.frameCckMean}, {"min", s.frameCckMin}, {"max", s.frameCckMax}}},
             {"latencyMs", s.latencyMs},
             {"device",
              {{"periodFrames", s.devicePeriodFrames}, {"bufferFrames", s.deviceBufferFrames}}},
@@ -6374,7 +6498,8 @@ void McpToolHandler::BuildManifest()
         "machine started or stopped), frame (every frameEvery frames, with the picture's "
         "digest if digest:true), interrupt (the CPU took an interrupt: level, the Paula `causes` "
         "pending at that level such as VERTB or COPER, INTREQ/INTENA, the interrupted pc, the "
-        "handler and the beam) and register (a custom register was written: name, value, cpu "
+        "handler and the beam as the handler starts, after the 68000's 44-cycle exception) and "
+        "register (a custom register was written: name, value, cpu "
         "or copper, the writer's pc and the beam), cd (a CD32 drive command completed: its "
         "bytes, reply and the emulated time of each stage, as get_cd_trace gives it; a data "
         "read arrives once its first sector is in) and bus (the CPU was given a bus error: "
@@ -6436,7 +6561,8 @@ void McpToolHandler::BuildManifest()
             {"description", "the console's spelling of group (RC control, RF fpu, RM mmu)"}}}});
     tool("get_custom_registers",
          "Amiga custom chip (DFF000) registers: DMA/interrupt/bitplane control, "
-         "copper/bitplane/sprite pointers, colors, and the input registers JOY0DAT "
+         "copper/bitplane/sprite pointers, `sprites` (SPRxPOS/CTL/DATA/DATB of the 8 "
+         "sprites), colors, and the input registers JOY0DAT "
          "(Amiga port 0 / mouse port), JOY1DAT (port 1 / joystick port), POTGO and "
          "POTINP. The JOY registers are live chipset reads, so they track a stick set "
          "by set_joystick - but both read 0000 with nothing held, so sample them with a "
@@ -7467,8 +7593,8 @@ void McpToolHandler::BuildManifest()
         "state before the target and replays forward with the recorded input until the core "
         "stops before that instruction; the landing is checked against the core's ring of "
         "recent PCs (`verified`; a target more than ~2M instructions back lands unverified). "
-        "Needs frame history recording (it does while MCP runs), and on a 68020 or later "
-        "core 1.129.0. "
+        "Needs frame history recording (it does while MCP runs), and a CPU the core counts "
+        "instructions on: a cycle-exact 68000, 68010 or 68020. "
         "Breakpoints and watchpoints stay silent during the replay. Returns the position "
         "(instructions executed), PC and instruction.",
         {{"count", {{"type", "integer"}, {"description", "instructions to go back (default 1)"}}}});
@@ -8089,8 +8215,13 @@ void McpToolHandler::BuildManifest()
          "`ring.target` adapts (up a period per starve, counted in `underrunCallbacks`) and "
          "`ring.pacePpm` is the +-0.6% emulation pace holding it there; `miniaudio` is the "
          "callback device with a ring in front. `producer.gapHistogram` shows how evenly the host "
-         "loop delivers frames, which sets the cushion needed. All counters are session-scoped "
-         "and reset when a recording starts. Requires the emulator to be running.");
+         "loop delivers frames, which sets the cushion needed. `targetFps` is the machine's "
+         "configured frame rate (49.92 PAL, 59.83 NTSC); `refreshHz` is the field rate the host "
+         "paces by, measured from the frames' own length: a program that changes the frame "
+         "(BEAMCON0's PAL bit cleared on a PAL machine: 263-line fields, 59.28 Hz) changes it. "
+         "`frameCck` is those fields' length in colour clocks (71051 a long PAL field). All "
+         "counters are session-scoped and reset when a recording starts. Requires the emulator "
+         "to be running.");
 
     tool("get_paula_state",
          "Chipset-side state of Paula's four audio voices — the sibling of get_audio_stats, "

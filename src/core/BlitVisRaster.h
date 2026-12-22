@@ -12,7 +12,7 @@ namespace adm::core {
 //
 // The core hands us spans already in native output pixel coordinates — they were tagged at
 // display-fetch time, so BPLxMOD, fetch mode, x-scroll delay, plane number, crop and scale
-// have all been applied by the emulator's own display logic (see patches/adm_blitvis.c).
+// have all been applied by the emulator's own display logic (the fork's od-peekaboo/blitvis.cpp).
 // There is therefore no coordinate mapping in here, which is the entire point of the
 // technique: the fragile step that BlitScreenMapper has to guess at simply does not exist.
 //

@@ -65,7 +65,7 @@ TEST(FloppySoundTest, SwitchingBackOnRestoresTheChosenVolume)
 }
 
 // The toolbar toggle has to outrank the preferences page, which pushes its whole tab into the user
-// variable map - and that map wins in EnvironmentCallback.
+// variable map - and that map wins in the core's answers.
 TEST(FloppySoundTest, TheToggleWritesWhereTheCoreActuallyLooks)
 {
     auto emulator = MakeEmulator();

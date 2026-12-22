@@ -17,9 +17,6 @@ You need to place the following files in this directory:
 | 524288 | kick40063.A600 | E40A5DFB3D017BA8779FABA30CBD1C8E |
 | 524288 | kick40068.A1200 | 646773759326FBAC3B2311FD8C8793EE |
 | 524288 | kick40068.A4000 | 9BDEDDE6A4F33555B4A270C8CA53297D |
-| 17621504 | puae_libretro.dll | A9F9F3CBBA7868859713670ABA4E04F2 |
-| 19279632 | puae_libretro.dylib | A7045F9E4990A6E6EA813446B3C5414F |
-| 909 | required_files.md | E06ADEDB3E6964B1337E6B08868F0D22 |
 
 ## Optional ROMs (CD32, CDTV, SCSI cards):
 
@@ -33,9 +30,12 @@ Not shipped. Put them in this directory, or point Emulator > Preferences > Kicks
 | 16384 | any name, set with HD ROM or the Hard Drives window (amiga-boot-a590.rom) | A590/A2091 SCSI |
 | 32768 | any name, set the same way (amiga-boot-a4091.rom) | A4091 SCSI |
 
-## PuAE / Libretro:
+## The emulator core:
+
+Built with the application and copied here by the build (README, "The emulator core").
 
 | Name | Operating System |
 | --- | --- |
-| puae_libretro.dll | Windows |
-| puae_libretro.dylib| macOS |
+| peekaboo_core.dll | Windows |
+| peekaboo_core.dylib | macOS |
+| peekaboo_core.so | Linux |

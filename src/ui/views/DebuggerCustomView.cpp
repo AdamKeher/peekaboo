@@ -1,6 +1,7 @@
 #include "DebuggerCustomView.h"
 #include "../FontRoles.h"
 #include "../TableLayout.h"
+#include "CoreLacksScope.h"
 
 #include <fmt/format.h>
 #include <imgui.h>
@@ -142,18 +143,10 @@ void DebuggerCustomView::DrawContent()
     bool running = m_emulatorView && m_emulatorView->IsRunning();
     adm::core::Custom customRegs{};
     bool regsValid = false;
-    if (running) {
-        if (!m_emulatorView->GetEmulator()->GetCustomRegisters(customRegs)) {
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            const char* msg = "Custom Registers unavailable";
-            ImVec2 textSize = ImGui::CalcTextSize(msg);
-            ImGui::SetCursorPos(
-                ImVec2((avail.x - textSize.x) * 0.5f, (avail.y - textSize.y) * 0.5f));
-            ImGui::TextDisabled("%s", msg);
-            return;
-        }
-        regsValid = true;
-    }
+    if (running)
+        regsValid = m_emulatorView->GetEmulator()->GetCustomRegisters(customRegs);
+    CoreLacksScope lacks(running && !regsValid,
+                         "The loaded core doesn't give the custom chip registers");
 
     ImGui::Checkbox("Show Documentation", &m_showCustomDocs);
     ImGui::SameLine(0.0f, 20.0f);

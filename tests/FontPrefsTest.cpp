@@ -111,6 +111,16 @@ TEST_F(FontPrefsTest, ClampsOutOfRangeAndIgnoresMalformedValues)
     EXPECT_FLOAT_EQ(f.roles[3].scale, 1.0f);
 }
 
+// APP-07: the Greaseweazle drive and format are indices into the Floppy Disk window's tables of
+// two, so user_prefs.json's numbers are clamped on load (the fixture is any scratch prefs file)
+TEST_F(FontPrefsTest, GreaseweazleIndicesAreClampedOnLoad)
+{
+    std::ofstream("user_prefs.json") << R"({"gwDriveIndex": 7, "gwFormatIndex": -3})";
+    UserPreferences prefs;
+    EXPECT_EQ(prefs.Get().gwDriveIndex, 1);
+    EXPECT_EQ(prefs.Get().gwFormatIndex, 0);
+}
+
 TEST(FontPrefsStepTest, WalksTheZoomLadder)
 {
     EXPECT_FLOAT_EQ(UserPreferences::StepUiScale(1.0f, +1), 1.1f);

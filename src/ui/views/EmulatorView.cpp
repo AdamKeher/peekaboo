@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include "../../core/CdMedia.h"
 #include "../../core/ClipboardImage.h"
+#include "../../core/CoreWords.h"
 #include "../../core/DiskSwapper.h"
 #include "../../core/FileDialogs.h"
 #include "../../core/HardfileInspector.h"
@@ -799,7 +800,7 @@ bool EmulatorView::RunHardfile(const std::filesystem::path& image, std::string& 
     boot.hardfilePath = image;
     boot.volumeLabel = core::HostMountDeviceName(boot.device);
     boot.readOnly = true;
-    boot.bootPriority = 0;
+    boot.bootPriority = core::kDirectoryBootPriority;
     boot.source = core::HostMountSource::TransientDocument;
     for (auto& other : profile.mounts) {
         if (other.device == core::HostMountDevice::DH0 || !other.enabled)
@@ -1325,7 +1326,8 @@ bool EmulatorView::InsertCd(const std::filesystem::path& input, std::string& out
     if (!m_machine.EnsureCoreLoaded(outError))
         return false;
     if (!m_emulator->HasArchiveExtraction()) {
-        outError = "this PuAE core cannot extract archives (needs core 1.84.0 or later)";
+        outError = adm::core::CoreWords(
+            "this PuAE core cannot extract archives (needs core 1.84.0 or later)");
         return false;
     }
     if (m_cdExtraction && m_cdExtraction->worker.joinable())
@@ -3985,19 +3987,56 @@ void EmulatorView::RenderEmulatorImage()
     const float rasterMulY = rasterMode ? m_rasterFrameMap.RasterToImageY() : 1.0f;
     const float outerAspect = aspect * (rasterMulX / rasterMulY);
 
-    // Fit the outer rect (the raster in raster mode, the picture otherwise) to the region.
-    float outerWidth = region.x;
-    float outerHeight = region.x / outerAspect;
-    if (outerHeight > region.y) {
-        outerHeight = region.y;
-        outerWidth = region.y * outerAspect;
+    // Fit the outer rect (the raster in raster mode, the picture otherwise) to a box.
+    const auto fit = [outerAspect](float boxW, float boxH, float& w, float& h) {
+        w = boxW;
+        h = boxW / outerAspect;
+        if (h > boxH) {
+            h = boxH;
+            w = boxH * outerAspect;
+        }
+    };
+    float outerWidth = 0.0f;
+    float outerHeight = 0.0f;
+    fit(region.x, region.y, outerWidth, outerHeight);
+
+    // The raster's legend: beside it when the width the fit leaves over takes it as a column,
+    // otherwise under it, with the raster shrunk to make the room.
+    constexpr float kLegendGap = 8.0f;
+    ImVec2 legendSize(0.0f, 0.0f);
+    m_rasterLegendShown = false;
+    if (rasterMode && m_rasterLegendMeasure) {
+        const ImVec2 column = m_rasterLegendMeasure(true, region);
+        if (column.x > 0.0f && column.y <= region.y &&
+            region.x - outerWidth >= column.x + kLegendGap) {
+            m_rasterLegendShown = true;
+            m_rasterLegendColumn = true;
+            legendSize = column;
+        } else {
+            const ImVec2 rows = m_rasterLegendMeasure(false, region);
+            if (rows.y > 0.0f && region.y - rows.y - kLegendGap > 0.0f) {
+                fit(region.x, region.y - rows.y - kLegendGap, outerWidth, outerHeight);
+                m_rasterLegendShown = true;
+                m_rasterLegendColumn = false;
+                legendSize = rows;
+            }
+        }
     }
 
     const float renderWidth = outerWidth / rasterMulX;
     const float renderHeight = outerHeight / rasterMulY;
 
-    const float outerX = (region.x - outerWidth) * 0.5f;
-    const float outerY = (region.y - outerHeight) * 0.5f;
+    // The raster and its legend are centred together.
+    float outerX = (region.x - outerWidth) * 0.5f;
+    float outerY = (region.y - outerHeight) * 0.5f;
+    ImVec2 legendOffset(0.0f, 0.0f);
+    if (m_rasterLegendShown && m_rasterLegendColumn) {
+        outerX = (region.x - (outerWidth + kLegendGap + legendSize.x)) * 0.5f;
+        legendOffset = ImVec2(outerX + outerWidth + kLegendGap, outerY);
+    } else if (m_rasterLegendShown) {
+        outerY = (region.y - (outerHeight + kLegendGap + legendSize.y)) * 0.5f;
+        legendOffset = ImVec2((region.x - legendSize.x) * 0.5f, outerY + outerHeight + kLegendGap);
+    }
 
     // Offset of the picture inside the outer rect. Zero unless the raster surrounds it.
     const float insetX = rasterMode ? m_rasterFrameMap.ImageU0() * outerWidth : 0.0f;
@@ -4007,6 +4046,9 @@ void EmulatorView::RenderEmulatorImage()
     const ImVec2 originScreen = ImGui::GetCursorScreenPos();
     const ImVec2 rasterMin = {originScreen.x + outerX, originScreen.y + outerY};
     const ImVec2 rasterMax = {rasterMin.x + outerWidth, rasterMin.y + outerHeight};
+    m_rasterLegendMin = ImVec2(originScreen.x + legendOffset.x, originScreen.y + legendOffset.y);
+    m_rasterLegendMax =
+        ImVec2(m_rasterLegendMin.x + legendSize.x, m_rasterLegendMin.y + legendSize.y);
 
     ImGui::SetCursorPos(ImVec2(originPos.x + outerX + insetX, originPos.y + outerY + insetY));
 
@@ -4831,9 +4873,9 @@ void EmulatorView::DrawHardDriveActivity()
 
     if (!m_emulator->HasPerUnitHdActivity()) {
         const int status = m_emulator->ConsumeAggregateHdActivity();
-        std::string tooltip =
-            fmt::format("Aggregate hard-drive activity (older PuAE core)\nOperations: {}",
-                        m_emulator->GetAggregateHdActivityCount());
+        std::string tooltip = fmt::format("Aggregate hard-drive activity ({})\nOperations: {}",
+                                          "this core can't confirm its filesystem units",
+                                          m_emulator->GetAggregateHdActivityCount());
         for (const auto& mount : mounts) {
             if (mount.enabled) {
                 tooltip += fmt::format("\n{}: {}\n{}\n{}", core::HostMountDeviceName(mount.device),

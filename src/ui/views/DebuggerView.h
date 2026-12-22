@@ -7,7 +7,6 @@
 #include <optional>
 #include <vector>
 #include "../../core/AmigaEmulator.h"
-#include "../../core/AmigaScreenMap.h"
 #include "../../core/ArCommandInterpreter.h"
 #include "../../core/BitplaneLayout.h"
 #include "../../core/BlitLogSnapshot.h"
@@ -234,10 +233,9 @@ public:
                                                         int& w, int& h, uint64_t& gotFrame)>
                                          cb);
 
-    // Feed the bitplane layout + screen map so the pinned blit panel can show whether the
-    // blit maps to a visible emulator overlay.
-    void SetScrubberOverlayContext(const core::BitplaneLayout& layout,
-                                   const core::AmigaScreenMap& map);
+    // Whether the blit overlay showed a blit's pixels this frame (nullopt: the overlay is off),
+    // for the pinned blit panel's strip.
+    void SetScrubberBlitOnScreen(std::function<std::optional<bool>(uint32_t blitId)> query);
 
     // Fired by the shared address menu's "Memory Map" item — Application opens the Memory Map
     // window (which it owns) focused near the address.
@@ -278,7 +276,7 @@ public:
     const BlitOverlaySettings& GetBlitOverlaySettings() const;
     void SetBlitOverlaySettings(const BlitOverlaySettings& settings);
     bool IsBlitOverlayVisible() const;
-    void SetBlitOverlayStats(int spans, int pixelBlits, int boxBlits, int unplacedBlits);
+    void SetBlitOverlayStats(int spans, int shownBlits, int totalBlits, int earlierBlits);
 
     // Destination-data capture mirrors, pushed in by Application::SyncBlitDestCapture.
     void SetBlitCaptureDestData(bool on);

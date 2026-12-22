@@ -7,6 +7,9 @@
 #include <cctype>
 #include <charconv>
 
+#include "JsonRead.h"
+#include "LocalListenerPolicy.h"
+
 namespace adm::core {
 
 namespace {
@@ -403,9 +406,11 @@ json DapRequestHandler::ExceptionFilters()
 json DapRequestHandler::Response(const json& req, bool success, json body,
                                  const std::string& message) const
 {
+    // The client's own fields, read without throwing: a seq or command of another type answers
+    // as 0 or "" rather than terminating Peekaboo (DBG-02). This also builds the catch's answer.
     json r = {{"type", "response"},
-              {"request_seq", req.value("seq", 0)},
-              {"command", req.value("command", std::string())},
+              {"request_seq", jsonread::ReadOr<int64_t>(req, "seq", 0)},
+              {"command", jsonread::ReadOr(req, "command", "")},
               {"success", success}};
     if (!message.empty())
         r["message"] = message;
@@ -700,10 +705,11 @@ std::vector<int> DapRequestHandler::BreakpointsAt(uint32_t pc) const
 DapRequestHandler::Result DapRequestHandler::Handle(const json& request, const DapTargetOps& ops)
 {
     Result r;
-    if (!request.is_object() || request.value("type", std::string()) != "request") {
-        return r; // not a request: nothing to answer
+    // Read before the try below, so through JsonRead: value() throws on a key of another type.
+    if (jsonread::ReadOr(request, "type", "") != "request") {
+        return r; // not a request (or not an object): nothing to answer
     }
-    const std::string cmd = request.value("command", std::string());
+    const std::string cmd = jsonread::ReadOr(request, "command", "");
     if (cmd != "initialize" && !m_initialized) {
         r.messages.push_back(Response(request, false, {}, "initialize first"));
         return r;
@@ -1632,7 +1638,17 @@ DapRequestHandler::Result DapRequestHandler::Evaluate(const json& req, const Dap
             r.messages.push_back(Response(req, false, {}, "no console on this target"));
             return r;
         }
-        std::string out = ops.consoleCommand(Trim(expr.substr(1)));
+        const std::string line = Trim(expr.substr(1));
+        // DAP reaches the console with no token, so the commands that touch host files, ports
+        // or the network stay with Peekaboo's own console and MCP (LocalListenerPolicy.h).
+        if (const std::string host = listener::HostConsoleCommand(line); !host.empty()) {
+            r.messages.push_back(Response(
+                req, false, {},
+                host + " reaches the host's files, ports or network, so it is not run over DAP: "
+                       "type it in Peekaboo's console"));
+            return r;
+        }
+        std::string out = ops.consoleCommand(line);
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
             out.pop_back();
         m_framesValid = false; // a console command can do anything

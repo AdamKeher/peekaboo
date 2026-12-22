@@ -1,4 +1,5 @@
 #include "ChipChecksView.h"
+#include "../../core/CoreWords.h"
 
 #include <algorithm>
 #include <fstream>
@@ -145,7 +146,10 @@ void ChipChecksView::Draw()
     const float detailH = ImGui::GetTextLineHeightWithSpacing() * 8.0f;
     const float tableH = std::max(ImGui::GetTextLineHeightWithSpacing() * 4.0f,
                                   ImGui::GetContentRegionAvail().y - detailH);
-    const bool anyOn = m_emu && (m_emu->IsChipChecks() || m_emu->IsSmc());
+    // What the core is capturing (Refresh), not what was asked for: a machine that has not
+    // taken a check yet finds nothing, and must not say it looked.
+    const bool anyOn = m_cc.on || m_smc.on;
+    const bool anyAsked = m_emu && (m_emu->IsChipChecks() || m_emu->IsSmc());
     ImGui::BeginDisabled(!coreLoaded || (!ccOk && !smcOk));
     if (ImGui::BeginChild("##findings", ImVec2(0, tableH), ImGuiChildFlags_None))
         DrawTable();
@@ -159,9 +163,11 @@ void ChipChecksView::Draw()
             else
                 DrawDetails(m_cc.entries[r.index]);
         } else {
-            ImGui::TextDisabled(m_rows.empty() ? (anyOn ? "Nothing found so far."
-                                                        : "Tick a check, then run the program.")
-                                               : "Select a finding.");
+            ImGui::TextDisabled(m_rows.empty()
+                                    ? (anyOn      ? "Nothing found so far."
+                                       : anyAsked ? "The machine has not taken the checks yet."
+                                                  : "Tick a check, then run the program.")
+                                    : "Select a finding.");
         }
     }
     ImGui::EndChild();
@@ -217,7 +223,7 @@ void ChipChecksView::DrawToolbar(bool coreLoaded, bool ccOk, bool smcOk)
     ImGui::SameLine();
     const size_t dropped = m_cc.dropped + m_smc.dropped;
     if (!ccOk && !smcOk)
-        ImGui::TextDisabled("Needs core 1.114.0 or later");
+        ImGui::TextDisabled("%s", adm::core::CoreWords("Needs core 1.114.0 or later").c_str());
     else if (!coreLoaded)
         ImGui::TextDisabled("No machine running");
     else if (dropped)

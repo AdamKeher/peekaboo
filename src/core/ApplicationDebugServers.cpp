@@ -283,6 +283,9 @@ void Application::SetupGdbServer()
         if (m_emulatorView)
             m_emulatorView->StepInstruction();
     };
+    // Main thread only, like every hook that changes the machine: GdbServer::Pump runs it for a
+    // Ctrl-C the socket thread received (TogglePause reaches the core, the run-control
+    // listeners and GLFW).
     ops.interrupt = [this]() {
         if (m_emulatorView && m_emulatorView->IsRunning() && !m_emulatorView->IsPaused())
             m_emulatorView->TogglePause();

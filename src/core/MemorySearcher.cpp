@@ -259,4 +259,26 @@ std::vector<uint8_t> MemorySearcher::ReadBytes(uint32_t address, size_t length) 
     return result;
 }
 
+std::vector<uint8_t> MemorySearcher::ReadRange(uint32_t start, uint32_t end, size_t maxBytes) const
+{
+    std::vector<uint8_t> out;
+    if (end <= start || end - start > maxBytes)
+        return out;
+    for (const auto& region : m_regions) {
+        if (!region.data || region.size == 0)
+            continue;
+        // In 64 bits: a region can end at 4 GB
+        const uint64_t regionStart = region.baseAddress;
+        const uint64_t from = std::max<uint64_t>(start, regionStart);
+        const uint64_t to = std::min<uint64_t>(end, regionStart + region.size);
+        if (from >= to)
+            continue;
+        if (out.empty())
+            out.assign(end - start, 0); // only once something is mapped
+        std::copy(region.data + (from - regionStart), region.data + (to - regionStart),
+                  out.begin() + static_cast<std::ptrdiff_t>(from - start));
+    }
+    return out;
+}
+
 } // namespace adm::core

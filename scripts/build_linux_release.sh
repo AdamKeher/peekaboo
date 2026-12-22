@@ -92,9 +92,8 @@ build() {
         ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
     fi
 
-    # The core first: building the programs copies emulation/ into their build folders.
-    ./scripts/build_puae.sh
-
+    # The build makes the core (Peekaboo's WinUAE fork at CMakeLists.txt's pin, or the clone
+    # at external/winuae; PEEKABOO_WINUAE_GIT_REPOSITORY fetches from elsewhere).
     # Exocet's bundle is Windows-only, as in the macOS build.
     cmake --preset release -DADM_EXOCET_BUNDLE=OFF
     cmake --build build/release --target peekaboo peekaboo-headless headless_mcp_test
@@ -109,7 +108,7 @@ build() {
 collect() {
     local out=${1:?collect needs the archive to write}
     cd "$repo/build/release"
-    local files=(peekaboo peekaboo-headless headless_mcp_test emulation/puae_libretro.so)
+    local files=(peekaboo peekaboo-headless headless_mcp_test emulation/peekaboo_core.so)
     [[ -d tools ]] && files+=(tools)
     for f in "${files[@]}"; do [[ -e "$f" ]] || die "build/release/$f is missing"; done
     # One archive: an Actions artifact does not keep the executable bits.
@@ -125,7 +124,7 @@ runtime_deps() {
 smoke() {
     local dir=${1:?smoke needs the unpacked package} test=${2:?smoke needs headless_mcp_test}
     dir=$(cd "$dir" && pwd)
-    for f in peekaboo peekaboo-headless emulation/puae_libretro.so; do
+    for f in peekaboo peekaboo-headless emulation/peekaboo_core.so; do
         [[ -f "$dir/$f" ]] || die "$dir has no $f"
     done
 

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <thread>
 
 using namespace adm::core;
 
@@ -32,6 +33,22 @@ void WriteFile(const std::filesystem::path& path, const std::string& contents)
 {
     std::ofstream output(path, std::ios::binary);
     output << contents;
+}
+
+// Polls the document as the app does each frame until it has taken the scan of `generation`;
+// `changed` is whether ApplyPendingRefresh said the listing changed on the way.
+bool AwaitScan(HostDirectoryDocument& document, uint64_t generation, bool& changed)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    changed = false;
+    while (document.GetScan().generation < generation) {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        changed = document.ApplyPendingRefresh() || changed;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    changed = document.ApplyPendingRefresh() || changed;
+    return true;
 }
 
 } // namespace
@@ -127,6 +144,48 @@ TEST(HostDirectoryDocument, DoesNotResolveDirectorySymlinkOutsideRoot)
     ASSERT_TRUE(id);
     EXPECT_FALSE(document.Resolve(*id, error));
     EXPECT_NE(error.find("outside"), std::string::npos);
+}
+
+// APP-13: the app rebuilds a host folder's tree (and reads its files) when ApplyPendingRefresh
+// says so, and it asks for a rescan every second: a rescan that finds the folder as it was is
+// not a change.
+TEST(HostDirectoryDocument, AnUnchangedRescanIsNoChange)
+{
+    TemporaryDirectory temp;
+    std::filesystem::create_directory(temp.path / "Drawer");
+    WriteFile(temp.path / "Drawer" / "file", "abc");
+    WriteFile(temp.path / "top", "defg");
+
+    HostDirectoryDocument document;
+    std::string error;
+    ASSERT_TRUE(document.Open(temp.path, true, error));
+    for (int round = 0; round < 3; ++round) {
+        bool changed = true;
+        ASSERT_TRUE(AwaitScan(document, document.RequestRefresh(), changed));
+        EXPECT_FALSE(changed) << "round " << round;
+    }
+}
+
+TEST(HostDirectoryDocument, ARescanThatFindsAChangeSaysSoOnce)
+{
+    TemporaryDirectory temp;
+    WriteFile(temp.path / "top", "defg");
+
+    HostDirectoryDocument document;
+    std::string error;
+    ASSERT_TRUE(document.Open(temp.path, true, error));
+    WriteFile(temp.path / "new", "x");
+    document.RequestRefresh();
+    // Let that scan finish, so the next request takes it itself: the change it found must still
+    // be reported by ApplyPendingRefresh
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    bool changed = false;
+    ASSERT_TRUE(AwaitScan(document, document.RequestRefresh(), changed));
+    EXPECT_TRUE(changed);
+    EXPECT_EQ(document.GetScan().entries.size(), 2u);
+
+    ASSERT_TRUE(AwaitScan(document, document.RequestRefresh(), changed));
+    EXPECT_FALSE(changed);
 }
 
 TEST(DirectoryFingerprint, RoundTrips)

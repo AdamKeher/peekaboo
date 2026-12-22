@@ -1,0 +1,80 @@
+# The WHDLoad payload as PuAE installs it. Written by scripts/unpack_whdload_payload.py.
+# D <directory under WHDLoad_files>
+# F <FNV-1a 64 of the bytes, hex> <size> <path under whdload/>
+D C
+D Devs
+D Devs/Kickstarts
+D Devs/Monitors
+D L
+D Libs
+D Libs/compressors
+D S
+F e43a0f184b03766d 3220 WHDLoad_files/C/Assign
+F 5556b0970fe4e28a 348 WHDLoad_files/C/ClickNot
+F 93f15c3427b1bf1a 5580 WHDLoad_files/C/Copy
+F 8b05ad34c497ce5c 1972 WHDLoad_files/C/Delete
+F bf91b55cfb82c350 3440 WHDLoad_files/C/Dir
+F a3348a926a37e9df 4432 WHDLoad_files/C/Execute
+F e032847bdc9eeab7 1452 WHDLoad_files/C/IconX
+F 887d8a5bf4915f4b 2332 WHDLoad_files/C/JoyPad
+F fb749fd196e937ab 5108 WHDLoad_files/C/List
+F b412b98a7514a271 464 WHDLoad_files/C/MakeDir
+F 1e86ecd80d25a0ba 52484 WHDLoad_files/C/MEmacs
+F 58e82b789b0c2fa4 2620 WHDLoad_files/C/MemClear
+F c49d2887a89b7fbc 24232 WHDLoad_files/C/MultiView
+F f1a94c8cad1bb843 1140 WHDLoad_files/C/Rename
+F 1bd0081dc3d6c87b 1120 WHDLoad_files/C/RequestChoice
+F 1ef468caf38f3c18 1520 WHDLoad_files/C/RequestFile
+F ea132de88856e11b 3776 WHDLoad_files/C/RequestString
+F 6be047eb59cc73de 14868 WHDLoad_files/C/SetPatch
+F eb157fc73bd927ee 1496 WHDLoad_files/C/Type
+F 50f72ae611383762 1340 WHDLoad_files/C/WBRun
+F f1c2b74942e68ca0 161031 WHDLoad_files/C/WHDLoad
+F 28441e73453d3fc7 4896 WHDLoad_files/C/xfdDecrunch
+F 89d783ec804f0884 3882 WHDLoad_files/Devs/Kickstarts/kick33180.A500.RTB
+F 2af9c188da6a1ffd 4020 WHDLoad_files/Devs/Kickstarts/kick34005.A500.RTB
+F 4510e6c9add6a76a 5000 WHDLoad_files/Devs/Kickstarts/kick40063.A600.RTB
+F 9387c14025dd8b68 5008 WHDLoad_files/Devs/Kickstarts/kick40068.A1200.RTB
+F 74874009de06679d 4976 WHDLoad_files/Devs/Kickstarts/kick40068.A4000.RTB
+F 823fc52f24d485bd 2944 WHDLoad_files/Devs/Monitors/NTSC
+F 855e3728f6dcd901 2936 WHDLoad_files/Devs/Monitors/PAL
+F fb57537ebad51b19 232 WHDLoad_files/Devs/system-configuration
+F fb57537ebad51b19 232 WHDLoad_files/Devs/system-configuration-default
+F 12d906f191810a42 232 WHDLoad_files/Devs/system-configuration-native
+F 8357c0de98afc35c 40944 WHDLoad_files/Libs/asl.library
+F 9c6efcbde70af34d 8644 WHDLoad_files/Libs/commodities.library
+F bfcf323dd0b176ab 2128 WHDLoad_files/Libs/compressors/xpkBLZW.library
+F 86395e9c8ecbe729 1300 WHDLoad_files/Libs/compressors/xpkCBR0.library
+F 1d081d448a8a906c 960 WHDLoad_files/Libs/compressors/xpkDLTA.library
+F 0ba2f9b465e865e3 3280 WHDLoad_files/Libs/compressors/xpkDUKE.library
+F 4f3e0fb8202932c5 2136 WHDLoad_files/Libs/compressors/xpkFAST.library
+F 630ff0211429f210 1124 WHDLoad_files/Libs/compressors/xpkFRLE.library
+F d7e461121f6d5498 28448 WHDLoad_files/Libs/compressors/xpkGZIP.library
+F 67e4fe18e86ad4d8 2124 WHDLoad_files/Libs/compressors/xpkHFMN.library
+F 9d7e4101f5569c76 2284 WHDLoad_files/Libs/compressors/xpkHUFF.library
+F 9509ba353fa700db 4048 WHDLoad_files/Libs/compressors/xpkIMPL.library
+F b401d46832cdf55c 2816 WHDLoad_files/Libs/compressors/xpkMASH.library
+F 0e7861240ad3d33b 812 WHDLoad_files/Libs/compressors/xpkNONE.library
+F 1779aa65b59f10e2 2900 WHDLoad_files/Libs/compressors/xpkNUKE.library
+F 272462b9a7a9ae43 6604 WHDLoad_files/Libs/compressors/xpkRAKE.library
+F f115d86c24be3435 1008 WHDLoad_files/Libs/compressors/xpkRLEN.library
+F dfe21df214e217d4 9272 WHDLoad_files/Libs/compressors/xpkSHRI.library
+F 1a77057f7defcf9c 1740 WHDLoad_files/Libs/compressors/xpkSMPL.library
+F 6c50726a6f1df54c 2936 WHDLoad_files/Libs/compressors/xpkSQSH.library
+F cec26fe1b28efa66 15340 WHDLoad_files/Libs/diskfont.library
+F 9a04aab99ddbdedd 6920 WHDLoad_files/Libs/lowlevel.library
+F ac69a0b99cbe3f26 5240 WHDLoad_files/Libs/mathieeedoubbas.library
+F 83a26506b2305ced 24592 WHDLoad_files/Libs/parm.library
+F 6189ea8343ab6f5c 5236 WHDLoad_files/Libs/powerpacker.library
+F d7c5ed5fba64eae5 41728 WHDLoad_files/Libs/reqtools.library
+F eb6631921f033acd 78448 WHDLoad_files/Libs/xfdmaster.library
+F d57b605cb03c0f1b 16496 WHDLoad_files/Libs/xpkmaster.library
+F 6c5d34909e288a5c 1641 WHDLoad_files/S/KSCopy
+F 5081a4e5da676dd2 751 WHDLoad_files/S/MkCustom
+F 2ff60e2520b4f3cc 4827 WHDLoad_files/S/Startup-Sequence
+F 3c30748cc86ed2a5 611 WHDLoad_files/S/WBSelect
+F cbf29ce484222325 0 WHDLoad_files/S/WHDLoad-Cleanup
+F cbf29ce484222325 0 WHDLoad_files/S/WHDLoad-Startup
+F 2d15622e4bbf03f3 1975 WHDLoad_files/S/WHDLoad.prefs
+F 2d15622e4bbf03f3 1975 WHDLoad_files/S/WHDLoad.prefs.default
+F 2d15622e4bbf03f3 1975 WHDLoad.prefs

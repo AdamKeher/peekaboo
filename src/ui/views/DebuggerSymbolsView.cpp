@@ -96,8 +96,8 @@ void DebuggerSymbolsView::Draw()
         return;
     }
 
-    const size_t total = m_symbols ? m_symbols->size() : 0;
-    const bool any = total > 0;
+    size_t total = m_symbols ? m_symbols->size() : 0;
+    bool any = total > 0;
 
     // ---- Filter row. Greyed rather than hidden while there is nothing to filter.
     ImGui::BeginDisabled(!any);
@@ -116,24 +116,33 @@ void DebuggerSymbolsView::Draw()
         ImGui::SetTooltip("Labels put on addresses in the Annotations window.");
     ImGui::EndDisabled();
 
-    // ---- Source row.
-    if (ImGui::Button("Load Executable...") && onLoadExecutable)
+    // ---- Source row. Each button can replace the list *m_symbols points at, partway through
+    // this Draw: the view is rebuilt from the new list before the table indexes it.
+    if (ImGui::Button("Load Executable...") && onLoadExecutable) {
         onLoadExecutable();
+        m_viewDirty = true;
+    }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Read the HUNK_SYMBOL table of a hunk executable (vasm, Devpac, ...)\n"
                           "and place it at the running program's seglist.");
     ImGui::SameLine();
     ImGui::BeginDisabled(!m_hunkLoaded);
-    if (ImGui::Button("Locate") && onLocate)
+    if (ImGui::Button("Locate") && onLocate) {
         onLocate();
+        m_viewDirty = true;
+    }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Find the program in memory again: walk the seglist of the process\n"
                           "that is running now. Do it once the program has started.");
     ImGui::SameLine();
-    if (ImGui::Button("Unload") && onUnloadExecutable)
+    if (ImGui::Button("Unload") && onUnloadExecutable) {
         onUnloadExecutable();
+        m_viewDirty = true;
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
+    total = m_symbols ? m_symbols->size() : 0;
+    any = total > 0;
     if (m_viewDirty)
         RebuildView();
     if (any)
@@ -172,6 +181,8 @@ void DebuggerSymbolsView::Draw()
         while (any && clipper.Step()) {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                 const size_t idx = m_view[static_cast<size_t>(row)];
+                if (idx >= m_symbols->size())
+                    continue;
                 const core::ProgramSymbol& sym = (*m_symbols)[idx];
                 ImGui::PushID(static_cast<int>(idx));
                 ImGui::TableNextRow();

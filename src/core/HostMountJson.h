@@ -3,36 +3,26 @@
 // JSON encoding of the hardfile half of a hard-drive mount and of the SCSI card ROMs, shared by
 // user preferences, .peek sessions and saved emulator configurations so the three cannot drift.
 // Every reader tolerates the field being absent: files written before hardfiles existed load as
-// directory mounts with the defaults.
+// directory mounts with the defaults, and a path that is not UTF-8 text is left at its default.
 
 #include "HostMountService.h"
 #include "JsonRead.h"
+#include "PathUtf8.h"
 
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <string>
+#include <utility>
 
 namespace adm::core {
-
-inline std::string MountPathToUtf8(const std::filesystem::path& path)
-{
-    const auto value = path.generic_u8string();
-    return {reinterpret_cast<const char*>(value.data()), value.size()};
-}
-
-inline std::filesystem::path MountPathFromUtf8(const std::string& value)
-{
-    return std::filesystem::path(
-        std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
-}
 
 inline void WriteHardfileFields(nlohmann::json& json, const HostDirectoryMount& mount)
 {
     json["backingType"] = mount.IsHardfile()                                   ? "hardfile"
                           : mount.backingType == HostMountBackingType::Archive ? "archive"
                                                                                : "directory";
-    json["hardfile"] = MountPathToUtf8(mount.hardfilePath);
+    json["hardfile"] = GenericPathToUtf8(mount.hardfilePath);
     json["controller"] = HardDriveControllerId(mount.controller);
     json["controllerUnit"] = mount.controllerUnit;
     json["geometry"] = {{"mode", HardfileGeometryModeId(mount.geometry.mode)},
@@ -53,7 +43,8 @@ inline void ReadHardfileFields(const nlohmann::json& json, HostDirectoryMount& m
                                                    : HostMountBackingType::Directory;
     }
     if (json.contains("hardfile") && json["hardfile"].is_string())
-        mount.hardfilePath = MountPathFromUtf8(json["hardfile"].get<std::string>());
+        if (auto path = PathFromUtf8(json["hardfile"].get<std::string>()))
+            mount.hardfilePath = std::move(*path);
     if (json.contains("controller") && json["controller"].is_string()) {
         if (auto controller = ParseHardDriveController(json["controller"].get<std::string>()))
             mount.controller = *controller;
@@ -75,7 +66,8 @@ inline void ReadHardfileFields(const nlohmann::json& json, HostDirectoryMount& m
 
 inline nlohmann::json ControllerRomsJson(const HardDriveControllerRoms& roms)
 {
-    return {{"a590A2091", MountPathToUtf8(roms.a590A2091)}, {"a4091", MountPathToUtf8(roms.a4091)}};
+    return {{"a590A2091", GenericPathToUtf8(roms.a590A2091)},
+            {"a4091", GenericPathToUtf8(roms.a4091)}};
 }
 
 inline HardDriveControllerRoms ControllerRomsFromJson(const nlohmann::json& json)
@@ -83,10 +75,14 @@ inline HardDriveControllerRoms ControllerRomsFromJson(const nlohmann::json& json
     HardDriveControllerRoms roms;
     if (!json.is_object())
         return roms;
-    if (json.contains("a590A2091") && json["a590A2091"].is_string())
-        roms.a590A2091 = MountPathFromUtf8(json["a590A2091"].get<std::string>());
-    if (json.contains("a4091") && json["a4091"].is_string())
-        roms.a4091 = MountPathFromUtf8(json["a4091"].get<std::string>());
+    if (json.contains("a590A2091") && json["a590A2091"].is_string()) {
+        if (auto path = PathFromUtf8(json["a590A2091"].get<std::string>()))
+            roms.a590A2091 = std::move(*path);
+    }
+    if (json.contains("a4091") && json["a4091"].is_string()) {
+        if (auto path = PathFromUtf8(json["a4091"].get<std::string>()))
+            roms.a4091 = std::move(*path);
+    }
     return roms;
 }
 

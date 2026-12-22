@@ -52,7 +52,7 @@ if(NOT ADM_BUILD_GUI)
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 endif()
 
-project(peekaboo VERSION 0.9.5 LANGUAGES CXX C)
+project(peekaboo VERSION 0.9.6 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -206,6 +206,12 @@ add_library(adm_core STATIC
     src/core/VideoCaptureSink.cpp
     src/core/VideoCaptureSink.h
     src/core/AmigaEmulator.h
+    src/core/coreapi/CoreApi.h
+    src/core/coreapi/KeyCodes.cpp
+    src/core/coreapi/KeyCodes.h
+    src/core/coreapi/CoreLoader.cpp
+    src/core/coreapi/NativeMachine.cpp
+    src/core/coreapi/peekaboo_core.h
     src/core/EmulatorOptions.cpp
     src/core/EmulatorOptions.h
     src/core/HostExecutableLauncher.cpp
@@ -215,8 +221,11 @@ add_library(adm_core STATIC
     src/core/HardfileInspector.cpp
     src/core/HardfileInspector.h
     src/core/WhdloadLaunch.cpp
+    src/core/WhdloadInstall.cpp
     src/core/CdMedia.cpp
     src/core/CdMedia.h
+    src/core/CoreWords.cpp
+    src/core/CoreWords.h
     src/core/Cd32Fmv.cpp
     src/core/Cd32Fmv.h
     src/core/MachineConfig.cpp
@@ -226,10 +235,13 @@ add_library(adm_core STATIC
     src/core/HostPorts.cpp
     src/core/HostPorts.h
     src/core/WhdloadLaunch.h
+    src/core/WhdloadInstall.h
     src/core/HostDirectoryDocument.cpp
     src/core/HostDirectoryDocument.h
     src/core/BitplaneDecoder.cpp
     src/core/BitplaneDecoder.h
+    src/core/PaletteUsage.cpp
+    src/core/PaletteUsage.h
     src/core/GifRecorder.cpp
     src/core/GifRecorder.h
     src/core/ClipboardImage.cpp
@@ -444,6 +456,8 @@ add_library(adm_core STATIC
     src/core/RegisterReplay.h
     src/core/IndexFrame.cpp
     src/core/IndexFrame.h
+    src/core/DisplayPlanes.cpp
+    src/core/DisplayPlanes.h
     src/core/DiskValidator.cpp
     src/core/DiskValidator.h
     src/core/BrainFile.cpp
@@ -517,6 +531,8 @@ add_library(adm_core STATIC
     src/core/ByteStream.h
     src/core/FrameDigest.cpp
     src/core/FrameDigest.h
+    src/core/FrameColourCount.cpp
+    src/core/FrameColourCount.h
     src/core/FrameInput.h
     src/core/FrameInputCodec.cpp
     src/core/FrameInputCodec.h
@@ -531,6 +547,8 @@ add_library(adm_core STATIC
     src/core/FrameThumbnails.h
     src/core/FrameTimeline.cpp
     src/core/FrameTimeline.h
+    src/core/LoopPacer.cpp
+    src/core/LoopPacer.h
     src/core/BootBlockPreview.cpp
     src/core/BootBlockPreview.h
     src/core/M68kEffectiveAddress.cpp
@@ -775,6 +793,8 @@ set(APP_SOURCES
     src/ui/views/CopperRasterOverlay.cpp
     src/ui/views/BitplanesView.h
     src/ui/views/BitplanesView.cpp
+    src/ui/views/BitplaneDisplayView.h
+    src/ui/views/BitplaneDisplayView.cpp
     src/ui/views/MemoryMapView.h
     src/ui/views/MemoryMapView.cpp
     src/core/RegLogSnapshot.h
@@ -817,6 +837,7 @@ set(APP_SOURCES
     src/ui/views/FaultInjectionView.cpp
     src/ui/views/CdTraceView.cpp
     src/ui/views/DmaStatsView.cpp
+    src/ui/views/CpuWaitsView.cpp
     src/ui/views/RipScanView.cpp
     src/ui/views/RipScanView.h
     src/ui/views/DebuggerFrameScrubberView.h
@@ -902,6 +923,8 @@ set(APP_SOURCES
     src/ui/ViewerLauncher.cpp
     src/ui/WorkspaceLayout.h
     src/ui/WorkspaceLayout.cpp
+    src/ui/OrphanDockIds.h
+    src/ui/OrphanDockIds.cpp
     src/ui/TableLayout.h
     src/ui/TableLayout.cpp
     src/vendor/imgui_hex/imgui_hex.cpp
@@ -1010,40 +1033,125 @@ if(ADM_BUILD_GUI)
     )
 endif()
 
-# Track the patched PuAE core independently of the executable. A POST_BUILD command
-# does not run when only the source DLL changes, which can otherwise leave a stale
-# core in an existing build directory after scripts/build_puae.* is run.
-# The core file name must match AmigaEmulator::GetDefaultCorePath(): .dll on
-# Windows, .dylib on macOS, .so everywhere else.
-if(WIN32)
-    set(PUAE_CORE_NAME "puae_libretro.dll")
-elseif(APPLE)
-    set(PUAE_CORE_NAME "puae_libretro.dylib")
+# --- The emulator core: Peekaboo's WinUAE fork ---
+# One fork commit, named here only.
+# The core is built in its own CMake tree (ExternalProject): Release whatever the host's build
+# type, with the host's compilers and vcpkg's installed tree, and nothing of its CMake (CPack, its
+# options, its writes to the build dir) in the host's.
+set(PEEKABOO_WINUAE_PIN d42dad4910f2119e9ce99f703121d49713de4e19)
+if(DEFINED ENV{PEEKABOO_WINUAE_GIT_REPOSITORY})
+    set(_winuae_url_default "$ENV{PEEKABOO_WINUAE_GIT_REPOSITORY}")
 else()
-    set(PUAE_CORE_NAME "puae_libretro.so")
+    set(_winuae_url_default "https://github.com/AdamKeher/peekaboo-winuae.git")
 endif()
-set(PUAE_CORE_SOURCE "${CMAKE_SOURCE_DIR}/emulation/${PUAE_CORE_NAME}")
-set(PUAE_CORE_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/emulation/${PUAE_CORE_NAME}")
-# The core DLL is gitignored (built by scripts/build_puae.*), so a fresh clone / CI runner has
-# no ${PUAE_CORE_SOURCE} and ninja used to fail with "missing and no known rule to make it".
-# Deploy only when the DLL exists; emulator-dependent tests carry labels so CI can exclude
-# them (ctest -LE emulator-real).
-if(EXISTS "${PUAE_CORE_SOURCE}")
-    add_custom_command(
-        OUTPUT "${PUAE_CORE_OUTPUT}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/emulation"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PUAE_CORE_SOURCE}" "${PUAE_CORE_OUTPUT}"
-        DEPENDS "${PUAE_CORE_SOURCE}"
-        COMMENT "Deploying patched PuAE core"
-    )
-    add_custom_target(deploy_puae_core ALL DEPENDS "${PUAE_CORE_OUTPUT}")
-else()
-    message(STATUS "emulation/${PUAE_CORE_NAME} not found — building without the PuAE core "
-                   "(run scripts/build_puae.* to produce it; emulator features need it)")
-    add_custom_target(deploy_puae_core)
+set(PEEKABOO_WINUAE_GIT_REPOSITORY "${_winuae_url_default}" CACHE STRING
+    "Where the WinUAE fork is cloned from: a URL, or a local clone's path")
+set(PEEKABOO_CORE_BUILD_TYPE "Release" CACHE STRING
+    "The core's own build type, whatever the host's (the speed references are Release, -O3)")
+set(PEEKABOO_WINUAE_LZMA_SDK_DIR "" CACHE PATH
+    "A folder holding the 7-Zip/LZMA SDK 16.04 the core needs; empty: the core's configure fetches it")
+
+# The development clone external/winuae (gitignored) is used whenever it is there. A cache entry
+# FETCHCONTENT_SOURCE_DIR_WINUAE overrides it: another path, or "" to fetch the pin.
+if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_WINUAE
+   AND EXISTS "${CMAKE_SOURCE_DIR}/external/winuae/peekaboo/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_WINUAE "${CMAKE_SOURCE_DIR}/external/winuae")
 endif()
+
+FetchContent_Declare(winuae
+    GIT_REPOSITORY "${PEEKABOO_WINUAE_GIT_REPOSITORY}"
+    GIT_TAG        ${PEEKABOO_WINUAE_PIN}   # a SHA, so no GIT_SHALLOW
+    GIT_SUBMODULES ""
+    GIT_PROGRESS   ON                       # about 110 MB the first time
+    # Populate only (there is no CMakeLists.txt there): the core is configured on its own below.
+    SOURCE_SUBDIR  _populate_only
+)
+# FETCHCONTENT_UPDATES_DISCONNECTED (above) makes every update disconnected, and a disconnected
+# update can't reach a commit the existing _deps/winuae-src hasn't fetched: a new pin would fail
+# configure in an existing build dir.
+set(FETCHCONTENT_UPDATES_DISCONNECTED OFF)
+FetchContent_MakeAvailable(winuae)
+set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
+
+if(FETCHCONTENT_SOURCE_DIR_WINUAE)
+    find_package(Git QUIET)
+    set(_winuae_head "")
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${winuae_SOURCE_DIR}" rev-parse HEAD
+                        OUTPUT_VARIABLE _winuae_head OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    if(NOT _winuae_head STREQUAL PEEKABOO_WINUAE_PIN)
+        message(WARNING "The core is built from ${winuae_SOURCE_DIR} at '${_winuae_head}', not "
+                        "the pin ${PEEKABOO_WINUAE_PIN} (CMakeLists.txt). Commit and push the "
+                        "fork, then move the pin.")
+    endif()
+endif()
+
+# The core is built against the host's API header; the fork keeps a copy for building on its own
+# (its CI). They must agree (line endings aside: either checkout may be CRLF).
+file(READ "${CMAKE_SOURCE_DIR}/src/core/coreapi/peekaboo_core.h" _api_host)
+file(READ "${winuae_SOURCE_DIR}/peekaboo/include/peekaboo_core.h" _api_fork)
+string(REPLACE "\r\n" "\n" _api_host "${_api_host}")
+string(REPLACE "\r\n" "\n" _api_fork "${_api_fork}")
+if(NOT _api_host STREQUAL _api_fork)
+    message(WARNING "src/core/coreapi/peekaboo_core.h and the fork's peekaboo/include copy differ")
+endif()
+
+include(ExternalProject)
+set(PEEKABOO_CORE_FILE "peekaboo_core${CMAKE_SHARED_LIBRARY_SUFFIX}") # the fork sets PREFIX ""
+set(PEEKABOO_CORE_BINARY_DIR "${CMAKE_BINARY_DIR}/peekaboo_core")
+set(PEEKABOO_CORE_BUILT "${PEEKABOO_CORE_BINARY_DIR}/${PEEKABOO_CORE_FILE}")
+set(PEEKABOO_CORE_OUTPUT "${CMAKE_BINARY_DIR}/emulation/${PEEKABOO_CORE_FILE}")
+set(PEEKABOO_PKC_RUN "${PEEKABOO_CORE_BINARY_DIR}/pkc_run${CMAKE_EXECUTABLE_SUFFIX}")
+set(_core_cache_args
+    -DCMAKE_BUILD_TYPE:STRING=${PEEKABOO_CORE_BUILD_TYPE}
+    -DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}
+    -DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}
+    -DCMAKE_MAKE_PROGRAM:FILEPATH=${CMAKE_MAKE_PROGRAM}
+    # vcpkg's tree from the host's manifest (zlib, libpng, libflac, pkgconf), read only.
+    -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}
+    -DVCPKG_MANIFEST_MODE:BOOL=OFF
+    -DVCPKG_INSTALLED_DIR:PATH=${VCPKG_INSTALLED_DIR}
+    -DVCPKG_TARGET_TRIPLET:STRING=${VCPKG_TARGET_TRIPLET}
+    -DVCPKG_HOST_TRIPLET:STRING=${VCPKG_HOST_TRIPLET}
+    -DPKG_CONFIG_EXECUTABLE:FILEPATH=${PKG_CONFIG_EXECUTABLE}
+    -DPEEKABOO_CORE_API_DIR:PATH=${CMAKE_SOURCE_DIR}/src/core/coreapi
+    -DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON
+)
+if(PEEKABOO_WINUAE_LZMA_SDK_DIR)
+    list(APPEND _core_cache_args -DWINUAE_LZMA_SDK_DIR:PATH=${PEEKABOO_WINUAE_LZMA_SDK_DIR})
+endif()
+if(APPLE)
+    list(APPEND _core_cache_args
+        -DCMAKE_OSX_DEPLOYMENT_TARGET:STRING=${CMAKE_OSX_DEPLOYMENT_TARGET}
+        -DCMAKE_OSX_ARCHITECTURES:STRING=${CMAKE_OSX_ARCHITECTURES})
+endif()
+ExternalProject_Add(peekaboo_core_build
+    SOURCE_DIR       "${winuae_SOURCE_DIR}"
+    SOURCE_SUBDIR    peekaboo
+    BINARY_DIR       "${PEEKABOO_CORE_BINARY_DIR}"
+    DOWNLOAD_COMMAND ""                    # FetchContent populated it at configure
+    UPDATE_COMMAND   ""
+    CMAKE_CACHE_ARGS ${_core_cache_args}
+    CONFIGURE_HANDLED_BY_BUILD ON          # the inner ninja re-runs its own cmake when needed
+    BUILD_COMMAND    "${CMAKE_COMMAND}" --build <BINARY_DIR> --target peekaboo_core pkc_run
+    BUILD_ALWAYS     ON                    # the inner ninja decides what changed in the fork
+    BUILD_BYPRODUCTS "${PEEKABOO_CORE_BUILT}" "${PEEKABOO_PKC_RUN}"
+    INSTALL_COMMAND  ""
+    USES_TERMINAL_BUILD ON
+)
+# Deployed where --core and the native tests look: <build>/emulation.
+add_custom_command(
+    OUTPUT  "${PEEKABOO_CORE_OUTPUT}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/emulation"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PEEKABOO_CORE_BUILT}" "${PEEKABOO_CORE_OUTPUT}"
+    DEPENDS peekaboo_core_build "${PEEKABOO_CORE_BUILT}"
+    COMMENT "Deploying the WinUAE core (emulation/${PEEKABOO_CORE_FILE})"
+    VERBATIM)
+add_custom_target(deploy_peekaboo_core ALL DEPENDS "${PEEKABOO_CORE_OUTPUT}")
+
 if(ADM_BUILD_GUI)
-    add_dependencies(peekaboo deploy_puae_core)
+    add_dependencies(peekaboo deploy_peekaboo_core)
 endif()
 
 # --- Headless executable ---
@@ -1057,7 +1165,7 @@ add_executable(peekaboo-headless
     src/headless/HeadlessHost.h
 )
 target_link_libraries(peekaboo-headless PRIVATE adm_core adm_warnings)
-add_dependencies(peekaboo-headless deploy_puae_core)
+add_dependencies(peekaboo-headless deploy_peekaboo_core)
 # It runs from its own directory, as peekaboo does, and reads assets/ (register and library
 # tables) and emulation/ (the core and the Kickstart ROMs) there. peekaboo's POST_BUILD steps
 # above put both in the same directory when the GUI is built; without it they are copied here.
@@ -1072,6 +1180,12 @@ if(NOT ADM_BUILD_GUI)
         COMMENT "Copying assets and emulation files to build directory"
     )
 endif()
+add_custom_command(TARGET peekaboo-headless POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_SOURCE_DIR}/whdload
+        $<TARGET_FILE_DIR:peekaboo-headless>/whdload
+    COMMENT "Copying the WHDLoad payload beside peekaboo-headless"
+)
 
 if(ADM_BUILD_GUI)
     # Copy TOSEC data to build directory.
@@ -1115,6 +1229,14 @@ if(ADM_BUILD_GUI)
             ${CMAKE_SOURCE_DIR}/bootblocks
             $<TARGET_FILE_DIR:peekaboo>/bootblocks
         COMMENT "Copying boot blocks to build directory"
+    )
+
+    # The WHDLoad payload the host installs for a WHDLoad launch on a native core (whdload/NOTICE.md).
+    add_custom_command(TARGET peekaboo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_SOURCE_DIR}/whdload
+            $<TARGET_FILE_DIR:peekaboo>/whdload
+        COMMENT "Copying the WHDLoad payload to build directory"
     )
 
     # On MinGW, copy runtime DLLs next to the executable so it can run outside of
@@ -1176,15 +1298,16 @@ add_executable(unit_tests
     tests/BartmanDrawTest.cpp
     tests/BlitSourcesTest.cpp
     tests/BlitterVisOverlayTest.cpp
-    tests/AdmBlitVisTest.cpp
-    tests/AdmProtectTest.cpp
     tests/MemoryLocksTest.cpp
     tests/TrainerFileTest.cpp
     tests/BitplaneDecoderTest.cpp
+    tests/PaletteUsageTest.cpp
+    tests/PathUtf8Test.cpp
     tests/AudioRecorderTest.cpp
     tests/AudioCushionTest.cpp
     tests/PaulaSnapshotTest.cpp
     tests/BlitMemoryMapperTest.cpp
+    tests/BlitProfilerTest.cpp
     tests/M68kCyclesTest.cpp
     tests/McpToolHandlerTest.cpp
     tests/BreakpointCommandTest.cpp
@@ -1220,20 +1343,38 @@ add_executable(unit_tests
     tests/LoggerTest.cpp
     tests/PeekabooHttpServerTest.cpp
     tests/McpServerCorsTest.cpp
+    tests/McpServerClientTest.cpp
     tests/HostExecutableLauncherTest.cpp
     tests/ProgramImageTest.cpp
     tests/DmaSlotCountTest.cpp
     tests/WaveformCaptureTest.cpp
     tests/RegisterReplayTest.cpp
     tests/IndexFrameTest.cpp
+    tests/DisplayPlanesTest.cpp
     tests/HardfileInspectorTest.cpp
     tests/FileDialogsTest.cpp
     tests/WhdloadLaunchTest.cpp
+    tests/WhdloadInstallTest.cpp
     tests/CdMediaTest.cpp
+    tests/CoreWordsTest.cpp
+    tests/CoreDebuggerBasicsTest.cpp
     tests/Cd32FmvTest.cpp
     tests/MachineConfigTest.cpp
     tests/CpuExtStateTest.cpp
     tests/HostPortsTest.cpp
+    tests/HostPortsLiveTest.cpp
+    tests/HostMountActivityLiveTest.cpp
+    tests/PictureAspectLiveTest.cpp
+    tests/BridgeDriveAttachTest.cpp
+    tests/DiskTrackReadLiveTest.cpp
+    tests/AssembleLiveTest.cpp
+    tests/FaultTablesLiveTest.cpp
+    tests/RegisterWriteLiveTest.cpp
+    tests/ReverseCoreApiLiveTest.cpp
+    tests/ServicesLiveTest.cpp
+    tests/CoreLoaderTest.cpp
+    tests/NativeCoreTest.cpp
+    tests/NativeReverseTest.cpp
     tests/AmigaModelConfigurationTest.cpp
     tests/ExceptionBreakTest.cpp
     tests/ReverseExecution020Test.cpp
@@ -1242,6 +1383,7 @@ add_executable(unit_tests
     tests/CpuConformanceTest.cpp
     tests/IlbmCodecTest.cpp
     tests/CeBlitterPollTest.cpp
+    tests/BlitVisParityTest.cpp
     tests/FdiBootTest.cpp
     tests/BreakpointLifecycleTest.cpp
     tests/MachineRunControlTest.cpp
@@ -1253,6 +1395,7 @@ add_executable(unit_tests
     tests/InputConfigTest.cpp
     tests/InputRoutingTest.cpp
     tests/PortDeviceInputTest.cpp
+    tests/CoreApiKeyCodesTest.cpp
     tests/PortDeviceRegistersTest.cpp
     tests/ClipboardSharingTest.cpp
     tests/PcmciaHotInsertTest.cpp
@@ -1273,6 +1416,7 @@ add_executable(unit_tests
     tests/SessionSerializerTest.cpp
     tests/ValidationFrameworkTest.cpp
     tests/ExecIntrospectTest.cpp
+    tests/DocumentPackersTest.cpp
     tests/DosBreakpointsTest.cpp
     tests/GuruDecodeTest.cpp
     tests/PictureCompareTest.cpp
@@ -1317,14 +1461,23 @@ add_executable(unit_tests
     tests/ExocetPackTest.cpp
     tests/ExocetDiskMapTest.cpp
     tests/ExocetQueryTest.cpp
+    tests/ExocetViewKeysTest.cpp
     tests/JsonReadTest.cpp
     tests/WorkspaceWindowStatesTest.cpp
     tests/SubprocessTest.cpp
+    tests/OrphanDockIdsTest.cpp
     # Under test, not a whole-ui dependency: TableLayout's ini text handling is pure string
     # work, so the one source is compiled in directly rather than linking all of adm_app.
+    # OrphanDockIds the same (it needs only ImGui, which the tests link).
     src/ui/TableLayout.cpp
+    src/ui/OrphanDockIds.cpp
 )
 
+# The native tests (tests/Native*.cpp and the fork's cases elsewhere) take the core
+# PEEKABOO_TEST_WINUAE_CORE names; unset, main_test.cpp points it at the one built here.
+add_dependencies(unit_tests deploy_peekaboo_core)
+target_compile_definitions(unit_tests PRIVATE
+    PEEKABOO_TEST_DEFAULT_WINUAE_CORE="${PEEKABOO_CORE_OUTPUT}")
 target_link_libraries(unit_tests PRIVATE
     GTest::gtest
     GTest::gtest_main
@@ -1350,7 +1503,7 @@ add_executable(emulator_validation_tests
     tests/emulator_validation/ValidationMain.cpp
 )
 target_link_libraries(emulator_validation_tests PRIVATE adm_core adm_warnings)
-add_dependencies(emulator_validation_tests deploy_puae_core)
+add_dependencies(emulator_validation_tests deploy_peekaboo_core)
 
 # Scenario record/replay and the emulator smoke harness. Headless:
 # both digest taps live in the host-side libretro callbacks, so it needs no GL context and
@@ -1360,7 +1513,7 @@ add_executable(peekaboo_smoke
     tests/smoke/SmokeMain.cpp
 )
 target_link_libraries(peekaboo_smoke PRIVATE adm_core adm_warnings)
-add_dependencies(peekaboo_smoke deploy_puae_core)
+add_dependencies(peekaboo_smoke deploy_peekaboo_core)
 
 add_test(NAME emulator_validation_harness_phases_1_5
     COMMAND emulator_validation_tests
@@ -1375,11 +1528,9 @@ set_tests_properties(emulator_validation_harness_phases_1_5 PROPERTIES
     LABELS "emulator-smoke;emulator-pal"
 )
 
-# Needs the real core and the built validation program (peekaboo_validation.exe is a build
-# product, not in the repo), so it is registered only where both are there - a fresh checkout
-# has neither.
-if(EXISTS "${PUAE_CORE_SOURCE}" AND
-   EXISTS "${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.exe")
+# Needs the built validation program (peekaboo_validation.exe is a build product, not in the
+# repo), so it is registered only where it is there - a fresh checkout has none.
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.exe")
     add_test(NAME emulator_validation_real_phase1
         COMMAND emulator_validation_tests
             --manifest ${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/expected.json
@@ -1389,7 +1540,7 @@ if(EXISTS "${PUAE_CORE_SOURCE}" AND
             --repetitions 3
             --artifacts ${CMAKE_BINARY_DIR}/validation-artifacts/real-phase1
             --real
-            --core ${PUAE_CORE_OUTPUT}
+            --core ${PEEKABOO_CORE_OUTPUT}
             --system-dir ${CMAKE_SOURCE_DIR}/emulation
             --target ${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.exe
             --elf ${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.elf
@@ -1432,53 +1583,51 @@ set_tests_properties(emulator_validation_visual PROPERTIES
 # video and audio digest, plus nine RAM digests, against the blessed goldens. ~3.3 s.
 #
 # This one needs the real core, so it carries the emulator-real label CI excludes with
-# ctest -LE emulator-real, and it is only registered when the core DLL is actually present.
+# ctest -LE emulator-real.
 #
 # A failure here after a core rebuild is the harness working, not the harness broken: it
 # means the machine's output changed. Look at the artifacts, decide whether the change was
 # intended, and re-bless with
 #   peekaboo_smoke bless tests/smoke/fixtures/boot-a500-pal.pkscn --ram-interval 100 #       --keyframe-interval 300 --adf tests/amiga_validation/fixtures/peekaboo_validation.adf
-if(EXISTS "${PUAE_CORE_SOURCE}")
-    add_test(NAME emulator_scenario_boot_a500_pal
+add_test(NAME emulator_scenario_boot_a500_pal
+    COMMAND peekaboo_smoke verify
+        ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/boot-a500-pal.pkscn
+        --core ${PEEKABOO_CORE_OUTPUT}
+        --system-dir ${CMAKE_SOURCE_DIR}/emulation
+        --adf ${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.adf
+        --ram-interval 100
+        --artifacts ${CMAKE_BINARY_DIR}/smoke-artifacts
+        --quiet
+)
+set_tests_properties(emulator_scenario_boot_a500_pal PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "emulator-real;emulator-scenario;emulator-pal"
+    TIMEOUT 120
+)
+
+# A demo instead of a boot: Enchanted Glitch - Cosmic Orbs, 5000 frames. Covers far more
+# of the machine than the boot does - 3959 distinct video digests and 4631 distinct audio
+# digests out of 5000 frames, against the boot's 18 and 110 - because every frame of a
+# demo is different and the music never stops. The demo is not ours to publish, so it is
+# not in the repo: the test runs where tests/smoke/fixtures/local/ has it.
+set(COSMICORBS_ADF ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/local/enchantedglitch-cosmicorbs.adf)
+if(EXISTS "${COSMICORBS_ADF}")
+    add_test(NAME emulator_scenario_cosmicorbs_a500_pal
         COMMAND peekaboo_smoke verify
-            ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/boot-a500-pal.pkscn
-            --core ${PUAE_CORE_OUTPUT}
+            ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/cosmicorbs-a500-pal.pkscn
+            --core ${PEEKABOO_CORE_OUTPUT}
             --system-dir ${CMAKE_SOURCE_DIR}/emulation
-            --adf ${CMAKE_SOURCE_DIR}/tests/amiga_validation/fixtures/peekaboo_validation.adf
-            --ram-interval 100
+            --adf ${COSMICORBS_ADF}
+            --ram-interval 250
             --artifacts ${CMAKE_BINARY_DIR}/smoke-artifacts
             --quiet
     )
-    set_tests_properties(emulator_scenario_boot_a500_pal PROPERTIES
+    # emulator-slow as well, because 26 s is worth being able to exclude on its own.
+    set_tests_properties(emulator_scenario_cosmicorbs_a500_pal PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        LABELS "emulator-real;emulator-scenario;emulator-pal"
-        TIMEOUT 120
+        LABELS "emulator-real;emulator-scenario;emulator-slow;emulator-pal"
+        TIMEOUT 300
     )
-
-    # A demo instead of a boot: Enchanted Glitch - Cosmic Orbs, 5000 frames. Covers far more
-    # of the machine than the boot does - 3959 distinct video digests and 4631 distinct audio
-    # digests out of 5000 frames, against the boot's 18 and 110 - because every frame of a
-    # demo is different and the music never stops. The demo is not ours to publish, so it is
-    # not in the repo: the test runs where tests/smoke/fixtures/local/ has it.
-    set(COSMICORBS_ADF ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/local/enchantedglitch-cosmicorbs.adf)
-    if(EXISTS "${COSMICORBS_ADF}")
-        add_test(NAME emulator_scenario_cosmicorbs_a500_pal
-            COMMAND peekaboo_smoke verify
-                ${CMAKE_SOURCE_DIR}/tests/smoke/fixtures/cosmicorbs-a500-pal.pkscn
-                --core ${PUAE_CORE_OUTPUT}
-                --system-dir ${CMAKE_SOURCE_DIR}/emulation
-                --adf ${COSMICORBS_ADF}
-                --ram-interval 250
-                --artifacts ${CMAKE_BINARY_DIR}/smoke-artifacts
-                --quiet
-        )
-        # emulator-slow as well, because 26 s is worth being able to exclude on its own.
-        set_tests_properties(emulator_scenario_cosmicorbs_a500_pal PROPERTIES
-            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-            LABELS "emulator-real;emulator-scenario;emulator-slow;emulator-pal"
-            TIMEOUT 300
-        )
-    endif()
 endif()
 
 # The debugger target: tests/debugger_target/ boots a bare-metal program whose every cycle is
@@ -1489,7 +1638,7 @@ endif()
 # full app (headless lacks most of those tools), so it needs a desktop session and Python 3.
 # Known findings fail as XFAIL without failing the test (KNOWN in run_checks.py).
 find_package(Python3 COMPONENTS Interpreter QUIET)
-if(TARGET peekaboo AND EXISTS "${PUAE_CORE_SOURCE}" AND Python3_Interpreter_FOUND
+if(TARGET peekaboo AND Python3_Interpreter_FOUND
    AND EXISTS "${CMAKE_SOURCE_DIR}/tests/debugger_target/fixtures/dbgtarget.adf")
     add_test(NAME debugger_target
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/debugger_target/run_checks.py
@@ -1532,37 +1681,36 @@ add_executable(headless_mcp_test
 )
 target_link_libraries(headless_mcp_test PRIVATE adm_core adm_warnings)
 add_dependencies(headless_mcp_test peekaboo-headless)
-if(EXISTS "${PUAE_CORE_SOURCE}")
-    add_test(NAME headless_mcp_roundtrip
-        COMMAND headless_mcp_test $<TARGET_FILE:peekaboo-headless>
-    )
-    set_tests_properties(headless_mcp_roundtrip PROPERTIES
-        LABELS "emulator-real;headless"
-        TIMEOUT 180
-    )
-endif()
+add_test(NAME headless_mcp_roundtrip
+    COMMAND headless_mcp_test $<TARGET_FILE:peekaboo-headless>
+)
+set_tests_properties(headless_mcp_roundtrip PROPERTIES
+    LABELS "emulator-real;headless"
+    TIMEOUT 180
+)
 
 # The CPU conformance corpus: SingleStepTests' 68000 tests (scripts/fetch_cpu_corpus.ps1 / .sh
 # clone them, pinned, into external/680x0) through the core's CPU test mode, each file's passes
 # against tests/cpu/baseline.json; a file passing fewer fails it. Without the corpus it exits 3,
-# which ctest reports as skipped. Record the baseline again after a deliberate change with
-#   build/default/peekaboo_cpu_conformance --root . --record
+# which ctest reports as skipped. It runs the deployed core: the source tree's emulation/ holds
+# only the Kickstart ROMs. Record the baseline again after a deliberate change with
+#   build/default/peekaboo_cpu_conformance --root . --core build/default/emulation/peekaboo_core.dll --record
 add_executable(peekaboo_cpu_conformance
     tests/cpu/CpuConformanceMain.cpp
 )
 target_link_libraries(peekaboo_cpu_conformance PRIVATE adm_core adm_warnings)
-if(EXISTS "${PUAE_CORE_SOURCE}")
-    add_test(NAME cpu_conformance
-        COMMAND peekaboo_cpu_conformance
-            --root ${CMAKE_SOURCE_DIR}
-            --report ${CMAKE_BINARY_DIR}/cpu-conformance-report.json
-    )
-    set_tests_properties(cpu_conformance PROPERTIES
-        LABELS "conformance;emulator-real"
-        SKIP_RETURN_CODE 3
-        TIMEOUT 1800
-    )
-endif()
+add_dependencies(peekaboo_cpu_conformance deploy_peekaboo_core)
+add_test(NAME cpu_conformance
+    COMMAND peekaboo_cpu_conformance
+        --root ${CMAKE_SOURCE_DIR}
+        --core ${PEEKABOO_CORE_OUTPUT}
+        --report ${CMAKE_BINARY_DIR}/cpu-conformance-report.json
+)
+set_tests_properties(cpu_conformance PROPERTIES
+    LABELS "conformance;emulator-real"
+    SKIP_RETURN_CODE 3
+    TIMEOUT 1800
+)
 
 # The performance gate: the suite in tests/perf/suite.json through peekaboo-headless --benchmark,
 # five runs each, the fastest against tests/perf/baseline.json; a benchmark more than the
@@ -1579,17 +1727,15 @@ add_executable(peekaboo_perf_gate
 )
 target_link_libraries(peekaboo_perf_gate PRIVATE adm_core adm_warnings)
 add_dependencies(peekaboo_perf_gate peekaboo-headless)
-if(EXISTS "${PUAE_CORE_SOURCE}")
-    add_test(NAME perf_gate CONFIGURATIONS perf
-        COMMAND peekaboo_perf_gate
-            --headless $<TARGET_FILE:peekaboo-headless>
-            --root ${CMAKE_SOURCE_DIR}
-            --report ${CMAKE_BINARY_DIR}/perf-gate-report.json
-    )
-    set_tests_properties(perf_gate PROPERTIES
-        LABELS "perf;emulator-real"
-        RUN_SERIAL TRUE
-        SKIP_RETURN_CODE 3
-        TIMEOUT 1200
-    )
-endif()
+add_test(NAME perf_gate CONFIGURATIONS perf
+    COMMAND peekaboo_perf_gate
+        --headless $<TARGET_FILE:peekaboo-headless>
+        --root ${CMAKE_SOURCE_DIR}
+        --report ${CMAKE_BINARY_DIR}/perf-gate-report.json
+)
+set_tests_properties(perf_gate PROPERTIES
+    LABELS "perf;emulator-real"
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 3
+    TIMEOUT 1200
+)

@@ -28,6 +28,9 @@ public:
     };
 
     RipToolsService();
+    // Tools found already: GetStatus says `status` and `runner` does the jobs - a test's stand-in
+    // for the programs. A Configure() replaces both, as it would the found ones.
+    RipToolsService(Status status, std::unique_ptr<RipToolRunner> runner);
     ~RipToolsService(); // cancels what is running and joins the worker
 
     RipToolsService(const RipToolsService&) = delete;

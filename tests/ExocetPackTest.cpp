@@ -510,6 +510,34 @@ TEST(ExocetPackTest, SetKeyToleratesMalformedKeyList)
     EXPECT_NO_THROW(pack.DeleteKey("director.cut", 0, 99, 0, 0));
 }
 
+// APP-03: Bookmarks() reads a malformed list safely, so such a pack loads and shows; setting or
+// deleting a bookmark in it threw out of the grid's keys and terminated the app.
+TEST(ExocetPackTest, BookmarkEditsTolerateAMalformedList)
+{
+    TempDir tmp;
+    const fs::path file = tmp.Path() / "x.exocet";
+    auto doc = nlohmann::ordered_json::parse(ReadText(Fixture("exotest.exocet")));
+    doc["bookmarks"] = nlohmann::ordered_json::parse(
+        R"([5, {"pos": "x"}, {"pos": 2, "row": 0, "pass": 0, "slot": "1"}, null])");
+    WriteText(file, doc.dump(2));
+    ExocetPack pack;
+    ASSERT_TRUE(pack.Load(file.string()));
+    bool ok = false;
+    EXPECT_NO_THROW(ok = pack.SetBookmark({0, 4, 16, 0, 1, "drop"}));
+    EXPECT_TRUE(ok);
+    EXPECT_NO_THROW(ok = pack.SetBookmark({0, 2, 0, 0, 2, "replaced"}));
+    EXPECT_TRUE(ok);
+    EXPECT_NO_THROW(ok = pack.DeleteBookmark(0, 4, 16, 0));
+    EXPECT_TRUE(ok);
+    EXPECT_NO_THROW(ok = pack.DeleteBookmark(0, 9, 0, 0));
+    EXPECT_FALSE(ok);
+    // the entries that are not bookmarks are left as the file had them
+    const auto marks = pack.Bookmarks();
+    ASSERT_EQ(marks.size(), 2u); // {"pos": "x"} reads as pos 0, as Bookmarks() always did
+    EXPECT_EQ(marks[1].name, "replaced");
+    EXPECT_EQ(marks[1].slot, 2);
+}
+
 TEST(ExocetPackTest, SampleSettingIgnoresNonStrings)
 {
     TempDir tmp;

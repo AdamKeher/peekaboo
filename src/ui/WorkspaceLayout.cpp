@@ -10,6 +10,7 @@
 
 #include "../core/Logger.h"
 #include "../core/WorkspaceManager.h"
+#include "OrphanDockIds.h"
 #include "PanelManager.h"
 #include "TableLayout.h"
 #include "WorkspaceTransitionManager.h"
@@ -79,8 +80,16 @@ void WorkspaceLayout::ApplyPending()
 
     // The user's column layout rides along with every layout we load - including a legacy
     // workspace or .peek session that still carries [Table] sections of its own, which ApplyTo
-    // drops in favour of the store.
-    const std::string layout = GlobalTableLayout().ApplyTo(m_pendingLayout);
+    // drops in favour of the store. A window drawn last frame whose saved dock node the layout
+    // doesn't define opens undocked instead: ImGui re-docks it during the load and dereferences
+    // the missing node (see OrphanDockIds.h).
+    std::vector<std::string> undocked;
+    const std::string layout =
+        LayoutSafeToLoadNow(GlobalTableLayout().ApplyTo(m_pendingLayout), &undocked);
+    for (const auto& name : undocked)
+        core::Logger::Info("Layout: '{}' was docked in a node the layout doesn't define; it "
+                           "opens undocked",
+                           name);
     ImGui::LoadIniSettingsFromMemory(layout.c_str(), layout.size());
     m_pendingLayout.clear();
 

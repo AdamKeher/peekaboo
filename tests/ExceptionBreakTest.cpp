@@ -17,11 +17,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr uint32_t kIllegalStub = 0x00070000; // Chip RAM, above anything KS 1.3 boots into
@@ -122,7 +122,7 @@ TEST(ExceptionBreak, ArmedBeforeTheMachineRunsStopsOnTheVector)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     if (!emulator->HasExceptionBreak())
         GTEST_SKIP() << "the bundled core does not export adm_arm_exception";
 
@@ -143,7 +143,7 @@ TEST(ExceptionBreak, ArmedWhileTheMachineIsAlreadyRunningStillStops)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     if (!emulator->HasExceptionBreak())
         GTEST_SKIP() << "the bundled core does not export adm_arm_exception";
 
@@ -164,7 +164,7 @@ TEST(ExceptionBreak, ArmedWhilePausedSurvivesTheResumeReArm)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     if (!emulator->HasExceptionBreak())
         GTEST_SKIP() << "the bundled core does not export adm_arm_exception";
 
@@ -192,7 +192,7 @@ TEST(ExceptionBreak, KeepsStoppingOnEveryHitNotJustTheFirst)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     if (!emulator->HasExceptionBreak())
         GTEST_SKIP() << "the bundled core does not export adm_arm_exception";
 

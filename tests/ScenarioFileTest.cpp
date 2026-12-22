@@ -796,7 +796,28 @@ TEST(ScenarioComparisonTest, PresentModeComparesThePicturesInOrderNotTheFrames)
     EXPECT_TRUE(cmp.matched) << cmp.summary;
 
     // The per-frame comparison of the same run fails at once.
-    EXPECT_FALSE(CompareToGolden(PresentGolden(), PresentRun({{1, 0xA}, {3, 0xB}})).matched);
+    EXPECT_FALSE(CompareToGolden(PresentGolden(), PresentRun({{1, 0xA}, {3, 0xB}}), false).matched);
+}
+
+// December review EMU-16: SCEN PLAY and --play-scenario compared a present-mode scenario frame by
+// frame, because the app's call took CompareToGolden's default. The scenario's manifest decides,
+// as it does for peekaboo_smoke.
+TEST(ScenarioComparisonTest, AScenarioIsComparedTheWayItsManifestSays)
+{
+    ScenarioFile scenario;
+    scenario.golden = PresentGolden();
+    // The same pictures a frame later each, and every frame's digest moved.
+    const ScenarioPlayer::Result run = PresentRun({{1, 0xA}, {3, 0xB}});
+
+    scenario.manifest.presentMarkers = true;
+    const ScenarioComparison presents = CompareToGolden(scenario, run);
+    EXPECT_TRUE(presents.matched) << presents.summary;
+
+    scenario.manifest.presentMarkers = false;
+    const ScenarioComparison frames = CompareToGolden(scenario, run);
+    EXPECT_FALSE(frames.matched);
+    EXPECT_EQ(frames.lane, "video");
+    EXPECT_EQ(frames.frame, 0u);
 }
 
 TEST(ScenarioComparisonTest, PresentModeReportsTheFirstPictureThatDiffers)

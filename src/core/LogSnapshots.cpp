@@ -44,6 +44,7 @@ core::AudioLogSnapshot LogSnapshots::MakeAudioLogSnapshot() const
     snap.coreSampleRate = s.coreSampleRate;
     snap.deviceSampleRate = s.deviceSampleRate;
     snap.targetFps = s.targetFps;
+    snap.refreshHz = s.refreshHz;
     snap.framesProduced = s.framesProduced;
     snap.framesDroppedOverrun = s.framesDroppedOverrun;
     snap.framesConsumed = s.framesConsumed;

@@ -13,11 +13,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr uint32_t kJoy0Dat = 0x00A;
@@ -64,7 +64,7 @@ TEST(InputRouting, TheKeyboardJoystickDrivesThePortItIsRoutedTo)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     emu->SetKeyboardJoystickEnabled(true);
 
     // Down on a joystick reads as JOYxDAT = $0001 (X1 xor X0 = 1, the rest 0).
@@ -104,7 +104,7 @@ TEST(InputRouting, AutofireTogglesFireFromTheFrameCounter)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     emu->SetKeyboardJoystickEnabled(true);
     Route(*emu, 1, adm::core::Autofire::Fire1);
     emu->SetKeyboardJoyButton(adm::core::joypad::B, true);
@@ -124,7 +124,7 @@ TEST(InputRouting, RoutingAwayFromTheMousePortGivesItBackToTheMouse)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     emu->SetKeyboardJoystickEnabled(true);
 
     Route(*emu, 0);

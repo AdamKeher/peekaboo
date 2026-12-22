@@ -5,8 +5,10 @@
 #include <cstring>
 
 #include "../../core/Constants.h"
+#include "../DmaBar.h"
 #include "../DmaColors.h"
 #include "../IconsFontAwesome6.h"
+#include "CoreLacksScope.h"
 #include "TurboSuppressedPlaceholder.h"
 
 namespace adm::ui {
@@ -34,8 +36,8 @@ void DmaStatsView::UpdateStats()
     m_stats = DmaFrameStats{};
 
     DmaSlotRecord* records = nullptr;
-    int hposCount = 0, vposCount = 0;
-    if (!m_emu->GetDmaRecord(&records, hposCount, vposCount) || !records)
+    int hposCount = 0, vposCount = 0, usedLines = 0;
+    if (!m_emu->GetDmaRecord(&records, hposCount, vposCount, &usedLines) || !records)
         return;
 
     // The DMA buffer (NR_DMA_REC_HPOS=288 × NR_DMA_REC_VPOS=1000) is much larger than an
@@ -44,7 +46,8 @@ void DmaStatsView::UpdateStats()
     // the highest scanline with non-idle DMA activity and use 228 CCK/line × frameLines.
     int maxActiveVpos = -1;
 
-    for (int v = 0; v < vposCount; ++v) {
+    // The lines past the last the core wrote are empty: nothing to count there.
+    for (int v = 0; v < usedLines; ++v) {
         for (int h = 0; h < hposCount; ++h) {
             const auto& rec = records[v * hposCount + h];
             switch (rec.type) {
@@ -120,44 +123,6 @@ void DmaStatsView::PushHistory()
         m_peaks[c] = std::max(vals[c], m_peaks[c] * kPeakDecayRate);
     }
     m_historyPos = (m_historyPos + 1) % kHistorySize;
-}
-
-void DmaStatsView::DrawChannelBar(ImDrawList* dl, const char* label, uint32_t slots,
-                                  uint32_t maxSlots, ImU32 color, float peakSlots, ImVec2 pos,
-                                  float barWidth, float barHeight)
-{
-    // Track background
-    dl->AddRectFilled(pos, {pos.x + barWidth, pos.y + barHeight}, IM_COL32(30, 30, 30, 255));
-
-    // Filled portion
-    if (maxSlots > 0 && slots > 0) {
-        float fillW = (static_cast<float>(slots) / static_cast<float>(maxSlots)) * barWidth;
-        fillW = std::min(fillW, barWidth);
-        dl->AddRectFilled(pos, {pos.x + fillW, pos.y + barHeight}, color);
-    }
-
-    // Rolling peak indicator
-    if (maxSlots > 0 && peakSlots > 0.0f) {
-        float peakX = (peakSlots / static_cast<float>(maxSlots)) * barWidth;
-        peakX = std::min(peakX, barWidth);
-        float lineX = pos.x + peakX;
-        // Vertical tick mark
-        dl->AddLine({lineX, pos.y + 1.0f}, {lineX, pos.y + barHeight - 1.0f},
-                    IM_COL32(255, 255, 255, 140), 1.5f);
-    }
-
-    // Label on the left
-    float fontSize = ImGui::GetFontSize() * 0.85f;
-    dl->AddText(ImGui::GetFont(), fontSize, {pos.x + 4.0f, pos.y + (barHeight - fontSize) * 0.5f},
-                IM_COL32(255, 255, 255, 220), label);
-
-    // Slot count on the right
-    std::string slotsText = fmt::format("{}", slots);
-    ImVec2 textSize = ImGui::CalcTextSize(slotsText.c_str());
-    dl->AddText(
-        ImGui::GetFont(), fontSize,
-        {pos.x + barWidth - textSize.x * 0.85f - 4.0f, pos.y + (barHeight - fontSize) * 0.5f},
-        IM_COL32(255, 255, 255, 180), slotsText.c_str());
 }
 
 void DmaStatsView::DrawStackedBar(ImDrawList* dl, ImVec2 pos, float barWidth, float barHeight)
@@ -270,7 +235,10 @@ void DmaStatsView::Draw()
     // ends or the machine pauses.
     const bool suppressed = m_emu && m_emu->IsDebugHarvestSuppressed();
 
-    if (!m_isOpen || suppressed) {
+    // Open but not drawn last frame (a tab behind another, collapsed) is treated as closed: the
+    // per-cycle recording, and the table the core builds from it each frame, are for a window
+    // someone can see. Drawn again, it re-arms a frame later.
+    if (!m_isOpen || !m_window.IsShown() || suppressed) {
         // Auto-disable debug_dma when closing (or when turbo suppresses the live view)
         if (m_wasOpen && m_emu->HasDmaDebug()) {
             m_emu->SetDebugDma(0);
@@ -292,8 +260,9 @@ void DmaStatsView::Draw()
         m_noFocusOnAppearing = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(400, 620), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(ICON_FA_CHART_COLUMN " DMA Stats###DMA Stats##dma_stats", &m_isOpen, flags)) {
+    ImGui::SetNextWindowSize(ImVec2(400, 500), ImGuiCond_FirstUseEver);
+    if (!m_window.Begin(ICON_FA_CHART_COLUMN " DMA Stats###DMA Stats##dma_stats", &m_isOpen,
+                        flags)) {
         ImGui::End();
         return;
     }
@@ -304,14 +273,12 @@ void DmaStatsView::Draw()
         return;
     }
 
-    if (!m_emu->HasDmaDebug()) {
-        ImGui::TextDisabled("DMA debug not available (core too old)");
-        ImGui::End();
-        return;
-    }
+    // A core that doesn't record DMA slots gets the window greyed, every bar empty.
+    const bool lacking = !m_emu->HasDmaDebug();
+    CoreLacksScope lacks(lacking, "The loaded core doesn't record DMA slots");
 
     const uint64_t run = m_emu->GetRunCount();
-    if (!m_emu->IsGameLoaded()) {
+    if (lacking || !m_emu->IsGameLoaded()) {
         m_stats = {};
         m_lastStatsRun = UINT64_MAX;
     } else if (run != m_lastStatsRun) {
@@ -361,8 +328,8 @@ void DmaStatsView::Draw()
 
     float y = contentPos.y;
     for (const auto& bar : bars) {
-        DrawChannelBar(dl, bar.label, bar.slots, maxForBars, bar.color, m_peaks[bar.channel],
-                       {contentPos.x, y}, contentWidth, kBarHeight);
+        DrawDmaBar(dl, bar.label, bar.slots, maxForBars, bar.color, m_peaks[bar.channel],
+                   {contentPos.x, y}, contentWidth, kBarHeight);
         y += kBarHeight + kBarGap;
     }
 
@@ -396,105 +363,9 @@ void DmaStatsView::Draw()
     DrawGraph(dl, graphPos, contentWidth, kGraphHeight);
     ImGui::Dummy(ImVec2(contentWidth, kGraphHeight));
 
-    DrawCpuWaits(contentWidth);
+    lacks.End(); // before the window's End()
 
     ImGui::End();
-}
-
-// Who made the CPU wait for the bus, and at which instructions. Always drawn; greyed until
-// there is a frame to show (capture off, no frame yet, or a core without the support).
-void DmaStatsView::DrawCpuWaits(float contentWidth)
-{
-    ImGui::Spacing();
-    ImGui::SeparatorText("CPU Waits");
-
-    const bool avail = m_emu->HasCpuWaits();
-    bool on = m_emu->IsCpuWaitCapture();
-    ImGui::BeginDisabled(!avail);
-    if (ImGui::Checkbox("Track##cpuwaits", &on))
-        m_emu->SetCpuWaitCapture(on);
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip(avail ? "Charge every colour clock the CPU waits for the chip bus to the "
-                                  "channel that held it, and to the waiting instruction"
-                                : "Needs core 1.113.0 or later");
-
-    const uint64_t run = m_emu->GetRunCount();
-    if (run != m_lastCpuWaitRun || (!on && m_cpuWaits)) {
-        m_lastCpuWaitRun = run;
-        m_cpuWaits.reset();
-        m_cpuWaitText.clear();
-        if (on && m_emu->IsGameLoaded())
-            m_cpuWaits = m_emu->GetCpuWaits(m_emu->IsPartialFrame(), 12);
-        if (m_cpuWaits) {
-            for (const auto& p : m_cpuWaits->topPcs) {
-                char mnemo[128] = {0};
-                char hex[64] = {0};
-                uint32_t next = 0;
-                std::string text;
-                if (m_emu->Disassemble(p.pc, mnemo, sizeof(mnemo), hex, sizeof(hex), next)) {
-                    text = mnemo;
-                    const size_t s = text.find_first_not_of(' ');
-                    text = s == std::string::npos ? std::string() : text.substr(s);
-                }
-                m_cpuWaitText.push_back(std::move(text));
-            }
-        }
-    }
-
-    const adm::core::CpuWaitReport empty;
-    const auto& r = m_cpuWaits ? *m_cpuWaits : empty;
-    ImGui::SameLine();
-    if (on && m_emu->IsGameLoaded() && !m_emu->IsCpuWaitCycleExact())
-        ImGui::TextDisabled("the CPU is not cycle-exact: it never waits in this mode");
-    else if (m_cpuWaits)
-        ImGui::TextDisabled("%u cck, %.1f%% of the %s", r.waitCck, 100.0 * r.WaitShareOfFrame(),
-                            r.complete ? "frame" : "frame so far");
-
-    ImGui::BeginDisabled(!m_cpuWaits);
-    ImGui::Text("%u of %u CPU chip accesses waited", r.waited, r.accesses);
-
-    namespace cw = adm::core::cpuwait;
-    static const uint8_t kOwners[] = {cw::Bitplane, cw::Blitter, cw::BlitterNasty, cw::Copper,
-                                      cw::Sprite,   cw::Disk,    cw::Audio,        cw::Refresh};
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 start = ImGui::GetCursorScreenPos();
-    constexpr float kH = 18.0f;
-    constexpr float kGap = 3.0f;
-    float y = start.y;
-    for (uint8_t o : kOwners) {
-        DrawChannelBar(dl, cw::OwnerName(o), r.ownerCck[o], r.waitCck,
-                       DmaTypeColor(cw::OwnerDmaRecordType(o)), 0.0f, {start.x, y}, contentWidth,
-                       kH);
-        y += kH + kGap;
-    }
-    ImGui::Dummy(ImVec2(contentWidth, y - start.y));
-
-    const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                                  ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY;
-    if (ImGui::BeginTable("##cpuwaitpcs", 4, flags,
-                          ImVec2(0, 13 * ImGui::GetTextLineHeightWithSpacing()))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("PC", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-        ImGui::TableSetupColumn("CCK", ImGuiTableColumnFlags_WidthFixed, 56.0f);
-        ImGui::TableSetupColumn("%", ImGuiTableColumnFlags_WidthFixed, 44.0f);
-        ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableHeadersRow();
-        for (size_t i = 0; i < r.topPcs.size(); ++i) {
-            const auto& p = r.topPcs[i];
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::Text("$%06X", p.pc);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%u", p.cck);
-            ImGui::TableSetColumnIndex(2);
-            ImGui::Text("%.1f", r.waitCck ? 100.0 * p.cck / r.waitCck : 0.0);
-            ImGui::TableSetColumnIndex(3);
-            ImGui::TextUnformatted(i < m_cpuWaitText.size() ? m_cpuWaitText[i].c_str() : "");
-        }
-        ImGui::EndTable();
-    }
-    ImGui::EndDisabled();
 }
 
 } // namespace adm::ui

@@ -11,12 +11,13 @@
 
 /**
  * @file DwarfReader.h
- * @brief The DWARF 5 primitives the .debug_info readers share: a big-endian cursor, the
- *        abbreviation table, attribute forms, range lists and ELF section lookup.
+ * @brief The DWARF primitives the debug-info readers share: a big-endian cursor, the
+ *        abbreviation table, attribute forms, range lists and the ELF section-header walk.
  *
  * Big-endian 32-bit ELF only, which is what the m68k-amiga-elf toolchain writes. Not a general
- * DWARF library: each reader (DebugInline, DebugVariables) walks the DIE tree itself and keeps
- * only what it needs.
+ * DWARF library: each reader (DebugInline, DebugVariables, DebugLines, DebugFrame) walks its own
+ * section itself and keeps only what it needs. They share this cursor and this ELF walk so that
+ * a bounds fix reaches all of them: they once each had a copy, and fixes reached only one.
  */
 namespace adm::core::dwarf {
 
@@ -25,11 +26,17 @@ inline constexpr uint8_t kElfMag[4] = {0x7f, 'E', 'L', 'F'};
 inline constexpr int kEiClass = 4;
 inline constexpr int kEiData = 5;
 inline constexpr uint8_t kElfClass32 = 1;
+inline constexpr uint8_t kElfData2Lsb = 1;
 inline constexpr uint8_t kElfData2Msb = 2;
 inline constexpr size_t kShdrSize = 40;
 inline constexpr size_t kShName = 0;
+inline constexpr size_t kShType = 4;
+inline constexpr size_t kShFlags = 8;
+inline constexpr size_t kShAddr = 12;
 inline constexpr size_t kShOffset = 16;
 inline constexpr size_t kShSize = 20;
+inline constexpr size_t kShLink = 24;
+inline constexpr size_t kShEntsize = 36;
 
 // --- tags ---
 inline constexpr uint32_t kTagArrayType = 0x01;
@@ -133,27 +140,33 @@ inline constexpr uint8_t kRleStartLength = 0x07;
 
 /// Big-endian cursor over a byte span with LEB128 (m68k ELF = big-endian). A read past the end
 /// returns 0 and clears Ok(); callers check Ok() once after a run of reads.
+///
+/// Every bound is tested as `n > Remaining()`, never as `pos + n > end`: n is often a length
+/// from the file (a ULEB up to 2^64-1), and the sum wraps past the check. The position never
+/// passes the end: a start or a Seek beyond it is clamped to it.
 class Cursor
 {
 public:
     Cursor(std::span<const uint8_t> data, size_t pos, size_t end)
-        : m_data(data), m_pos(pos), m_end(std::min(end, data.size())), m_ok(true)
+        : m_data(data), m_pos(std::min({pos, end, data.size()})), m_end(std::min(end, data.size())),
+          m_ok(true)
     {
     }
     bool Ok() const { return m_ok; }
     size_t Pos() const { return m_pos; }
     size_t End() const { return m_end; }
+    size_t Remaining() const { return m_pos < m_end ? m_end - m_pos : 0; }
     bool AtEnd() const { return m_pos >= m_end; }
 
     uint8_t U8()
     {
-        if (m_pos + 1 > m_end)
+        if (Remaining() < 1)
             return static_cast<uint8_t>(Fail());
         return m_data[m_pos++];
     }
     uint16_t U16()
     {
-        if (m_pos + 2 > m_end)
+        if (Remaining() < 2)
             return static_cast<uint16_t>(Fail());
         uint16_t v = static_cast<uint16_t>((m_data[m_pos] << 8) | m_data[m_pos + 1]);
         m_pos += 2;
@@ -168,7 +181,7 @@ public:
     }
     uint32_t U32()
     {
-        if (m_pos + 4 > m_end)
+        if (Remaining() < 4)
             return Fail();
         uint32_t v = (static_cast<uint32_t>(m_data[m_pos]) << 24) |
                      (static_cast<uint32_t>(m_data[m_pos + 1]) << 16) |
@@ -198,18 +211,26 @@ public:
         m_ok = false;
         return r;
     }
+    /// An unterminated SLEB at the end clears Ok(), as an unterminated ULEB does.
     int64_t Sleb()
     {
         int64_t r = 0;
         int shift = 0;
         uint8_t b = 0;
+        bool complete = false;
         while (m_pos < m_end) {
             b = m_data[m_pos++];
             if (shift < 64)
                 r |= static_cast<int64_t>(b & 0x7f) << shift;
             shift += 7;
-            if ((b & 0x80) == 0)
+            if ((b & 0x80) == 0) {
+                complete = true;
                 break;
+            }
+        }
+        if (!complete) {
+            m_ok = false;
+            return r;
         }
         if (shift < 64 && (b & 0x40))
             r |= -(static_cast<int64_t>(1) << shift);
@@ -229,7 +250,7 @@ public:
     /// The next n bytes as a span, consumed. Empty (and !Ok()) if they run past the end.
     std::span<const uint8_t> Bytes(size_t n)
     {
-        if (m_pos + n > m_end) {
+        if (n > Remaining()) {
             m_ok = false;
             m_pos = m_end;
             return {};
@@ -240,13 +261,21 @@ public:
     }
     void Skip(size_t n)
     {
-        if (m_pos + n > m_end) {
+        if (n > Remaining()) {
             m_ok = false;
             m_pos = m_end;
-        } else
+        } else {
             m_pos += n;
+        }
     }
+    /// Clamped: callers seek to offsets built from the file.
     void Seek(size_t p) { m_pos = std::min(p, m_end); }
+    /// Give up on the rest: Ok() is false and the cursor is at its end.
+    void Invalidate()
+    {
+        m_ok = false;
+        m_pos = m_end;
+    }
 
 private:
     uint32_t Fail()
@@ -302,7 +331,29 @@ inline bool IsUnitRef(uint32_t form)
 void ParseRnglist(std::span<const uint8_t> rnglists, uint64_t off, uint32_t cuBase,
                   std::vector<std::pair<uint32_t, uint32_t>>& out);
 
-/// The sections of a big-endian ELF32, by name. False when it is not one.
+/// One ELF32 section header.
+struct ElfSection
+{
+    std::string name; ///< empty when the section-name table is missing or damaged
+    uint32_t type = 0;
+    uint32_t flags = 0;
+    uint32_t address = 0;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    uint32_t link = 0;
+    uint32_t entsize = 0;
+    bool inFile = false;            ///< offset..offset+size lies inside the file
+    std::span<const uint8_t> bytes; ///< that range, when inFile
+};
+
+/// Every section header of an ELF32, in table order (a section's index is its position). False
+/// when the data is not an ELF32, is little-endian and `anyByteOrder` is not set, or its section
+/// header table does not fit the file. Names come from the e_shstrndx table, when that fits.
+bool ReadElfSections(std::span<const uint8_t> data, std::vector<ElfSection>& out,
+                     bool anyByteOrder = false);
+
+/// The sections of a big-endian ELF32 that lie inside the file, by name; the first of a name
+/// wins. False when it is not one.
 bool FindElfSections(std::span<const uint8_t> data,
                      std::unordered_map<std::string, std::span<const uint8_t>>& out);
 

@@ -346,6 +346,50 @@ void Build(const Input& in, const RasterFrameMap& map, const Palette& pal, const
         }
     }
 
+    // --- Pass D2: where each WAIT woke. ---------------------------------------------------------
+    // The record marks the Copper resuming with DMA_EVENT_COPPERWAKE, on the clock WinUAE's
+    // record_copper() logs the WAIT a second time, which is where ENGINE9000 draws its second
+    // mark. Searched for as Pass C does, between the WAIT and the next instruction. The cell
+    // names the WAIT, so hovering and clicking it reach the instruction.
+    if (opt.showCopper && opt.showCopperWakes && haveDma && in.copperEvents) {
+        constexpr uint32_t kCCKPerLine = constants::beam::CCKPerLine;
+        const auto& waitColour = pal.copper[static_cast<size_t>(CopClass::Wait)];
+        for (int e = 0; e < in.copperEventCount; ++e) {
+            const auto& ev = in.copperEvents[e];
+            if (Classify(ev.word1, ev.word2) != CopClass::Wait)
+                continue;
+
+            const uint32_t startL = static_cast<uint32_t>(ev.vpos) * kCCKPerLine + ev.hpos;
+            uint32_t limitL = static_cast<uint32_t>(frameLines) * kCCKPerLine;
+            if (e + 1 < in.copperEventCount) {
+                const auto& nx = in.copperEvents[e + 1];
+                limitL = std::min<uint32_t>(limitL,
+                                            static_cast<uint32_t>(nx.vpos) * kCCKPerLine + nx.hpos);
+            }
+
+            for (uint32_t l = startL + 1; l < limitL; ++l) {
+                const int line = static_cast<int>(l / kCCKPerLine);
+                const int cc = static_cast<int>(l % kCCKPerLine);
+                if (line >= frameLines)
+                    break;
+                if (cc >= out.LineCCAt(line))
+                    continue;
+                const auto* r = slotAt(line, cc);
+                if (!r || !(r->evt & kEvtCopperWake))
+                    continue;
+                const size_t i = idx(line, cc);
+                if (out.cells[i].copperEvent < 0) {
+                    out.cells[i].copperEvent = e;
+                    out.cells[i].copClass = CopClass::Wait;
+                    out.cells[i].copperWake = true;
+                    out.pixels[i] = BlendOver(out.pixels[i], waitColour);
+                    ++out.copperCells;
+                }
+                break;
+            }
+        }
+    }
+
     // --- Pass E: Copper denied the bus. ---------------------------------------------------------
     // The Copper asked for a slot and did not get it. That is the cause of a jittering colour
     // split, and it is invisible everywhere else in the debugger.

@@ -130,9 +130,11 @@ public:
         // Pay the excess off at most half a block per write, so each cut stays small.
         uint32_t skip = m_skipDebt < frames / 2 ? m_skipDebt : frames / 2;
         // A catch-up burst after a stall: the frames past two blocks above the target are audio
-        // whose picture is long gone.
+        // whose picture is long gone. One long field is not a burst - a game switching display
+        // modes ran a 131 ms one, 5,888 frames in a block - and is never cut for its own length:
+        // the host waits out the time it covers before running the next.
         const uint64_t after = uint64_t(queued) + plan.silence + frames - skip;
-        const uint64_t cap = uint64_t(m_target) + 2ull * m_block;
+        const uint64_t cap = uint64_t(m_target) + m_block + (frames > m_block ? frames : m_block);
         if (after > cap) {
             const uint64_t over = after - cap;
             skip += over < frames - skip ? static_cast<uint32_t>(over) : frames - skip;

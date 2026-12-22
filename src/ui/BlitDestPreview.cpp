@@ -60,21 +60,30 @@ void BlitDestPreview::BeginFrame()
 const std::vector<adm::AmigaEmulator::BlitWord>*
 BlitDestPreview::DestWords(const adm::core::BlitRecord& rec)
 {
-    if (rec.destWords && !rec.destWords->empty())
-        return rec.destWords.get();
-    return rec.Channel(3);
+    return BufferOf(rec, 'D').get();
 }
 
-const BlitDestPreview::Entry*
-BlitDestPreview::Acquire(const adm::core::BlitRecord& rec, char channel,
-                         const std::vector<adm::AmigaEmulator::BlitWord>* words)
+const BlitDestPreview::WordBuffer& BlitDestPreview::BufferOf(const adm::core::BlitRecord& rec,
+                                                             char channel)
+{
+    static const WordBuffer kNone;
+    if (channel == 'D' && rec.destWords && !rec.destWords->empty())
+        return rec.destWords;
+    const int idx = channel - 'A';
+    return rec.Channel(idx) ? rec.channelWords[static_cast<size_t>(idx)] : kNone;
+}
+
+const BlitDestPreview::Entry* BlitDestPreview::Acquire(const adm::core::BlitRecord& rec,
+                                                       char channel, const WordBuffer& words)
 {
     if (!words || words->empty())
         return nullptr;
 
-    // Every word buffer is allocated fresh per blit per frame (or recycled only once nothing
-    // holds it), so its address is a sufficient - and free - identity for the cache.
-    const void* key = static_cast<const void*>(words);
+    // The key is the buffer's address, which names a buffer only while it lives: the profiler
+    // hands a buffer nothing else holds to the next frame's blit (the k-th blit gets the same one
+    // every frame), and a freed channel vector's address is the heap's to reuse. The entry holds
+    // its buffer, so neither happens while it is cached.
+    const void* key = static_cast<const void*>(words.get());
     if (auto it = m_cache.find(key); it != m_cache.end()) {
         it->second.lastUsedFrame = m_frame;
         return &it->second;
@@ -110,6 +119,7 @@ BlitDestPreview::Acquire(const adm::core::BlitRecord& rec, char channel,
     entry.baseAddr = img.baseAddr;
     entry.rowStride = img.rowStride;
     entry.lastUsedFrame = m_frame;
+    entry.words = words;
 
     return &m_cache.emplace(key, entry).first->second;
 }
@@ -129,9 +139,11 @@ static ImVec2 FitSize(int w, int h, float maxW, float maxH)
 
 bool BlitDestPreview::Thumbnail(const adm::core::BlitRecord& rec, float maxW, float maxH)
 {
-    const Entry* entry = Acquire(rec, 'D', DestWords(rec));
-    for (int c = 0; !entry && c < 3; ++c)
-        entry = Acquire(rec, static_cast<char>('A' + c), rec.Channel(c));
+    const Entry* entry = Acquire(rec, 'D', BufferOf(rec, 'D'));
+    for (int c = 0; !entry && c < 3; ++c) {
+        const char channel = static_cast<char>('A' + c);
+        entry = Acquire(rec, channel, BufferOf(rec, channel));
+    }
     if (!entry)
         return false;
 
@@ -162,10 +174,10 @@ void BlitDestPreview::DrawChecked(const Entry& entry, const ImVec2& size)
 
 void BlitDestPreview::Detail(const adm::core::BlitRecord& rec, float maxW, float maxH)
 {
-    const auto* dest = DestWords(rec);
+    const WordBuffer& dest = BufferOf(rec, 'D');
     if (const Entry* entry = Acquire(rec, 'D', dest)) {
         DrawChecked(*entry, FitSize(entry->width, entry->height, maxW, maxH));
-        const bool fromRing = dest == rec.destWords.get();
+        const bool fromRing = dest == rec.destWords;
         ImGui::Text("D  %dx%d px  from $%06X  stride %u bytes  (%zu words%s)", entry->width,
                     entry->height, entry->baseAddr, entry->rowStride, dest->size(),
                     fromRing ? "" : ", DMA record");
@@ -184,7 +196,7 @@ void BlitDestPreview::Detail(const adm::core::BlitRecord& rec, float maxW, float
     const float cellW = std::max(96.0f, (maxW - 2.0f * ImGui::GetStyle().ItemSpacing.x) / 3.0f);
     const float cellH = std::max(64.0f, maxH * 0.5f);
     for (int c = 0; c < 3; ++c) {
-        const auto* words = rec.Channel(c);
+        const WordBuffer& words = BufferOf(rec, static_cast<char>('A' + c));
         const Entry* entry = Acquire(rec, static_cast<char>('A' + c), words);
         if (!entry)
             continue;

@@ -7,7 +7,7 @@
 namespace adm::core {
 
 /**
- * @brief ENGINE9000's guest debug registers (core 1.110.0, patches/series/1460).
+ * @brief ENGINE9000's guest debug registers (the fork's od-peekaboo/guestdbg.cpp).
  *
  * A program instrumented for ENGINE9000 talks to its debugger through writes to the ROM at
  * $FC0000 and reads from $B7E900. The core answers the same registers, so such a program runs

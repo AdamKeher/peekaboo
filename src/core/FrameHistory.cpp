@@ -1,6 +1,7 @@
 #include "FrameHistory.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 
@@ -9,19 +10,46 @@
 
 namespace adm::core {
 
-void EncodeDelta(const uint8_t* base, const uint8_t* cur, size_t size, std::vector<uint8_t>& out)
+namespace {
+
+uint64_t Load64(const uint8_t* p)
+{
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+
+// The word-wise run extension below reads a word's first and last differing bytes off the
+// XOR's low and high bits, and stops at the first word with none.
+static_assert(std::endian::native == std::endian::little, "EncodeDelta reads words LSB-first");
+static_assert(FrameHistory::kMinRunGap == 8, "EncodeDelta's run extension is written for 8");
+
+// One pass over the blobs; with `patch`, each run is copied into `base` as it is emitted, so
+// `base` ends equal to `cur` (the bytes between runs already were).
+void Encode(uint8_t* patch, const uint8_t* base, const uint8_t* cur, size_t size,
+            std::vector<uint8_t>& out)
 {
     size_t pos = 0;
     while (pos < size) {
         // Skip the identical stretch. A whole blob is scanned every frame, so this walks
-        // eight bytes at a time before falling back to bytes inside the mismatching word.
+        // 32 bytes at a time, then words, before falling back to bytes inside the
+        // mismatching word.
         size_t runStart = pos;
-        while (runStart + sizeof(uint64_t) <= size) {
-            uint64_t a = 0, b = 0;
-            std::memcpy(&a, base + runStart, sizeof(uint64_t));
-            std::memcpy(&b, cur + runStart, sizeof(uint64_t));
-            if (a != b)
+        while (runStart + 32 <= size) {
+            const uint64_t x = (Load64(base + runStart) ^ Load64(cur + runStart)) |
+                               (Load64(base + runStart + 8) ^ Load64(cur + runStart + 8)) |
+                               (Load64(base + runStart + 16) ^ Load64(cur + runStart + 16)) |
+                               (Load64(base + runStart + 24) ^ Load64(cur + runStart + 24));
+            if (x != 0)
                 break;
+            runStart += 32;
+        }
+        while (runStart + sizeof(uint64_t) <= size) {
+            const uint64_t x = Load64(base + runStart) ^ Load64(cur + runStart);
+            if (x != 0) {
+                runStart += static_cast<size_t>(std::countr_zero(x)) / 8;
+                break;
+            }
             runStart += sizeof(uint64_t);
         }
         while (runStart < size && base[runStart] == cur[runStart])
@@ -29,11 +57,27 @@ void EncodeDelta(const uint8_t* base, const uint8_t* cur, size_t size, std::vect
         if (runStart >= size)
             break;
 
-        // Extend the changed run, absorbing identical gaps too short to be worth a
-        // second run header.
+        // Extend the changed run, absorbing identical gaps too short to be worth a second
+        // run header: it ends where kMinRunGap identical bytes start. A word at a time, `gap`
+        // the identical bytes the run ends with so far: a word with no difference makes it 8,
+        // and so does one whose first differing byte comes too late; otherwise its last
+        // differing byte ends the run so far. The bytes past the last whole word go one by one.
         size_t runEnd = runStart + 1;
         size_t gap = 0;
-        for (size_t i = runStart + 1; i < size; ++i) {
+        size_t i = runStart + 1;
+        bool ended = false;
+        for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+            const uint64_t x = Load64(base + i) ^ Load64(cur + i);
+            if (x == 0 ||
+                gap + static_cast<size_t>(std::countr_zero(x)) / 8 >= FrameHistory::kMinRunGap) {
+                ended = true;
+                break;
+            }
+            const size_t trailing = static_cast<size_t>(std::countl_zero(x)) / 8;
+            runEnd = i + sizeof(uint64_t) - trailing;
+            gap = trailing;
+        }
+        for (; !ended && i < size; ++i) {
             if (base[i] == cur[i]) {
                 if (++gap >= FrameHistory::kMinRunGap)
                     break;
@@ -46,8 +90,23 @@ void EncodeDelta(const uint8_t* base, const uint8_t* cur, size_t size, std::vect
         PutVarint(out, runStart - pos);
         PutVarint(out, runEnd - runStart);
         out.insert(out.end(), cur + runStart, cur + runEnd);
+        if (patch)
+            std::memcpy(patch + runStart, cur + runStart, runEnd - runStart);
         pos = runEnd;
     }
+}
+
+} // namespace
+
+void EncodeDelta(const uint8_t* base, const uint8_t* cur, size_t size, std::vector<uint8_t>& out)
+{
+    Encode(nullptr, base, cur, size, out);
+}
+
+void EncodeDeltaAndAdvance(uint8_t* base, const uint8_t* cur, size_t size,
+                           std::vector<uint8_t>& out)
+{
+    Encode(base, base, cur, size, out);
 }
 
 bool DecodeDelta(const uint8_t* delta, size_t deltaSize, uint8_t* inout, size_t size)
@@ -151,7 +210,9 @@ bool FrameHistory::Record(uint64_t frame, const std::vector<uint8_t>& blob, cons
         m_encodeScratch.clear();
         if (m_encodeScratch.capacity() < blob.size())
             m_encodeScratch.reserve(blob.size());
-        EncodeDelta(m_lastBlob.data(), blob.data(), blob.size(), m_encodeScratch);
+        // m_lastBlob becomes this blob run by run as it is encoded: copying the whole blob
+        // over it afterwards was a second pass over megabytes a frame.
+        EncodeDeltaAndAdvance(m_lastBlob.data(), blob.data(), blob.size(), m_encodeScratch);
         // A frame that changed nearly everything encodes larger than the blob it came
         // from; keep the blob instead and re-anchor the group on it.
         if (m_encodeScratch.size() >= blob.size()) {
@@ -172,7 +233,9 @@ bool FrameHistory::Record(uint64_t frame, const std::vector<uint8_t>& blob, cons
 
     m_bytesUsed += EntryBytes(e);
     m_entries.push_back(std::move(e));
-    m_lastBlob = blob;
+    if (needKeyframe)
+        m_lastBlob = blob; // the encode, when there was one, left it equal to the blob
+
     const auto tEncoded = std::chrono::steady_clock::now();
     EvictToBudget();
 

@@ -22,11 +22,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr uint32_t kVposr = 0x004;
@@ -228,7 +228,7 @@ TEST(PortDeviceRegisters, AnAnalogStickChargesThePotCounters)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     SetDevice(*emu, adm::core::PortDevice::Analog);
     EXPECT_EQ(emu->GetPortDevice(1), adm::core::PortDevice::Analog);
@@ -269,7 +269,7 @@ TEST(PortDeviceRegisters, AnAnalogStickInPort0ChargesPot0dat)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     ASSERT_TRUE(adm::core::PortDeviceAllowed(0, adm::core::PortDevice::Analog));
     auto cfg = adm::core::InputConfig::Defaults();
@@ -335,7 +335,7 @@ TEST(PortDeviceRegisters, TheLightPenLatchesTheBeamWhereItPoints)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     SetDevice(*emu, adm::core::PortDevice::LightPen);
     Poke(*emu, 0x034, 0x0000); // POTGO: see the note on pen #2 in set_lightpen
@@ -376,26 +376,19 @@ TEST(PortDeviceRegisters, TheLightPenLatchesTheBeamWhereItPoints)
     }
 }
 
-TEST(PortDeviceRegisters, ThePenSurvivesOptionChangesAndAFastMouse)
+TEST(PortDeviceRegisters, ThePenSurvivesARePlug)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
-    // A user who runs the mouse fast: the pen pins the speed while it is plugged in, so its
-    // activation step stays the one AmigaEmulator allows for.
-    emu->SetSessionVariable("puae_mouse_speed", "300");
-    for (int i = 0; i < 3; ++i)
-        emu->StepOneFrame(false);
     SetDevice(*emu, adm::core::PortDevice::LightPen);
-    EXPECT_EQ(emu->ResolveCoreVariable("puae_mouse_speed"), "100");
     Poke(*emu, 0x034, 0x0000);
     const int w = static_cast<int>(emu->GetWidth());
     const int h = static_cast<int>(emu->GetHeight());
     const Beam first = PenAt(*emu, w / 3, h / 3);
 
-    // Any option change makes the core re-read them all, and a re-plug reconfigures its input.
-    emu->SetSessionVariable("puae_mouse_speed", "200");
+    // A re-plug, through another device, puts the pen back where it was.
     for (int i = 0; i < 3; ++i)
         emu->StepOneFrame(false);
     EXPECT_EQ(PenAt(*emu, w / 3, h / 3).line, first.line);
@@ -404,17 +397,13 @@ TEST(PortDeviceRegisters, ThePenSurvivesOptionChangesAndAFastMouse)
     const Beam again = PenAt(*emu, w / 3, h / 3);
     EXPECT_EQ(again.line, first.line);
     EXPECT_EQ(again.hpos, first.hpos);
-
-    // Unplugged, the user's speed is back.
-    SetDevice(*emu, adm::core::PortDevice::Default);
-    EXPECT_EQ(emu->ResolveCoreVariable("puae_mouse_speed"), "200");
 }
 
 TEST(PortDeviceRegisters, TheLightPensSwitchIsPotgorBit12)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     Poke(*emu, 0x034, 0x0000); // POTGO: every pot pin an input
     SetDevice(*emu, adm::core::PortDevice::LightPen);
@@ -439,7 +428,7 @@ TEST(PortDeviceRegisters, TheLightgunsTriggerIsPort1Left)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     SetDevice(*emu, adm::core::PortDevice::LightGun);
     for (int i = 0; i < 6; ++i) // the core takes a few frames to rewire the port
@@ -458,14 +447,9 @@ TEST(PortDeviceRegisters, TheLightgunsTriggerIsPort1Left)
         std::printf(" %04X", v[i]);
     }
     std::printf("\n");
-    EXPECT_EQ(v[0] & 0x0303, 0x0300) << "the first pull";
-    // PuAE marks port 1 a mouse port the moment the trigger goes down (retro_mouse_button), and
-    // UAE's per-frame mouse speed limit then mangles the counter wrap as that first pull lets go:
-    // JOY1DAT is left at $87xx, still reading as held, until the second pull lets go. Every
-    // pull after that reads true.
-    EXPECT_EQ(v[1] & 0x0303, 0x0300) << "the core's first-release glitch is gone: update this";
-    EXPECT_EQ(v[2] & 0x0303, 0x0300);
-    for (int i = 3; i < 8; ++i)
+    // Every pull and every release reads true, the first included (PuAE held the first release
+    // as a mouse counter wrap until the second pull let go).
+    for (int i = 0; i < 8; ++i)
         EXPECT_EQ(v[i] & 0x0303, i % 2 == 0 ? 0x0300 : 0x0000) << "pull " << i;
 }
 
@@ -473,7 +457,7 @@ TEST(PortDeviceRegisters, ScheduledPenAndStickWaitForTheirFrame)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     SetDevice(*emu, adm::core::PortDevice::LightPen);
 
     const uint64_t now = emu->GetTotalFrameCount();
@@ -527,7 +511,7 @@ TEST(PortDeviceRegisters, McpVerbsDriveThePenAndTheStick)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     Poke(*emu, 0x034, 0x0000);
     adm::core::McpHost host;
@@ -670,22 +654,17 @@ void DropTheBeam(RecordAndReplay& run)
             r.vposr = r.vhposr = 0;
 }
 
-// The one frame after a state load whose light pen latch is not the recorded one. Core 1.130.0
-// (patch 1670) saves the pen pipeline (the pen as polled, the beam position worked out from it a
-// frame later, the latch), which custom_reset cleared on every restore, so the first replayed
-// frame latches where history did. The second still latches one colour clock late ($AAAF for
-// $AAAE); from the third on every latch matches. Not found: the beam position the second frame
-// latches on is worked out at the end of the first from visible_left_border, which libretro's
-// horizontal centering (update_video_center_horizontal) recomputes after a load - the likely
-// cause, not proven.
-constexpr size_t kPenLatchOffFrame = 1;
+// The one frame after a state load whose light pen latch is not the recorded one: the first
+// (core-api.md F68; on PuAE it was the second). From the second on every latch matches.
+constexpr size_t kPenLatchOffFrame = 0;
 
 constexpr size_t kEveryFrame = static_cast<size_t>(-1);
 
-void ExpectSameFrameByFrame(const RecordAndReplay& run, size_t latchSkip = kEveryFrame)
+void ExpectSameFrameByFrame(const RecordAndReplay& run, size_t latchSkip = kEveryFrame,
+                            size_t from = 0)
 {
     ASSERT_EQ(run.replayed.size(), run.live.size());
-    for (size_t i = 0; i < run.live.size(); ++i) {
+    for (size_t i = from; i < run.live.size(); ++i) {
         PortRegisters replayed = run.replayed[i];
         PortRegisters live = run.live[i];
         if (i == latchSkip) {
@@ -708,7 +687,7 @@ TEST(PortDeviceRegisters, RecordedSticksReplayFrameByFrame)
 {
     auto emu = BootA500();
     if (!emu)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
     QuietMachine(*emu, true);
     auto cfg = adm::core::InputConfig::Defaults();
     cfg.portDevices[1] = adm::core::PortDevice::Analog;
@@ -742,7 +721,9 @@ TEST(PortDeviceRegisters, RecordedSticksReplayFrameByFrame)
         });
 
     DropTheBeam(run);
-    ExpectSameFrameByFrame(run);
+    // From the second frame after the load: the first reads other pot counters and POTGOR
+    // (core-api.md F68).
+    ExpectSameFrameByFrame(run, kEveryFrame, 1);
     // The registers moved frame to frame, or the comparison above proves nothing.
     EXPECT_GE(CountDistinct(run.live, [](const PortRegisters& r) { return r.pot1dat; }), 6u);
     EXPECT_GE(CountDistinct(run.live, [](const PortRegisters& r) { return r.joy0dat; }), 10u);
@@ -757,7 +738,7 @@ TEST(PortDeviceRegisters, RecordedSticksReplayFrameByFrame)
 // The light pen and the lightgun, recorded with each frame and replayed: the pen moves across the
 // picture and its switch or trigger goes up and down. A rewind and replay reads back the same
 // switch (POTGOR bit 12) and trigger (JOY1DAT) frame by frame, and the same latch (VPOSR /
-// VHPOSR) on every frame but the second after the load (kPenLatchOffFrame); the same replay without
+// VHPOSR) on every frame but the first after the load (kPenLatchOffFrame); the same replay without
 // the pen in the recording does not.
 TEST(PortDeviceRegisters, RecordedPenReplaysFrameByFrame)
 {
@@ -765,7 +746,7 @@ TEST(PortDeviceRegisters, RecordedPenReplaysFrameByFrame)
         SCOPED_TRACE(adm::core::PortDeviceName(device));
         auto emu = BootA500();
         if (!emu)
-            GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+            GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
         QuietMachine(*emu, true);
         SetDevice(*emu, device);
         for (int i = 0; i < 6; ++i)

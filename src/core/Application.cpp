@@ -16,6 +16,7 @@
 #include <GLFW/glfw3native.h>
 #endif
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -52,7 +53,6 @@
 #include <zlib.h>
 #include <filesystem>
 
-#include "AmigaScreenMap.h"
 #include "BlitScreenMapper.h"
 
 #include "../ui/ExocetVideoComposer.h"
@@ -70,6 +70,7 @@
 #include "../ui/views/CdTraceView.h"
 #include "../ui/views/ChangeMapView.h"
 #include "../ui/views/ChipChecksView.h"
+#include "../ui/views/CpuWaitsView.h"
 #include "../ui/views/DebuggerDisassemblyView.h"
 #include "../ui/views/DebuggerMemoryView.h"
 #include "../ui/views/DebuggerTrainerView.h"
@@ -113,6 +114,7 @@
 #include "ExocetSession.h"
 #include "HunkDebugInfo.h"
 #include "HunkParser.h"
+#include "JsonRead.h"
 #include "Logger.h"
 #include "MemoryLocks.h"
 #include "MemorySearcher.h"
@@ -167,6 +169,7 @@ Application::Application()
       m_exocetMusicView(std::make_unique<ui::ExocetMusicView>(m_exocet.get())),
       m_blitterMintermView(std::make_unique<ui::BlitterMintermView>(&m_textureManager)),
       m_dmaStatsView(std::make_unique<ui::DmaStatsView>(m_emulatorView->GetEmulator())),
+      m_cpuWaitsView(std::make_unique<ui::CpuWaitsView>(m_emulatorView->GetEmulator())),
       m_chipChecksView(std::make_unique<ui::ChipChecksView>(m_emulatorView->GetEmulator())),
       m_waveformView(std::make_unique<ui::WaveformView>(m_emulatorView->GetEmulator())),
       m_faultInjectionView(std::make_unique<ui::FaultInjectionView>(m_emulatorView->GetEmulator())),
@@ -476,8 +479,21 @@ void Application::OnFrameComplete(uint64_t frame)
 
 void Application::Shutdown()
 {
+    // Teardown, in this order. Everything that owns a thread, a GL object or a pointer into the
+    // machine goes here rather than in ~Application, which runs after main() has destroyed the
+    // GL context and the window:
+    //   1. the servers, so no request comes in from another thread while the rest goes;
+    //   2. the documents, then everything that holds the machine or calls into it: the
+    //      listeners, a scenario recording, the MCP handler and every window;
+    //   3. the machine;
+    //   4. what its runs fed - the logs, the Exocet session, the rip tools - and the textures.
+    // A new window, or anything else that keeps the emulator, goes in step 2.
+
+    // Every server's thread is joined here. GDB's reads the machine and pauses it (Ctrl-C) from
+    // its socket thread, so it stops with the others, not in ~Application after the machine.
     m_httpServer.Stop();
     m_mcpServer.Stop();
+    m_gdbServer.Stop();
     m_dapServer.Stop();
 
     // Tear down the boot block preview emulator + delete its duplicated core file.
@@ -502,49 +518,81 @@ void Application::Shutdown()
     m_documents.clear();
     m_orphanedIdentifiers.clear();
 
-    // Clear shared views
-    m_hexEditorView.reset();
-    m_bitmapView.reset();
-    m_blockMapView.reset();
-    m_ndosView.reset();
-    m_changeMapView.reset();
-    m_validationView.reset();
-    m_bootBlockView.reset();
-    m_aboutView.reset();
-    m_identifyView.reset();
-    m_floppyDiskView.reset();
+    // 2. What holds the machine, while it is still there.
     // Nothing hears about the machine from here on: the listeners are about to go.
     m_machineSubscriptions.clear();
-    m_emulatorView.reset();
-    m_debuggerView.reset();
-    // The emulator goes here - its core unloaded, its audio device closed - as it did when the
-    // emulator window owned it: after the windows that draw it, before the profilers it feeds
-    // and long before the GL context.
-    m_machine.reset();
-    m_memoryMapView.reset();
-    m_blitterMintermView.reset();
-    m_blitterView.reset();
-    m_diskIoView.reset();
-    m_exocetView.reset();
-    m_exocetControlView.reset();
-    m_exocetMemoryView.reset();
-    m_exocetDiskMapView.reset();
-    m_exocetMusicView.reset();
-    m_exocetListen.reset();
-    m_exocet.reset(); // joins a kit command still running
-    m_dmaStatsView.reset();
-    m_chipChecksView.reset();
-    m_waveformView.reset();
-    m_faultInjectionView.reset();
-    m_cdTraceView.reset();
-    m_machineLogs.reset();
-    m_logView.reset();
-    m_advancedFindView.reset();
+    // A recording puts the machine's capture flags back on the way out.
+    m_scenarioRecorder.Abandon();
+    // A profile stream holds the emulator; the activity window holds the handler.
+    m_mcpActivityView.reset();
+    m_mcpHandler.reset();
+    // Every window, in the reverse of the order Application.h declares them, so one that points
+    // into another (the memory map and register windows into the debugger's) goes first. A
+    // Find system files scan still running (Preferences, the setup wizard) calls into the core:
+    // its window waits it out here, against a live emulator. The save states' thumbnails are
+    // GL textures of the window's own.
+    m_panelManager.Clear();
+    m_documentsPanel.reset();
     m_tosecBrowserView.reset();
-    // Ends a tool still running and joins its thread; the jobs only hold their own bytes
-    m_ripTools.reset();
     m_looseAudioPlayers.clear();
     m_ripScanView.reset();
+    m_advancedFindView.reset();
+    m_logView.reset();
+    m_cdTraceView.reset();
+    m_faultInjectionView.reset();
+    m_waveformView.reset();
+    m_chipChecksView.reset();
+    m_cpuWaitsView.reset();
+    m_dmaStatsView.reset();
+    m_blitterMintermView.reset();
+    m_exocetListen.reset();
+    m_exocetMusicView.reset();
+    m_exocetDiskMapView.reset();
+    m_exocetMemoryView.reset();
+    m_exocetControlView.reset();
+    m_exocetView.reset();
+    m_diskIoView.reset();
+    m_amigaKeyboardView.reset();
+    m_saveStatesView.reset();
+    m_registerOpsView.reset();
+    m_blitterView.reset();
+    m_memoryMapView.reset();
+    m_debuggerView.reset();
+    m_emulatorView.reset();
+    m_floppyDrivesView.reset();
+    m_floppyDiskView.reset();
+    m_identifyView.reset();
+    m_onboardingView.reset();
+    m_preferencesView.reset();
+    m_updateView.reset(); // joins an update check still asking
+    m_aboutView.reset();
+    m_bootBlockView.reset();
+    m_validationView.reset();
+    m_changeMapView.reset();
+    m_ndosView.reset();
+    m_blockMapView.reset();
+    m_bitmapView.reset();
+    m_hexEditorView.reset();
+
+    // Nothing that holds the machine outlives it: the windows built on it or handed the
+    // emulator, the recorder, the MCP handler, the listeners, and the servers whose threads call
+    // into it. Moving the machine above any of them trips this in a debug build.
+    assert(!m_emulatorView && !m_debuggerView && !m_memoryMapView && !m_saveStatesView &&
+           !m_amigaKeyboardView && !m_preferencesView && !m_onboardingView && !m_dmaStatsView &&
+           !m_cpuWaitsView && !m_chipChecksView && !m_waveformView && !m_faultInjectionView &&
+           !m_cdTraceView && !m_mcpHandler && !m_scenarioRecorder.IsRecording() &&
+           m_machineSubscriptions.empty() && !m_mcpServer.IsRunning() && !m_gdbServer.IsRunning() &&
+           !m_dapServer.IsRunning());
+
+    // 3. The machine - its core unloaded, its audio device closed - after everything above and
+    // long before the GL context.
+    m_machine.reset();
+
+    // 4. What its runs fed.
+    m_machineLogs.reset();
+    m_exocet.reset(); // joins a kit command still running
+    // Ends a tool still running and joins its thread; the jobs only hold their own bytes
+    m_ripTools.reset();
 
     // Free any remaining textures
     m_textureManager.ReleaseAll();
@@ -904,8 +952,6 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
         ui::BlitOverlaySettings bs;
         const auto& bo = prefs.blitOverlay;
         bs.enabled = bo.enabled;
-        bs.useProvenance = bo.useProvenance;
-        bs.outlineAll = bo.outlineAll;
         bs.opacity = bo.opacity;
         bs.decayFrames = bo.decayFrames;
         m_debuggerView->SetBlitOverlaySettings(bs);
@@ -968,6 +1014,9 @@ void Application::Initialize(ImGuiIO& io, GLFWwindow* window, float scale)
     }
     if (prefs.showDmaStats) {
         m_dmaStatsView->Restore();
+    }
+    if (prefs.showCpuWaitsWindow) {
+        m_cpuWaitsView->Restore();
     }
 
     // Restore user-created panels from last session.
@@ -1246,8 +1295,11 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
     root.entryId = core::DocumentEntryId{};
     doc->hostEntryIds.clear();
     doc->hostEntryIds.emplace(0, core::DocumentEntryId{});
-    doc->packers.pending.clear();
-    const bool identifyPackers = m_ripTools && m_userPrefs.Get().identifyPackers;
+    // Without a usable xfd-native nothing would ever take the files queued for it
+    const bool identifyPackers = m_ripTools && m_xfdUsable && m_userPrefs.Get().identifyPackers;
+    // A file is read only when it is new or changed since the last build (or its packer is
+    // still to be named); the rest is what the last build read
+    core::HostPackerPass pass(doc->packers, m_ripToolsGeneration);
 
     const auto& scan = doc->hostDirectory->GetScan();
     uint32_t nextId = 1;
@@ -1271,19 +1323,29 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
             else if (entry.isSymlink && !entry.symlinkConfined)
                 node.comment = "Symlink target outside document root";
             if (!node.isDir) {
-                std::vector<uint8_t> bytes;
-                std::string error;
-                if (doc->hostDirectory->ReadFilePrefix(entry.id, 4096, bytes, error)) {
-                    const auto type = m_dataTypeManager.Identify(bytes);
-                    node.dataType = type.name;
-                    node.dataTypeGroup = type.group;
+                auto& facts =
+                    pass.Facts(entry.id.value, entry.size,
+                               static_cast<int64_t>(entry.modified.time_since_epoch().count()));
+                if (!facts.typed) {
+                    std::vector<uint8_t> bytes;
+                    std::string error;
+                    if (doc->hostDirectory->ReadFilePrefix(entry.id, 4096, bytes, error)) {
+                        const auto type = m_dataTypeManager.Identify(bytes);
+                        facts.dataType = type.name;
+                        facts.dataTypeGroup = type.group;
+                        facts.typed = true;
+                    }
                 }
+                node.dataType = facts.dataType;
+                node.dataTypeGroup = facts.dataTypeGroup;
                 // xfd-native needs the whole file; a host folder's big files are not crunched
                 // Amiga programs, so they are left alone
                 constexpr uint64_t kMaxPackerFile = 2u * 1024 * 1024;
-                if (identifyPackers && entry.size > 0 && entry.size <= kMaxPackerFile &&
-                    doc->hostDirectory->ReadFile(entry.id, bytes, error))
-                    core::VisitPackerNode(doc->packers, m_ripToolsGeneration, node, bytes);
+                if (identifyPackers && entry.size > 0 && entry.size <= kMaxPackerFile)
+                    pass.VisitPacker(node, facts, [&](std::vector<uint8_t>& bytes) {
+                        std::string error;
+                        return doc->hostDirectory->ReadFile(entry.id, bytes, error);
+                    });
             }
             if (node.isDir && !entry.isSymlink)
                 appendChildren(node, entry.id, number);
@@ -1297,32 +1359,55 @@ void Application::UpdateHostDirectoryDocument(DiskDocument* doc)
     StartPackerJobs(doc);
 }
 
+namespace {
+
+// The emulator whose core can list and extract archives, loading the core first when nothing
+// has yet: the archivers are stateless core exports that need the DLL, not a running machine.
+adm::AmigaEmulator* ArchiveCore(ui::EmulatorView* view)
+{
+    adm::AmigaEmulator* emulator = view ? view->GetEmulator() : nullptr;
+    if (!emulator)
+        return nullptr;
+    if (!emulator->HasArchiveExtraction() && !view->IsCoreLoaded())
+        emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
+    return emulator->HasArchiveExtraction() ? emulator : nullptr;
+}
+
+} // namespace
+
 core::floppy_archive::Extractor Application::ArchiveExtractor()
 {
-    adm::AmigaEmulator* emulator = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    adm::AmigaEmulator* emulator = ArchiveCore(m_emulatorView.get());
     if (!emulator)
         return {};
-    // Extraction is a stateless core export; it needs the DLL, not a running machine.
-    if (!emulator->HasArchiveExtraction() && !m_emulatorView->IsCoreLoaded())
-        emulator->LoadCore(adm::AmigaEmulator::GetDefaultCorePath());
-    if (!emulator->HasArchiveExtraction())
-        return {};
     return
-        [emulator](const std::filesystem::path& archive, const std::filesystem::path& destination) {
-            return emulator->ExtractArchive(archive, destination);
+        [emulator](const std::filesystem::path& archive, const std::filesystem::path& destination,
+                   uintmax_t maxBytes, std::string& error) {
+            return emulator->ExtractArchiveLimited(archive, destination, maxBytes, &error);
         };
+}
+
+core::floppy_archive::Lister Application::ArchiveLister()
+{
+    adm::AmigaEmulator* emulator = ArchiveCore(m_emulatorView.get());
+    if (!emulator)
+        return {};
+    return [emulator](const std::filesystem::path& archive, std::vector<std::string>& paths) {
+        std::vector<pkc::ArchiveFile> files;
+        if (!emulator->ListArchive(archive, files))
+            return false;
+        paths.clear();
+        for (auto& file : files)
+            paths.push_back(std::move(file.path));
+        return true;
+    };
 }
 
 bool Application::SevenZipHoldsFloppy(const std::string& path)
 {
-    const auto file = std::filesystem::u8path(path);
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(file, ec);
-    if (ec || size > core::floppy_archive::kMaxFloppyArchiveBytes)
-        return false;
-    core::floppy_archive::Member member;
-    std::string error;
-    return core::floppy_archive::ExtractFloppy(file, ArchiveExtractor(), member, error);
+    // By its listing: classifying a .7z no longer unpacks it, so a small archive of zeros can't
+    // fill the disk before the document is even opened (December review EMU-05).
+    return core::floppy_archive::HoldsFloppy(std::filesystem::u8path(path), ArchiveLister());
 }
 
 bool Application::LoadAdfImpl(const std::string& pathRef, bool force, bool interactive,
@@ -2935,8 +3020,20 @@ void Application::RunFramePumpIntegrations()
             SyncSourceDebugContext();
             return m_mcpHandler->Handle(name, args);
         });
-        // The events an agent subscribed to.
-        m_mcpHandler->Tick();
+        // The events an agent subscribed to. Outside a tool call nothing else catches what this
+        // throws (DBG-A2): it is logged and shown once per message, and the next frame tries again.
+        try {
+            m_mcpHandler->Tick();
+        } catch (const std::exception& e) {
+            static std::string s_lastTickError;
+            if (s_lastTickError != e.what()) {
+                s_lastTickError = e.what();
+                Logger::Error("MCP: sending the subscribed events failed: {}", e.what());
+                m_errorMessage =
+                    std::string("MCP: sending the subscribed events failed:\n") + e.what();
+                m_showErrorModal = true;
+            }
+        }
     }
 
     // Halt a stop-on-entry launch as soon as its seglist appears.
@@ -3073,7 +3170,10 @@ void Application::RunFrameDrawDocuments()
                 doc->hostDirectory->RequestRefresh();
                 doc->nextHostRefresh = now + std::chrono::seconds(1);
             }
-            if (doc->hostDirectory->ApplyPendingRefresh())
+            // Rebuilt only when a rescan found a change, or once the identify job is done when
+            // the last build left files for later
+            if (doc->hostDirectory->ApplyPendingRefresh() ||
+                (doc->packers.hostRebuildDue && !doc->packers.identifying))
                 UpdateHostDirectoryDocument(doc);
 
             const auto& scan = doc->hostDirectory->GetScan();
@@ -3246,8 +3346,15 @@ void Application::RunFrameDrawSharedViews()
     m_floppyDiskView->Poll();
     m_floppyDiskView->Draw();
     m_floppyDrivesView->Draw();
+    RunFrameRunEmulator();
+}
+
+void Application::RunFrameRunEmulator()
+{
     m_emulatorView->SetRunWhenHidden(m_userPrefs.Get().emulatorRunWhenHidden);
     m_emulatorView->Draw();
+    // Each run replaces the core's list of written tracks, so the guest's floppy writes reach
+    // their documents now or never.
     ProcessDiskWriteEvents();
 }
 
@@ -3292,7 +3399,7 @@ void Application::RunFrameHarvestTelemetry()
         // other consumers re-arm it every frame too, so dropping it on the falling edge costs
         // them a frame at most. Off while turbo runs, like DMA Stats.
         {
-            const bool want = m_blitterView && m_blitterView->IsOpen() &&
+            const bool want = m_blitterView && m_blitterView->IsShown() &&
                               m_blitterView->IsCaptureSources() &&
                               !emu->IsDebugHarvestSuppressed() && emu->HasDmaDebug();
             if (want && emu->GetDebugDma() == 0)
@@ -3312,13 +3419,31 @@ void Application::RunFrameHarvestTelemetry()
         if (emu->GetRunCount() != m_lastDebuggerRun)
             HarvestRunTelemetry(emu);
 
-        // Keep this live while paused: debugger register pokes and display-mask changes can alter
-        // the decoded geometry without running the core.
-        m_debuggerView->SetScrubberOverlayContext(
-            m_debuggerView->GetBitplaneLayout(),
-            core::AmigaScreenMap::Build(emu->GetDisplayGeometry(),
-                                        static_cast<int>(emu->GetWidth()),
-                                        static_cast<int>(emu->GetHeight())));
+        // The Copper overlay switched on while paused: the frame's Copper trace is already
+        // harvested, and it is all that overlay draws, so build it now. Not the beam view: its
+        // DMA layer would come from a record that may not have been armed for this frame.
+        if (std::exchange(m_copperRasterRebuild, false)) {
+            const auto& raster = m_debuggerView->GetRasterSettings();
+            if (raster.copperOverlay && !raster.enabled) {
+                if (m_copperEventScratch.empty())
+                    m_copperEventScratch.resize(adm::AmigaEmulator::kMaxCopperExecEvents);
+                const int n = emu->GetCopperExecEvents(m_copperEventScratch.data(),
+                                                       adm::AmigaEmulator::kMaxCopperExecEvents);
+                const std::vector<adm::AmigaEmulator::CopperExecEvent> copperVec(
+                    m_copperEventScratch.begin(), m_copperEventScratch.begin() + n);
+                // The record only sizes the beam here: this overlay draws no DMA.
+                AmigaEmulator::DmaSlotRecord* dmaPtr = nullptr;
+                int hposCount = 0, vposCount = 0;
+                const bool ok =
+                    emu->HasDmaDebug() &&
+                    (emu->IsPartialFrame() ? emu->GetDmaRecordLive(&dmaPtr, hposCount, vposCount)
+                                           : emu->GetDmaRecord(&dmaPtr, hposCount, vposCount));
+                if (ok && dmaPtr)
+                    m_copperRasterCtl.Update(emu, dmaPtr, hposCount, vposCount, copperVec);
+                else
+                    m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
+            }
+        }
     } else {
         if (m_lastDebuggerRun != UINT64_MAX) {
             m_lastDebuggerRun = UINT64_MAX;
@@ -3338,7 +3463,7 @@ void Application::HarvestRunTelemetry(AmigaEmulator* emu)
     // feature is off — the core reports zero spans and the texture is released. Only for
     // the overlay: a recording that armed the map paints its own (the Exocet video).
     const auto& blitSettings = m_debuggerView->GetBlitOverlaySettings();
-    if (emu->IsBlitterVisEnabled() && blitSettings.enabled && blitSettings.useProvenance)
+    if (emu->IsBlitterVisEnabled() && blitSettings.enabled)
         m_blitOverlay.UpdateProvenance(*emu);
 
     if (m_copperEventScratch.empty())
@@ -3388,12 +3513,15 @@ void Application::HarvestRunTelemetry(AmigaEmulator* emu)
     // of the timeline shows; otherwise the completed previous frame.
     if (emu->HasDmaDebug()) {
         AmigaEmulator::DmaSlotRecord* dmaPtr = nullptr;
-        int hposCount = 0, vposCount = 0;
-        const bool ok = emu->IsPartialFrame() ? emu->GetDmaRecordLive(&dmaPtr, hposCount, vposCount)
-                                              : emu->GetDmaRecord(&dmaPtr, hposCount, vposCount);
+        int hposCount = 0, vposCount = 0, usedLines = 0;
+        const bool ok = emu->IsPartialFrame()
+                            ? emu->GetDmaRecordLive(&dmaPtr, hposCount, vposCount, &usedLines)
+                            : emu->GetDmaRecord(&dmaPtr, hposCount, vposCount, &usedLines);
         if (ok && dmaPtr) {
             m_debuggerView->SetScrubberDmaData(dmaPtr, hposCount, vposCount);
-            m_copperRasterCtl.Update(emu, dmaPtr, hposCount, vposCount, copperVec);
+            // The raster only walks the record for the frame's height: the lines the core
+            // wrote are as far as it need look.
+            m_copperRasterCtl.Update(emu, dmaPtr, hposCount, usedLines, copperVec);
         } else {
             m_copperRasterCtl.Update(emu, nullptr, 0, 0, copperVec);
         }
@@ -3460,6 +3588,7 @@ void Application::RunFrameFinishFrame()
     }
     m_blitterMintermView->Draw();
     m_dmaStatsView->Draw();
+    m_cpuWaitsView->Draw();
     m_chipChecksView->Draw();
     m_waveformView->Draw();
     m_faultInjectionView->Draw();
@@ -3491,6 +3620,12 @@ void Application::RunFrameFinishFrame()
     }
     m_tosecBrowserView->Draw();
 
+    RunFrameDeferredWork();
+    UpdateFocusedWindowTracking();
+}
+
+void Application::RunFrameDeferredWork()
+{
     // Finish deferred document opens queued by the "Run" callback (insert, activate, boot),
     // now that no loop over m_documents is live.
     if (!m_deferredRunDocuments.empty()) {
@@ -3535,12 +3670,10 @@ void Application::RunFrameFinishFrame()
                            }),
             m_orphanedIdentifiers.end());
     }
-
-    UpdateFocusedWindowTracking();
 }
 
-// One phase method per stage of the frame; the phases run in the original order and the
-// fullscreen early-out keeps its place between integration pumping and workspace drawing.
+// One phase method per stage of the frame, run in the original order. Fullscreen draws none of
+// the workspace but still does the frame's work that draws nothing (RunFrameDraw).
 void Application::RunFrame()
 {
     // A file dropped on the window since the last frame is offered to whatever is under the
@@ -3563,7 +3696,15 @@ void Application::RunFrameDraw()
     m_wasFullscreen = fullscreen;
 
     if (fullscreen) {
-        m_emulatorView->Draw();
+        // Only the picture is drawn, but the rest of the frame's work draws nothing and still
+        // happens (APP-08): the guest's floppy writes, an A-B loop's next frame, the audio taps'
+        // flush, memory locks set over MCP, Exocet's jobs, and the documents queued to run or
+        // close (MCP close_document among them).
+        RunFrameRunEmulator();
+        RunFrameHarvestTelemetry();
+        if (core::PrivateFeatures())
+            UpdateExocet();
+        RunFrameDeferredWork();
         return;
     }
 
@@ -3690,11 +3831,14 @@ void Application::WireFrameTimeline()
         return (m_debuggerView && m_debuggerView->IsAnyWindowOpen()) ||
                (m_exocetView && m_exocetView->IsOpen());
     };
-    timelineOps.mcpRunning = [this]() { return m_mcpServer.IsRunning(); };
+    timelineOps.mcpClient = [this]() { return m_mcpServer.HasClient(); };
     timelineOps.anyDriveBridged = [this]() {
         return m_emulatorView && m_emulatorView->AnyDriveBridged();
     };
     m_timeline.Init(std::move(timelineOps), &m_userPrefs);
+    // Playback runs the machine while it is paused, so the run control has to be told its sound
+    // is still one stream. peekaboo-headless has no sound card, so it does not need this.
+    m_machine->Run().isTimelinePlaying = [this]() { return m_timeline.IsPlayingContinuously(); };
 
     // These callbacks reference m_activeDocument at call-time (not capture-time)
 }
@@ -4124,6 +4268,9 @@ void Application::WireDebuggerCallbacks()
         m_blitterView->SetHoverHighlightLRef(lRef);
         SyncMintermToBlit(lRef);
     };
+    // The pinned blit panel's strip: whether the overlay showed that blit's pixels this frame.
+    m_debuggerView->SetScrubberBlitOnScreen(
+        [this](uint32_t blitId) { return m_blitOverlay.IsBlitOnScreen(blitId); });
 
     // Wire blitter row click → sync scrubber, copper, and CPU trace (and the Minterm window)
     m_blitterView->m_onJumpToLRef = [this](uint32_t lRef) {
@@ -4134,6 +4281,7 @@ void Application::WireDebuggerCallbacks()
     // Wire blitter row hover → highlight corresponding blit bar in frame scrubber
     m_blitterView->m_onHoverLRef = [this](uint32_t lRef) {
         m_debuggerView->SetHighlightedBlit(lRef);
+        m_blitOverlay.SetBlitterRowHover(lRef);
     };
 
     // Wire blitter channel-address hyperlink → open the Memory window at that address
@@ -4184,6 +4332,14 @@ void Application::WireDebuggerCallbacks()
     };
     m_diskIoView->m_onJumpToLRef = [this](uint32_t lRef) { m_debuggerView->JumpToLRef(lRef); };
 
+    // Wire CPU Waits: a row shows its instruction in the Disassembly, the gutter sets a
+    // breakpoint on it.
+    m_cpuWaitsView->SetBreakpoints(&m_debuggerView->GetBreakpointsView()->Model());
+    m_cpuWaitsView->m_onJumpToDisasm = [this](uint32_t pc) {
+        if (auto* dis = m_debuggerView->GetDisassemblyView())
+            dis->Reveal(pc);
+    };
+
     SetupExocet();
     SetupRipTools();
 
@@ -4200,8 +4356,7 @@ void Application::WireDebuggerCallbacks()
     // Wire the blit overlay settings through to the core-side map and the overlay itself.
     m_debuggerView->m_onBlitOverlayChanged = [this](const ui::BlitOverlaySettings& s) {
         m_blitOverlay.SetSettings(s);
-        m_userPrefs.SetBlitOverlayPrefs(
-            {s.enabled, s.useProvenance, s.outlineAll, s.opacity, s.decayFrames});
+        m_userPrefs.SetBlitOverlayPrefs({s.enabled, s.opacity, s.decayFrames});
     };
 
     // Wire the same panel's "Capture destination data" toggle through to the core's D-write ring.
@@ -4213,6 +4368,7 @@ void Application::WireDebuggerCallbacks()
     // Wire overlays onto the emulator image (sprites bbox + geometry DIW/DDF + blit dest)
     m_debuggerView->m_onShowCopperRasterChanged = [this](bool show) {
         m_copperRasterCtl.SetEnabled(show);
+        m_copperRasterRebuild = show;
     };
 
     // The raster follows every other window that resolves to a colour clock, and highlights
@@ -4264,6 +4420,7 @@ void Application::WireEmulatorOverlayCallbacks()
     m_emulatorView->SetMouseCaptureBlocker([this]() {
         return m_debuggerView->IsGeometryOverlayVisible() || m_emulatorView->IsMagnifierEnabled() ||
                m_debuggerView->IsRasterOverlayVisible() ||
+               m_debuggerView->GetRasterSettings().copperOverlay ||
                (m_debuggerView->IsBlitOverlayVisible() && ImGui::GetIO().KeyAlt);
     });
 
@@ -4824,7 +4981,8 @@ core::ScenarioResult Application::ApplyScenarioRequest(const core::ScenarioReque
             out.message =
                 "Replayed " + std::to_string(result.framesRun) + " frames from " + req.path;
             if (!scenario.golden.Empty()) {
-                const core::ScenarioComparison cmp = core::CompareToGolden(scenario.golden, result);
+                // Present mode or every frame: the manifest says, as it does for peekaboo_smoke.
+                const core::ScenarioComparison cmp = core::CompareToGolden(scenario, result);
                 out.message += cmp.matched ? " - matched its goldens" : " - " + cmp.summary;
             }
             // Not refused (a scenario whose sticks never moved replays the same either way),
@@ -5586,12 +5744,6 @@ void Application::SyncMintermToBlit(uint32_t ref)
         m_blitterMintermView->SyncToBlit(found->raw.bltcon0, found->raw.bltcon1);
 }
 
-// Applies the debugger panel's blit overlay settings to everything that has to know about them.
-//
-// The core-side provenance map is the expensive half -- roughly 50 MB of tables plus a per-fetch
-// lookup -- so it is armed only when the overlay is both shown and actually using it. Turning it
-// off releases the overlay's own frame-sized buffers too; the geometry boxes need neither.
-
 void Application::DrawErrorModal()
 {
     if (m_showErrorModal) {
@@ -5701,7 +5853,17 @@ bool Application::SaveAdf()
         return SaveAdfAs();
     }
 
-    // An .adz is written back the way it was read: the image, gzip-compressed.
+    // An executable's volume is the bootable disk built around it, not the file: a Save would
+    // write that disk over the program. Ahead of the .adz branch, which a gzipped executable
+    // would take too.
+    if (!doc->loadedExecutablePath.empty()) {
+        Logger::Info("Executable-backed document: redirecting to Save As ADF...");
+        return SaveAdfAs();
+    }
+
+    // An .adz is written back the way it was read: the image, gzip-compressed. It goes to a
+    // temporary file first and replaces the .adz only once all of it is written and closed, so
+    // a failed write leaves the user's file as it was.
     if (!doc->loadedAdzPath.empty()) {
         std::vector<uint8_t> packed;
         std::string error;
@@ -5711,16 +5873,31 @@ bool Application::SaveAdf()
             m_showErrorModal = true;
             return false;
         }
-        std::ofstream out(std::filesystem::u8path(doc->loadedAdzPath),
-                          std::ios::binary | std::ios::trunc);
-        if (!out || !out.write(reinterpret_cast<const char*>(packed.data()),
-                               static_cast<std::streamsize>(packed.size()))) {
-            Logger::Error("Failed to write '{}'", doc->loadedAdzPath);
+        const std::filesystem::path target = std::filesystem::u8path(doc->loadedAdzPath);
+        std::filesystem::path temporary = target;
+        temporary += ".tmp";
+        bool written = false;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(reinterpret_cast<const char*>(packed.data()),
+                          static_cast<std::streamsize>(packed.size()));
+                out.close();
+                written = !out.fail();
+            }
+        }
+        std::error_code ec;
+        if (written)
+            std::filesystem::rename(temporary, target, ec);
+        if (!written || ec) {
+            std::error_code removeError;
+            std::filesystem::remove(temporary, removeError);
+            Logger::Error("Failed to write '{}'{}", doc->loadedAdzPath,
+                          ec ? ": " + ec.message() : std::string());
             m_errorMessage = "Failed to write the compressed disk image.";
             m_showErrorModal = true;
             return false;
         }
-        out.close();
         Logger::Info("Saved {} (gzip, {} bytes)", doc->loadedAdzPath, packed.size());
         doc->volume.ClearModifiedState();
         auto info = doc->volume.GetDiskInfo();
@@ -5731,12 +5908,6 @@ bool Application::SaveAdf()
     // If loaded from a remote URL, there is no local path to save to
     if (!doc->loadedFromUrl.empty()) {
         Logger::Info("Peekaboo: file loaded from URL, save not possible — redirecting to Save As");
-        return SaveAdfAs();
-    }
-
-    // If loaded from an Amiga executable, there is no disk file to save to
-    if (!doc->loadedExecutablePath.empty()) {
-        Logger::Info("Executable-backed document: redirecting to Save As ADF...");
         return SaveAdfAs();
     }
 
@@ -6445,7 +6616,7 @@ void Application::RunAdf()
 
     if (!m_emulatorView->PowerOn()) {
         m_errorMessage = "Failed to start the emulator.\nCheck: "
-                         "./emulation/puae_libretro.dylib (or .dll) exists.";
+                         "./emulation/peekaboo_core.dll (.dylib, .so) exists.";
         m_showErrorModal = true;
         return;
     }
@@ -6829,6 +7000,12 @@ core::PeekSession Application::BuildPeekSession()
 
 DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
 {
+    // The next new document's id follows the restored ones. SessionSerializer::Read has made the
+    // ids unique and below 0xFFFFFFFF (APP-09); saturating keeps the next id off 0 regardless.
+    const auto claimId = [this](uint32_t id) {
+        if (id >= m_nextDocId)
+            m_nextDocId = id == std::numeric_limits<uint32_t>::max() ? id : id + 1;
+    };
     uint32_t targetDockId = 0;
     if (ImGui::DockBuilderGetNode(kDocumentsPanelDockId) != nullptr)
         targetDockId = kDocumentsPanelDockId;
@@ -6842,12 +7019,15 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
         doc->fileListView->SetTargetDockId(targetDockId);
     if (pd.windowState.is_object() && pd.windowState.contains("width") &&
         pd.windowState.contains("height")) {
+        // doc.json is outside data (APP-01): a wrongly typed field reads as 0, so a placement
+        // with no usable size is dropped instead of value() throwing out of the restore.
+        const auto& ws = pd.windowState;
         ui::FileListView::WindowPlacement placement;
-        placement.x = pd.windowState.value("x", 0.0f);
-        placement.y = pd.windowState.value("y", 0.0f);
-        placement.width = pd.windowState.value("width", 0.0f);
-        placement.height = pd.windowState.value("height", 0.0f);
-        placement.dockId = pd.windowState.value("dockId", 0u);
+        placement.x = core::jsonread::ReadOr(ws, "x", 0.0f);
+        placement.y = core::jsonread::ReadOr(ws, "y", 0.0f);
+        placement.width = core::jsonread::ReadOr(ws, "width", 0.0f);
+        placement.height = core::jsonread::ReadOr(ws, "height", 0.0f);
+        placement.dockId = core::jsonread::ReadOr(ws, "dockId", 0u);
         placement.valid = placement.width > 0.0f && placement.height > 0.0f;
         if (placement.valid) {
             doc->fileListView->SetWindowPlacement(placement);
@@ -7019,8 +7199,7 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
         });
         m_documents.push_back(std::move(doc));
         UpdateHostDirectoryDocument(docPtr);
-        if (pd.id >= m_nextDocId)
-            m_nextDocId = pd.id + 1;
+        claimId(pd.id);
         return docPtr;
     }
 
@@ -7041,8 +7220,7 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
             SelectDocumentPartition(restored, pd.partition);
         restored->volume.SetWriteProtected(pd.writeProtected || !restored->loadedHdzPath.empty());
         ApplyDocumentWriteProtection(restored);
-        if (pd.id >= m_nextDocId)
-            m_nextDocId = pd.id + 1;
+        claimId(pd.id);
         return restored;
     }
 
@@ -7086,8 +7264,7 @@ DiskDocument* Application::CreateDocumentFromPeek(const core::PeekDocument& pd)
     m_documents.push_back(std::move(doc));
     UpdateDocumentViews(docPtr);
 
-    if (pd.id >= m_nextDocId)
-        m_nextDocId = pd.id + 1;
+    claimId(pd.id);
     return docPtr;
 }
 
@@ -7316,7 +7493,20 @@ bool Application::RestorePeekSession(core::PeekSession& session)
         m_emulatorView->Open();
 
         bool snapshotRestored = false;
-        if (session.snapshotPresent && !session.snapshot.empty()) {
+        // A session PuAE saved: its snapshot (and the frame history recorded against it) is
+        // no state the WinUAE core can load. Say so, and boot the disk fresh.
+        const auto* running = m_emulatorView->GetEmulator();
+        const bool puaeSnapshot = session.snapshotPresent && core::IsPuaeState(session.snapshot) &&
+                                  running && !core::IsPuaeCoreVersion(running->GetCoreVersion());
+        if (puaeSnapshot) {
+            Logger::Warn("Session restore: the snapshot is PuAE's; booting fresh");
+            m_errorMessage =
+                std::string("This session's machine state was saved by PuAE, the emulator core "
+                            "Peekaboo used before WinUAE: the WinUAE core can't load it") +
+                (session.frameHistoryPresent ? ", or the frame history recorded with it" : "") +
+                ". The disk was booted fresh instead.";
+            m_showErrorModal = true;
+        } else if (session.snapshotPresent && !session.snapshot.empty()) {
             // PUAE builds the UAE machine lazily: retro_load_game does not run the CPU, and
             // the debugger / save-state machinery only come up once a frame has executed.
             // Run a couple of warm-up frames so retro_unserialize (and the breakpoint debug
@@ -7381,15 +7571,17 @@ bool Application::RestorePeekSession(core::PeekSession& session)
     if (vs.is_object()) {
         if (vs.contains("imguiLayout") && vs["imguiLayout"].is_string())
             m_workspaceLayout.SetPendingLayout(vs["imguiLayout"].get<std::string>());
-        if (vs.contains("disasmAddress")) {
+        // view_state.json is outside data (APP-01): a wrongly typed address is skipped.
+        uint32_t address = 0;
+        if (core::jsonread::ReadIf(vs, "disasmAddress", address)) {
             if (auto* dis = m_debuggerView->GetDisassemblyView())
-                dis->GoToAddress(vs.value("disasmAddress", 0u));
+                dis->GoToAddress(address);
         }
-        if (vs.contains("memoryAddress")) {
+        if (core::jsonread::ReadIf(vs, "memoryAddress", address)) {
             if (auto* mem = m_debuggerView->GetMemoryView())
                 // focus=false: restore the saved position without yanking window focus to the
                 // Memory view, so the layout's active window (imguiLayout) stays focused.
-                mem->GoToAddress(vs.value("memoryAddress", 0u), /*focus=*/false);
+                mem->GoToAddress(address, /*focus=*/false);
         }
     }
 
@@ -7510,16 +7702,25 @@ void Application::OpenSession()
 
 void Application::OpenSessionFromPath(const std::string& path)
 {
-    core::PeekSession session;
-    std::string err;
-    if (!core::SessionSerializer::Read(path, session, err)) {
-        Logger::Error("Failed to open session: {}", err);
-        m_errorMessage = "Failed to open session:\n" + err;
+    // The restore's backstop (DBG-A2): a .peek is outside data, and anything its readers still
+    // throw is an error for the user, not std::terminate. What the restore did before the throw
+    // stays done (it may already have closed the documents that were open).
+    try {
+        core::PeekSession session;
+        std::string err;
+        if (!core::SessionSerializer::Read(path, session, err)) {
+            Logger::Error("Failed to open session: {}", err);
+            m_errorMessage = "Failed to open session:\n" + err;
+            m_showErrorModal = true;
+            return;
+        }
+        RestorePeekSession(session);
+    } catch (const std::exception& e) {
+        Logger::Error("Failed to restore session {}: {}", path, e.what());
+        m_errorMessage = std::string("Failed to restore the session:\n") + e.what();
         m_showErrorModal = true;
         return;
     }
-
-    RestorePeekSession(session);
     m_currentSessionPath = path; // subsequent "Save Session" overwrites this file
     m_userPrefs.AddRecentFile(path);
 }
@@ -8478,6 +8679,8 @@ std::vector<ui::WindowState> Application::GetWindowStates()
          ICON_FA_CALCULATOR, "Blitter Minterm"},
         {"DMA Stats", m_dmaStatsView->GetOpenStatePtr(), false, "Debugger", ICON_FA_CHART_COLUMN,
          "DMA Stats##dma_stats"},
+        {"CPU Waits", m_cpuWaitsView->GetOpenStatePtr(), false, "Debugger", ICON_FA_HOURGLASS_HALF,
+         "CPU Waits##cpu_waits"},
         {"Chipset Checks", m_chipChecksView->GetOpenStatePtr(), false, "Debugger",
          ICON_FA_TRIANGLE_EXCLAMATION, "Chipset Checks"},
         {"Waveform", m_waveformView->GetOpenStatePtr(), false, "Debugger", ICON_FA_CLOCK,
@@ -8749,7 +8952,8 @@ void Application::RenderToolbar(float dpi_scale)
     // File Group
     if (ImGui::Button(ICON_FA_FOLDER_OPEN "##Open", btnSize)) {
         nfdchar_t* outPath;
-        if (core::NfdOpenDialog(&outPath, nullptr, 0, nullptr) == NFD_OKAY) {
+        if (core::NfdOpenDialog(&outPath, core::kOpenDocumentFilters,
+                                core::kOpenDocumentFilterCount, nullptr) == NFD_OKAY) {
             LoadAdf(outPath);
             NFD_FreePath(outPath);
         }
@@ -9055,7 +9259,7 @@ void Application::SetCoreVerboseLog(bool enabled)
 {
     m_userPrefs.SetCoreVerboseLog(enabled);
     AmigaEmulator::SetCoreLogVerbose(enabled);
-    // Worth a line of its own: the core log arrives unprefixed apart from "PuAE:", and
+    // Worth a line of its own: the core log arrives unprefixed apart from "Core:", and
     // without this it is not obvious where the sudden traffic came from - or why it stopped.
     Logger::Info("Core log output {}", enabled ? "enabled" : "disabled");
 }

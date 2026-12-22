@@ -100,11 +100,15 @@ public:
     // Warm boot. False when the emulator had to fall back to a cold restart, which keeps DF0's
     // disk alone: the other drives are the caller's to refill. A new machine either way.
     bool Reset();
+    // What the last OnNewMachine was about: the core image it is in, and whether that image was
+    // made since the machine before.
+    const NewMachine& LastNewMachine() const { return m_lastNewMachine; }
 
     // --- The host's frame -----------------------------------------------------------------
     // At the start of every host frame, before Step(), whatever is drawn: the run control's
-    // own start-of-frame work, and the breakpoints' (log-mode hits collected, entries set in a
-    // machine that has just started, the list re-read when something changed it).
+    // own start-of-frame work, a new machine told if the emulator made a core image no Boot or
+    // Reset here did, and the breakpoints' (log-mode hits collected, entries set in a machine
+    // that has just started, the list re-read when something changed it).
     void BeginHostFrame();
     // Advances a running, unpaused machine by one host frame's worth of emulated frames and
     // pauses it if a break fired or a run-until-frame target was reached. True if it ran.
@@ -174,6 +178,9 @@ private:
     adm::core::Catches m_catches;
     EmulatorStateStore m_states;
     std::function<std::string()> m_documentPath;
+    NewMachine m_lastNewMachine;
+    // The core image the last OnNewMachine was sent for.
+    uint64_t m_notifiedCoreImage = 0;
 };
 
 // Fills the execution-control, breakpoint and saved-state hooks that the console's ArHost and

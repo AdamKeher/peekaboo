@@ -112,6 +112,9 @@ private:
     // Set when a c/s/vCont reply handed control back, cleared by the stop reply that answers it.
     // Guards against emitting a stop reply GDB never asked for, which desynchronises the session.
     std::atomic<bool> m_targetResumed{false};
+    // GDB's Ctrl-C, set by the socket thread and acted on by Pump(): pausing writes the paused
+    // flag, calls the core and the window, all the main thread's.
+    std::atomic<bool> m_interruptRequested{false};
     int m_port = kDefaultPort;
 
     mutable std::mutex m_errorMutex;

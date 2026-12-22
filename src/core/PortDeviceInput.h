@@ -75,6 +75,28 @@ int16_t LightgunAxisForPen(double fraction, int size, int lead = 0);
 // A stick's deflection, -1 .. 1 (clamped), as libretro's analog value.
 int16_t AnalogAxisFromUnit(double v);
 
+// PuAE's analog joystick deadzone (libretro-mapper.c: the left stick of an analog port, through
+// adjust_analog_deadzone), for a core that takes the stick as it is (the WinUAE fork). `x`, `y`
+// are libretro's values, `deadzonePercent` puae_analogmouse_deadzone. PuAE sends an axis only
+// when the stick is out of the deadzone (by its length) and the axis isn't 0: `sendX` / `sendY`
+// say which, and the pots keep their count otherwise.
+struct AnalogPots
+{
+    bool sendX = false, sendY = false;
+    int x = 0, y = 0;
+};
+AnalogPots PuaeAnalogDeadzone(int x, int y, int deadzonePercent);
+
+// PuAE's analog stick mouse (libretro-mapper.c, process_analogmouse): what one stick adds to
+// the mouse in a frame at puae_analogmouse_speed `speed` (the option's 0.1 .. 3.0 as PuAE reads
+// it), with PuAE's deadzone. `remainder` is the stick's sub-pixel motion, x then y, carried from
+// frame to frame as PuAE carries it.
+struct MouseStep
+{
+    int dx = 0, dy = 0;
+};
+MouseStep PuaeAnalogMouse(int x, int y, int deadzonePercent, float speed, float remainder[2]);
+
 // ---- MCP -----------------------------------------------------------------------------------
 
 // set_lightpen's arguments, port in Amiga numbering. x / y / trigger left unset keep what the

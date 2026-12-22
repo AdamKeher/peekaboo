@@ -33,6 +33,10 @@ enum class HostMountSource {
     TransientDocument
 };
 enum class EmulatorBootIntent { Default, Floppy, Directory };
+// The boot priority a launch that boots from a directory (WHDLoad, the host-executable launch,
+// a hard file document) gives its boot volume: above DF0's 5, so a floppy the host puts back
+// in DF0 after the launch's configure doesn't boot ahead of it (F32).
+inline constexpr int kDirectoryBootPriority = 6;
 enum class HostMountRuntimeState {
     Disabled,
     Configured,

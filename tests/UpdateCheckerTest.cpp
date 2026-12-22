@@ -43,6 +43,19 @@ TEST(UpdateCheckerTest, RejectsAnswersWithoutAVersionTag)
     EXPECT_FALSE(UpdateChecker::ParseLatestRelease(R"({"tag_name":"nightly"})", latest, error));
 }
 
+// EMU-06: value() threw on these, on the update check's worker thread (std::terminate)
+TEST(UpdateCheckerTest, RejectsATagThatIsNotAString)
+{
+    UpdateChecker::LatestRelease latest;
+    std::string error;
+    EXPECT_FALSE(UpdateChecker::ParseLatestRelease(R"({"tag_name":1})", latest, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(UpdateChecker::ParseLatestRelease(R"({"tag_name":null})", latest, error));
+    ASSERT_TRUE(
+        UpdateChecker::ParseLatestRelease(R"({"tag_name":"v1.0.0","html_url":7})", latest, error));
+    EXPECT_EQ(latest.url, "https://github.com/AdamKeher/peekaboo/releases/latest");
+}
+
 TEST(UpdateCheckerTest, ParsedReleaseWithoutPageFallsBackToLatest)
 {
     UpdateChecker::LatestRelease latest;

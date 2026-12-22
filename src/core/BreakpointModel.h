@@ -52,8 +52,8 @@ public:
     static constexpr const char* kOriginGdb = "GDB";
     static constexpr const char* kOriginDap = "DAP";
     // Record (or clear) the origin of the PC breakpoint at `address`. Kept beside the entry
-    // list rather than inside it because RefreshFromCore rebuilds plain PC entries from UAE's
-    // "fl" output, which cannot round-trip anything host-side.
+    // list rather than inside it, by address, because a node RefreshFromCore adopts from the
+    // core's list carries nothing host-side.
     void SetBreakpointOrigin(uint32_t address, const std::string& origin);
     void ClearBreakpointOrigin(uint32_t address);
     [[nodiscard]] std::string GetBreakpointOrigin(uint32_t address) const;
@@ -114,17 +114,31 @@ public:
         bool oneShot = false;           // remove the breakpoint after it first fires (host-side)
         int bpSlot = -1;   // UAE bpnode index for the PC head node (explicit-node only)
         int condSlot = -1; // UAE bpnode index for the chained condition node
+        // The core's stop condition (PKC_COND_PC / PKC_COND_MEMORY) that is this entry's node or
+        // watch slot; 0 while it has none (disabled, or no machine).
+        uint32_t stopId = 0;
+        // The core image stopId was given in (AmigaEmulator::GetCoreImageGeneration): in any
+        // other the id names some other stop, or none.
+        uint64_t stopImage = 0;
+
+        // A user's entry that a console command keeps track of names it here ("TRAIN"), so the
+        // command finds its own again by more than a slot some other watch may hold since.
+        std::string tag;
+        // A stop a feature holds for itself (GetOwnedStops): who, and the handle it holds it by.
+        // Empty and 0 for every entry of the user's.
+        std::string owner;
+        int handle = 0;
 
         // True when this PC breakpoint carries host-side metadata (condition / ignore-count /
-        // one-shot) and must be carried across refreshes rather than reparsed from "fl".
+        // one-shot), which a node adopted from the console does not.
         bool hasHostMeta() const
         {
             return type == "PC" && (condEnabled || ignoreCount > 0 || oneShot);
         }
-        // Every PC breakpoint lives in a bpnode slot of its own, set with "fo <slot> PC ==
-        // <addr>" and cleared with "fr <slot>" (core 1.103.0 - before it "fr" did nothing). UAE's
+        // Every PC breakpoint lives in a bpnode slot of its own, a PKC_COND_PC condition (the
+        // PuAE adapter writes "fo <slot> PC == <addr>" and clears it with "fr <slot>"). UAE's
         // "f <addr>" is a toggle that removes the first enabled node of ANY kind holding that
-        // value, takes the lowest free slot, and zeroes trace_mode; it is no longer used.
+        // value, takes the lowest free slot, and zeroes trace_mode; it is not used.
         bool needsExplicitNode() const { return type == "PC"; }
     };
 
@@ -150,6 +164,9 @@ public:
         uint64_t hitCount = 0; // value of the entry's hit counter when this hit was recorded
     };
 
+    // The user's entries: whatever the windows, the console, MCP, GDB, DAP or a session set. Not
+    // the stops a feature holds for itself (GetOwnedStops). Everything below that takes an
+    // address, a slot or a row works on these alone.
     const std::vector<BreakpointEntry>& GetEntries() const { return m_entries; }
 
     // For whoever keeps a selection over the entries (the Breakpoints window's table): the
@@ -210,12 +227,16 @@ public:
                          const std::string& source = "CPU");
     // AR console API: add a smart PC breakpoint with an optional register condition, ignore-count
     // and/or one-shot flag. condReg/condOper are UAE tokens (e.g. "D0", "=="); pass condEnabled
-    // false to omit the condition. Returns false if a PC entry already exists at the address.
+    // false to omit the condition. Returns false if a PC entry already exists at the address, or
+    // if condOper is not one of == != < <= > >= (empty is ==; LastAddError says so).
     bool AddSmartBreakpointAt(uint32_t address, bool condEnabled, const std::string& condReg,
                               const std::string& condOper, uint32_t condValue, uint32_t condMask,
                               int ignoreCount, bool oneShot);
     bool RemoveEntryAt(uint32_t address, const std::string& type);
     void ClearAllByType(const std::string& type); // "" clears everything
+    // MDA: every watchpoint of the user's, whatever its access - Exec, R+X, W+X and R+W+X as
+    // well as Read, Write and R+W. The PC breakpoints and a feature's own stops stay.
+    void ClearAllWatchpoints();
 
     // ---- Full watchpoint API (MCP add_watchpoint / list_watchpoints) ----
     // Add a watchpoint with an arbitrary range, access set (read/write/execute), access
@@ -255,6 +276,27 @@ public:
     // removes a one-shot, whether or not any window is open.
     void OnDebugBreak();
 
+    // ---- Stops a feature holds for itself ----
+    // A catch's breakpoint on exec's Alert() or AddTask() and its ThisTask watch, the
+    // stop-on-entry trap on cli_Module: stops the debugger sets for its own ends. They are kept
+    // apart from the user's entries (GetEntries): no list, window or session file shows them,
+    // and removal by address or slot, BD, BDA, MDA, clear-all and a session load never touch
+    // them. A breakpoint or watchpoint of the user's at the same address is a stop of its own
+    // beside one, not a duplicate. They are re-injected and set again with the user's entries.
+    // The owner holds each by the handle the add returned - 0 when it was refused, LastAddError()
+    // saying why - and removes it by that handle alone.
+    int AddOwnedBreakpoint(uint32_t address, const std::string& owner);
+    int AddOwnedWatchpoint(const WatchpointSpec& spec, const std::string& owner,
+                           std::string& outError);
+    bool RemoveOwnedStop(int handle);
+    const std::vector<BreakpointEntry>& GetOwnedStops() const { return m_owned; }
+    // Whether a stop is the user's too, for a feature's filter that would otherwise resume it:
+    // an enabled breakpoint of theirs at the PC, or an enabled watchpoint of theirs (not a
+    // log-mode one, nor one told to ignore the address) whose range and access kind cover the
+    // access (rwi: bit0 read, bit1 write, bit2 fetch; 0 means unknown, so any kind).
+    bool UserBreakpointAt(uint32_t pc) const { return IsBreakpointEnabledAt(pc); }
+    bool UserWatchCovers(uint32_t addr, int size, int rwi) const;
+
     // Break-on-CPU-exception (EB): the armed mask is a bitmask of 68k vector numbers (0..63).
     // SetExceptionMask arms the core (if running) and stores the mask for the UI + session.
     void SetExceptionMask(uint64_t mask);
@@ -293,6 +335,17 @@ public:
     // loaded, so its breakpoint nodes survive — but the CPU re-init clears SPCFLAG_BRK/trace_mode
     // so they stop firing. Re-arm the debug trace; the nodes themselves are still there.
     void NotifyEmulatorReset();
+    // In a new core image (AmigaEmulator::GetCoreImageGeneration moved): forgets every stop id
+    // the old one gave, and once the new machine is built (its first frame) sets everything here
+    // again. True while a new image is being handled. Tick calls it each host frame; the machine
+    // calls it at each frame's end as well, so a catch-up batch is not run without the stops.
+    bool RearmOnNewCoreImage();
+
+    // The machine's core can't stop at an address or an access (a native core without
+    // PKC_COND_PC / PKC_COND_MEMORY): an entry added would never be armed, so adding is refused.
+    bool CoreLacksStops() const;
+    // Why the last add was refused, said for a person; empty after one that wasn't.
+    const std::string& LastAddError() const { return m_lastAddError; }
 
 private:
     // A machine to set breakpoints in, and its emulator.
@@ -310,24 +363,27 @@ private:
     using DisabledKey = std::pair<std::string, std::string>;
 
     void RefreshFromCore();
-    // Allocate slots for a fully-built entry, push it to the core (if running) and cache
-    // it. False if no memwatch/bpnode slot is free or the core rejected the command.
-    bool InsertEntry(BreakpointEntry entry);
-    bool RunCoreCommand(const std::string& uaeCmd);
-    // A PC breakpoint is "fo <slot> PC == <addr>" / "fr <slot>". Watchpoints use UAE's memwatch
-    // "w <slot> <addr> <size> <flags>" to add and "w <slot>" to remove.
-    std::string BuildAddCommand(const BreakpointEntry& e) const;
-    std::string BuildRemoveCommand(const BreakpointEntry& e) const;
+    // Allocate slots for a fully-built entry, push it to the core (if running) and cache it in
+    // `table` (m_entries, or m_owned for a feature's own). False if no memwatch/bpnode slot is
+    // free or the core rejected the command.
+    bool InsertEntry(BreakpointEntry entry) { return InsertEntryInto(m_entries, std::move(entry)); }
+    bool InsertEntryInto(std::vector<BreakpointEntry>& table, BreakpointEntry entry);
+    // Whether any entry, the user's or a feature's, is enabled (and so wants the trace armed).
+    bool AnyEnabled() const;
+    // Removes every user entry `pick` chooses, from the core too (ClearAllByType's work).
+    void ClearEntriesWhere(const std::function<bool(const BreakpointEntry&)>& pick);
     // Lowest memwatch slot (0..MEMWATCH_TOTAL-1) not used by an existing watchpoint entry.
     int AllocateWatchpointSlot() const;
     // Highest free bpnode index (BREAKPOINT_TOTAL-1 .. 0) not used by an existing PC
     // breakpoint, excluding any indices in `exclude`.
     int AllocateBreakpointSlot(const std::set<int>& exclude = {}) const;
-    // Run the core command(s) to add/remove an entry. A conditional PC breakpoint needs two
-    // bpnode commands; any other PC breakpoint and a watchpoint need one. Returns true on
-    // success (or when the emulator is not running, treated as deferred success).
-    bool IssueAdd(const BreakpointEntry& e);
-    bool IssueRemove(const BreakpointEntry& e);
+    // Add or remove an entry's stop condition in the core (core-api.md F19): a PC breakpoint is
+    // a node, with a second for a register condition; a watchpoint is a watch slot. The add
+    // asks for the slots the entry holds and takes the core's choice when one is in use (the
+    // console set something there); it records the condition's id and slots in the entry.
+    // False when no machine is running or the core refused.
+    bool IssueAdd(BreakpointEntry& e);
+    bool IssueRemove(BreakpointEntry& e);
     void ReinjectionToCore();
 
     // Index of an entry in m_entries by memwatch slot, or -1.
@@ -342,11 +398,23 @@ private:
 
     bool m_needsRefresh = false;
     bool m_wasRunning = false; // used to detect emulator restart for breakpoint re-injection
+    // The core image everything here was last set in (AmigaEmulator::GetCoreImageGeneration).
+    // A new image holds none of it and numbers its stops from 1 again: each stop is set again
+    // there, under the id it gives (RearmOnNewCoreImage).
+    uint64_t m_coreImageGeneration = 0;
+    // Anything the core is to hold: an entry, a feature's own stop, an exception, beam or disk
+    // break.
+    bool HasAnythingToArm() const;
 
-    // m_entries is rebuilt from "fl" output on each refresh.
-    // Enabled entries come from the core; disabled entries come from m_disabledEntries.
+    // The entries. RefreshFromCore checks each enabled PC breakpoint against the core's list of
+    // stop conditions, sets a lost one again and adopts a node the console made. Disabled entries
+    // are not in the core; m_disabledEntries keys them.
     std::vector<BreakpointEntry> m_entries;
     std::set<DisabledKey> m_disabledEntries; // removed from core but cached here
+    // The stops features hold for themselves (AddOwnedBreakpoint / AddOwnedWatchpoint): always
+    // enabled, never the user's. Slots are allocated, and the core's list read, across both.
+    std::vector<BreakpointEntry> m_owned;
+    int m_nextOwnedHandle = 1;
 
     // Break-on-exception / break-on-beam state (mirrors the core; persisted in the session).
     uint64_t m_exceptionMask = 0;
@@ -356,10 +424,11 @@ private:
 
     // Hit tracking
     // Origin per PC breakpoint address ("GDB"); absent means the user set it here. Survives
-    // RefreshFromCore, which rebuilds the entry list from UAE and knows nothing host-side.
+    // RefreshFromCore, whose adopted nodes know nothing host-side.
     std::map<std::string, std::string> m_origins;
     std::map<std::string, uint64_t> m_hitCounts; // key: Normalized address (8-digit hex)
     std::map<std::string, HitInfo> m_lastHit;    // key: Normalized address (8-digit hex)
+    std::string m_lastAddError;                  // LastAddError()
     std::string m_lastHitAddr;                   // key of the most recent hit (for the status row)
 
     // Log-mode watchpoint hits. Bounded so a wide read watchpoint left running cannot
@@ -375,6 +444,9 @@ private:
 template <typename Host> void WireBreakpointHostHooks(Host& host, BreakpointModel* bps)
 {
     host.addBreakpoint = [bps](uint32_t addr) { return bps && bps->AddBreakpointAt(addr, "PC"); };
+    host.breakpointAddError = [bps]() {
+        return bps ? bps->LastAddError() : std::string("breakpoints unavailable");
+    };
     host.addSmartBreakpoint = [bps](uint32_t addr, bool condEnabled, const std::string& reg,
                                     const std::string& oper, uint32_t value, uint32_t mask,
                                     int ignoreCount, bool oneShot) {

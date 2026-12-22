@@ -1,9 +1,13 @@
 name: macOS build
 
-# Builds Peekaboo, peekaboo-headless and the PuAE core on Apple Silicon and makes the macOS
+# Builds Peekaboo, peekaboo-headless and the emulator core on Apple Silicon and makes the macOS
 # download with scripts/package_macos.sh, from the Windows public package of the same release
 # (the data, workspaces and settings in a package are put together on Windows). The packaged
 # peekaboo-headless is run through headless_mcp_test before the zip is attached.
+#
+# The core: building fetches Peekaboo's WinUAE fork (AdamKeher/peekaboo-winuae) at
+# CMakeLists.txt's PEEKABOO_WINUAE_PIN. The fork is public (GPL-2), from 0.9.6, the first
+# release built on it.
 #
 # - A published release: builds its tag and attaches Peekaboo-<version>-macos-arm64.zip to it.
 #   The release must carry the Windows ...-public.zip (gh release create uploads it first).
@@ -90,11 +94,8 @@ jobs:
           path: ~/.cache/vcpkg/archives
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
-      - name: Build Peekaboo and peekaboo-headless
+      - name: Build Peekaboo, peekaboo-headless and the core
         run: cmake --build build/release --target peekaboo peekaboo-headless headless_mcp_test
-
-      - name: Build the PuAE core
-        run: ./scripts/build_puae.sh
 
       - name: The Windows package to build on
         run: |
@@ -115,7 +116,7 @@ jobs:
           any=""
           [ -n "$TAG" ] || any="--any-version"
           zip=$(./scripts/package_macos.sh $any base/*-public.zip build/release/peekaboo \
-                build/release/emulation/puae_libretro.dylib dist)
+                build/release/emulation/peekaboo_core.dylib dist)
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
           ls -l "$zip"
           shasum -a 256 "$zip"

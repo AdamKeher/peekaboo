@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -11,6 +12,8 @@
 #include <stb_image_write.h> // declarations only; implementation in external/stb
 
 #include "AmigaEmulator.h"
+#include "EmulatorStateOps.h"
+#include "PathUtf8.h"
 
 namespace adm::core {
 
@@ -63,22 +66,33 @@ ScenarioManifest DescribeMachine(const AmigaEmulator& emu)
     m.portDevices[0] = input.portDevices[0];
     m.portDevices[1] = input.portDevices[1];
     m.analogMouse = input.analogMouse;
+    // What the program reads at $B7E900 + n*4 (--debug-arg, or the console): none when all are
+    // zero, and no trailing zeros, the spelling peekaboo_smoke's --debug-arg gives.
+    const auto& args = emu.GuestDebugArgs();
+    size_t used = args.size();
+    while (used > 0 && args[used - 1] == 0)
+        --used;
+    m.debugArgs.assign(args.begin(), args.begin() + static_cast<std::ptrdiff_t>(used));
     return m;
 }
 
 // The regions ComputeRamDigest hashes, as raw bytes: ram-<frame>-<address>.bin. A byte offset
 // in the file plus the address in its name is the Amiga address.
+// The folder is the command line's text: one that is not UTF-8 gets no dump rather than a throw.
 void DumpRam(const AmigaEmulator& emu, const std::string& dir, uint64_t frame)
 {
+    const auto folder = PathFromUtf8(dir);
+    if (!folder)
+        return;
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(*folder, ec);
     for (const AmigaEmulator::MemoryRegion& region : emu.GetMemoryRegions()) {
         if (!region.hostPtr || !region.writable || region.size == 0)
             continue;
         char name[40];
         std::snprintf(name, sizeof name, "ram-%06llu-%08X.bin",
                       static_cast<unsigned long long>(frame), region.amigaAddr);
-        std::ofstream out(std::filesystem::path(dir) / name, std::ios::binary);
+        std::ofstream out(*folder / name, std::ios::binary);
         out.write(reinterpret_cast<const char*>(region.hostPtr),
                   static_cast<std::streamsize>(region.size));
     }
@@ -156,12 +170,41 @@ bool ScenarioRecorder::Start(AmigaEmulator& emu, Options options, std::string& e
     emu.SetInputCaptureEnabled(true);
     m_options = std::move(options);
     m_emulator = &emu;
+    m_coreImage = emu.GetCoreImageGeneration();
+    m_stateRestores = emu.GetStateRestoreCount();
+    m_broken.clear();
     return true;
 }
+
+void ScenarioRecorder::CheckMachine()
+{
+    if (!m_emulator || !m_broken.empty())
+        return;
+    if (m_emulator->GetCoreImageGeneration() != m_coreImage)
+        Break("the machine was rebuilt (a hard reset, new media or a model change)");
+    else if (m_emulator->GetStateRestoreCount() != m_stateRestores)
+        Break("a state was put under the machine (load_state, a rewind or the timeline replaying)");
+}
+
+void ScenarioRecorder::Break(const std::string& why)
+{
+    if (!m_emulator || !m_broken.empty())
+        return;
+    m_broken =
+        "the recording broke after " + std::to_string(m_scenario.input.size()) + " frames: " + why;
+}
+
+// A warm reset keeps the core image and is recorded through, as before; a new image is not.
+void ScenarioRecorder::OnNewMachine() { CheckMachine(); }
+
+void ScenarioRecorder::OnStateRestored() { Break("a saved state was loaded"); }
 
 void ScenarioRecorder::OnFrameComplete(uint64_t /*frame*/)
 {
     if (!m_emulator)
+        return;
+    CheckMachine();
+    if (!m_broken.empty())
         return;
     // The input as the core resolved it for the frame that just ran. Indexed by position:
     // frame numbers are not dense and the hole a mid-frame stop leaves would desynchronise
@@ -174,6 +217,13 @@ bool ScenarioRecorder::Stop(const std::filesystem::path& path, std::string& erro
     error.clear();
     if (!m_emulator) {
         error = "not recording";
+        return false;
+    }
+    CheckMachine();
+    if (!m_broken.empty()) {
+        // Nothing to keep: a file of both runs would replay as neither.
+        error = m_broken + " - nothing was written; record again";
+        Disarm();
         return false;
     }
     if (m_scenario.input.empty()) {
@@ -213,6 +263,7 @@ void ScenarioRecorder::Disarm()
     m_emulator = nullptr;
     m_scenario.Clear();
     m_options = Options{};
+    m_broken.clear();
 }
 
 // ------------------------------------------------------------------ ScenarioPlayer
@@ -232,6 +283,10 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     }
 
     if (!scenario.seedState.empty()) {
+        if (IsPuaeState(scenario.seedState) && !IsPuaeCoreVersion(emu.GetCoreVersion())) {
+            result.error = std::string("the scenario's seed state") + kPuaeStateRefusal;
+            return result;
+        }
         if (!emu.LoadState(scenario.seedState)) {
             result.error = "the core refused the scenario's seed state (different core build, "
                            "model or media?)";
@@ -259,9 +314,11 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     const uint64_t total = static_cast<uint64_t>(scenario.input.size());
     result.frames.reserve(scenario.input.size());
 
-    // The guest debug arguments the scenario was made with, and nothing left over from
-    // before this replay in the event queue.
-    if (!scenario.manifest.debugArgs.empty()) {
+    // The guest debug arguments the scenario was made with - zeros when it has none, never the
+    // session's - and nothing left over from before this replay in the event queue. The
+    // session's are put back after.
+    const std::array<uint32_t, kGuestDebugArgCount> hadArgs = emu.GuestDebugArgs();
+    {
         std::array<uint32_t, kGuestDebugArgCount> args{};
         for (size_t i = 0; i < scenario.manifest.debugArgs.size() && i < args.size(); ++i)
             args[i] = scenario.manifest.debugArgs[i];
@@ -302,6 +359,7 @@ ScenarioPlayer::Replay(AmigaEmulator& emu, const ScenarioFile& scenario, const O
     }
     emu.EndInputReplay();
 
+    emu.SetGuestDebugArgs(hadArgs);
     emu.SetFrameDigestExclusions(hadExclusions);
     if (!hadDigest)
         emu.SetFrameDigestEnabled(false);
@@ -474,6 +532,11 @@ ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioP
         out.summary = "diverged at frame " + std::to_string(out.frame) + " (" + out.lane + ")";
     }
     return out;
+}
+
+ScenarioComparison CompareToGolden(const ScenarioFile& scenario, const ScenarioPlayer::Result& run)
+{
+    return CompareToGolden(scenario.golden, run, scenario.manifest.presentMarkers);
 }
 
 } // namespace adm::core

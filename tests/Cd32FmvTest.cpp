@@ -35,11 +35,11 @@ using adm::core::RomIdentity;
 using adm::core::TakesCd32Fmv;
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr uint32_t kRomTypeKick = 0x00000100;
@@ -335,13 +335,12 @@ struct Cd32Boot
     std::string skip; // why the test cannot run here
 };
 
-Cd32Boot LoadCd32Core()
+Cd32Boot LoadCd32Core(const fs::path& corePath = fs::absolute("emulation") / kCoreName)
 {
     Cd32Boot boot;
     const auto systemDirectory = fs::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
     if (!fs::is_regular_file(corePath)) {
-        boot.skip = "Bundled PuAE core is not present in emulation/";
+        boot.skip = "no core at " + corePath.string();
         return boot;
     }
     if (!fs::is_regular_file(systemDirectory / "kick40060.CD32") ||
@@ -363,6 +362,15 @@ Cd32Boot LoadCd32Core()
     }
     boot.emulator = std::move(emulator);
     return boot;
+}
+
+// The core the boot tests run on: PEEKABOO_TEST_WINUAE_CORE's, else the bundled one (the WinUAE
+// core's CD32 takes the module, with its MPEG decode: the finishing run's part E1).
+std::vector<std::pair<std::string, fs::path>> Cd32Cores()
+{
+    if (const char* env = std::getenv("PEEKABOO_TEST_WINUAE_CORE"); env && *env)
+        return {{"the core", fs::u8path(env)}};
+    return {{"the core", fs::absolute("emulation") / kCoreName}};
 }
 
 // Runs the machine until the module's ROM is in the memory map, up to `frames` frames - the
@@ -430,10 +438,10 @@ TEST(Cd32Fmv, TheCoreIdentifiesTheFmvRom)
 }
 
 // The whole path: the setting, the ROM found, the rows written, and the board configured by the
-// CD32's Kickstart - its ROM bank in UAE's memory map, holding the ROM's bytes.
-TEST(Cd32Fmv, ACd32BootsWithTheModuleInIt)
+// CD32's Kickstart - its ROM bank in UAE's memory map, holding the ROM's bytes. On each core.
+static void BootsWithTheModuleInIt(const fs::path& core)
 {
-    auto boot = LoadCd32Core();
+    auto boot = LoadCd32Core(core);
     if (!boot.emulator)
         GTEST_SKIP() << boot.skip;
     auto& emulator = *boot.emulator;
@@ -482,11 +490,21 @@ TEST(Cd32Fmv, ACd32BootsWithTheModuleInIt)
     EXPECT_GT(fromRom, 0) << "no device in exec's list is named from the FMV ROM";
 }
 
+TEST(Cd32Fmv, ACd32BootsWithTheModuleInIt)
+{
+    for (const auto& [name, core] : Cd32Cores()) {
+        SCOPED_TRACE(name);
+        BootsWithTheModuleInIt(core);
+        if (HasFatalFailure() || IsSkipped())
+            return;
+    }
+}
+
 // The control: the same CD32 without the setting has no such board, so the test above is not
 // passing on something every CD32 has.
-TEST(Cd32Fmv, ACd32WithoutTheSettingHasNoModule)
+static void HasNoModuleWithoutTheSetting(const fs::path& core)
 {
-    auto boot = LoadCd32Core();
+    auto boot = LoadCd32Core(core);
     if (!boot.emulator)
         GTEST_SKIP() << boot.skip;
     auto& emulator = *boot.emulator;
@@ -513,4 +531,14 @@ TEST(Cd32Fmv, ACd32WithoutTheSettingHasNoModule)
     size_t devices = 0;
     EXPECT_EQ(DevicesNamedFromTheFmvRom(emulator, 0x200000, &devices), 0);
     EXPECT_GT(devices, 0u);
+}
+
+TEST(Cd32Fmv, ACd32WithoutTheSettingHasNoModule)
+{
+    for (const auto& [name, core] : Cd32Cores()) {
+        SCOPED_TRACE(name);
+        HasNoModuleWithoutTheSetting(core);
+        if (HasFatalFailure() || IsSkipped())
+            return;
+    }
 }

@@ -1,10 +1,15 @@
 #include "core/AmigaEmulator.h"
+#include "core/ArCommandInterpreter.h"
+#include "core/ArHostWiring.h"
+#include "core/ArMemoryAccess.h"
 #include "core/BreakpointModel.h"
 #include "core/MachineRunControl.h"
 #include "core/McpToolHandler.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -211,6 +216,143 @@ TEST_F(BreakpointModelFixture, ExportImportRoundTrips)
     EXPECT_EQ(other.ExportEntries(), exported);
 }
 
+// A session saved with no breakpoints gives a null sidecar; an old or damaged one may hold an
+// array. Either clears the list and imports nothing, where j.value() used to throw.
+TEST_F(BreakpointModelFixture, ASidecarThatIsNoObjectClearsTheList)
+{
+    for (const auto& sidecar : {nlohmann::json(), nlohmann::json::array({1, 2})}) {
+        ASSERT_TRUE(model.AddBreakpointAt(0x00001000, "PC"));
+        EXPECT_NO_THROW(model.ImportEntries(sidecar)) << sidecar.dump();
+        EXPECT_TRUE(model.GetEntries().empty()) << sidecar.dump();
+    }
+}
+
+// A hand-edited, older or foreign .peek (DBG-03): an entry with a wrongly typed field is skipped
+// and the good entries around it still import, where value()/get<T>() threw out of the session
+// restore and terminated the app.
+TEST_F(BreakpointModelFixture, AnEntryWithAWronglyTypedFieldIsSkipped)
+{
+    const char* const bad[] = {
+        R"(5)",
+        R"({"address": 8192})",
+        R"({"address": "00002000", "type": 3})",
+        R"({"address": "00002000", "enabled": "yes"})",
+        R"({"address": "00002000", "type": "Write", "size": "2"})",
+        R"({"address": "00002000", "type": "Write", "source": 1})",
+        R"({"address": "00002000", "type": "Write", "value": -1})",
+        R"({"address": "00002000", "type": "Write", "maxHits": "x"})",
+        R"({"address": "00002000", "type": "Write", "cond": {"ignore": ["a"]}})",
+        R"({"address": "00002000", "type": "Write", "cond": {"addrMask": "x"}})",
+        R"({"address": "00002000", "type": "Write", "cond": {"oldValue": null}})",
+        R"({"address": "00002000", "type": "Write", "cond": {"accessSize": "4"}})",
+        R"({"address": "00002000", "type": "Write", "cond": {"pc": 4294967296}})",
+        R"({"address": "00002000", "condValue": "5"})",
+        R"({"address": "00002000", "ignoreCount": true})",
+        R"({"address": "00002000", "condReg": 0})",
+    };
+    for (const char* entry : bad) {
+        const auto sidecar = nlohmann::json::parse(
+            std::string(R"({"version": 2, "entries": [{"address": "00001000"}, )") + entry +
+            R"(, {"address": "00003000", "type": "Write", "cond": {"ignore": [16, 32]}}]})");
+        EXPECT_NO_THROW(model.ImportEntries(sidecar)) << entry;
+        ASSERT_EQ(model.GetEntries().size(), 2u) << entry;
+        EXPECT_EQ(model.GetEntries()[0].address, "00001000") << entry;
+        EXPECT_EQ(model.GetEntries()[1].cond.ignoreAddrs, (std::vector<uint32_t>{16, 32})) << entry;
+    }
+}
+
+// The settings beside the entries (DBG-03): a wrongly typed one is dropped on its own and the
+// entries still import.
+TEST_F(BreakpointModelFixture, AWronglyTypedSettingIsDroppedOnItsOwn)
+{
+    const char* const bad[] = {
+        R"("exceptionMask": "x")",
+        R"("beamVpos": "10", "beamHpos": 4)",
+        R"("diskBreak": {"access": 0, "cyl": "x"})",
+        R"("diskBreak": 5)",
+        R"("kprintf": [{"text": 5}, {"text": "kept"}])",
+        R"("kprintf": "x")",
+    };
+    for (const char* setting : bad) {
+        const auto sidecar = nlohmann::json::parse(
+            std::string(R"({"version": 2, "entries": [{"address": "00001000"}], )") + setting +
+            "}");
+        EXPECT_NO_THROW(model.ImportEntries(sidecar)) << setting;
+        EXPECT_EQ(model.GetEntries().size(), 1u) << setting;
+        EXPECT_EQ(model.GetExceptionMask(), 0u) << setting;
+        EXPECT_EQ(model.GetBeamVpos(), -1) << setting;
+        EXPECT_FALSE(model.GetDiskBreak().Armed()) << setting;
+        EXPECT_LE(emulator->KprintfBreakpoints().Entries().size(), 1u) << setting;
+    }
+}
+
+// DBG-A3: a stop a feature holds for itself (a catch's AddTask breakpoint, its ThisTask watch, the
+// stop-on-entry trap) is kept apart from the user's entries. The user's breakpoint at the same
+// address is not a duplicate of it, and nothing that takes an address, a slot, a row or the whole
+// list - BD, MCP's replace, MDA, BDA, a session load - reaches it.
+TEST_F(BreakpointModelFixture, AFeaturesOwnBreakpointIsApartFromTheUsers)
+{
+    const int own = model.AddOwnedBreakpoint(0x00FC1000, "CATCHTASK");
+    ASSERT_NE(own, 0);
+    EXPECT_TRUE(model.GetEntries().empty());
+    EXPECT_TRUE(model.ListPcBreakpoints().empty());
+    EXPECT_FALSE(model.IsBreakpointAt(0x00FC1000));
+    ASSERT_EQ(model.GetOwnedStops().size(), 1u);
+    EXPECT_EQ(model.GetOwnedStops()[0].owner, "CATCHTASK");
+
+    EXPECT_TRUE(model.AddBreakpointAt(0x00FC1000, "PC")) << "not a duplicate of the catch's";
+    EXPECT_TRUE(model.UserBreakpointAt(0x00FC1000));
+    EXPECT_NE(model.GetEntries()[0].bpSlot, model.GetOwnedStops()[0].bpSlot);
+    EXPECT_TRUE(model.RemoveEntryAt(0x00FC1000, "PC")); // BD, MCP add_breakpoint's replace
+    EXPECT_FALSE(model.RemoveEntryAt(0x00FC1000, "PC"));
+    EXPECT_EQ(model.GetOwnedStops().size(), 1u);
+
+    ASSERT_TRUE(model.AddBreakpointAt(0x00FC1000, "PC"));
+    model.ClearAllByType("");
+    model.ImportEntries(nlohmann::json::parse(R"({"version": 2, "entries": []})"));
+    EXPECT_TRUE(model.GetEntries().empty());
+    EXPECT_EQ(model.GetOwnedStops().size(), 1u);
+    EXPECT_FALSE(model.ExportEntries().dump().find("FC1000") != std::string::npos);
+
+    EXPECT_TRUE(model.RemoveOwnedStop(own));
+    EXPECT_FALSE(model.RemoveOwnedStop(own));
+    EXPECT_TRUE(model.GetOwnedStops().empty());
+}
+
+TEST_F(BreakpointModelFixture, AFeaturesOwnWatchIsApartFromTheUsers)
+{
+    adm::core::WatchpointSpec spec;
+    spec.addr = 0x00000116;
+    spec.len = 2;
+    spec.write = true;
+    spec.valueEnabled = true;
+    spec.value = 0x1234;
+    std::string error;
+    const int own = model.AddOwnedWatchpoint(spec, "CATCHTASK", error);
+    ASSERT_NE(own, 0) << error;
+    EXPECT_TRUE(model.ListWatchpoints().empty());
+    const int ownSlot = model.GetOwnedStops()[0].slot;
+    ASSERT_GE(ownSlot, 0);
+
+    spec.valueEnabled = false;
+    const int userSlot = model.AddWatchpoint(spec, error);
+    ASSERT_GE(userSlot, 0) << "not a duplicate of the catch's: " << error;
+    EXPECT_NE(userSlot, ownSlot);
+    EXPECT_FALSE(model.RemoveWatchpointSlot(ownSlot)) << "a slot names the user's watches only";
+    EXPECT_TRUE(model.UserWatchCovers(0x00000116, 2, 2));
+    EXPECT_FALSE(model.UserWatchCovers(0x00000116, 2, 1)) << "the user's watch is write-only";
+    EXPECT_FALSE(model.UserWatchCovers(0x00000118, 2, 2));
+
+    adm::core::ArHost host;
+    adm::core::WireArBreakpointHooks(host, &model, [this]() { return emulator.get(); });
+    host.clearAllWatchpoints(); // MDA
+    EXPECT_TRUE(model.ListWatchpoints().empty());
+    EXPECT_FALSE(model.UserWatchCovers(0x00000116, 2, 2));
+    ASSERT_EQ(model.GetOwnedStops().size(), 1u);
+    EXPECT_EQ(model.GetOwnedStops()[0].slot, ownSlot);
+    EXPECT_TRUE(model.RemoveOwnedStop(own));
+}
+
 TEST_F(BreakpointModelFixture, TickWithNoMachineDoesNotReinject)
 {
     ASSERT_TRUE(model.AddBreakpointAt(0x00001000, "PC"));
@@ -237,6 +379,61 @@ TEST_F(BreakpointModelFixture, BreakpointHostHooksDriveTheModel)
     EXPECT_TRUE(host.listWatchpointsFull()[0].logOnly);
     EXPECT_TRUE(host.removeBreakpoint(0x00003000));
     EXPECT_TRUE(host.listBreakpoints().empty());
+}
+
+// DBG-07: MDA removes every watchpoint - an exec-access one (MS ... X, MS ... RWX) too, which
+// it used to leave armed and listed - and leaves the PC breakpoints.
+TEST_F(BreakpointModelFixture, MdaClearsEveryKindOfWatchpoint)
+{
+    adm::core::ArHost host;
+    adm::core::WireArBreakpointHooks(host, &model, [this]() { return emulator.get(); });
+    adm::core::ArMemoryAccess memory;
+    adm::core::ArCommandInterpreter console(&memory, std::move(host));
+    std::string out;
+    console.emitLine = [&out](const adm::core::ArLine& line) { out += line.text + "\n"; };
+    console.ExecuteLine("MS 4000 RWX");
+    console.ExecuteLine("MS 5000 X");
+    console.ExecuteLine("MS 6000 RW");
+    console.ExecuteLine("MS 6100 W");
+    ASSERT_TRUE(model.AddBreakpointAt(0x00007000, "PC"));
+    ASSERT_EQ(model.ListWatchpoints().size(), 4u) << out;
+
+    console.ExecuteLine("MDA");
+    out.clear();
+    console.ExecuteLine("MW");
+    EXPECT_NE(out.find("No memory watchpoints set."), std::string::npos) << out;
+    EXPECT_TRUE(model.ListWatchpoints().empty());
+    EXPECT_TRUE(model.IsBreakpointAt(0x00007000)) << "MDA leaves the PC breakpoints";
+}
+
+// DBG-18: a condition operator the core does not know (=>, =, <>) used to be stored as given and
+// reach the core as "no condition": a breakpoint listed as conditional that stopped on every
+// pass. The model refuses it, from MCP's add_breakpoint and the console alike, and a session
+// file's entry with one is not imported.
+TEST_F(BreakpointModelFixture, AddSmartRejectsNoneOperator)
+{
+    EXPECT_FALSE(
+        model.AddSmartBreakpointAt(0x00004000, true, "D0", "=>", 5, 0xFFFFFFFFu, 0, false));
+    EXPECT_NE(model.LastAddError().find("'=>' is not a condition operator"), std::string::npos)
+        << model.LastAddError();
+    EXPECT_TRUE(model.GetEntries().empty());
+    EXPECT_FALSE(model.AddSmartBreakpointAt(0x00004000, true, "D0", "=", 5, 0xFFFFFFFFu, 0, false));
+    EXPECT_TRUE(model.GetEntries().empty());
+
+    EXPECT_TRUE(model.AddSmartBreakpointAt(0x00004000, true, "D0", "", 5, 0xFFFFFFFFu, 0, false));
+    ASSERT_EQ(model.GetEntries().size(), 1u);
+    EXPECT_EQ(model.GetEntries()[0].condOper, "==") << "none given is ==";
+    EXPECT_TRUE(model.AddSmartBreakpointAt(0x00004100, true, "D0", "<=", 5, 0xFFFFFFFFu, 0, false));
+    EXPECT_TRUE(model.AddSmartBreakpointAt(0x00004200, false, "", "??", 0, 0xFFFFFFFFu, 2, false))
+        << "no condition: the operator is not read";
+
+    model.ImportEntries(nlohmann::json::parse(R"({"version": 2, "entries": [
+        {"address": "00005000", "type": "PC", "condEnabled": true, "condReg": "D0",
+         "condOper": "=>", "condValue": 5},
+        {"address": "00005100", "type": "PC", "condEnabled": true, "condReg": "D0",
+         "condOper": "!=", "condValue": 5}]})"));
+    ASSERT_EQ(model.GetEntries().size(), 1u);
+    EXPECT_EQ(model.GetEntries()[0].address, "00005100");
 }
 
 TEST(BreakpointHostHooks, WiredToNothingEveryHookIsSafe)

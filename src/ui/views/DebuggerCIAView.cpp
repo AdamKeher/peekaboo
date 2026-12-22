@@ -11,6 +11,7 @@
 #include "../FontRoles.h"
 #include "../IconsFontAwesome6.h"
 #include "../TableLayout.h"
+#include "CoreLacksScope.h"
 #include "EmulatorView.h"
 #include "RegisterDocRenderer.h"
 #include "TurboSuppressedPlaceholder.h"
@@ -109,18 +110,9 @@ void DebuggerCIAView::DrawContent()
     bool running = m_emulatorView && m_emulatorView->IsRunning();
     adm::core::CIAState ciaRegs{};
     bool regsValid = false;
-    if (running) {
+    if (running)
         regsValid = m_emulatorView->GetEmulator()->GetCIARegisters(ciaRegs);
-        if (!regsValid) {
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            const char* msg = "CIA Registers unavailable (rebuild PuAE with adm_get_cia_state)";
-            ImVec2 textSize = ImGui::CalcTextSize(msg);
-            ImGui::SetCursorPos(
-                ImVec2((avail.x - textSize.x) * 0.5f, (avail.y - textSize.y) * 0.5f));
-            ImGui::TextDisabled("%s", msg);
-            return;
-        }
-    }
+    CoreLacksScope lacks(running && !regsValid, "The loaded core doesn't give the CIA registers");
 
     ImGui::Checkbox("Show Details", &m_showDocs);
     ImGui::Spacing();

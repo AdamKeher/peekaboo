@@ -5,8 +5,8 @@
 **Peekaboo** is an Amiga disk tool, emulator and debugger in one desktop application. Open a disk
 image and look inside it block by block, fix it, identify it, then boot it in the built-in
 emulator and take the running machine apart: CPU, Copper, Blitter, sprites, audio, disk DMA and
-memory, frame by frame. It is built with C++20, Dear ImGui and the PUAE (libretro-uae) emulation
-core, and runs on Windows and on macOS (Apple Silicon).
+memory, frame by frame. It is built with C++20, Dear ImGui and a fork of the WinUAE emulator,
+and runs on Windows and on macOS (Apple Silicon).
 
 Peekaboo ships **no Kickstart ROMs, Workbench or AmigaOS disks**. Bring your own; the setup
 wizard finds them for you (see [Emulator setup](#emulator-setup)).
@@ -130,8 +130,8 @@ every block it used.
 
 ## The emulator
 
-PUAE (libretro-uae) runs inside Peekaboo, patched for it ([PATCHES.md](PATCHES.md) lists every
-change):
+The emulator core is Peekaboo's fork of WinUAE 6.1, built with the application (its
+`od-peekaboo/README.md` lists every change to WinUAE):
 
 - **Machines**: Amiga 500 / 2000, 500+, 600, 1200, 4000, CDTV and CD32 presets, and saved custom
   configurations (*Emulator > Configurations*). Below the preset: CPU and FPU, MMU model, chipset
@@ -177,7 +177,7 @@ Workspaces*) save and restore whole arrangements.
 |---|---|
 | CPU | CPU (every register the configured CPU has, FPU and MMU included), Disassembly, Call Stack, Breakpoints (PC, memory watchpoints, exceptions, beam position, boot block entry), Debugger Console |
 | Memory | Memory, Memory Map, Annotations (labels and comments that stay with the program) |
-| Chipset | Custom Registers (decoded bit by bit, with documentation), Register Operations (every custom register write), Copper, DMA Stats, CIA, Chipset Checks |
+| Chipset | Custom Registers (decoded bit by bit, with documentation), Register Operations (every custom register write), Copper, DMA Stats, CPU Waits, CIA, Chipset Checks |
 | Graphics | Display (bitplane and sprite masks, palette), Bitplanes, Sprites, Blitter Operations (every blit, with what it read and wrote), Blitter Minterm, Bartman Bitmaps |
 | Audio and disk | Audio (Paula, channel by channel), Disk I/O (every disk DMA transfer) |
 | Time | Frame Scrubber (a frame's events against the beam), Profile (time per function and per source line), Trainer (memory locks and cheats, RetroArch `.cht` files) |
@@ -203,7 +203,7 @@ Workspaces*) save and restore whole arrangements.
   RAM - and self-modifying code: writes onto code the CPU already ran, including the word a
   68000 has already prefetched.
 - **Where the bus went**: each colour clock the CPU waited for the chip bus, charged to what
-  held it (*CPU Waits* in the raster overlay and DMA Stats, `CPUWAIT`), and a chip RAM
+  held it (the *CPU Waits* window and raster overlay layer, `CPUWAIT`), and a chip RAM
   heatmap of who read and wrote where (*Heatmap* in the Memory Map).
 - **Exports**: line coverage as an lcov tracefile (`COV LCOV`), a frame's call stacks for
   speedscope or Chrome's trace viewer (`PROFILE EXPORT`, or the export button in the Frame
@@ -269,7 +269,8 @@ that line moves from loop to loop.
 The feature is adapted from the **ENGINE9000** debugger by alpine9000
 (<https://github.com/alpine9000/engine9000-public>), GPL-2 - specifically its adjusted-window
 layout and its classification of a Copper instruction by destination register. See
-[PATCHES.md](PATCHES.md) for the full attribution and the list of upstream files.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full attribution and the list of
+upstream files.
 
 ## Working with other tools
 
@@ -423,10 +424,10 @@ lockstep and reports the first frame where they differ, and how.
 
 ## Emulator setup
 
-The emulator core (`puae_libretro.dll` on Windows, `puae_libretro.dylib` on macOS,
-`puae_libretro.so` on Linux) lives in the `emulation` directory next to the application; the
-release packages ship it, and `scripts/build_puae.ps1` / `scripts/build_puae.sh` build it from
-source.
+The emulator core (`peekaboo_core.dll` on Windows, `peekaboo_core.dylib` on macOS,
+`peekaboo_core.so` on Linux) lives in the `emulation` directory next to the application; the
+release packages ship it, and the build makes it from source (see
+[The emulator core](#the-emulator-core)).
 
 **Kickstart ROMs and Workbench are not included** - they are copyrighted. Use your own: Amiga
 Forever, AmigaOS 3.2, or ROMs and disks dumped from your own Amiga. On the first start the
@@ -584,24 +585,20 @@ through the tools.
 
 ### The emulator core
 
-The application builds without the core but cannot emulate without it. Copy `puae_libretro.dll`
-(`puae_libretro.dylib` on macOS, `puae_libretro.so` on Linux) from a release package into
-`emulation\`, or build it: `scripts\build_puae.ps1` (Windows, needs
-`make` from MinGW) or `scripts/build_puae.sh` (macOS / Linux) fetches libretro-uae at its pinned
-commit, applies everything in `patches/series.txt`, builds it and copies it into `emulation` and
-the build folders. [PATCHES.md](PATCHES.md) explains the patches.
-
-```powershell
-rm -r -force .\external\libretro-uae\ ; .\scripts\build_puae.ps1     # Windows
-rm -rf ./external/libretro-uae && ./scripts/build_puae.sh              # macOS / Linux
-```
+The core is built with the application. CMake fetches Peekaboo's WinUAE fork
+(<https://github.com/AdamKeher/peekaboo-winuae>) at the one commit `PEEKABOO_WINUAE_PIN` in
+`CMakeLists.txt` names, builds it in a tree of its own (Release, whatever the application's
+build type) and copies it into the build's `emulation` folder as `peekaboo_core.dll`
+(`peekaboo_core.dylib` on macOS, `peekaboo_core.so` on Linux). A clone of the fork at
+`external/winuae` is built instead when it is there, and CMake warns when its commit isn't the
+pin. `PEEKABOO_WINUAE_GIT_REPOSITORY` (an environment variable, or the cache entry) fetches it
+from another URL or a local clone instead.
 
 ## Code style
 
 The codebase is formatted with **clang-format** using the project [`.clang-format`](.clang-format)
 (LLVM base: 4-space indents, 100-column limit, left-aligned pointers, braces on their own line for
-classes/structs/functions). Vendored third-party code under `src/vendor/` and `patches/` is
-excluded.
+classes/structs/functions). Vendored third-party code under `src/vendor/` is excluded.
 
 ```bash
 clang-format -i path/to/file.cpp path/to/file.h
@@ -623,8 +620,8 @@ commit. If `clang-format` is not on your `PATH`, the hook skips the check rather
 This project is licensed under the **GNU General Public License, version 2** - see
 [COPYING](COPYING).
 
-GPL-2 is required rather than merely chosen: the emulation core is
-[libretro-uae](https://github.com/libretro/libretro-uae) (PUAE/WinUAE), which is GPL-2, and the
+GPL-2 is required rather than merely chosen: the emulation core is a fork of
+[WinUAE](https://github.com/tonioni/WinUAE), which is GPL-2, and the
 blitter provenance visualisation is derived from
 [ENGINE9000](https://github.com/alpine9000/engine9000-public), also GPL-2.
 
@@ -633,14 +630,16 @@ Everything else Peekaboo is built on, and its licence, is listed in
 
 ### Acknowledgements
 
-- **[libretro-uae](https://github.com/libretro/libretro-uae)** and
-  **[WinUAE](https://github.com/tonioni/WinUAE)** - the emulation.
+- **[WinUAE](https://github.com/tonioni/WinUAE)** by Toni Wilen - the emulation, in
+  [Peekaboo's fork](https://github.com/AdamKeher/peekaboo-winuae).
+- **[libretro-uae](https://github.com/libretro/libretro-uae)** - the emulation core before 2.0,
+  from which the input mapping, the picture placement and the WHDLoad install were ported.
 - **[ENGINE9000](https://github.com/alpine9000/engine9000-public)** by alpine9000 - the blitter
   destination provenance technique used by the *Blit Provenance* overlay, and the raster beam
   view. Rather than reconstructing a blit destination from `bltdpt`/`bltdmod` geometry, it stamps
   a flat provenance map over chip RAM at blitter write time and tags pixels at display-fetch time,
   riding on the emulator's own bitplane DMA path. See
-  [`patches/adm_blitvis.c`](patches/adm_blitvis.c) for the full write-up.
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the upstream files.
 - **[FloppyBridge](https://github.com/RobSmithDev/FloppyDriveBridge)** by RobSmithDev - real
   floppy drives.
 - **[AmigaBootBlockReader](https://github.com/jasonthesmith79/AmigaBootBlockReader)** by

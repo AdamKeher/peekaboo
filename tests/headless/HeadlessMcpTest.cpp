@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "core/AdfWrapper.h"
 #include "core/Subprocess.h"
 
 using nlohmann::json;
@@ -217,7 +219,56 @@ void ExerciseLoadStateAfterSeek(Client& c)
     c.Tool("get_frame_history", {{"record", false}});
 }
 
-void Exercise(Client& c)
+// The console's LOAD loads a document the way the load_document tool does: what the disk tools
+// read is the disk LOAD named, not the one loaded before it (DBG-17).
+void ExerciseConsoleLoad(Client& c, const std::filesystem::path& scratch)
+{
+    const std::filesystem::path a = scratch / "volume-a.adf";
+    const std::filesystem::path b = scratch / "volume-b.adf";
+    adm::core::AdfHandler init; // CreateBlank is static; a handler runs adfLibInit() first
+    const bool made = adm::core::AdfHandler::CreateBlank(a.string(), "VolumeA") &&
+                      adm::core::AdfHandler::CreateBlank(b.string(), "VolumeB");
+    Check(made, "two blank disks to load");
+    if (!made)
+        return;
+    const auto volume = [&]() {
+        return c.Tool("list_disk_files").value("volume", std::string("?"));
+    };
+
+    const json loadA = c.Tool("load_document", {{"path", a.string()}});
+    Check(loadA.value("ok", false), "load_document A", loadA.dump());
+    Check(volume() == "VolumeA", "the disk tools read A after load_document", volume());
+
+    const json loadB = c.Tool("exec_console", {{"cmd", "LOAD " + b.string()}});
+    Check(loadB.dump().find("Error") == std::string::npos, "the console's LOAD B", loadB.dump());
+    Check(volume() == "VolumeB", "the disk tools read B after the console's LOAD", volume());
+    const json docs = c.Tool("list_documents");
+    Check(docs.dump().find("volume-b.adf") != std::string::npos, "the document is B", docs.dump());
+
+    // A file that is not there leaves the loaded disk as it was.
+    const json missing =
+        c.Tool("exec_console", {{"cmd", "LOAD " + (scratch / "no-such.adf").string()}});
+    Check(missing.dump().find("Error") != std::string::npos, "LOAD of a missing file fails",
+          missing.dump());
+    Check(volume() == "VolumeB", "a failed LOAD keeps B", volume());
+
+    // A .uss is a machine to restore, as through load_document, never a document: this one is no
+    // state at all, so the import refuses it and B stays the document.
+    const std::filesystem::path notAState = scratch / "not-a-state.uss";
+    {
+        std::ofstream out(notAState, std::ios::binary);
+        out << "not a UAE state";
+    }
+    const json uss = c.Tool("exec_console", {{"cmd", "LOAD " + notAState.string()}});
+    Check(uss.dump().find("Error") != std::string::npos, "LOAD of a .uss that is no state fails",
+          uss.dump());
+    const json docsAfter = c.Tool("list_documents");
+    Check(docsAfter.dump().find("volume-b.adf") != std::string::npos,
+          "a .uss through LOAD is not opened as the document", docsAfter.dump());
+    Check(volume() == "VolumeB", "B is still the disk after the .uss", volume());
+}
+
+void Exercise(Client& c, const std::filesystem::path& scratch)
 {
     Check(c.Status("/tools", false) == 401, "GET /tools without the token is refused");
     const json tools = c.GetJson("/tools");
@@ -312,6 +363,7 @@ void Exercise(Client& c)
     }
     ExerciseSavedStates(c);
     ExerciseLoadStateAfterSeek(c);
+    ExerciseConsoleLoad(c, scratch);
 }
 
 } // namespace
@@ -364,7 +416,7 @@ int main(int argc, char** argv)
 
     if (port > 0) {
         Client client(port);
-        Exercise(client);
+        Exercise(client, scratch);
         const json bye = client.Tool("shutdown");
         Check(bye.value("ok", false), "shutdown answers", bye.dump());
     } else {

@@ -753,10 +753,10 @@ void DebuggerView::SetScrubberBreakMarker(bool partial, uint32_t breakLRef)
     m_scrubberView->SetBreakMarker(partial, breakLRef);
 }
 
-void DebuggerView::SetScrubberOverlayContext(const core::BitplaneLayout& layout,
-                                             const core::AmigaScreenMap& map)
+void DebuggerView::SetScrubberBlitOnScreen(
+    std::function<std::optional<bool>(uint32_t blitId)> query)
 {
-    m_scrubberView->SetOverlayContext(layout, map);
+    m_scrubberView->SetBlitOnScreenQuery(std::move(query));
 }
 
 bool* DebuggerView::GetCpuOpenPtr() { return m_cpuView->GetOpenPtr(); }
@@ -908,9 +908,9 @@ void DebuggerView::SetBlitOverlaySettings(const BlitOverlaySettings& settings)
 
 bool DebuggerView::IsBlitOverlayVisible() const { return m_displayView->IsBlitOverlayVisible(); }
 
-void DebuggerView::SetBlitOverlayStats(int spans, int pixelBlits, int boxBlits, int unplacedBlits)
+void DebuggerView::SetBlitOverlayStats(int spans, int shownBlits, int totalBlits, int earlierBlits)
 {
-    m_displayView->SetBlitOverlayStats(spans, pixelBlits, boxBlits, unplacedBlits);
+    m_displayView->SetBlitOverlayStats(spans, shownBlits, totalBlits, earlierBlits);
 }
 
 void DebuggerView::SetBlitCaptureDestData(bool on) { m_displayView->SetCaptureDestData(on); }

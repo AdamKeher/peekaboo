@@ -71,6 +71,11 @@ bool MachineRoms::IsCdMachine(const std::string& modelId)
     return modelId == "CD32" || modelId == "CD32FR" || modelId == "CDTV";
 }
 
+bool MachineRoms::HasFloppyDrive(const std::string& modelId)
+{
+    return modelId != "CD32" && modelId != "CD32FR";
+}
+
 std::vector<RomRequirement> MachineRoms::ExtraRequirements(const std::string& modelId)
 {
     if (modelId == "CD32" || modelId == "CD32FR")

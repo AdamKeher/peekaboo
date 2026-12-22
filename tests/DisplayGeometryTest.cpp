@@ -20,11 +20,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 using adm::core::EmulatorOptionInfo;
@@ -198,7 +198,7 @@ TEST(DisplayGeometry, ACropShrinksThePictureAndKeepsItsPixelShape)
 {
     auto emulator = BootA500ToInsertDisk(false);
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const Picture full = Take(*emulator);
     ASSERT_GT(full.w, 0);
@@ -233,7 +233,7 @@ TEST(DisplayGeometry, OverlaysLandOnTheSamePixelsThroughACrop)
     // Centred, so the crop takes border off the left and the top too.
     auto emulator = BootA500ToInsertDisk(false);
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const Picture full = Take(*emulator);
     const Picture cropped = Apply(*emulator, "puae_crop", "maximum");
@@ -252,7 +252,7 @@ TEST(DisplayGeometry, OverlaysFollowAManualPosition)
 {
     auto emulator = BootA500ToInsertDisk(true);
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     const Picture start = Apply(*emulator, "puae_crop", "small");
     const Picture right = Apply(*emulator, "puae_horizontal_pos", "12");

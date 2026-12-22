@@ -62,6 +62,19 @@ public:
     bool IsRunning() const { return m_running.load(); }
     int Port() const { return m_port; }
 
+    // Whether a client is there: a tool call in flight, or an authorized request (the bridge's
+    // GET /tools as it attaches, or any tool call) made or answered within the last
+    // kClientIdleSeconds. HTTP keeps no connection, so this is all the server can know of one.
+    // A call in flight counts however long it runs: run_until_frame can wait out
+    // kMaxDeferredSeconds, longer than the idle span, and its caller is still there. A server
+    // nobody has called is not a client: the frame-start state capture is armed on this, not on
+    // IsRunning() (FrameTimeline).
+    static constexpr int kClientIdleSeconds = 600;
+    bool HasClient() const;
+    // The idle span in milliseconds, kClientIdleSeconds unless a test shortens it. Set it
+    // before Start().
+    void SetClientIdleMs(int64_t ms) { m_clientIdleMs = ms; }
+
     // Called every frame on the main thread. Executes queued tool requests via dispatch (which
     // runs on the calling thread) and fulfils their promises.
     void DrainPending(const ToolDispatch& dispatch);
@@ -86,11 +99,23 @@ private:
     std::string m_token;
     int m_port = 0;
     std::atomic<bool> m_running{false};
+    // steady_clock milliseconds of the last authorized request or tool answer; -1 before the
+    // first.
+    std::atomic<int64_t> m_lastClientMs{-1};
+    // Tool calls an HTTP worker is waiting on (POST /tool, from authorization to its answer).
+    std::atomic<int> m_toolCallsInFlight{0};
+    int64_t m_clientIdleMs = int64_t{kClientIdleSeconds} * 1000;
 
     std::thread m_thread;
     std::mutex m_mutex;
     std::vector<std::shared_ptr<Request>> m_pending;
 };
+
+// A tool's JSON as text: its reply on the wire, its args and result in the activity log, a
+// file it writes. Its strings can come from guest memory, a disk's headers or the host's ANSI
+// APIs, none of which need be UTF-8, and nlohmann's default dump throws on a byte that is not;
+// this one writes U+FFFD for it. Every dump of a tool's data goes through here.
+std::string DumpToolJson(const nlohmann::json& j, int indent = -1);
 
 } // namespace core
 } // namespace adm

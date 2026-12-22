@@ -27,30 +27,13 @@ std::unique_ptr<adm::AmigaEmulator> MakeEmulator()
 std::filesystem::path BundledCorePath()
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     return std::filesystem::absolute("emulation") / coreName;
-}
-
-// A core loaded only far enough to have declared its options. retro_set_environment() calls
-// retro_set_core_options(), so LoadCore() alone fills in GetCoreOptionDeclarations() - no
-// machine is started and no audio device is opened.
-std::unique_ptr<adm::AmigaEmulator> LoadCoreForOptions()
-{
-    const auto corePath = BundledCorePath();
-    if (!std::filesystem::is_regular_file(corePath))
-        return nullptr;
-
-    auto emulator = MakeEmulator();
-    emulator->SetMuted(true);
-    emulator->SetSystemDirectory(corePath.parent_path().string());
-    if (!emulator->LoadCore(corePath.string()))
-        return nullptr;
-    return emulator;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,115 +105,9 @@ TEST(EmulatorOptions, DoesNotOfferTheFlagsTheCoreDerivesFromCompatibilityMode)
 // The table against the core that is actually shipped
 // ---------------------------------------------------------------------------
 
-TEST(EmulatorOptions, EveryManagedKeyIsAnOptionTheCoreDeclares)
-{
-    auto emulator = LoadCoreForOptions();
-    if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << BundledCorePath();
-
-    const auto& declared = emulator->GetCoreOptionDeclarations();
-    ASSERT_FALSE(declared.empty()) << "the core declared no options at all";
-
-    for (const auto& option : GetEmulatorOptions()) {
-#ifndef _WIN32
-        // The A2065 and uaenet.device are only compiled into Windows cores, where SLIRP's host
-        // glue is; the host greys them out when the core does not declare them.
-        if (std::string(option.key) == "puae_a2065" || std::string(option.key) == "puae_sana2")
-            continue;
-#endif
-        EXPECT_NE(declared.find(option.key), declared.end())
-            << option.key << " is not an option this core has; nothing would read it";
-    }
-}
-
-TEST(EmulatorOptions, EveryValueTheDialogOffersIsOneTheCoreParses)
-{
-    auto emulator = LoadCoreForOptions();
-    if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << BundledCorePath();
-
-    const auto& declared = emulator->GetCoreOptionDeclarations();
-    for (const auto& option : GetEmulatorOptions()) {
-        auto it = declared.find(option.key);
-        if (it == declared.end() || option.values == nullptr)
-            continue;
-
-        const auto& accepted = it->second.values;
-        for (std::size_t i = 0; i < option.valueCount; ++i) {
-            const std::string value = option.values[i].value;
-            // What the core is handed for the choice: Peekaboo's own values (the freezer
-            // cartridge's "ar5") are put in the core's words first.
-            emulator->SetUserVariable(option.key, value);
-            const std::string answered = emulator->AnswerCoreVariable(option.key);
-            emulator->ClearUserVariable(option.key);
-            EXPECT_NE(std::find(accepted.begin(), accepted.end(), answered), accepted.end())
-                << option.key << " offers \"" << value << "\", handed to the core as \"" << answered
-                << "\", which this core does not recognise - selecting it would change nothing";
-        }
-    }
-}
-
-TEST(EmulatorOptions, EveryDefaultIsAValueTheCoreParses)
-{
-    auto emulator = LoadCoreForOptions();
-    if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << BundledCorePath();
-
-    const auto& declared = emulator->GetCoreOptionDeclarations();
-    for (const auto& option : GetEmulatorOptions()) {
-        auto it = declared.find(option.key);
-        if (it == declared.end() || it->second.values.empty())
-            continue;
-        const auto& accepted = it->second.values;
-        EXPECT_NE(std::find(accepted.begin(), accepted.end(), option.defaultValue), accepted.end())
-            << option.key << " is given the default \"" << option.defaultValue
-            << "\", which this core does not recognise";
-    }
-}
-
-// Where Peekaboo deliberately disagrees with PuAE's own default. Not a rule, a record: if one of
-// these moves, it should move because someone decided to move it.
-TEST(EmulatorOptions, DeliberateDeparturesFromTheCoreDefaultsAreTheOnlyOnes)
-{
-    auto emulator = LoadCoreForOptions();
-    if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << BundledCorePath();
-
-    const std::map<std::string, std::string> kDeliberate = {
-        // A debugger that draws DMA and blitter timing has to be cycle exact.
-        {"puae_cpu_compatibility", "exact"},
-        // The core waits for blits that software should have waited for itself.
-        {"puae_immediate_blits", "false"},
-        // Full collisions, because software that relies on them should behave.
-        {"puae_collision_level", "full"},
-        // A disk that says nothing boots the machine most Amiga software was written for.
-        {"puae_video_standard", "PAL"},
-        // Paula's channels are hard-panned on the hardware; 100% is unlistenable on headphones.
-        {"puae_sound_stereo_separation", "70%"},
-    };
-
-    const auto& declared = emulator->GetCoreOptionDeclarations();
-    for (const auto& option : GetEmulatorOptions()) {
-        auto it = declared.find(option.key);
-        if (it == declared.end())
-            continue;
-
-        const std::string ours = option.defaultValue;
-        const std::string theirs = it->second.defaultValue;
-        auto deliberate = kDeliberate.find(option.key);
-        if (deliberate == kDeliberate.end()) {
-            EXPECT_EQ(ours, theirs)
-                << option.key
-                << " quietly overrides the core's default; add it to the list above "
-                   "with a reason, or drop the override";
-        } else {
-            EXPECT_EQ(ours, deliberate->second) << option.key;
-            EXPECT_NE(ours, theirs) << option.key
-                                    << " is listed as a deliberate departure but now matches the "
-                                       "core; drop it from the list";
-        }
-    }
-}
+// The core's own option declarations (EveryManagedKeyIsAnOptionTheCoreDeclares and three more)
+// were PuAE's libretro core options. The WinUAE core declares none: the host writes the machine
+// itself (coreapi/NativeMachine.cpp, CoreLoaderTest's NativeMachine cases).
 
 // ---------------------------------------------------------------------------
 // What the core is told: the precedence the dialog relies on
@@ -276,17 +153,6 @@ TEST(EmulatorOptions, EveryDialogOptionIsAnsweredWithoutALoadedCore)
             << option.key << " would make GET_VARIABLE answer false";
     }
     EXPECT_TRUE(emulator->ResolveCoreVariable("puae_not_an_option").empty());
-}
-
-TEST(EmulatorOptions, ModelDerivedValuesStillOutrankTheTable)
-{
-    auto emulator = MakeEmulator();
-    emulator->SetModel(adm::AmigaModel::A1200);
-    EXPECT_EQ(emulator->ResolveCoreVariable("puae_model"), "A1200");
-
-    // ...and a user override still outranks the model.
-    emulator->SetUserVariable("puae_model", "CD32");
-    EXPECT_EQ(emulator->ResolveCoreVariable("puae_model"), "CD32");
 }
 
 // The Display window's resolution combo used to write core variables, which the Preferences
@@ -390,7 +256,7 @@ TEST(EmulatorOptions, RamChosenInTheDialogOverridesTheModelPresetOnTheRealCore)
 {
     const auto corePath = BundledCorePath();
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     auto emulator = MakeEmulator();
     // Muted: StartEmpty() opens a real host playback device. See EmulatorWarmResetTest.
@@ -408,6 +274,10 @@ TEST(EmulatorOptions, RamChosenInTheDialogOverridesTheModelPresetOnTheRealCore)
 
     ASSERT_TRUE(emulator->LoadCore(corePath.string()));
     ASSERT_TRUE(emulator->StartEmpty());
+    // The WinUAE core builds its machine at the first frame, and Kickstart configures the Zorro
+    // II board some frames later.
+    for (int i = 0; i < 100; ++i)
+        emulator->StepOneFrame(false);
 
     const auto regions = emulator->GetMemoryRegions();
     std::string listing;

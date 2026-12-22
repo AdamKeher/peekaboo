@@ -78,6 +78,27 @@ TEST(DmaSlotCountTest, EmptyOrBackwardsRangeCountsNothing)
     EXPECT_EQ(CountDmaSlots(g.Fn(), Grid::W, {2, 3}, {1, 0}, 8).Total(), 0u);
 }
 
+// DBG-11: a negative line indexed the record |line| lines before its start. The lines before the
+// frame are not in it, so the count starts at line 0.
+TEST(DmaSlotCountTest, NegativeLineReadsNothingBeforeTheRecord)
+{
+    Grid g;
+    bool before = false;
+    const auto typeAt = [&](int line, int h) {
+        if (line < 0) {
+            before = true;
+            return dmarec::None;
+        }
+        return g.Fn()(line, h);
+    };
+    const DmaSlotTally t = CountDmaSlots(typeAt, Grid::W, {-3, 0}, {2, 0}, 8);
+    EXPECT_FALSE(before);
+    // Lines 0 and 1, whole: what {0, 0} to {2, 0} counts.
+    EXPECT_EQ(t.Total(), CountDmaSlots(g.Fn(), Grid::W, {0, 0}, {2, 0}, 8).Total());
+    EXPECT_EQ(t.blitter, 8u);
+    EXPECT_EQ(t.refresh, 1u);
+}
+
 TEST(DmaSlotCountTest, FindsRegisterMarksByNameOffsetValueAndOccurrence)
 {
     const std::vector<RegLogEntry> log{

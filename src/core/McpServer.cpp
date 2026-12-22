@@ -5,15 +5,61 @@
 #include <httplib.h>
 #include <chrono>
 
+#include "LocalListenerPolicy.h"
 #include "Logger.h"
 
 namespace adm {
 namespace core {
 
+namespace {
+
+int64_t SteadyMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// A tool call being answered: counted while it is, and its answer stamped as the client's last
+// word, so the idle span starts when the call ends rather than when it arrived.
+class ToolCallInFlight
+{
+public:
+    ToolCallInFlight(std::atomic<int>& count, std::atomic<int64_t>& lastClientMs)
+        : m_count(count), m_lastClientMs(lastClientMs)
+    {
+        m_count.fetch_add(1);
+    }
+    ~ToolCallInFlight()
+    {
+        // Stamped before the count drops, so HasClient() never sees neither.
+        m_lastClientMs.store(SteadyMs());
+        m_count.fetch_sub(1);
+    }
+    ToolCallInFlight(const ToolCallInFlight&) = delete;
+    ToolCallInFlight& operator=(const ToolCallInFlight&) = delete;
+
+private:
+    std::atomic<int>& m_count;
+    std::atomic<int64_t>& m_lastClientMs;
+};
+
+} // namespace
+
 struct McpServer::Impl
 {
     httplib::Server server;
 };
+
+bool McpServer::HasClient() const
+{
+    if (!m_running.load())
+        return false;
+    if (m_toolCallsInFlight.load() > 0)
+        return true;
+    const int64_t last = m_lastClientMs.load();
+    return last >= 0 && SteadyMs() - last < m_clientIdleMs;
+}
 
 McpServer::McpServer() : m_impl(std::make_unique<Impl>()) {}
 
@@ -32,13 +78,15 @@ void McpServer::Start(int port, const std::string& token)
     // emulator. Token comes via the X-Peekaboo-Token header or a ?token= query parameter.
     auto authorized = [this](const httplib::Request& req) {
         // Fail closed: an empty token means configuration went wrong, not "no auth required" —
-        // this server grants full emulator/memory control.
-        if (m_token.empty())
-            return false;
+        // this server grants full emulator/memory control. TokenMatches refuses an empty
+        // expected token, and compares in constant time (LocalListenerPolicy.h, rule 3).
         std::string tok = req.get_header_value("X-Peekaboo-Token");
         if (tok.empty())
             tok = req.get_param_value("token");
-        return tok == m_token;
+        if (!listener::TokenMatches(m_token, tok))
+            return false;
+        m_lastClientMs.store(SteadyMs());
+        return true;
     };
 
     // A page in a browser - a local HTML file (Origin "null"), say - can use the API too, but
@@ -92,14 +140,16 @@ void McpServer::Start(int port, const std::string& token)
             return;
         }
         allowOrigin(req, res);
+        const ToolCallInFlight inFlight(m_toolCallsInFlight, m_lastClientMs);
 
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
         } catch (const std::exception& e) {
             res.status = 400;
+            // The parser's message quotes the bytes it read, which need not be UTF-8.
             res.set_content(
-                nlohmann::json{{"error", std::string("invalid JSON: ") + e.what()}}.dump(),
+                DumpToolJson(nlohmann::json{{"error", std::string("invalid JSON: ") + e.what()}}),
                 "application/json");
             return;
         }
@@ -138,20 +188,19 @@ void McpServer::Start(int port, const std::string& token)
 
         try {
             nlohmann::json result = fut.get();
-            // replace: a tool's strings can come from guest memory, which need not be UTF-8
-            res.set_content(result.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
-                            "application/json");
+            res.set_content(DumpToolJson(result), "application/json");
         } catch (const std::exception& e) {
             res.status = 500;
-            res.set_content(nlohmann::json{{"error", e.what()}}.dump(), "application/json");
+            res.set_content(DumpToolJson(nlohmann::json{{"error", e.what()}}), "application/json");
         }
     });
 
     // Bound here rather than on the server thread, so that when Start() returns the port is
     // known to be ours. Port 0 asks the system for a free one, which Port() then reports.
+    // Loopback only (LocalListenerPolicy.h, rule 1).
     if (port == 0)
-        m_port = srv.bind_to_any_port("127.0.0.1");
-    else if (!srv.bind_to_port("127.0.0.1", port))
+        m_port = srv.bind_to_any_port(listener::kLoopbackAddress);
+    else if (!srv.bind_to_port(listener::kLoopbackAddress, port))
         m_port = -1;
     if (m_port <= 0) {
         Logger::Error("McpServer: failed to bind port {}", port);
@@ -231,6 +280,11 @@ void McpServer::DrainPending(const ToolDispatch& dispatch)
         std::lock_guard<std::mutex> lk(m_mutex);
         m_pending.insert(m_pending.begin(), deferred.begin(), deferred.end());
     }
+}
+
+std::string DumpToolJson(const nlohmann::json& j, int indent)
+{
+    return j.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 } // namespace core

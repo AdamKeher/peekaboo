@@ -6,15 +6,15 @@
 # workspaces, the sanitised preferences, the TOSEC database, the extras - and is put together on
 # Windows by scripts/package_peekaboo.ps1 -Public. So this takes that zip and removes its Windows
 # programs: peekaboo.exe, peekaboo-headless.exe, the three MinGW runtime DLLs,
-# emulation/puae_libretro.dll and the
+# emulation/peekaboo_core.dll and the
 # Windows xfd-native and prowiz. In their place it puts the Linux peekaboo, peekaboo-headless,
-# emulation/puae_libretro.so and tools/, and writes a Linux README. The downloads hold the same
+# emulation/peekaboo_core.so and tools/, and writes a Linux README. The downloads hold the same
 # data.
 #
 #   scripts/package_linux.sh [--any-version] <windows -public.zip> <programs dir> <out dir>
 #
 # <programs dir> holds what `scripts/build_linux_release.sh collect` archives: peekaboo,
-# peekaboo-headless, emulation/puae_libretro.so and, when the tools were bundled, tools/.
+# peekaboo-headless, emulation/peekaboo_core.so and, when the tools were bundled, tools/.
 # Before packaging, the programs are checked against the oldest Linux a release supports
 # (Ubuntu 22.04: glibc 2.35, GCC 12's libstdc++). They must load nothing a Linux desktop does
 # not have.
@@ -38,7 +38,7 @@ for tool in unzip tar readelf; do
 done
 [[ -f "$win_zip" ]] || die "missing $win_zip"
 programs=$(cd "$programs" && pwd)
-for f in peekaboo peekaboo-headless emulation/puae_libretro.so; do
+for f in peekaboo peekaboo-headless emulation/peekaboo_core.so; do
     [[ -f "$programs/$f" ]] || die "$programs has no $f"
 done
 
@@ -99,7 +99,7 @@ check_elf() {
 echo "Checking the programs against Ubuntu 22.04 (glibc $glibc_floor):" >&2
 check_elf "$programs/peekaboo"
 check_elf "$programs/peekaboo-headless"
-check_elf "$programs/emulation/puae_libretro.so"
+check_elf "$programs/emulation/peekaboo_core.so"
 for t in xfdnative prowiz; do
     if [[ -f "$programs/tools/$t" ]]; then check_elf "$programs/tools/$t"; fi
 done
@@ -117,13 +117,25 @@ unzip -q "$win_zip" -d "$work"
 stage="$work/$pkg"
 mv "$work/$win_name" "$stage"
 
-# The Windows programs out. (A package from before 0.9.5 has no peekaboo-headless.exe.)
+# The Windows programs out. (A package from before 0.9.5 has no peekaboo-headless.exe; one from
+# before 0.9.6 has PuAE's core, puae_libretro.dll, which a ci/ run's base package, the latest
+# release's, can still be.)
 rm -f "$stage/peekaboo.exe" "$stage/peekaboo-headless.exe" \
       "$stage/libgcc_s_seh-1.dll" "$stage/libstdc++-6.dll" \
-      "$stage/libwinpthread-1.dll" "$stage/emulation/puae_libretro.dll" \
+      "$stage/libwinpthread-1.dll" "$stage/emulation/peekaboo_core.dll" \
+      "$stage/emulation/puae_libretro.dll" \
       "$stage/tools/xfdnative.exe" "$stage/tools/prowiz.exe"
 left=$(cd "$stage" && find . -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)
 [[ -z "$left" ]] || die "Windows files the script does not know about:"$'\n'"$left"
+# A package from before 0.9.6 has no whdload/ (PuAE carried those files inside its core): a test
+# build (--any-version) on one, a ci/ run's on the latest release, takes the checkout's.
+if [[ ! -d "$stage/whdload" && $any_version -eq 1 ]]; then
+    cp -R "$repo/whdload" "$stage/whdload"
+fi
+# The WHDLoad files the host installs for a WHDLoad launch (whdload/NOTICE.md) come with the
+# Windows package's data folders.
+[[ -f "$stage/whdload/MANIFEST.txt" && -d "$stage/whdload/WHDLoad_files/C" ]] ||
+    die "$win_name has no whdload/ folder"
 
 # A zip made on Windows carries no Unix modes: everything readable, the programs executable.
 find "$stage" -type d -exec chmod 755 {} +
@@ -132,7 +144,7 @@ find "$stage" -type f -exec chmod 644 {} +
 # The Linux programs in.
 install -m 755 "$programs/peekaboo" "$stage/peekaboo"
 install -m 755 "$programs/peekaboo-headless" "$stage/peekaboo-headless"
-install -m 644 "$programs/emulation/puae_libretro.so" "$stage/emulation/puae_libretro.so"
+install -m 644 "$programs/emulation/peekaboo_core.so" "$stage/emulation/peekaboo_core.so"
 # xfd-native and prowiz: the Linux builds cmake put in the build's tools/
 # (cmake/RipToolsBundle.cmake), with their licences. Without those, no tools/ at all.
 if [[ -f "$programs/tools/xfdnative" || -f "$programs/tools/prowiz" ]]; then
@@ -183,7 +195,8 @@ What is in here
   peekaboo-headless   The emulator and its MCP tools with no window, for agents and scripts:
                       ./peekaboo-headless --mcp-token <token> prints the port it listens on.
                       See "Headless" in the README on GitHub.
-  emulation/          Patched PuAE emulator core (Kickstart ROMs are not included - see below)
+  emulation/          The emulator core, Peekaboo's WinUAE fork (Kickstart ROMs are not included - see below)
+  whdload/            The WHDLoad files a WHDLoad launch installs (whdload/NOTICE.md)
 ${tools_line}  extras/             Claude MCP bridge, VS Code "compile & run" extension, Chrome extension
   THIRD_PARTY_NOTICES.md   What Peekaboo is built on, and the licences
 

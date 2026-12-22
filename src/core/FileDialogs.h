@@ -2,6 +2,7 @@
 
 #include <nfd.h>
 
+#include <iterator>
 #include <string>
 
 #include "Logger.h"
@@ -88,5 +89,25 @@ inline nfdresult_t NfdPickFolder(nfdchar_t** outPath, const nfdchar_t* defaultPa
     return nfd_detail::g_available ? NFD_PickFolder(outPath, defaultPath)
                                    : nfd_detail::Unavailable();
 }
+
+// What File > Open (the menu and the toolbar button) loads, one filter per kind;
+// Application::LoadAdfImpl is what routes each. The first is all of them, and it is the one
+// selected when the dialog opens. NFD adds "All files" after the last (Windows, GTK and the
+// portal alike) for anything named otherwise: a hunk executable often has no extension at all.
+// The first must stay the union of the rest, which FileDialogsTest checks.
+inline constexpr nfdfilteritem_t kOpenDocumentFilters[] = {
+    {"All supported files", "adf,adz,dms,ipf,scp,fdi,raw,gz,zip,7z,hdf,hdz,lha,lzh,lzx,slave,cue,"
+                            "ccd,mds,nrg,chd,iso,exe,m3u,m3u8,peek,uss"},
+    {"Disk images", "adf,adz,dms,ipf,scp,fdi,raw,gz,zip,7z"},
+    {"Hard drive images", "hdf,hdz"},
+    {"WHDLoad", "lha,lzh,lzx,slave"},
+    {"CD images", "cue,ccd,mds,nrg,chd,iso,7z"},
+    {"Amiga executables", "exe"},
+    {"Disk playlists", "m3u,m3u8"},
+    {"Peekaboo sessions", "peek"},
+    {"UAE save states", "uss"},
+};
+inline constexpr nfdfiltersize_t kOpenDocumentFilterCount =
+    static_cast<nfdfiltersize_t>(std::size(kOpenDocumentFilters));
 
 } // namespace adm::core

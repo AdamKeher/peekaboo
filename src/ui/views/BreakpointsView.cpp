@@ -1,4 +1,5 @@
 #include "BreakpointsView.h"
+#include "../../core/CoreWords.h"
 #include "../FontRoles.h"
 #include "../TableLayout.h"
 
@@ -131,7 +132,14 @@ void BreakpointsView::DrawBreakpointList()
     }
 
     // ----- Toolbar -----
-    if (ImGui::Button(ICON_FA_PLUS " Add")) {
+    // A core that can't stop at an address keeps the window, greyed: nothing added would arm.
+    const bool noStops = m_model.CoreLacksStops();
+    ImGui::BeginDisabled(noStops);
+    const bool addPressed = ImGui::Button(ICON_FA_PLUS " Add");
+    ImGui::EndDisabled();
+    if (noStops)
+        ImGui::SetItemTooltip("This core can't stop at an address or a memory access");
+    if (addPressed) {
         m_addAddress[0] = '\0';
         m_addTypeIndex = 0;
         m_addSizeIndex = 1;   // word
@@ -691,7 +699,8 @@ void BreakpointsView::DrawAddPopup()
                                   "instead of a range. Mask 0 watches every address.");
             ImGui::EndDisabled();
             if (!extAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Needs core 1.108.0 or later.");
+                ImGui::SetTooltip("%s",
+                                  adm::core::CoreWords("Needs core 1.108.0 or later.").c_str());
             ImGui::Checkbox("Only the instruction at $", &m_addPcEnabled);
             ImGui::SameLine(0.0f, 0.0f);
             ImGui::BeginDisabled(!m_addPcEnabled);

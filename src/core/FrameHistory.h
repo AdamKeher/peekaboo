@@ -246,6 +246,9 @@ private:
 // EncodeDelta appends to `out`; DecodeDelta applies `delta` onto `inout` in place and
 // returns false if the stream is malformed or runs past the end of the buffer.
 void EncodeDelta(const uint8_t* base, const uint8_t* cur, size_t size, std::vector<uint8_t>& out);
+// The same delta, and `base` made equal to `cur` on the way: only the changed runs are copied.
+void EncodeDeltaAndAdvance(uint8_t* base, const uint8_t* cur, size_t size,
+                           std::vector<uint8_t>& out);
 bool DecodeDelta(const uint8_t* delta, size_t deltaSize, uint8_t* inout, size_t size);
 
 } // namespace adm::core

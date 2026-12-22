@@ -7,11 +7,17 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <thread>
 
+#include "core/ArCommandInterpreter.h"
+#include "core/ArMemoryAccess.h"
 #include "core/McpRipTools.h"
 #include "core/McpServer.h"
 #include "core/McpToolHandler.h"
+#include "core/MemorySearcher.h"
+#include "core/RipHost.h"
 #include "core/RipToolsService.h"
 
 using namespace adm::core;
@@ -321,4 +327,326 @@ TEST(McpRipToolsTest, IdentifiesAHostFileWithTheRealTool)
     EXPECT_EQ(r->value("status", std::string()), "not_crunched") << r->dump();
     EXPECT_FALSE(r->value("crunched", true)) << r->dump();
     EXPECT_EQ(r->value("size", 0), 40) << r->dump();
+}
+
+// ---- the disk a command read (APP-A2, APP-02) -------------------------------------------------
+
+namespace {
+
+using Bytes = std::vector<uint8_t>;
+
+// Open documents of files by path, one of them in front: what Application::MakeArRipHost's hooks
+// see. Every hook works on the one in front when it is called.
+struct FakeDisks
+{
+    std::map<uint32_t, std::map<std::string, Bytes>> docs;
+    uint32_t active = 0;
+
+    ArRipHost Host(RipToolsService* service = nullptr)
+    {
+        ArRipHost host;
+        host.service = [service] { return service; };
+        host.listDisk = [this](ArDiskListing& out, std::string& error) {
+            if (!docs.count(active)) {
+                error = "No disk document is open";
+                return false;
+            }
+            out.volume = "Disk" + std::to_string(active);
+            out.documentId = active;
+            for (const auto& [path, bytes] : docs[active])
+                out.entries.push_back({path, 0, false, static_cast<int32_t>(bytes.size())});
+            return true;
+        };
+        host.readDiskFile = [this](const std::string& path, Bytes& out, std::string& error) {
+            auto doc = docs.find(active);
+            if (doc == docs.end() || !doc->second.count(path)) {
+                error = "No file '" + path + "' on the disk";
+                return false;
+            }
+            out = doc->second[path];
+            return true;
+        };
+        host.replaceDiskFile = [this](const std::string& path, const Bytes& data,
+                                      std::string& error) {
+            auto doc = docs.find(active);
+            if (doc == docs.end() || !doc->second.count(path)) {
+                error = "No file '" + path + "' on the disk";
+                return false;
+            }
+            doc->second[path] = data;
+            return true;
+        };
+        return host;
+    }
+};
+
+} // namespace
+
+TEST(RipHostTest, AReplaceLandsOnlyOnTheFileThatWasRead)
+{
+    FakeDisks disks;
+    disks.docs[1]["c/foo"] = {1, 2, 3};
+    disks.docs[2]["c/foo"] = {1, 2, 3}; // a copy of the same disk: same bytes, other document
+    disks.active = 1;
+    const ArRipHost host = disks.Host();
+    const Bytes decrunched = {1, 2, 3, 4, 5};
+
+    ArDiskFileRef ref;
+    std::string error;
+    ASSERT_TRUE(RefDiskFile(host, "c/foo", disks.docs[1]["c/foo"], ref, error)) << error;
+    EXPECT_EQ(ref.documentId, 1u);
+
+    // Another disk in front by the time the job ends: nothing is written anywhere
+    disks.active = 2;
+    EXPECT_FALSE(ReplaceDiskFileIfUnchanged(host, ref, decrunched, error));
+    EXPECT_NE(error.find("changed"), std::string::npos) << error;
+    EXPECT_EQ(disks.docs[2]["c/foo"], (Bytes{1, 2, 3}));
+    EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{1, 2, 3}));
+
+    // The same disk, but the file was rewritten meanwhile: that is kept
+    disks.active = 1;
+    disks.docs[1]["c/foo"] = {7, 7};
+    error.clear();
+    EXPECT_FALSE(ReplaceDiskFileIfUnchanged(host, ref, decrunched, error));
+    EXPECT_NE(error.find("changed"), std::string::npos) << error;
+    EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{7, 7}));
+
+    // As it was read: replaced
+    disks.docs[1]["c/foo"] = {1, 2, 3};
+    error.clear();
+    EXPECT_TRUE(ReplaceDiskFileIfUnchanged(host, ref, decrunched, error)) << error;
+    EXPECT_EQ(disks.docs[1]["c/foo"], decrunched);
+    EXPECT_EQ(disks.docs[2]["c/foo"], (Bytes{1, 2, 3}));
+
+    // No disk to list, no ref
+    disks.active = 9;
+    EXPECT_FALSE(RefDiskFile(host, "c/foo", decrunched, ref, error));
+}
+
+namespace {
+
+RipToolInfo FoundTool(RipToolKind kind)
+{
+    RipToolInfo info;
+    info.kind = kind;
+    info.path = kind == RipToolKind::Xfd ? "fake-xfdnative" : "fake-prowiz";
+    info.version = "9.9.9";
+    info.source = "test";
+    return info;
+}
+
+// Stands in for xfdnative: every input decrunches to itself with two bytes more
+class FakeDecruncher : public RipToolRunner
+{
+public:
+    FakeDecruncher()
+        : RipToolRunner(FoundTool(RipToolKind::Xfd), FoundTool(RipToolKind::Prowiz), {})
+    {
+    }
+
+    bool Decrunch(const std::vector<std::span<const uint8_t>>& inputs, bool, XfdAddressHeader,
+                  std::vector<PackerResult>& out, std::string&) override
+    {
+        out.clear();
+        for (const auto& in : inputs) {
+            PackerResult r;
+            r.status = "decrunched";
+            r.packer = "Fake";
+            r.type = "data";
+            r.output.assign(in.begin(), in.end());
+            r.output.push_back(0xAA);
+            r.output.push_back(0xBB);
+            out.push_back(std::move(r));
+        }
+        return true;
+    }
+};
+
+std::unique_ptr<RipToolsService> FakeService()
+{
+    RipToolsService::Status status;
+    status.located = true;
+    status.xfd = FoundTool(RipToolKind::Xfd);
+    status.prowiz = FoundTool(RipToolKind::Prowiz);
+    status.generation = 1;
+    return std::make_unique<RipToolsService>(status, std::make_unique<FakeDecruncher>());
+}
+
+// Lets the worker finish what is queued; the done callbacks then run, as a frame's Poll runs them
+void FinishJobs(RipToolsService& service)
+{
+    for (int i = 0; i < 500 && service.Pending() > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    service.Poll();
+}
+
+} // namespace
+
+// APP-02: XFD R reads c/foo from the disk in front, and the user picks another disk tab with a
+// c/foo of its own before the job ends. That one is left alone, and the console says why.
+TEST(RipConsoleTest, XfdReplaceWritesOnlyTheDiskItRead)
+{
+    auto service = FakeService();
+    FakeDisks disks;
+    disks.docs[1]["c/foo"] = {1, 2, 3};
+    disks.docs[2]["c/foo"] = {1, 2, 3}; // a copy of the same disk
+    disks.docs[3]["c/foo"] = {4, 5};    // another disk with a file of that name
+    ArMemoryAccess mem;
+    ArHost host;
+    host.rip = disks.Host(service.get());
+    ArCommandInterpreter interp(&mem, std::move(host));
+    std::string all;
+    interp.emitLine = [&all](const ArLine& l) { all += l.text + "\n"; };
+
+    for (const uint32_t other : {2u, 3u}) {
+        const Bytes before = disks.docs[other]["c/foo"];
+        disks.active = 1;
+        all.clear();
+        interp.ExecuteLine("XFD R c/foo");
+        disks.active = other;
+        FinishJobs(*service);
+        EXPECT_EQ(disks.docs[other]["c/foo"], before) << "disk " << other << ":\n" << all;
+        EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{1, 2, 3}));
+        EXPECT_NE(all.find("changed"), std::string::npos) << all;
+    }
+
+    // The same disk in front when the job ends: replaced
+    disks.active = 1;
+    all.clear();
+    interp.ExecuteLine("XFD R c/foo");
+    FinishJobs(*service);
+    EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{1, 2, 3, 0xAA, 0xBB})) << all;
+    EXPECT_NE(all.find("Replaced c/foo"), std::string::npos) << all;
+}
+
+// APP-02: decrunch replace:true, likewise
+TEST(McpRipToolsTest, DecrunchReplaceWritesOnlyTheDiskItRead)
+{
+    auto service = FakeService();
+    FakeDisks disks;
+    disks.docs[1]["c/foo"] = {1, 2, 3};
+    disks.docs[2]["c/foo"] = {1, 2, 3};
+    adm::core::McpHost host;
+    host.rip = disks.Host(service.get());
+    const nlohmann::json args = {{"path", "c/foo"}, {"replace", true}};
+    auto call = [&](uint32_t activeWhenItEnds) {
+        disks.active = 1;
+        auto r = adm::core::DispatchMcpRipTool("decrunch", args, host);
+        EXPECT_TRUE(r && r->contains(adm::core::McpServer::kRetryKey)) << (r ? r->dump() : "");
+        disks.active = activeWhenItEnds;
+        FinishJobs(*service);
+        r = adm::core::DispatchMcpRipTool("decrunch", args, host);
+        return r.value_or(nlohmann::json::object());
+    };
+
+    auto r = call(2);
+    EXPECT_FALSE(r.contains("replaced")) << r.dump();
+    EXPECT_NE(r.value("replaceError", std::string()).find("changed"), std::string::npos)
+        << r.dump();
+    EXPECT_EQ(disks.docs[2]["c/foo"], (Bytes{1, 2, 3}));
+    EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{1, 2, 3}));
+
+    r = call(1);
+    EXPECT_EQ(r.value("replaced", std::string()), "c/foo") << r.dump();
+    EXPECT_EQ(disks.docs[1]["c/foo"], (Bytes{1, 2, 3, 0xAA, 0xBB}));
+    EXPECT_EQ(disks.docs[2]["c/foo"], (Bytes{1, 2, 3}));
+}
+
+// ---- the Music & Packers window's memory scan (APP-06) ----------------------------------------
+
+// 512K chip and 512K slow RAM, $0-$C80000 scanned: a find in slow RAM is reported as base +
+// offset, so every byte has to sit at its own offset, gaps and all
+TEST(MemorySearcherTest, ReadRangeKeepsEveryByteAtItsAddress)
+{
+    constexpr size_t kCap = 64u * 1024 * 1024;
+    Bytes chip(0x80000, 0x11), slow(0x80000, 0x22);
+    chip[0x10] = 'M';
+    slow[0x20] = 'K';
+    MemorySearcher searcher;
+    searcher.SetRegions({{slow.data(), 0xC00000, 0x80000, "Slow RAM"},
+                         {chip.data(), 0x000000, 0x80000, "Chip RAM"}});
+
+    const auto all = searcher.ReadRange(0, 0xC80000, kCap);
+    ASSERT_EQ(all.size(), 0xC80000u);
+    EXPECT_EQ(all[0x10], 'M');
+    EXPECT_EQ(all[0xC00020], 'K') << "after the gap, at its own address";
+    EXPECT_EQ(all[0x80000], 0) << "the gap reads as zero";
+
+    // A range that starts in the gap and ends inside a region
+    const auto tail = searcher.ReadRange(0xBFFF00, 0xC00100, kCap);
+    ASSERT_EQ(tail.size(), 0x200u);
+    EXPECT_EQ(tail[0x100 + 0x20], 'K');
+    EXPECT_EQ(tail[0], 0);
+
+    // Nothing mapped, an empty range, and one over the cap (4 GB, never allocated)
+    EXPECT_TRUE(searcher.ReadRange(0x200000, 0x300000, kCap).empty());
+    EXPECT_TRUE(searcher.ReadRange(0x10, 0x10, kCap).empty());
+    EXPECT_TRUE(searcher.ReadRange(0, 0xFFFFFFFF, kCap).empty());
+    EXPECT_TRUE(searcher.ReadRange(0, 0xC80000, 0xC7FFFF).empty());
+}
+
+// ---- a tool that does not answer --version (APP-14) -------------------------------------------
+
+namespace {
+
+// What Preferences may name instead of the tool: a program that ignores --version and runs on
+// (here for about a minute)
+std::filesystem::path WriteSleeper(const std::string& stem)
+{
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    const auto path = fs::temp_directory_path() / (stem + ".bat");
+    std::ofstream(path, std::ios::binary) << "@ping -n 61 127.0.0.1 >nul\r\n";
+#else
+    const auto path = fs::temp_directory_path() / stem;
+    std::ofstream(path, std::ios::binary) << "#!/bin/sh\nexec sleep 60\n";
+    fs::permissions(path, fs::perms::owner_all, fs::perm_options::add);
+#endif
+    return path;
+}
+
+std::string Utf8(const std::filesystem::path& path)
+{
+    const auto u8 = path.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
+double SecondsSince(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+} // namespace
+
+TEST(RipToolsTest, LocateGivesUpOnAToolThatDoesNotAnswer)
+{
+    const auto sleeper = WriteSleeper("peekaboo-rip-sleeper-locate");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto info =
+        LocateRipTool(RipToolKind::Prowiz, Utf8(sleeper), {}, {}, std::chrono::milliseconds(500));
+    const double seconds = SecondsSince(t0);
+    std::error_code ec;
+    std::filesystem::remove(sleeper, ec);
+    EXPECT_FALSE(info.Usable());
+    EXPECT_NE(info.problem.find("did not answer --version"), std::string::npos) << info.problem;
+    EXPECT_LT(seconds, 5.0);
+}
+
+// Closing Peekaboo while the look for the tools waits on such a program
+TEST(RipToolsServiceTest, DestructorCancelsLocate)
+{
+    const auto sleeper = WriteSleeper("peekaboo-rip-sleeper-service");
+    auto service = std::make_unique<RipToolsService>();
+    RipToolSettings settings;
+    settings.xfdPath = Utf8(std::filesystem::temp_directory_path() / "peekaboo-no-such-xfdnative");
+    settings.prowizPath = Utf8(sleeper);
+    service->Configure(settings, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the child is running
+    EXPECT_FALSE(service->GetStatus().located);
+    const auto t0 = std::chrono::steady_clock::now();
+    service.reset();
+    const double seconds = SecondsSince(t0);
+    std::error_code ec;
+    std::filesystem::remove(sleeper, ec);
+    EXPECT_LT(seconds, 2.0);
 }

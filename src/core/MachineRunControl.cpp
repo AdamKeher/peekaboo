@@ -386,7 +386,11 @@ void MachineRunControl::BeginHostFrame()
     m_advancedThisFrame = false;
     if (!m_emulator)
         return;
-    if (!m_advancedLastFrame)
+    // Timeline playback advances the paused machine itself, a frame at a time, and its sound is
+    // one stream. Ending that stream here queued a fade to silence behind every replayed frame:
+    // the sound card dipped to nothing fifty times a second, and the extra audio was then cut
+    // from the front of the frames after it.
+    if (!m_advancedLastFrame && !(isTimelinePlaying && isTimelinePlaying()))
         m_emulator->ResyncFrameClock();
     // Synced every host frame regardless of what is drawn, so the core-side harvest tracks the
     // turbo / pause state immediately.

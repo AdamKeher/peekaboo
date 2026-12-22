@@ -36,6 +36,16 @@ struct StateOpResult
     EmulatorStateStore::StateInfo info;
 };
 
+// The PuAE core Peekaboo ran before its WinUAE core wrote a state as a bare UAE savestate
+// stream ("ASF " first; the WinUAE core's start "PKWS") and numbered itself 1.x (the WinUAE
+// core starts at 2.0.0). No other core can load one: a named state, a session's snapshot and
+// its frame history, or a scenario's seed. These let a caller say so, rather than "the core
+// rejected the snapshot".
+bool IsPuaeState(const std::vector<uint8_t>& blob);
+bool IsPuaeCoreVersion(const std::string& coreVersion);
+// The end of the sentence a refusal starts with what was refused ("snapshot 'x'").
+extern const char* const kPuaeStateRefusal;
+
 // Snapshot the running machine under `name`. What is saved is the machine at the start of
 // the current frame (beam vpos 0), not where it is paused - see StateOpResult::frameStart.
 // `document` is the path of the currently

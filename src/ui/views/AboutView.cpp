@@ -1,4 +1,5 @@
 #include "AboutView.h"
+#include "../../core/CoreWords.h"
 
 #include <imgui.h>
 #include "../../core/Constants.h"
@@ -19,13 +20,20 @@ AboutView::AboutView(TextureManager* textureMgr) : m_textureMgr(textureMgr)
 
     // The emulation first, then the libraries; every licence is in THIRD_PARTY_NOTICES.md
     m_libraries = {
-        {"PUAE / libretro-uae (GPL-2.0)", "https://github.com/libretro/libretro-uae"},
-        {"WinUAE (GPL-2.0)", "https://github.com/tonioni/WinUAE"},
+        {"WinUAE by Toni Wilen (GPL-2.0)", "https://github.com/tonioni/WinUAE"},
+        {"Peekaboo's WinUAE fork, the emulator core (GPL-2.0)",
+         "https://github.com/AdamKeher/peekaboo-winuae"},
+        {"PUAE / libretro-uae, the core before 2.0 (GPL-2.0)",
+         "https://github.com/libretro/libretro-uae"},
         {"AROS Kickstart replacement (APL)", "https://aros.sourceforge.io"},
         {"WHDLoad", "https://www.whdload.de"},
         {"HRTmon", "https://github.com/tonioni/WinUAE"},
         {"Action Replay 5 by REbEL/Quartex", "https://github.com/dmcoles/ActionReplay5"},
         {"FloppyBridge", "https://github.com/RobSmithDev/FloppyDriveBridge"},
+        {"libmpeg2 (the CD32 FMV module)", "https://libmpeg2.sourceforge.io"},
+        {"libFLAC (CHD images)", "https://xiph.org/flac"},
+        {"libpng", "http://www.libpng.org"},
+        {"zlib", "https://zlib.net"},
         {"Boot block library: AmigaBootBlockReader (used with permission)",
          "https://github.com/jasonthesmith79/AmigaBootBlockReader"},
         {"ENGINE9000 (blitter provenance, copper overlay)",
@@ -127,7 +135,7 @@ void AboutView::Draw()
         ImGui::SetWindowFontScale(1.0f);
         ImGui::Text("Version %s", m_appVersion.c_str());
         if (!m_coreVersion.empty())
-            ImGui::Text("PuAE core %s", m_coreVersion.c_str());
+            ImGui::Text("Core %s", m_coreVersion.c_str());
         ImGui::Spacing();
 
         ImGui::Text("Website:");

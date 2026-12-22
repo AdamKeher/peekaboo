@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -62,6 +63,7 @@
 #include "core/MemoryAnnotations.h"
 #include "core/MemorySnapshotStore.h"
 #include "core/MountedDisk.h"
+#include "core/PathUtf8.h"
 #include "core/PaulaState.h"
 #include "core/PaulaStems.h"
 #include "core/PictureCompare.h"
@@ -150,6 +152,7 @@ void Usage()
         "  --profile DIR     Keep the memory annotations and saved states in DIR (created if\n"
         "                    missing) instead of next to the exe.\n"
         "  --model ID        Select a machine preset (e.g. A500) before running.\n"
+        "  --core PATH       Load this emulator core instead of the bundled core.\n"
         "  --turbo           Run flat out instead of at the machine's own speed.\n"
         "  --rtc T           Fix the battery-backed clock at T - seconds since 1970, or\n"
         "                    YYYY-MM-DD[THH:MM[:SS]] - moving on with emulated time from\n"
@@ -256,6 +259,20 @@ bool ParsePair(const std::string& text, int& a, int& b, bool signedOk = false)
     return true;
 }
 
+// A path from the command line, which is read as UTF-8. Windows hands main() its command line in
+// the ANSI code page, where a path outside ASCII is not UTF-8: refused here with a message, not
+// thrown on (EMU-10).
+std::optional<std::filesystem::path> ArgumentPath(const std::string& what, const std::string& text)
+{
+    auto path = adm::core::PathFromUtf8(text);
+    if (!path)
+        fmt::print(stderr,
+                   "peekaboo-headless: {} '{}' is not UTF-8 text; name it in ASCII characters "
+                   "(an 8.3 short name will do)\n",
+                   what, text);
+    return path;
+}
+
 bool ParseCount(const char* text, uint64_t& out)
 {
     char* end = nullptr;
@@ -276,7 +293,10 @@ bool ParseOptions(int argc, char** argv, Options& options)
         const std::string arg = argv[i];
         const bool hasValue = i + 1 < argc;
         if (arg == "--profile" && hasValue) {
-            launch.profileDir = std::filesystem::absolute(std::filesystem::u8path(argv[++i]));
+            const auto dir = ArgumentPath(arg, argv[++i]);
+            if (!dir)
+                return false;
+            launch.profileDir = std::filesystem::absolute(*dir);
         } else if (arg == "--mcp-port" && hasValue) {
             char* end = nullptr;
             const long port = std::strtol(argv[++i], &end, 10);
@@ -289,6 +309,12 @@ bool ParseOptions(int argc, char** argv, Options& options)
             launch.mcpToken = argv[++i];
         } else if (arg == "--model" && hasValue) {
             launch.model = argv[++i];
+        } else if (arg == "--core" && hasValue) {
+            const auto corePath = ArgumentPath(arg, argv[++i]);
+            if (!corePath)
+                return false;
+            adm::AmigaEmulator::SetDefaultCorePath(
+                adm::core::PathToUtf8(std::filesystem::absolute(*corePath)));
         } else if (arg == "--turbo") {
             options.turbo = true;
         } else if (arg == "--run") {
@@ -557,6 +583,37 @@ void OnDocumentLoaded(HeadlessHost* headless, Stores* stores, const std::string&
     stores->exocet.SetPack(stores->exocetPack, stores->exocetError, path);
 }
 
+// The one way a document is loaded here, by the load_document tool and the console's LOAD alike:
+// a UAE state file is a machine to restore, as in the application (import_state); anything else
+// becomes the document, and what is keyed to the document follows it (OnDocumentLoaded).
+bool LoadHeadlessDocument(HeadlessHost* headless, Stores* stores, const std::string& path,
+                          std::string& error)
+{
+    const auto file = adm::core::PathFromUtf8(path);
+    if (!file) {
+        error = "the path is not UTF-8 text";
+        return false;
+    }
+    std::string ext = adm::core::PathToUtf8(file->extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (ext == ".uss") {
+        adm::core::Machine& machine = headless->Machine();
+        if (!machine.IsRunning())
+            headless->Start();
+        const auto r = machine.ImportUssState(*file, adm::core::UssSnapshotName(*file));
+        for (const auto& note : r.notes)
+            adm::core::Logger::Info("State import: {}", note);
+        if (!r.ok)
+            error = r.error;
+        return r.ok;
+    }
+    if (!headless->LoadDocument(path, error))
+        return false;
+    OnDocumentLoaded(headless, stores, path);
+    return true;
+}
+
 // Application::SetupExocet for a machine with no windows: the machine-facing hooks; no player
 // to listen in, and no store to trust a kit in.
 void WireExocet(HeadlessHost* headless, Stores* stores)
@@ -612,6 +669,7 @@ void WireExocet(HeadlessHost* headless, Stores* stores)
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(disk.data()),
                       static_cast<std::streamsize>(disk.size()));
+            out.close(); // the last of the disk is written here (EMU-14)
             if (!out) {
                 error = "could not write " + tmp.string();
                 return false;
@@ -710,7 +768,7 @@ void WireFrameTimeline(adm::core::Machine* machine, adm::core::FrameTimeline* ti
     ops.setPaused = [machine](bool paused) { machine->Run().SetPaused(paused); };
     ops.stepFrame = [machine]() { machine->Run().StepFrame(); };
     ops.debuggerOpen = []() { return false; };
-    ops.mcpRunning = []() { return true; };
+    ops.mcpClient = []() { return true; }; // a headless instance is there for its agent
     timeline->Init(std::move(ops), nullptr);
     // It hears what the machine does (core::MachineListener) once main() registers it: every
     // frame is recorded, anything that runs the machine live takes it off the timeline first, and
@@ -884,29 +942,11 @@ adm::core::McpHost MakeMcpHost(HeadlessHost* headless, HeadlessConsole* console,
 
     // One document: the disk image that boots. Loading replaces it, so there is never an
     // unsaved one to protect and force means nothing.
-    host.loadDocument = [headless, machine, stores](const std::string& path, bool /*force*/,
-                                                    bool /*reloadIfOpen*/) {
+    host.loadDocument = [headless, stores](const std::string& path, bool /*force*/,
+                                           bool /*reloadIfOpen*/) {
         std::string error;
-        // A UAE state file is a machine to restore, as in the application (import_state).
-        auto file = std::filesystem::u8path(path);
-        auto ext = file.extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (ext == ".uss") {
-            if (!machine->IsRunning())
-                headless->Start();
-            const auto r = machine->ImportUssState(file, adm::core::UssSnapshotName(file));
-            for (const auto& note : r.notes)
-                adm::core::Logger::Info("State import: {}", note);
-            if (r.ok)
-                return true;
-            adm::core::Logger::Error("MCP: load_document: {}", r.error);
-            return false;
-        }
-        if (headless->LoadDocument(path, error)) {
-            OnDocumentLoaded(headless, stores, path);
+        if (LoadHeadlessDocument(headless, stores, path, error))
             return true;
-        }
         adm::core::Logger::Error("MCP: load_document: {}", error);
         return false;
     };
@@ -1037,8 +1077,12 @@ public:
                 error = "this core does not trace Paula's voices (--stems)";
                 return false;
             }
-            // On the core's clock, as --audio is: a frame is 882 samples (735 on NTSC).
-            if (!m_stems.Open(std::filesystem::u8path(o.stems), 44100, 44100.0 / m_rate, error))
+            // On the core's clock, as --audio is: each frame its colour clocks' worth (883.4 a
+            // 313-line PAL one).
+            const double fps = emu.GetTargetFps();
+            if (!m_stems.Open(std::filesystem::u8path(o.stems), 44100,
+                              adm::core::StemsSamplesPerFrame(44100, fps), error,
+                              adm::core::StemsColourClockHz(fps)))
                 return false;
             emu.SetAudioTraceForCapture(true);
         }
@@ -1089,7 +1133,12 @@ public:
         }
         if (m_stems.IsOpen()) {
             const auto frames = m_stems.Frames();
-            m_stems.Close();
+            // Close writes each file's header and its last samples (EMU-14).
+            if (!m_stems.Close()) {
+                error = "could not finish writing the stems " + o.stems +
+                        "_ch0-3.wav (is the disk full?)";
+                return false;
+            }
             result["stems"] = {{"paths", m_stems.Paths()}, {"seconds", frames / 44100.0}};
         }
         if (!m_clipError.empty()) {
@@ -1208,7 +1257,10 @@ int RunBatch(HeadlessHost& headless, const Options& o, FILE* out)
     json result{{"frames", o.frames}};
     auto finish = [&](int status) {
         result["status"] = status;
-        fmt::print(out, "{}\n", result.dump());
+        // The error can carry the system's own words (ec.message(), in the ANSI code page on a
+        // Windows that is not in English): bytes that are not UTF-8 go out as U+FFFD, where a
+        // strict dump would throw with nothing to catch it (DBG-10).
+        fmt::print(out, "{}\n", result.dump(-1, ' ', false, json::error_handler_t::replace));
         std::fflush(out);
         machine.Stop();
         return status;
@@ -1457,10 +1509,13 @@ int main(int argc, char** argv)
           &options.gif, &options.apng, &options.audio, &options.stems, &options.waveform}) {
         if (path->empty())
             continue;
+        const auto given = ArgumentPath("the path", *path);
+        if (!given)
+            return 2;
         std::error_code ec;
-        const auto absolute = std::filesystem::absolute(std::filesystem::u8path(*path), ec);
+        const auto absolute = std::filesystem::absolute(*given, ec);
         if (!ec)
-            *path = absolute.string();
+            *path = adm::core::PathToUtf8(absolute);
     }
 
     // Set CWD to executable directory to ensure assets are found
@@ -1495,7 +1550,11 @@ int main(int argc, char** argv)
     HeadlessHost headless;
     adm::core::Machine& machine = headless.Machine();
     Stores stores(&machine);
-    HeadlessConsole console(&headless, &stores.annotations);
+    // The console's LOAD loads a document as the load_document tool does.
+    HeadlessConsole console(&headless, &stores.annotations,
+                            [&headless, &stores](const std::string& path, std::string& error) {
+                                return LoadHeadlessDocument(&headless, &stores, path, error);
+                            });
     // Before any document loads: loading one hands its debug info and its Exocet pack to these.
     const adm::core::Subscription sourceStepFilter = WireSourceDebug(&machine, &stores);
     WireExocet(&headless, &stores);
@@ -1607,7 +1666,8 @@ int main(int argc, char** argv)
     if (options.run && !headless.Start())
         adm::core::Logger::Error("Startup: failed to start the emulator");
 
-    while (!g_quit) {
+    // One pass of the loop; true when the machine stepped.
+    const auto pass = [&]() {
         server.DrainPending(dispatch);
         handler.Tick();
         // The audio taps stage samples in rings that only this thread writes out, paused or not.
@@ -1628,7 +1688,27 @@ int main(int argc, char** argv)
         stores.exocet.Update();
         // xfd-native / prowiz jobs: a finished one prints its lines (the console's late output).
         stores.ripTools.Poll();
-        if (!headless.Step()) {
+        return headless.Step();
+    };
+    // The last resort (DBG-A2): outside a tool call nothing else catches what a pass throws (the
+    // events an agent subscribed to, a pump, the machine's step). It is logged and the loop goes
+    // on; passes that keep throwing are no state to go on in, so the process shuts down as the
+    // shutdown tool would.
+    constexpr int kMaxFailedPasses = 3;
+    int failedPasses = 0;
+    while (!g_quit) {
+        bool stepped = false;
+        try {
+            stepped = pass();
+            failedPasses = 0;
+        } catch (const std::exception& e) {
+            adm::core::Logger::Error("Headless: the loop threw: {}", e.what());
+            if (++failedPasses >= kMaxFailedPasses) {
+                adm::core::Logger::Error("Headless: every pass is failing; shutting down");
+                g_quit = 1;
+            }
+        }
+        if (!stepped) {
             // Nothing to run: paused, or no machine. Wait for the next request.
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         } else if (!machine.Run().IsTurbo()) {

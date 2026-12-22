@@ -456,7 +456,9 @@ uint64_t HashRgbaRegion(const uint8_t* rgba, int width, int height, int x, int y
 {
     uint64_t hash = Fnv1a64Value(static_cast<uint64_t>(w));
     hash = Fnv1a64Value(static_cast<uint64_t>(h), hash);
-    if (!rgba || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > width || y + h > height)
+    // Not x + w > width: near INT_MAX that sum wraps negative and the check passes.
+    if (!rgba || x < 0 || y < 0 || w <= 0 || h <= 0 || x >= width || y >= height || w > width - x ||
+        h > height - y)
         return hash;
     for (int row = 0; row < h; ++row) {
         const uint8_t* p = rgba + (static_cast<size_t>(y + row) * width + x) * 4;

@@ -38,18 +38,16 @@ public:
     void SetBlitSettings(const BlitSettings& s) { m_blit = s; }
     bool IsBlitOverlayVisible() const { return m_blit.enabled; }
 
-    // Live counts from the last overlay pass, pushed back by Application so the panel can tell
-    // "nothing is showing" apart from "nothing was tagged" -- and can say how many blits had to
-    // fall back to a box, which is the diagnostic for "my blits are going somewhere off-screen".
-    // `unplacedBlits` are the ones neither layer could draw, so that pixels + boxes + unplaced
-    // accounts for every blit in the frame (with Outline all off, which is what makes the sum
-    // checkable against the Blitter Operations total).
-    void SetBlitOverlayStats(int spans, int pixelBlits, int boxBlits, int unplacedBlits)
+    // Live counts from the last overlay pass, pushed back by Application: the spans drawn, how
+    // many of this frame's blits the display showed this frame, and how many earlier frames'
+    // blits it showed besides. A frame whose blits are all elsewhere is the diagnostic for "my
+    // blits are going somewhere off-screen"; the earlier count says whether they turn up later.
+    void SetBlitOverlayStats(int spans, int shownBlits, int totalBlits, int earlierBlits)
     {
         m_blitSpans = spans;
-        m_blitPixelBlits = pixelBlits;
-        m_blitBoxBlits = boxBlits;
-        m_blitUnplacedBlits = unplacedBlits;
+        m_blitShownBlits = shownBlits;
+        m_blitTotalBlits = totalBlits;
+        m_blitEarlierBlits = earlierBlits;
     }
 
     // Destination-data capture, mirrored from the emulator by Application::SyncBlitDestCapture so
@@ -158,9 +156,9 @@ private:
 
     BlitSettings m_blit;
     int m_blitSpans = 0;
-    int m_blitPixelBlits = 0;
-    int m_blitBoxBlits = 0;
-    int m_blitUnplacedBlits = 0;
+    int m_blitShownBlits = 0;
+    int m_blitTotalBlits = 0;
+    int m_blitEarlierBlits = 0;
     bool m_captureDestData = false;
     bool m_captureDestSupported = true;
     void DrawBlitterSection();
@@ -170,7 +168,16 @@ private:
     int m_rasterDmaCells = 0;
     adm::core::RasterFrameMap m_rasterMap;
     void DrawRasterSection();
+    // The beam view and the Copper overlay share one raster, so turning either on turns the
+    // other off. `beamView` says which of the two was just toggled.
+    void RasterModeToggled(bool beamView);
     void DrawBlocksSection();
+    void DrawPaletteSection(const adm::core::Custom& regs, bool hasRegs);
+
+    // Set by the Palette section each frame it is on screen; Draw() arms the emulator's colour
+    // count from it, so the count costs nothing while nobody can see it.
+    bool m_wantColourCount = false;
+    void SyncColourCount();
 
     // Crosshair lock state
     bool m_crosshairLocked = false;

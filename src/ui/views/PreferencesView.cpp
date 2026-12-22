@@ -1,4 +1,5 @@
 #include "PreferencesView.h"
+#include "../../core/CoreWords.h"
 
 #include <imgui.h>
 #include <algorithm>
@@ -9,6 +10,7 @@
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/EmulatorOptions.h"
+#include "../../core/PathUtf8.h"
 #include "../../core/UserPreferences.h"
 #include "../FontManager.h"
 #include "../FontRoles.h"
@@ -16,6 +18,13 @@
 #include "EmulatorView.h"
 
 namespace adm::ui {
+
+// The ROM folder box's text as a path, made without throwing (EMU-A3): text that is not UTF-8
+// names no folder.
+static std::filesystem::path RomFolderPath(const std::string& folder)
+{
+    return core::PathFromUtf8(folder).value_or(std::filesystem::path{});
+}
 
 // ---------------------------------------------------------------------------
 // Static Kickstart ROM table (matches PuAE's uae_kickstarts[] in libretro-core.h)
@@ -212,7 +221,7 @@ void PreferencesView::SetEmulator(AmigaEmulator* emu)
     m_emulator = emu;
     m_finder.SetEmulator(emu);
     // Copies go to the folder in the box above, Applied or not: it is the one being looked at
-    m_finder.SetRomDirectory([this]() { return std::filesystem::u8path(m_kickstartRomDir); });
+    m_finder.SetRomDirectory([this]() { return RomFolderPath(m_kickstartRomDir); });
 }
 
 void PreferencesView::Draw()
@@ -337,8 +346,8 @@ void PreferencesView::Draw()
 
 void PreferencesView::ScanKickstartRoms()
 {
-    m_hasRomKey = std::filesystem::exists(std::filesystem::path(m_kickstartRomDir) / "rom.key");
-    m_hasEncryptedRoms = core::HasEncryptedRoms(std::filesystem::u8path(m_kickstartRomDir));
+    m_hasRomKey = std::filesystem::exists(RomFolderPath(m_kickstartRomDir) / "rom.key");
+    m_hasEncryptedRoms = core::HasEncryptedRoms(RomFolderPath(m_kickstartRomDir));
 
     // What the directory holds, by content: a ROM is found whatever it is called, and reported
     // as what it really is. kKickstarts[] is no longer consulted for this - it only maps a
@@ -356,7 +365,7 @@ void PreferencesView::ScanKickstartRoms()
     m_romScanSupported = m_emulator && core::KickstartRoms::Available(*m_emulator);
     m_romScanRan = true;
     if (m_romScanSupported)
-        m_scannedRoms = core::KickstartRoms::Scan(*m_emulator, m_kickstartRomDir);
+        m_scannedRoms = core::KickstartRoms::Scan(*m_emulator, RomFolderPath(m_kickstartRomDir));
 }
 
 void PreferencesView::DrawRipToolsSettings()
@@ -541,8 +550,7 @@ void PreferencesView::ApplySettings()
             bool hasSlash =
                 (ksFile.find('/') != std::string::npos || ksFile.find('\\') != std::string::npos);
             if (!hasSlash) {
-                std::filesystem::path primaryPath =
-                    std::filesystem::path(m_kickstartRomDir) / ksFile;
+                std::filesystem::path primaryPath = RomFolderPath(m_kickstartRomDir) / ksFile;
 
                 if (std::filesystem::exists(primaryPath)) {
                     uvars["puae_kickstart"] = primaryPath.string();
@@ -551,7 +559,7 @@ void PreferencesView::ApplySettings()
                     for (int i = 0; i < kNumKickstarts; ++i) {
                         if (ksFile == kKickstarts[i].filename) {
                             std::filesystem::path alternatePath =
-                                std::filesystem::path(m_kickstartRomDir) / kKickstarts[i].alternate;
+                                RomFolderPath(m_kickstartRomDir) / kKickstarts[i].alternate;
                             if (std::filesystem::exists(alternatePath)) {
                                 uvars["puae_kickstart"] = alternatePath.string();
                             }
@@ -643,9 +651,9 @@ void PreferencesView::DrawGeneralTab()
     }
     ImGui::EndDisabled();
     HelpMarker("Text copied on the Amiga appears on this computer's clipboard, and text copied "
-               "here appears on the Amiga's (clipboard.device unit 0). Needs Kickstart 2.0 or "
-               "later and starts once the Amiga has booted to DOS. Takes effect from the next "
-               "machine start. Leaves the UAE boot rom mapped while enabled.");
+               "here appears on the Amiga's (clipboard.device unit 0). Starts once the Amiga has "
+               "booted to DOS; on the WinUAE core it needs Kickstart 2.04 or later. Takes effect "
+               "from the next machine start. Leaves the UAE boot rom mapped while enabled.");
 
     const char* launchLabels[] = {"Automatic (fast with ADF fallback)", "Host directory (fast)",
                                   "Bootable ADF (compatible)"};
@@ -1196,7 +1204,9 @@ void PreferencesView::DrawSystemFilesTab()
         if (!m_romScanSupported) {
             // Either the DLL would not load at all, or it predates adm_identify_rom.
             ImGui::TextDisabled(
-                "This PuAE core cannot identify ROMs - rebuild it (needs core 1.96.0).");
+                "%s", adm::core::CoreWords(
+                          "This PuAE core cannot identify ROMs - rebuild it (needs core 1.96.0).")
+                          .c_str());
         } else {
             ImGui::TextDisabled("No Kickstart ROMs found in the ROM directory.");
         }
@@ -1224,9 +1234,9 @@ void PreferencesView::DrawSystemFilesTab()
         if (m_emulator && core::KickstartRoms::Available(*m_emulator)) {
             const std::filesystem::path direct(value);
             for (const auto& candidate :
-                 {direct, std::filesystem::path(m_kickstartRomDir) / direct.filename()}) {
-                const auto identity =
-                    core::KickstartRoms::Identify(*m_emulator, candidate, m_kickstartRomDir);
+                 {direct, RomFolderPath(m_kickstartRomDir) / direct.filename()}) {
+                const auto identity = core::KickstartRoms::Identify(
+                    *m_emulator, candidate, RomFolderPath(m_kickstartRomDir));
                 if (identity && identity->identified)
                     return identity->DisplayName();
             }
@@ -2026,8 +2036,7 @@ const core::Cd32FmvRomLookup& PreferencesView::Cd32FmvLookup()
             return core::KickstartRoms::Identify(*m_emulator, file, keyDir);
         };
     }
-    m_fmvLookup =
-        core::FindCd32FmvRom(m_fmvDraft.rom, std::filesystem::path(m_kickstartRomDir), identify);
+    m_fmvLookup = core::FindCd32FmvRom(m_fmvDraft.rom, RomFolderPath(m_kickstartRomDir), identify);
     return m_fmvLookup;
 }
 

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Constants.h"
+#include "JsonRead.h"
 #include "Logger.h"
 
 namespace adm::core {
@@ -78,28 +79,41 @@ UpdateChecker::Result UpdateChecker::GetResult() const
 void UpdateChecker::Run(std::string currentVersion)
 {
     Result result;
-    const auto response =
-        cpr::Get(cpr::Url{kLatestReleaseApi},
-                 cpr::Header{{"Accept", "application/vnd.github+json"},
-                             {"User-Agent", fmt::format("Peekaboo/{}", constants::AppVersion)}},
-                 cpr::Timeout{15000});
+    // This is the worker thread: anything thrown out of here is std::terminate (EMU-06), so the
+    // whole check is a failed check instead.
+    try {
+        const auto response =
+            cpr::Get(cpr::Url{kLatestReleaseApi},
+                     cpr::Header{{"Accept", "application/vnd.github+json"},
+                                 {"User-Agent", fmt::format("Peekaboo/{}", constants::AppVersion)}},
+                     cpr::Timeout{15000});
 
-    LatestRelease latest;
-    std::string error;
-    if (response.error) {
+        LatestRelease latest;
+        std::string error;
+        if (response.error) {
+            result.state = State::Failed;
+            result.error = response.error.message;
+        } else if (response.status_code != 200) {
+            result.state = State::Failed;
+            result.error = fmt::format("GitHub answered HTTP {}", response.status_code);
+        } else if (!ParseLatestRelease(response.text, latest, error)) {
+            result.state = State::Failed;
+            result.error = error;
+        } else {
+            result.latestVersion = latest.version;
+            result.releaseUrl = latest.url;
+            result.state = CompareVersions(latest.version, currentVersion) > 0
+                               ? State::UpdateAvailable
+                               : State::UpToDate;
+        }
+    } catch (const std::exception& e) {
+        result = Result{};
         result.state = State::Failed;
-        result.error = response.error.message;
-    } else if (response.status_code != 200) {
+        result.error = e.what();
+    } catch (...) {
+        result = Result{};
         result.state = State::Failed;
-        result.error = fmt::format("GitHub answered HTTP {}", response.status_code);
-    } else if (!ParseLatestRelease(response.text, latest, error)) {
-        result.state = State::Failed;
-        result.error = error;
-    } else {
-        result.latestVersion = latest.version;
-        result.releaseUrl = latest.url;
-        result.state = CompareVersions(latest.version, currentVersion) > 0 ? State::UpdateAvailable
-                                                                           : State::UpToDate;
+        result.error = "the update check failed";
     }
 
     if (result.state == State::Failed)
@@ -123,13 +137,14 @@ bool UpdateChecker::ParseLatestRelease(const std::string& json, LatestRelease& o
         outError = "GitHub's answer was not JSON";
         return false;
     }
-    const std::string tag = doc.value("tag_name", std::string{});
+    // GitHub's answer, or a proxy's: a field of another type is no tag (EMU-06)
+    const std::string tag = jsonread::ReadOr(doc, "tag_name", "");
     if (tag.empty() || VersionParts(tag).empty()) {
         outError = "the latest release has no version tag";
         return false;
     }
     out.version = (tag.front() == 'v' || tag.front() == 'V') ? tag.substr(1) : tag;
-    out.url = doc.value("html_url", std::string{});
+    out.url = jsonread::ReadOr(doc, "html_url", "");
     if (out.url.empty())
         out.url = "https://github.com/AdamKeher/peekaboo/releases/latest";
     return true;

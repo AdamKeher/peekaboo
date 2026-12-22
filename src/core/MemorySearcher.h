@@ -48,6 +48,12 @@ public:
     // Returns empty vector if address is not in any known region.
     std::vector<uint8_t> ReadBytes(uint32_t address, size_t length) const;
 
+    // The bytes of [start, end) where they sit: offset n is address start + n, and a byte no
+    // region maps reads as 0 (ReadBytes joins the regions it meets and drops the gaps). Empty
+    // when the range is empty, longer than maxBytes, or maps nothing. For a scan that reports
+    // its finds by address: the Music & Packers window (APP-06).
+    std::vector<uint8_t> ReadRange(uint32_t start, uint32_t end, size_t maxBytes) const;
+
 private:
     std::vector<Region> m_regions; // sorted by baseAddress
 

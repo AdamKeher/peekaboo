@@ -1,4 +1,5 @@
 #include "DebuggerCheckpointsView.h"
+#include "../../core/CoreWords.h"
 
 #include "../AddressLink.h"
 #include "../FontRoles.h"
@@ -258,7 +259,7 @@ void DebuggerCheckpointsView::DrawFrameTiming(const core::FrameTimingHooks* ft)
     ImGui::SameLine();
     const bool capturing = available && ft->capturing && ft->capturing();
     if (!available)
-        ImGui::TextDisabled("needs core 1.111.0");
+        ImGui::TextDisabled("%s", adm::core::CoreWords("needs core 1.111.0").c_str());
     else
         ImGui::TextDisabled("%s%llu frames", capturing ? "capturing, " : "",
                             static_cast<unsigned long long>(log ? log->Frames() : 0));

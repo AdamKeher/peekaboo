@@ -17,7 +17,7 @@ namespace adm::ui {
 // The spans arrive from the core already in native output pixel coordinates — they were
 // tagged at display-fetch time, so BPLxMOD, fetch mode, x-scroll delay, plane number, crop
 // and scale have all been accounted for by the emulator's own display logic. That is the
-// whole point of the technique (see patches/adm_blitvis.c): there is no coordinate mapping
+// whole point of the technique (the fork's od-peekaboo/blitvis.cpp): no coordinate mapping
 // to get wrong here, unlike the geometry-based BlitScreenMapper path.
 //
 // This class is only the GL side: keep a texture the size of the emulator frame and upload it.
@@ -57,9 +57,9 @@ public:
     // Whether this blit painted anything in the frame just run.
     //
     // False means the display never fetched what it wrote -- an off-screen buffer, typically --
-    // so there is nothing here to show for it and the caller should fall back to a geometry box
-    // (core/BlitScreenMapper.h). Answers only for the current frame: pixels still decaying from
-    // earlier frames belong to blits the profiler no longer holds records for.
+    // so there is nothing here to show for it this frame. Answers only for the current frame:
+    // pixels still decaying from earlier frames belong to blits the profiler no longer holds
+    // records for.
     bool HasSpansThisFrame(uint32_t blitId) const;
 
     // Size of the overlay texture in native output pixels (0 before the first Update).
@@ -78,6 +78,9 @@ public:
     // Number of spans painted in the most recent Update() — surfaced in the debugger UI so
     // "nothing is showing" can be told apart from "nothing was tagged".
     int GetLastSpanCount() const { return m_lastSpanCount; }
+
+    // How many different blits painted pixels in the frame just run, whichever frame they ran in.
+    int GetPaintedBlitCount() const { return static_cast<int>(m_paintedIds.size()); }
 
 private:
     void EnsureTexture(int w, int h);

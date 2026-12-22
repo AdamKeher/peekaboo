@@ -10,11 +10,13 @@
 #include "../../core/BitplaneLayout.h"
 #include "../../core/BlitVisRaster.h"
 #include "../../core/Constants.h"
-#include "../../core/CopperRaster.h"
+#include "../../core/CoreWords.h"
+#include "../../core/PaletteUsage.h"
 #include "../DisplayGeometryOverlay.h"
 #include "../DmaColors.h"
 #include "../IconsFontAwesome6.h"
 #include "../Magnifier.h"
+#include "../OcsColor.h"
 #include "EmulatorView.h"
 
 namespace adm::ui {
@@ -82,21 +84,33 @@ void DebuggerDisplayView::Restore(bool open)
 
 void DebuggerDisplayView::Draw()
 {
-    if (!m_open)
-        return;
+    // Cleared every frame and set again by the Palette section while it is on screen: closed,
+    // collapsed or in a hidden tab, the window stops the count.
+    m_wantColourCount = false;
 
-    ImGui::SetNextWindowSize(ImVec2(400, 500), ImGuiCond_FirstUseEver);
+    if (m_open) {
+        ImGui::SetNextWindowSize(ImVec2(400, 500), ImGuiCond_FirstUseEver);
 
-    ImGuiWindowFlags flags = 0;
-    if (m_noFocus) {
-        flags |= ImGuiWindowFlags_NoFocusOnAppearing;
-        m_noFocus = false;
+        ImGuiWindowFlags flags = 0;
+        if (m_noFocus) {
+            flags |= ImGuiWindowFlags_NoFocusOnAppearing;
+            m_noFocus = false;
+        }
+
+        if (ImGui::Begin(ICON_FA_DESKTOP " Display###Display##debugger", &m_open, flags)) {
+            DrawContent();
+        }
+        ImGui::End();
     }
 
-    if (ImGui::Begin(ICON_FA_DESKTOP " Display###Display##debugger", &m_open, flags)) {
-        DrawContent();
-    }
-    ImGui::End();
+    SyncColourCount();
+}
+
+void DebuggerDisplayView::SyncColourCount()
+{
+    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    if (emu && emu->IsFrameColourCountEnabled() != m_wantColourCount)
+        emu->SetFrameColourCountEnabled(m_wantColourCount);
 }
 
 void DebuggerDisplayView::PushDisplayMasks()
@@ -235,8 +249,7 @@ void DebuggerDisplayView::DrawContent()
                             "the screen. Sprites still draw on top; the program's own graphics are "
                             "hidden while this is on.");
                     else
-                        ImGui::SetTooltip("Not available in the loaded emulator core -- rebuild it "
-                                          "with scripts/build_puae to enable this.");
+                        ImGui::SetTooltip("Not in this core.");
                 }
             }
 
@@ -246,14 +259,21 @@ void DebuggerDisplayView::DrawContent()
                 // and write m_blit.enabled, so the two stay in step with no extra state. Listed
                 // here because this is where you look for "what is drawn over the picture"; the
                 // Blitter section keeps the settings that shape it.
-                if (ImGui::Checkbox("Blit Overlay##blitovlist", &m_blit.enabled) &&
-                    m_onBlitOverlayChanged)
-                    m_onBlitOverlayChanged(m_blit);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip(
-                        "Colour every pixel on screen by the blit that last wrote it, and box the "
-                        "destinations that never made it to screen.\n\nOpacity, the provenance "
-                        "switch and the rest of its settings are in the Blitter section below.");
+                const bool hasBlitVis = emu && emu->HasBlitterVis();
+                ImGui::BeginDisabled(!hasBlitVis);
+                bool blitOn = hasBlitVis && m_blit.enabled;
+                if (ImGui::Checkbox("Blit Overlay##blitovlist", &blitOn)) {
+                    m_blit.enabled = blitOn;
+                    if (m_onBlitOverlayChanged)
+                        m_onBlitOverlayChanged(m_blit);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip(hasBlitVis
+                                          ? "Colour every pixel on screen by the blit that last "
+                                            "wrote it.\n\nOpacity, decay and the rest of its "
+                                            "settings are in the Blitter section below."
+                                          : "Not in this core.");
             }
 
             ImGui::TableNextRow();
@@ -261,14 +281,30 @@ void DebuggerDisplayView::DrawContent()
             {
                 // Shares m_raster.enabled with the Raster section's own checkbox, the same way
                 // Blit Overlay shares m_blit.enabled -- one flag, two places to reach it.
-                if (ImGui::Checkbox("Raster Overlay##rasterovlist", &m_raster.enabled) &&
-                    m_onShowCopperRasterChanged)
-                    m_onShowCopperRasterChanged(m_raster.enabled);
+                if (ImGui::Checkbox("Raster Overlay##rasterovlist", &m_raster.enabled))
+                    RasterModeToggled(true);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip(
                         "Inset the emulator picture inside the full 227x313 beam and colour every "
                         "colour clock by what the bus did in it.\n\nThe layers, DMA channels and "
                         "opacity are in the Raster (Beam View) section below.");
+            }
+
+            ImGui::TableSetColumnIndex(1);
+            {
+                // ENGINE9000's Copper visualiser: the Raster Overlay's layout with its Copper
+                // layer alone, and a legend.
+                if (ImGui::Checkbox("Copper Overlay##copperovl", &m_raster.copperOverlay))
+                    RasterModeToggled(false);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "Mark every Copper instruction of the frame where the beam was when it "
+                        "ran, coloured by what it did: WAIT, SKIP, and MOVEs to sprite, blitter, "
+                        "bitplane pointer, colour and other registers. The picture sits inside "
+                        "the whole beam, as in the Raster Overlay, so instructions run in the "
+                        "blanking show too.\n\nHover a mark for the instruction; click it to "
+                        "take the Copper trace and every other window there. One or the other "
+                        "with the Raster Overlay.");
             }
 
             ImGui::EndTable();
@@ -362,8 +398,7 @@ void DebuggerDisplayView::DrawContent()
                         "Applied during bitplane fetch, so it takes effect on the next emulated "
                         "frame rather than while paused.");
                 else
-                    ImGui::SetTooltip("Not available in the loaded emulator core -- rebuild it "
-                                      "with scripts/build_puae to enable this.");
+                    ImGui::SetTooltip("Not in this core.");
             }
         }
 
@@ -579,6 +614,8 @@ void DebuggerDisplayView::DrawContent()
         }
     }
 
+    DrawPaletteSection(customRegs, hasRegs);
+
     DrawBlocksSection();
 
     DrawBlitterSection();
@@ -605,6 +642,181 @@ void DebuggerDisplayView::DrawContent()
         PushDisplayMasks();
 }
 
+// The 32 colour registers as last written, which of them the screen mode lets a pixel select,
+// and how many colours the last frame really held. The registers are the write shadow, so a
+// palette the Copper rewrites down the screen shows here as its last value; the count is what
+// gives that away, by exceeding what one palette could produce.
+void DebuggerDisplayView::DrawPaletteSection(const adm::core::Custom& regs, bool hasRegs)
+{
+    if (!BeginSection("Palette"))
+        return;
+
+    m_wantColourCount = true;
+
+    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    int chipsetMask = 0;
+    if (emu) {
+        if (const auto machine = emu->GetMachineConfig())
+            chipsetMask = machine->chipsetMask;
+    }
+    const bool aga = (chipsetMask & adm::core::kChipsetMaskAga) != 0;
+    const adm::core::PaletteUsage usage =
+        hasRegs ? adm::core::DescribePaletteUsage(regs, chipsetMask) : adm::core::PaletteUsage{};
+
+    const ImU32 kLedBitplanes = IM_COL32(0, 255, 0, 255);
+    const ImU32 kLedSprites = IM_COL32(70, 160, 255, 255);
+    const ImU32 kLedOff = IM_COL32(0, 60, 0, 255);
+    const ImU32 kLedRim = IM_COL32(80, 80, 80, 255);
+    const ImVec4 kChanged(1.0f, 0.70f, 0.25f, 1.0f);
+
+    ImGui::BeginDisabled(!hasRegs);
+
+    // ---- Colour count ----------------------------------------------------
+    {
+        const auto frame =
+            (hasRegs && emu) ? emu->GetFrameColours() : adm::AmigaEmulator::FrameColours{};
+        const int shown = frame.count;
+        // The frame's black is one colour more than the pens unless a pen holds it. On AGA the
+        // shadow can't say (an entry takes two writes), so it is always allowed for: the limit
+        // may then be one high, never one low.
+        int limit = usage.staticColours;
+        if (frame.black && (aga || !adm::core::ReachablePenIsBlack(usage, regs)))
+            ++limit;
+        const bool changed = hasRegs && shown > limit;
+
+        ImGui::BeginGroup();
+        ImGui::TextUnformatted("Colours shown:");
+        ImGui::SameLine();
+        if (shown < 0)
+            ImGui::TextUnformatted("-");
+        else if (changed)
+            ImGui::TextColored(kChanged, "%d", shown);
+        else
+            ImGui::Text("%d", shown);
+        ImGui::SameLine(0.0f, 16.0f);
+        if (hasRegs)
+            ImGui::TextDisabled("limit %d", limit);
+        else
+            ImGui::TextDisabled("limit -");
+        if (changed)
+            ImGui::TextColored(kChanged, "Palette changes during the frame");
+        ImGui::EndGroup();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip(
+                "Colours shown: the distinct colours in the last frame on screen, border "
+                "included, as the core delivered it (before any display filter).\n\n"
+                "Limit: the most this screen mode can show from a palette that holds still for "
+                "the frame - the pens its bitplanes and sprites reach, the Extra Half-Brite "
+                "halves, the HAM colour space - and one more for the black of the blanking "
+                "around the picture when no pen is black.\n\n"
+                "More than the limit means colour registers were rewritten while the frame was "
+                "drawn: Copper MOVEs, or CPU writes from an interrupt or a timed loop.");
+    }
+
+    // ---- Legend ----------------------------------------------------------
+    // The other sections' LEDs are 6 px at the default font; these keep that size and scale.
+    const float ledRadius = std::max(4.0f, std::floor(ImGui::GetFontSize() * 0.375f));
+    const float ledDiameter = ledRadius * 2.0f;
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+    // An LED centred on the current line, as wide as itself. `height` is the line it centres on.
+    auto drawLed = [&](ImU32 fill, float height) {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(ledDiameter, height));
+        const ImVec2 centre(at.x + ledRadius, at.y + height * 0.5f);
+        drawList->AddCircleFilled(centre, ledRadius, fill);
+        drawList->AddCircle(centre, ledRadius, kLedRim, 0, 1.0f);
+    };
+
+    {
+        const float lineHeight = ImGui::GetTextLineHeight();
+        drawLed(kLedBitplanes, lineHeight);
+        ImGui::SameLine();
+        ImGui::TextDisabled("Bitplanes");
+        ImGui::SameLine(0.0f, 16.0f);
+        drawLed(kLedSprites, lineHeight);
+        ImGui::SameLine();
+        ImGui::TextDisabled("Sprites only");
+    }
+
+    ImGui::Spacing();
+
+    // ---- The 32 registers ------------------------------------------------
+    // Column-major, so each column is a run of pens: with four columns, playfield 1's eight,
+    // playfield 2's eight, then the sprite pairs' two banks. As many columns as fit, of 8, 4, 2.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float swatchWidth = ImGui::GetFrameHeight() * 1.5f;
+    const float cellWidth = ledDiameter + ImGui::CalcTextSize("00").x + swatchWidth +
+                            ImGui::CalcTextSize("FFF").x + style.ItemSpacing.x * 4.0f +
+                            style.CellPadding.x * 2.0f;
+    int columns = 8;
+    while (columns > 1 && columns * cellWidth > ImGui::GetContentRegionAvail().x)
+        columns /= 2;
+    const int rows = adm::core::kPaletteRegisterCount / columns;
+
+    if (ImGui::BeginTable("##palette", columns, ImGuiTableFlags_SizingStretchSame)) {
+        for (int row = 0; row < rows; ++row) {
+            ImGui::TableNextRow();
+            for (int column = 0; column < columns; ++column) {
+                ImGui::TableSetColumnIndex(column);
+                const int n = column * rows + row;
+                const uint16_t value = hasRegs ? static_cast<uint16_t>(regs.color[n] & 0x0FFF) : 0;
+                const bool byBitplanes = usage.ByBitplanes(n);
+                const bool bySprites = usage.BySprites(n);
+                const bool reached = byBitplanes || bySprites;
+                const ImU32 rgb = OcsColorToImU32(value);
+
+                ImGui::PushID(n);
+                ImGui::BeginGroup();
+                drawLed(byBitplanes ? kLedBitplanes : (bySprites ? kLedSprites : kLedOff),
+                        ImGui::GetFrameHeight());
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                if (reached)
+                    ImGui::Text("%02d", n);
+                else
+                    ImGui::TextDisabled("%02d", n);
+                ImGui::SameLine();
+                ImGui::ColorButton("##swatch", ImGui::ColorConvertU32ToFloat4(rgb),
+                                   ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip |
+                                       ImGuiColorEditFlags_NoDragDrop,
+                                   ImVec2(swatchWidth, 0.0f));
+                ImGui::SameLine();
+                if (reached)
+                    ImGui::Text("%03X", value);
+                else
+                    ImGui::TextDisabled("%03X", value);
+                ImGui::EndGroup();
+
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    const char* use = "Not used by this screen mode";
+                    if (n == 0)
+                        use = "The background and the border";
+                    else if (byBitplanes && bySprites)
+                        use = "Selected by bitplane and sprite pixels";
+                    else if (byBitplanes)
+                        use = "Selected by bitplane pixels";
+                    else if (bySprites)
+                        use = "Selected by sprite pixels only";
+                    ImGui::BeginTooltip();
+                    ImGui::Text("COLOR%02d  $DFF%03X", n, 0x180 + n * 2);
+                    ImGui::Text("$%03X  #%02X%02X%02X", value, (rgb >> IM_COL32_R_SHIFT) & 0xFF,
+                                (rgb >> IM_COL32_G_SHIFT) & 0xFF, (rgb >> IM_COL32_B_SHIFT) & 0xFF);
+                    ImGui::TextUnformatted(use);
+                    if (aga)
+                        ImGui::TextDisabled("The register's last 12-bit write: an AGA colour "
+                                            "takes two (BPLCON3 LOCT).");
+                    ImGui::EndTooltip();
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::EndDisabled();
+}
+
 // Copper and bitplane-pointer write blocks. Unlike the masks above these are NOT cosmetic: a
 // suppressed write really does not happen, so the program's picture changes. What they do not
 // change is timing -- the copper keeps running, WAIT/SKIP still execute and the cycles are still
@@ -622,7 +834,7 @@ void DebuggerDisplayView::DrawBlocksSection()
     if (!supported) {
         ImGui::TextDisabled("Not available in the loaded emulator core");
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Rebuild the core with scripts/build_puae to enable these.");
+            ImGui::SetTooltip("Not in this core.");
         return;
     }
 
@@ -756,8 +968,7 @@ void DebuggerDisplayView::DrawBlocksSection()
                     "Whatever stops updating on screen is what the Blitter was drawing. Covers "
                     "every blit path -- normal, descending, fill, line and cycle-exact.");
             else
-                ImGui::SetTooltip("Not available in the loaded emulator core -- rebuild it "
-                                  "with scripts/build_puae to enable this.");
+                ImGui::SetTooltip("Not in this core.");
         }
     }
 
@@ -767,11 +978,9 @@ void DebuggerDisplayView::DrawBlocksSection()
 
 // The blit overlay: where the blitter put its pixels, drawn on the emulator picture.
 //
-// Two renderers, one feature. The core tags pixels as the display fetches them, which needs no
-// coordinate reconstruction and so gets scrolling, modulos, fetch mode and dual playfield right;
-// but it can only ever describe pixels that were scanned out. A blit into a buffer that is never
-// displayed produces no spans at all, and for those -- and only those -- a rectangle rebuilt from
-// bltdpt/bltdmod geometry is drawn instead. The user does not choose between them.
+// The core tags pixels as the display fetches them, which needs no coordinate reconstruction and
+// so gets scrolling, modulos, fetch mode and dual playfield right. It describes only pixels that
+// were shown: a blit into a buffer that is not on screen this frame appears when that buffer is.
 void DebuggerDisplayView::DrawBlitterSection()
 {
     if (!BeginSection("Blitter"))
@@ -783,53 +992,48 @@ void DebuggerDisplayView::DrawBlitterSection()
     BlitSettings s = m_blit;
     bool changed = false;
 
-    if (ImGui::Checkbox("Blit Overlay##blitovl", &s.enabled))
-        changed = true;
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "Colour every pixel on screen by the blit that last wrote it, and box the "
-            "destinations that never made it to screen.\n\nHover anywhere the overlay is showing "
-            "to identify the blit that wrote it and highlight it in the Frame Scrubber; Alt+click "
-            "to pin it and sync the trace windows to it. Selecting a blit elsewhere dims every "
-            "other one here.");
+    {
+        ImGui::BeginDisabled(!hasProvenance);
+        bool on = hasProvenance && s.enabled;
+        if (ImGui::Checkbox("Blit Overlay##blitovl", &on)) {
+            s.enabled = on;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (hasProvenance)
+            ImGui::SetTooltip(
+                "Colour every pixel on screen by the blit that last wrote it, as the display "
+                "fetched it.\n\nHover the picture to identify the blit that wrote a pixel, "
+                "including one from a few frames back, as a double-buffered screen shows them; "
+                "Alt+click one from this frame to pin it in the Frame Scrubber and sync the trace "
+                "windows to it. Selecting a blit elsewhere dims every other one here.\n\nCosts a "
+                "per-fetch lookup and roughly 50 MB of tables while it is on.");
+        else
+            ImGui::SetTooltip("Not in this core.");
+    }
 
     // Same reasoning as the Raster section: the section header already collapses this, so the
     // controls stay visible with the overlay off rather than hiding until it is switched on.
 
-    // What the overlay actually managed to show. The box count is the diagnostic worth having:
-    // a frame that is all boxes means the blits are landing somewhere never scanned out. The
-    // unplaced count closes the account -- it only appears when something is missing, so the
-    // three numbers summing to the frame's blit total stays a check you can actually run.
-    ImGui::SameLine();
-    if (s.useProvenance && hasProvenance) {
-        if (m_blitUnplacedBlits > 0)
-            ImGui::TextDisabled("(%d spans \xc2\xb7 %d as pixels, %d as boxes, %d unplaced)",
-                                m_blitSpans, m_blitPixelBlits, m_blitBoxBlits, m_blitUnplacedBlits);
-        else
-            ImGui::TextDisabled("(%d spans \xc2\xb7 %d as pixels, %d as boxes)", m_blitSpans,
-                                m_blitPixelBlits, m_blitBoxBlits);
-        if (ImGui::IsItemHovered()) {
-            if (m_blitUnplacedBlits > 0)
-                ImGui::SetTooltip(
-                    "%d blit(s) this frame are drawn by neither layer: nothing tagged their "
-                    "pixels, and their destination did not resolve to a bitplane buffer. "
-                    "Line-mode blits, and copies into memory that is not a display buffer, land "
-                    "here. With Outline all off the three counts account for every blit in the "
-                    "frame.",
-                    m_blitUnplacedBlits);
-            else if (m_blitSpans == 0)
-                ImGui::SetTooltip(
-                    "No pixels tagged yet. Either nothing has blitted since the overlay "
-                    "was switched on, or every destination is off-screen -- the box "
-                    "count tells you which.");
-        }
-    } else if (m_blitUnplacedBlits > 0) {
-        ImGui::TextDisabled("(geometry only \xc2\xb7 %d boxes, %d unplaced)", m_blitBoxBlits,
-                            m_blitUnplacedBlits);
-    } else {
-        ImGui::TextDisabled("(geometry only \xc2\xb7 %d boxes)", m_blitBoxBlits);
+    // What the overlay showed. A frame where few or none of its own blits are on screen means
+    // they are landing in a buffer that is not displayed this frame; the earlier count says
+    // whether they turn up when it is.
+    if (s.enabled && hasProvenance) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%d spans \xc2\xb7 %d of this frame's %d blits, %d earlier)",
+                            m_blitSpans, m_blitShownBlits, m_blitTotalBlits, m_blitEarlierBlits);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(
+                "Of this frame's blits, how many the display showed this frame; then how many "
+                "blits from earlier frames it showed besides.\n\nA double- or triple-buffered "
+                "screen shows a blit a frame or two after it runs, when its buffer comes on, so "
+                "there most of what is on show is earlier. Line draws and copies into memory that "
+                "is not a display buffer never appear.");
     }
 
+    ImGui::BeginDisabled(!hasProvenance);
     ImGui::SetNextItemWidth(180.0f);
     if (ImGui::SliderFloat("Opacity##blitopacity", &s.opacity, 0.0f, 1.0f, "%.2f"))
         changed = true;
@@ -838,58 +1042,16 @@ void DebuggerDisplayView::DrawBlitterSection()
     if (ImGui::SliderInt("Decay##blitdecay", &s.decayFrames, 1, adm::core::blitvis::kMaxDecayFrames,
                          "%d frames"))
         changed = true;
-    if (ImGui::IsItemHovered())
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("How long a tagged pixel keeps fading for. 1 frame makes a one-shot "
                           "blit a single-frame flicker; trailing it over a few frames is what "
                           "lets the eye catch it.");
-
-    if (BeginTwoColumns("##blitlayers")) {
-        ImGui::TableSetupColumn("##b_left", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##b_right", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        {
-            // Forced off on a core without the patch: the boxes are then all there is, and a
-            // checkbox that silently does nothing is worse than one that explains itself.
-            ImGui::BeginDisabled(!hasProvenance);
-            bool useProv = hasProvenance && s.useProvenance;
-            if (ImGui::Checkbox("Pixel provenance##blitprov", &useProv)) {
-                s.useProvenance = useProv;
-                changed = true;
-            }
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                if (hasProvenance)
-                    ImGui::SetTooltip(
-                        "Tag pixels in the core as the display fetches them, so the overlay is "
-                        "exact rather than inferred from bltdpt geometry.\n\nCosts a per-fetch "
-                        "lookup and roughly 50 MB of tables while it is on. Turn it off to fall "
-                        "back to geometry boxes for every blit, which costs nothing.");
-                else
-                    ImGui::SetTooltip("Not available in the loaded emulator core -- rebuild it "
-                                      "with scripts/build_puae to enable this. Until then the "
-                                      "overlay draws geometry boxes only.");
-            }
-        }
-
-        ImGui::TableSetColumnIndex(1);
-        if (ImGui::Checkbox("Outline all##blitoutline", &s.outlineAll))
-            changed = true;
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Also outline the destinations the provenance fill already covers, so every blit "
-                "in the frame gets a box.\n\nOff by default: the fill says the same thing more "
-                "precisely, and a box per blit buries the picture on a busy frame. Green = an "
-                "on-screen buffer, yellow = an off-screen buffer of the same geometry.");
-
-        ImGui::EndTable();
-    }
+    ImGui::EndDisabled();
 
     ImGui::Separator();
 
     // Not an overlay setting -- it feeds the Blitter Operations window's Data column -- but it is
-    // the third blitter debug switch, and having it in a different window than the other two was
+    // the other blitter debug switch, and having it in a different window than the overlay was
     // the reason nobody found it.
     {
         ImGui::BeginDisabled(!m_captureDestSupported);
@@ -902,8 +1064,7 @@ void DebuggerDisplayView::DrawBlitterSection()
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             if (!m_captureDestSupported)
-                ImGui::SetTooltip("The loaded PuAE core predates destination capture.\n"
-                                  "Rebuild it with scripts/build_puae to enable this.");
+                ImGui::SetTooltip("This core has no destination capture.");
             else
                 ImGui::SetTooltip(
                     "Capture the words each blit writes through its D channel and show them as a "
@@ -925,15 +1086,24 @@ void DebuggerDisplayView::DrawBlitterSection()
 // colour clocks either side of it become visible and can be painted.
 //
 // Adapted from the ENGINE9000 debugger by alpine9000 -- see core/CopperRaster.h and PATCHES.md.
+void DebuggerDisplayView::RasterModeToggled(bool beamView)
+{
+    if (beamView && m_raster.enabled)
+        m_raster.copperOverlay = false;
+    else if (!beamView && m_raster.copperOverlay)
+        m_raster.enabled = false;
+    // One callback for both: it arms the DMA record and releases the raster when both are off.
+    if (m_onShowCopperRasterChanged)
+        m_onShowCopperRasterChanged(m_raster.enabled || m_raster.copperOverlay);
+}
+
 void DebuggerDisplayView::DrawRasterSection()
 {
     if (!BeginSection("Raster (Beam View)"))
         return;
 
-    if (ImGui::Checkbox("Show Raster##raster", &m_raster.enabled)) {
-        if (m_onShowCopperRasterChanged)
-            m_onShowCopperRasterChanged(m_raster.enabled);
-    }
+    if (ImGui::Checkbox("Show Raster##raster", &m_raster.enabled))
+        RasterModeToggled(true);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(
             "Inset the emulator picture inside the full 227x313 beam and colour every colour "
@@ -1089,49 +1259,6 @@ void DebuggerDisplayView::DrawRasterSection()
             }
             ImGui::EndTable();
         }
-    }
-
-    // Legend for the copper classes. The DMA channel key lives in the DMA Stats window, which
-    // already renders it with live per-channel totals -- no point drawing those numbers twice.
-    if (m_raster.showCopper && ImGui::TreeNode("Copper Key##rkey")) {
-        struct Entry
-        {
-            adm::core::copraster::CopClass klass;
-            const char* label;
-        };
-        static const Entry kEntries[] = {
-            {adm::core::copraster::CopClass::Wait, "WAIT"},
-            {adm::core::copraster::CopClass::Skip, "SKIP"},
-            {adm::core::copraster::CopClass::MoveColor, "MOVE COLORxx"},
-            {adm::core::copraster::CopClass::MoveBplPtr, "MOVE BPLxPT"},
-            {adm::core::copraster::CopClass::MoveSprite, "MOVE SPRxxx"},
-            {adm::core::copraster::CopClass::MoveBlitter, "MOVE BLTxxx"},
-            {adm::core::copraster::CopClass::MoveOther, "MOVE other"},
-        };
-        const auto pal = adm::core::copraster::Palette::Default();
-
-        if (BeginTwoColumns("##rkeytable")) {
-            ImGui::TableSetupColumn("##rkey_left", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("##rkey_right", ImGuiTableColumnFlags_WidthStretch);
-
-            int col = 0;
-            for (const auto& e : kEntries) {
-                if (col % 2 == 0)
-                    ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(col % 2);
-                ++col;
-
-                ImGui::ColorButton(e.label,
-                                   ImGui::ColorConvertU32ToFloat4(static_cast<ImU32>(
-                                       pal.copper[static_cast<size_t>(e.klass)])),
-                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoBorder,
-                                   ImVec2(12, 12));
-                ImGui::SameLine();
-                ImGui::TextUnformatted(e.label);
-            }
-            ImGui::EndTable();
-        }
-        ImGui::TreePop();
     }
 }
 

@@ -1,4 +1,5 @@
 #include "DebugFrame.h"
+#include "DwarfReader.h"
 
 #include <algorithm>
 #include <cstring>
@@ -9,16 +10,7 @@ namespace adm::core {
 
 namespace {
 
-// --- ELF32 constants (mirrors DebugSymbols/DebugLines; only what we need to find sections) ---
-constexpr uint8_t kElfMag[4] = {0x7f, 'E', 'L', 'F'};
-constexpr int kEiClass = 4;
-constexpr int kEiData = 5;
-constexpr uint8_t kElfClass32 = 1;
-constexpr uint8_t kElfData2Msb = 2;
-constexpr size_t kShdrSize = 40;
-constexpr size_t kShName = 0;
-constexpr size_t kShOffset = 16;
-constexpr size_t kShSize = 20;
+using dwarf::Cursor;
 
 // --- DWARF call-frame instructions (DWARF 5 section 6.4.2) ---
 // The high two bits select the three "primary" opcodes; the rest are extended.
@@ -54,137 +46,6 @@ constexpr uint8_t kCfaGnuNegativeOffsetExtended = 0x2f;
 
 constexpr uint32_t kCieId32 = 0xffffffffu;
 
-// Big-endian cursor with LEB128, over a byte span. m68k ELF is big-endian, and DWARF
-// scalars follow the container's endianness.
-class Cursor
-{
-public:
-    Cursor(std::span<const uint8_t> data, size_t pos, size_t end)
-        : m_data(data), m_pos(pos), m_end(std::min(end, data.size())), m_ok(true)
-    {
-    }
-
-    bool Ok() const { return m_ok; }
-    size_t Pos() const { return m_pos; }
-    bool AtEnd() const { return m_pos >= m_end; }
-
-    uint8_t U8()
-    {
-        if (m_pos + 1 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        return m_data[m_pos++];
-    }
-    uint16_t U16()
-    {
-        if (m_pos + 2 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        uint16_t v = static_cast<uint16_t>((m_data[m_pos] << 8) | m_data[m_pos + 1]);
-        m_pos += 2;
-        return v;
-    }
-    uint32_t U32()
-    {
-        if (m_pos + 4 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        uint32_t v = (static_cast<uint32_t>(m_data[m_pos]) << 24) |
-                     (static_cast<uint32_t>(m_data[m_pos + 1]) << 16) |
-                     (static_cast<uint32_t>(m_data[m_pos + 2]) << 8) |
-                     static_cast<uint32_t>(m_data[m_pos + 3]);
-        m_pos += 4;
-        return v;
-    }
-
-    uint64_t Uleb()
-    {
-        uint64_t result = 0;
-        int shift = 0;
-        while (m_pos < m_end) {
-            uint8_t b = m_data[m_pos++];
-            if (shift < 64) {
-                result |= static_cast<uint64_t>(b & 0x7f) << shift;
-            }
-            shift += 7;
-            if ((b & 0x80) == 0) {
-                return result;
-            }
-        }
-        m_ok = false;
-        return result;
-    }
-
-    int64_t Sleb()
-    {
-        int64_t result = 0;
-        int shift = 0;
-        uint8_t b = 0;
-        bool complete = false;
-        while (m_pos < m_end) {
-            b = m_data[m_pos++];
-            if (shift < 64) {
-                result |= static_cast<int64_t>(b & 0x7f) << shift;
-            }
-            shift += 7;
-            if ((b & 0x80) == 0) {
-                complete = true;
-                break;
-            }
-        }
-        if (!complete) {
-            m_ok = false;
-            return result;
-        }
-        if (shift < 64 && (b & 0x40)) {
-            result |= -(static_cast<int64_t>(1) << shift); // sign-extend
-        }
-        return result;
-    }
-
-    std::string CStr()
-    {
-        std::string s;
-        while (m_pos < m_end && m_data[m_pos] != 0) {
-            s += static_cast<char>(m_data[m_pos++]);
-        }
-        if (m_pos < m_end) {
-            ++m_pos; // consume NUL
-        } else {
-            m_ok = false;
-        }
-        return s;
-    }
-
-    void Skip(size_t n)
-    {
-        if (n > m_end - std::min(m_pos, m_end)) {
-            m_ok = false;
-            m_pos = m_end;
-        } else {
-            m_pos += n;
-        }
-    }
-
-private:
-    std::span<const uint8_t> m_data;
-    size_t m_pos;
-    size_t m_end;
-    bool m_ok;
-};
-
-std::string StrAt(std::span<const uint8_t> section, uint32_t off)
-{
-    std::string s;
-    for (size_t i = off; i < section.size() && section[i] != 0; ++i) {
-        s += static_cast<char>(section[i]);
-    }
-    return s;
-}
-
 } // namespace
 
 void DebugFrame::Clear()
@@ -209,58 +70,13 @@ bool DebugFrame::LoadFromElf(const std::string& path)
 bool DebugFrame::LoadFromElf(std::span<const uint8_t> data)
 {
     Clear();
-    if (data.size() < 52 || std::memcmp(data.data(), kElfMag, 4) != 0) {
-        return false;
-    }
-    if (data[kEiClass] != kElfClass32 || data[kEiData] != kElfData2Msb) {
+    std::unordered_map<std::string, std::span<const uint8_t>> sections;
+    if (!dwarf::FindElfSections(data, sections)) {
         return false; // only 32-bit big-endian (m68k) ELFs
     }
-
-    auto beU16 = [&](size_t o) -> uint16_t {
-        return static_cast<uint16_t>((data[o] << 8) | data[o + 1]);
-    };
-    auto beU32 = [&](size_t o) -> uint32_t {
-        return (static_cast<uint32_t>(data[o]) << 24) | (static_cast<uint32_t>(data[o + 1]) << 16) |
-               (static_cast<uint32_t>(data[o + 2]) << 8) | static_cast<uint32_t>(data[o + 3]);
-    };
-
-    const uint32_t shoff = beU32(0x20);
-    const uint16_t shentsize = beU16(0x2e);
-    const uint16_t shnum = beU16(0x30);
-    const uint16_t shstrndx = beU16(0x32);
-    if (shentsize < kShdrSize || shnum == 0 || shstrndx >= shnum) {
-        return false;
-    }
-    if (shoff == 0 || shoff > data.size() ||
-        static_cast<uint64_t>(shnum) * shentsize > data.size() - shoff) {
-        return false;
-    }
-
-    const size_t shstrSh = shoff + static_cast<size_t>(shstrndx) * shentsize;
-    const size_t shstrOff = beU32(shstrSh + kShOffset);
-    const size_t shstrSize = beU32(shstrSh + kShSize);
-    if (shstrOff > data.size() || shstrSize > data.size() - shstrOff) {
-        return false;
-    }
-
-    std::span<const uint8_t> frameSec;
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        const uint32_t nameOff = beU32(sh + kShName);
-        if (nameOff >= shstrSize) {
-            continue;
-        }
-        const std::string name = StrAt(data.subspan(shstrOff, shstrSize), nameOff);
-        const size_t off = beU32(sh + kShOffset);
-        const size_t sz = beU32(sh + kShSize);
-        if (off > data.size() || sz > data.size() - off) {
-            continue;
-        }
-        if (name == ".debug_frame") {
-            frameSec = data.subspan(off, sz);
-            break;
-        }
-    }
+    auto it = sections.find(".debug_frame");
+    const std::span<const uint8_t> frameSec =
+        it == sections.end() ? std::span<const uint8_t>{} : it->second;
     if (frameSec.empty()) {
         return false; // no call-frame info
     }

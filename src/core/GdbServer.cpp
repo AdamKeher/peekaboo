@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "LocalListenerPolicy.h"
 #include "Logger.h"
 
 #ifdef _WIN32
@@ -205,7 +206,7 @@ bool GdbServer::Start(int port)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
     // Loopback only. This port hands out full read/write access to emulated memory, so it must
-    // never be reachable off-box.
+    // never be reachable off-box (LocalListenerPolicy.h, rule 1).
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -258,6 +259,7 @@ void GdbServer::Stop()
     }
     m_impl->queue.clear();
     m_clientConnected.store(false);
+    m_interruptRequested.store(false); // not carried into the next Start()
 }
 
 void GdbServer::Pump(std::chrono::microseconds budget)
@@ -265,6 +267,18 @@ void GdbServer::Pump(std::chrono::microseconds budget)
     if (!m_running.load())
         return;
     const GdbTargetOps& ops = m_impl->ops;
+
+    // A Ctrl-C the socket thread received: pause here, then answer the resume it interrupts.
+    // First, so the reads gdb sends after the stop reply find the machine halted.
+    if (m_interruptRequested.exchange(false)) {
+        if (ops.interrupt)
+            ops.interrupt();
+        if (m_targetResumed.exchange(false)) {
+            std::lock_guard<std::mutex> lock(m_impl->outMutex);
+            m_impl->outQueue.push_back(
+                GdbPacketHandler::FormatStopReply(GdbPacketHandler::StopReason::Interrupt));
+        }
+    }
 
     // The budget only applies while the target is halted. If it is running we still drain the
     // queue -- otherwise a write issued mid-run would block the socket thread until timeout --
@@ -364,6 +378,10 @@ void GdbServer::ServerLoop()
         std::string buf;
         std::vector<char> chunk(4096);
         bool closing = false;
+        // Every request a browser sends opens with an HTTP request line, and a web page can
+        // make one carry RSP packets in its body; gdb opens with '+', '$' or Ctrl-C. Decided on
+        // the first bytes, before any packet is acted on (LocalListenerPolicy.h, rule 2).
+        bool preambleChecked = false;
 
         auto sendRaw = [&](const std::string& data) {
             size_t sent = 0;
@@ -415,6 +433,16 @@ void GdbServer::ServerLoop()
                 continue; // timeout: loop round to flush output and re-check the flags
             }
             buf.append(chunk.data(), static_cast<size_t>(n));
+            if (!preambleChecked) {
+                const listener::Preamble preamble = listener::ClassifyPreamble(buf);
+                if (preamble == listener::Preamble::Http) {
+                    Logger::Warn("GdbServer: an HTTP request, not gdb; closing the connection");
+                    break;
+                }
+                if (preamble == listener::Preamble::NeedMore)
+                    continue;
+                preambleChecked = true;
+            }
 
             for (;;) {
                 if (buf.empty())
@@ -429,15 +457,11 @@ void GdbServer::ServerLoop()
                 if (etx != std::string::npos &&
                     (firstDollar == std::string::npos || etx < firstDollar)) {
                     buf.erase(etx, 1);
-                    // GDB's Ctrl-C. The interrupt hook is safe to call from here: it only sets
-                    // the paused flag, which EmulatorView owns and the main thread acts on.
-                    if (m_impl->ops.interrupt)
-                        m_impl->ops.interrupt();
-                    if (m_targetResumed.exchange(false)) {
-                        std::lock_guard<std::mutex> lock(m_impl->outMutex);
-                        m_impl->outQueue.push_back(GdbPacketHandler::FormatStopReply(
-                            GdbPacketHandler::StopReason::Interrupt));
-                    }
+                    // GDB's Ctrl-C. Not paused from here: the pause path writes the paused flag
+                    // and the copper-step deadline, calls into the core, walks the run-control
+                    // listeners and releases the mouse through GLFW, all the main thread's
+                    // (APP-04). Pump() pauses, then sends the stop reply.
+                    m_interruptRequested.store(true);
                     continue;
                 }
                 if (buf[0] == '+' || buf[0] == '-') {
