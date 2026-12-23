@@ -1438,6 +1438,7 @@ bool Application::LoadAdfImpl(const std::string& pathRef, bool force, bool inter
                 }
                 return false;
             }
+            InsertDiskSetInFittedDrives(0);
             return true;
         }
         // A UAE state file is a machine to restore, not a document.
@@ -2632,9 +2633,11 @@ void Application::ProcessDiskWriteEvents()
     if (!emu || emu->GetDiskWriteEventCount() == 0)
         return;
 
-    // If events are in the ring buffer, write-redirect is already off in UAE
-    // (adm_record_disk_write is only called when !opt_floppy_write_redirect).
-    // No need to re-check the user variable here.
+    // Write Redirect (Preferences, puae_floppy_write_redirect; F75): the Amiga's writes stay in
+    // the core's own copy of the disk, for this session, and never reach the document, so
+    // nothing marks it changed. The core records every write; the host is what takes them.
+    if (emu->ResolveCoreVariable("puae_floppy_write_redirect") == "enabled")
+        return;
 
     // Room for an HD track (22 sectors). The read returns the track's own size, 5632 bytes on
     // a DD disk, and that is what sets the sectors a track below.

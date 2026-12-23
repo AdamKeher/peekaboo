@@ -34,6 +34,15 @@ std::string CheckPreconditions(AmigaEmulator& emu, const std::string& name)
     return {};
 }
 
+// A native core builds its machine in its first frame, and one that has run none has nothing to
+// restore onto ("no machine"): a state restored onto a machine just started (an MCP start straight
+// followed by load_state, or a .uss opened with nothing running) runs that frame first.
+void BuildMachineBeforeRestore(AmigaEmulator& emu)
+{
+    if (emu.GetTotalFrameCount() == 0)
+        emu.StepOneFrame(false);
+}
+
 } // namespace
 
 std::vector<uint8_t> MakeStateThumbnailPng(const AmigaEmulator& emu, int maxWidth)
@@ -149,6 +158,7 @@ StateOpResult LoadEmulatorState(AmigaEmulator& emu, EmulatorStateStore& store,
         return Fail("snapshot was taken with '" + info.document + "' mounted, this is '" +
                     document + "'");
 
+    BuildMachineBeforeRestore(emu);
     if (!emu.LoadState(*data))
         return Fail("core rejected the snapshot (size mismatch or incompatible state)");
 
@@ -258,6 +268,7 @@ UssImportResult ImportUssState(AmigaEmulator& emu, EmulatorStateStore& store,
     if (info->hasFilesystems)
         r.notes.push_back("the state mounts directories or hardfiles of the PC that saved it");
 
+    BuildMachineBeforeRestore(emu);
     if (!emu.LoadState(data)) {
         r.error = "the core could not restore this state";
         return r;

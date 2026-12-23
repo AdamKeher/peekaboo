@@ -333,6 +333,165 @@ TEST(NativeMachine, EveryModelIsAMachineTheCoreBuilds)
     }
 }
 
+// F75: the options a power-on reads, after the model row's. The CPU brings an FPU row (WinUAE's
+// cpu_model= row clears the FPU) and its address width; auto writes nothing.
+TEST(NativeMachine, ThePowerOnOptionsFollowTheModelRow)
+{
+    pkc::NativeMachine machine;
+    machine.modelId = "A500";
+    const auto lines = [&] { return pkc::NativeMachineLines(machine); };
+    const auto after = [&](const std::string& text, const char* row) {
+        const size_t at = text.find(row);
+        EXPECT_NE(at, std::string::npos) << row << " not in\n" << text;
+        EXPECT_GT(at, text.find("cpu_compatible=true\n")) << row << " is before the model row";
+    };
+    const std::string plain = lines();
+    machine.cpuModel = machine.fpuModel = "auto";
+    machine.videoStandard = "PAL auto";
+    machine.soundBoard = "disabled";
+    EXPECT_EQ(lines(), plain) << "auto writes nothing";
+
+    machine.cpuModel = "68030";
+    std::string text = lines();
+    after(text, "cpu_model=68030\ncpu_24bit_addressing=false\n");
+    EXPECT_EQ(text.find("fpu_model="), std::string::npos) << "the A500 has none to carry over";
+    EXPECT_EQ(pkc::NativeCpuModel(machine), 68030);
+    machine.fpuModel = "68882";
+    after(lines(), "cpu_model=68030\ncpu_24bit_addressing=false\nfpu_model=68882\n");
+    machine.cpuModel = "68060";
+    machine.fpuModel = "cpu";
+    after(lines(), "cpu_model=68060\ncpu_24bit_addressing=false\nfpu_model=68060\n");
+    // The MMU follows the CPU the options give, not the row's 68000.
+    machine.mmuModel = "full";
+    EXPECT_NE(lines().find("mmu_model=68060\n"), std::string::npos);
+    machine.mmuModel.clear();
+    // The A4040's own FPU, carried to the CPU that replaces its 68040; none on a 68000.
+    machine.modelId = "A4040";
+    machine.fpuModel = "auto";
+    machine.cpuModel = "68030";
+    after(lines(), "cpu_model=68030\ncpu_24bit_addressing=false\nfpu_model=68882\n");
+    machine.cpuModel = "68000";
+    text = lines();
+    EXPECT_NE(text.find("cpu_model=68000\ncpu_24bit_addressing=true\n"), std::string::npos);
+    EXPECT_EQ(text.find("fpu_model=68882"), std::string::npos) << text;
+    machine.cpuModel = "68040"; // the row's own: nothing to change
+    EXPECT_EQ(lines().find("cpu_model=68040\ncpu_24bit"), std::string::npos);
+    machine.fpuModel = "0";
+    after(lines(), "fpu_model=0\n");
+    machine = {};
+    machine.modelId = "A500";
+
+    machine.videoStandard = "NTSC";
+    after(lines(), "ntsc=true\n");
+    machine.videoStandard = "PAL";
+    after(lines(), "ntsc=false\n");
+    machine.videoStandard.clear();
+    machine.soundBoard = "toccata";
+    after(lines(), "toccata_rom_file=:ENABLED\n");
+    machine.soundBoard = "uaesnd_z3";
+    after(lines(), "uaesnd_z3_rom_file=:ENABLED\n");
+    machine.soundBoard.clear();
+    machine.flickerFixer = true;
+    after(lines(), "gfx_flickerfixer=true\n");
+    machine.cdSpeed = "0";
+    after(lines(), "cd_speed=0\n");
+
+    std::string unmapped;
+    machine.cpuModel = "68008";
+    machine.soundBoard = "sb16";
+    (void)pkc::NativeMachineLines(machine, &unmapped);
+    EXPECT_NE(unmapped.find("puae_cpu_model 68008"), std::string::npos) << unmapped;
+    EXPECT_NE(unmapped.find("puae_sound_board sb16"), std::string::npos) << unmapped;
+}
+
+// F75: the options a running machine takes, in WinUAE's terms, written at configure and sent
+// again by apply_config. The drive volume is an attenuation; an empty drive is silent when muted.
+TEST(NativeMachine, TheLiveOptionsAreWinuaesRows)
+{
+    pkc::NativeMachine machine;
+    machine.modelId = "A500";
+    EXPECT_EQ(pkc::NativeLiveLines(machine), "") << "nothing set, no rows";
+    pkc::NativeLive& live = machine.live;
+    live.collisionLevel = "full";
+    live.blits = "waiting";
+    live.stereoSeparation = "70%";
+    live.interpolation = "sinc";
+    live.soundFilter = "off";
+    live.soundFilterType = "auto";
+    live.cdVolume = "80%";
+    live.floppySpeed = "0";
+    live.floppySoundAttenuation = 80;
+    live.floppySoundEmptyMute = true;
+    std::string unmapped = "x";
+    unmapped.clear();
+    const std::string text = pkc::NativeLiveLines(machine, &unmapped);
+    EXPECT_EQ(unmapped, "");
+    for (const char* row :
+         {"collision_level=full\n", "immediate_blits=false\nwaiting_blits=automatic\n",
+          "sound_stereo_separation=7\n", "sound_interpol=sinc\n", "sound_filter=off\n",
+          "sound_filter_type=standard\n", "sound_volume_cd=20\n", "floppy_speed=0\n",
+          "floppy0sound=1\nfloppy0soundvolume_disk=80\n"
+          "floppy0soundvolume_empty=100\n",
+          "floppy3sound=1\nfloppy3soundvolume_disk=80\nfloppy3soundvolume_empty=100\n"})
+        EXPECT_NE(text.find(row), std::string::npos) << row << " not in\n" << text;
+    // The whole machine's text carries them, after the sound rows.
+    const std::string all = pkc::NativeMachineLines(machine);
+    EXPECT_NE(all.find("sound_output=exact\nsound_channels=stereo\nsound_frequency=44100\n" + text),
+              std::string::npos)
+        << all;
+    EXPECT_EQ(all.find("floppy_speed=100"), std::string::npos) << "the option's, not a fixed 1x";
+
+    machine.modelId = "A1200"; // AGA: the A1200's filter
+    EXPECT_NE(pkc::NativeLiveLines(machine).find("sound_filter_type=enhanced\n"),
+              std::string::npos);
+    machine.chipset = "ecs"; // the chipset option over the model's
+    EXPECT_NE(pkc::NativeLiveLines(machine).find("sound_filter_type=standard\n"),
+              std::string::npos);
+    live.blits = "immediate";
+    live.floppySoundAttenuation = 100;
+    live.floppySoundEmptyMute = false;
+    const std::string off = pkc::NativeLiveLines(machine);
+    EXPECT_NE(off.find("immediate_blits=true\nwaiting_blits=disabled\n"), std::string::npos);
+    EXPECT_NE(off.find("floppy1sound=0\nfloppy1soundvolume_disk=100\n"
+                       "floppy1soundvolume_empty=100\n"),
+              std::string::npos)
+        << off;
+    live.stereoSeparation = "75";
+    live.collisionLevel = "most";
+    (void)pkc::NativeLiveLines(machine, &unmapped);
+    EXPECT_NE(unmapped.find("puae_sound_stereo_separation 75"), std::string::npos) << unmapped;
+    EXPECT_NE(unmapped.find("puae_collision_level most"), std::string::npos) << unmapped;
+}
+
+// F75: Frame Skip shows one frame, then leaves `n` unshown; 0 shows them all.
+TEST(NativeMachine, FrameSkipShowsOneFrameInNPlusOne)
+{
+    const auto pattern = [](int skip) {
+        int skipped = 0;
+        std::string shown;
+        for (int i = 0; i < 7; ++i)
+            shown += adm::AmigaEmulator::FrameSkipPresents(skip, skipped) ? 'x' : '.';
+        return shown;
+    };
+    EXPECT_EQ(pattern(0), "xxxxxxx");
+    EXPECT_EQ(pattern(1), ".x.x.x.");
+    EXPECT_EQ(pattern(2), "..x..x.");
+}
+
+// F75: a disc's own NVRAM is named for the disc the launch .uae puts in the drive.
+TEST(NativeMachine, EachDiscHasItsOwnNvram)
+{
+    using adm::AmigaEmulator;
+    EXPECT_EQ(AmigaEmulator::CdImageName("scsi=true\ncdimage0=\"C:/CDs/Banshee (1994).cue\",\n"),
+              "Banshee (1994)");
+    EXPECT_EQ(AmigaEmulator::CdImageName("cdimage0=D:\\cd32\\Zool.iso,delay\n"), "Zool");
+    EXPECT_EQ(AmigaEmulator::CdImageName("cdimage0=a.iso\ncdimage0=\"C:/x/b|c?.cue\",\n"), "b_c_");
+    EXPECT_EQ(AmigaEmulator::CdImageName("cpu_model=68020\n"), "");
+    const std::filesystem::path dir = "nv";
+    EXPECT_EQ(AmigaEmulator::NvramPath(dir, false, "Zool"), dir / "Zool.cd32.nvr");
+    EXPECT_EQ(AmigaEmulator::NvramPath(dir, true, "Zool"), dir / "Zool.cdtv.nvr");
+}
+
 TEST(NativeMachine, TheNvramCarriesOverFromPuaes)
 {
     const auto dir = std::filesystem::temp_directory_path() / "pk_nvram_carry_test";

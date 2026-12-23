@@ -22,13 +22,12 @@ namespace adm::core {
 class UserPreferences
 {
 public:
-    // Settings written before the floppy-sound options were understood carry three broken values:
+    // Settings written before the floppy-sound options were understood carry two broken values:
     // puae_floppy_sound held an attenuation the UI treated as a switch (so "100", meant as "on", is
-    // silence), puae_floppy_sound_type named an external sample set that ships with no files (which
-    // clears dfxclick and stops drive sound outright), and the mute-when-empty flag used a key the
-    // core has never read. That dead key is what identifies such a block; seeing it, translate the
-    // three into what the same intent means now. Runs over the persisted preferences and over any
-    // custom configuration profile, which stores the same variables.
+    // silence), and the mute-when-empty flag used a key the core has never read. That dead key is
+    // what identifies such a block; seeing it, translate the two into what the same intent means
+    // now (the sample set they named is DropOptionsTheCoreDoesNotHave's). Runs over the persisted
+    // preferences and over any custom configuration profile, which stores the same variables.
     template <typename MapT> static void MigrateLegacyFloppySound(MapT& settings)
     {
         auto legacy = settings.find("puae_floppy_sound_empty_drive");
@@ -43,21 +42,21 @@ public:
         // Old checkbox: "100" meant ticked. Give that back the core's default 20% loudness.
         auto& volume = settings["puae_floppy_sound"];
         volume = (volume == "0") ? "100" : "80";
-
-        settings["puae_floppy_sound_type"] = "internal";
     }
 
-    // Four settings the CPU & Chipset tab used to write that PuAE has never had an option for:
-    // the core derives cpu_compatible, cpu_cycle_exact, cpu_memory_cycle_exact and
-    // blitter_cycle_exact from puae_cpu_compatibility alone and never reads a variable for any
-    // of them. Every settings file written before that was noticed still carries them, asserting
-    // four settings nothing has ever applied. Dropping them changes no behaviour; it stops the
-    // file claiming otherwise. Runs over the persisted preferences and over any custom
-    // configuration profile, which stores the same variables.
+    // Settings no option reads, which settings files written before they went still carry:
+    // four the CPU & Chipset tab used to write that PuAE never had an option for (the core
+    // derives cpu_compatible, cpu_cycle_exact, cpu_memory_cycle_exact and blitter_cycle_exact
+    // from puae_cpu_compatibility alone), and two PuAE's that the WinUAE core has no counterpart
+    // for, removed with F75: the external drive-sound sample sets (the core's built-in A500 set
+    // is the one there is) and the CD inserted after power-on. Dropping them changes no
+    // behaviour; it stops the file claiming otherwise. Runs over the persisted preferences and
+    // over any custom configuration profile, which stores the same variables.
     template <typename MapT> static void DropOptionsTheCoreDoesNotHave(MapT& settings)
     {
         for (const char* key : {"puae_cpu_compatible", "puae_cpu_cycle_exact",
-                                "puae_cpu_memory_cycle_exact", "puae_blitter_cycle_exact"}) {
+                                "puae_cpu_memory_cycle_exact", "puae_blitter_cycle_exact",
+                                "puae_floppy_sound_type", "puae_cd_startup_delayed_insert"}) {
             settings.erase(key);
         }
     }

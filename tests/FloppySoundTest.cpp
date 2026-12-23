@@ -1,4 +1,5 @@
 #include "core/AmigaEmulator.h"
+#include "core/EmulatorOptions.h"
 #include "core/UserPreferences.h"
 
 #include <gtest/gtest.h>
@@ -77,21 +78,15 @@ TEST(FloppySoundTest, TheToggleWritesWhereTheCoreActuallyLooks)
     EXPECT_TRUE(emulator->GetFloppySound());
 }
 
-// Anything but "internal" sends PuAE looking for drive_click_<name>.wav under <system>/uae_data,
-// and a miss clears dfxclick outright rather than falling back to the built-in samples.
-TEST(FloppySoundTest, DefaultsToTheSamplesCompiledIntoTheCore)
+// F75: the core's built-in A500 set is the one there is; no option names another.
+TEST(FloppySoundTest, ThereIsNoSampleSetToChoose)
 {
-    auto emulator = MakeEmulator();
-    emulator->SetFloppySound(true);
-    EXPECT_EQ(Var(*emulator, "puae_floppy_sound_type"), "internal");
-}
-
-TEST(FloppySoundTest, ADeliberateExternalSampleSetIsLeftAlone)
-{
-    auto emulator = MakeEmulator();
-    emulator->SetUserVariables({{"puae_floppy_sound_type", "LOUD"}});
-    emulator->SetFloppySound(true);
-    EXPECT_EQ(Var(*emulator, "puae_floppy_sound_type"), "LOUD");
+    EXPECT_EQ(adm::core::FindEmulatorOption("puae_floppy_sound_type"), nullptr);
+    std::map<std::string, std::string> settings{{"puae_floppy_sound_type", "LOUD"},
+                                                {"puae_cd_startup_delayed_insert", "enabled"},
+                                                {"puae_floppy_sound", "40"}};
+    adm::core::UserPreferences::DropOptionsTheCoreDoesNotHave(settings);
+    EXPECT_EQ(settings, (std::map<std::string, std::string>{{"puae_floppy_sound", "40"}}));
 }
 
 TEST(FloppySoundTest, LegacySettingsAreTranslatedOnTheWayIn)
@@ -104,7 +99,6 @@ TEST(FloppySoundTest, LegacySettingsAreTranslatedOnTheWayIn)
     adm::core::UserPreferences::MigrateLegacyFloppySound(settings);
 
     EXPECT_EQ(settings["puae_floppy_sound"], "80");
-    EXPECT_EQ(settings["puae_floppy_sound_type"], "internal");
     EXPECT_EQ(settings["puae_floppy_sound_empty_mute"], "enabled");
     EXPECT_EQ(settings.count("puae_floppy_sound_empty_drive"), 0u);
 }
@@ -118,14 +112,13 @@ TEST(FloppySoundTest, LegacyOffStaysOff)
 
     EXPECT_EQ(settings["puae_floppy_sound"], "100");
     EXPECT_EQ(settings["puae_floppy_sound_empty_mute"], "disabled");
-    EXPECT_EQ(settings["puae_floppy_sound_type"], "internal");
 }
 
 // Only a block carrying the dead key is legacy; a current one must survive untouched.
 TEST(FloppySoundTest, CurrentSettingsAreNotRewritten)
 {
     std::map<std::string, std::string> settings{{"puae_floppy_sound", "40"},
-                                                {"puae_floppy_sound_type", "LOUD"}};
+                                                {"puae_floppy_sound_empty_mute", "disabled"}};
     const auto before = settings;
     adm::core::UserPreferences::MigrateLegacyFloppySound(settings);
     EXPECT_EQ(settings, before);

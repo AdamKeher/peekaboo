@@ -583,31 +583,50 @@ void OnDocumentLoaded(HeadlessHost* headless, Stores* stores, const std::string&
     stores->exocet.SetPack(stores->exocetPack, stores->exocetError, path);
 }
 
-// The one way a document is loaded here, by the load_document tool and the console's LOAD alike:
-// a UAE state file is a machine to restore, as in the application (import_state); anything else
-// becomes the document, and what is keyed to the document follows it (OnDocumentLoaded).
-bool LoadHeadlessDocument(HeadlessHost* headless, Stores* stores, const std::string& path,
-                          std::string& error)
+// A UAE state file (.uss): a machine to restore rather than a document.
+bool IsUssPath(const std::string& path)
+{
+    const auto file = adm::core::PathFromUtf8(path);
+    if (!file)
+        return false;
+    std::string ext = adm::core::PathToUtf8(file->extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return ext == ".uss";
+}
+
+// A .uss restored into the running machine, as the application's import_state does.
+bool ImportHeadlessUss(HeadlessHost* headless, const std::string& path, std::string& error)
 {
     const auto file = adm::core::PathFromUtf8(path);
     if (!file) {
         error = "the path is not UTF-8 text";
         return false;
     }
-    std::string ext = adm::core::PathToUtf8(file->extension());
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    if (ext == ".uss") {
-        adm::core::Machine& machine = headless->Machine();
-        if (!machine.IsRunning())
-            headless->Start();
-        const auto r = machine.ImportUssState(*file, adm::core::UssSnapshotName(*file));
-        for (const auto& note : r.notes)
-            adm::core::Logger::Info("State import: {}", note);
-        if (!r.ok)
-            error = r.error;
-        return r.ok;
+    adm::core::Machine& machine = headless->Machine();
+    if (!machine.IsRunning())
+        headless->Start();
+    const auto r = machine.ImportUssState(*file, adm::core::UssSnapshotName(*file));
+    for (const auto& note : r.notes)
+        adm::core::Logger::Info("State import: {}", note);
+    if (!r.ok)
+        error = r.error;
+    return r.ok;
+}
+
+// The one way a document is loaded here, by the load_document tool, the console's LOAD and the
+// command line alike: a UAE state file is a machine to restore, as in the application
+// (import_state); anything else becomes the document, and what is keyed to the document follows
+// it (OnDocumentLoaded).
+bool LoadHeadlessDocument(HeadlessHost* headless, Stores* stores, const std::string& path,
+                          std::string& error)
+{
+    if (!adm::core::PathFromUtf8(path)) {
+        error = "the path is not UTF-8 text";
+        return false;
     }
+    if (IsUssPath(path))
+        return ImportHeadlessUss(headless, path, error);
     if (!headless->LoadDocument(path, error))
         return false;
     OnDocumentLoaded(headless, stores, path);
@@ -1287,6 +1306,15 @@ int RunBatch(HeadlessHost& headless, const Options& o, FILE* out)
         result["error"] = "the emulator did not start";
         return finish(1);
     }
+    // A .uss on the command line is the machine to run from (P16): restored once it has
+    // started, since the start powers it on.
+    if (IsUssPath(o.document)) {
+        std::string error;
+        if (!ImportHeadlessUss(&headless, o.document, error)) {
+            result["error"] = "the state did not load: " + error;
+            return finish(1);
+        }
+    }
     auto* emu = &machine.Emulator();
 
     if (o.blackPalette) {
@@ -1572,13 +1600,14 @@ int main(int argc, char** argv)
         adm::core::Logger::Error("Startup: unknown machine model '{}'", launch.model);
         return 2;
     }
-    if (!options.document.empty()) {
+    // The document on the command line, the one load path's way (P16): a .uss is a machine to
+    // restore, which a batch run does once its own start has powered the machine on.
+    if (!options.document.empty() && !(options.Batch() && IsUssPath(options.document))) {
         std::string error;
-        if (!headless.LoadDocument(options.document, error)) {
+        if (!LoadHeadlessDocument(&headless, &stores, options.document, error)) {
             adm::core::Logger::Error("Startup: {}", error);
             return 1;
         }
-        OnDocumentLoaded(&headless, &stores, options.document);
     }
     if (options.turbo)
         machine.Run().ToggleTurbo();
@@ -1663,7 +1692,8 @@ int main(int argc, char** argv)
     fmt::print(announce, "peekaboo-headless: MCP listening on 127.0.0.1:{}\n", server.Port());
     std::fflush(announce);
 
-    if (options.run && !headless.Start())
+    // A .uss document already started the machine it restored; starting again would power it on.
+    if (options.run && !machine.IsRunning() && !headless.Start())
         adm::core::Logger::Error("Startup: failed to start the emulator");
 
     // One pass of the loop; true when the machine stepped.

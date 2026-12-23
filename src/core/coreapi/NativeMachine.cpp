@@ -153,7 +153,176 @@ std::string PictureLines(const NativeMachine& machine, std::string& missing)
     return text;
 }
 
+// The number after `key` in a model row's lines (cpu_model=, fpu_model=), 0 if none.
+int RowNumber(std::string_view lines, std::string_view key)
+{
+    const size_t at = lines.find(key);
+    int n = 0;
+    for (size_t i = at == std::string_view::npos ? lines.size() : at + key.size();
+         i < lines.size() && std::isdigit(static_cast<unsigned char>(lines[i])); ++i)
+        n = n * 10 + (lines[i] - '0');
+    return n;
+}
+
+// "70%" as 70; -1 for anything else.
+int Percent(const std::string& value)
+{
+    if (value.size() < 2 || value.back() != '%')
+        return -1;
+    int n = 0;
+    for (size_t i = 0; i + 1 < value.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(value[i])))
+            return -1;
+        n = n * 10 + (value[i] - '0');
+    }
+    return n <= 100 ? n : -1;
+}
+
+// The power-on rows the options name (F75), after the model row's, which they change.
+std::string PowerOnLines(const NativeMachine& machine, const ModelRow* row, std::string& missing)
+{
+    std::string text;
+    // The CPU, and with it the FPU: WinUAE's cpu_model= row clears the FPU, so one always
+    // follows an override. A 68000 or 68010 has 24 address lines and a 68030 or later 32; a
+    // 68020 keeps the row's (the A1200's 68EC020: 24). Left on auto, the FPU follows the row's:
+    // a 68040 or 68060 its own, a 68020 or 68030 a 68882, a 68000 none.
+    const int rowCpu = row ? RowNumber(row->lines, "cpu_model=") : 0;
+    const int rowFpu = row ? RowNumber(row->lines, "fpu_model=") : 0;
+    const int cpu = NativeCpuModel(machine);
+    if (!OneOf(machine.cpuModel,
+               {"", "auto", "68000", "68010", "68020", "68030", "68040", "68060"}))
+        AddMissing(missing, "puae_cpu_model " + machine.cpuModel);
+    const bool cpuChanged = cpu != 0 && cpu != rowCpu;
+    if (cpuChanged) {
+        text += "cpu_model=" + std::to_string(cpu) + "\n";
+        if (cpu <= 68010)
+            text += "cpu_24bit_addressing=true\n";
+        else if (cpu >= 68030)
+            text += "cpu_24bit_addressing=false\n";
+    }
+    const std::string& fpu = machine.fpuModel;
+    if (fpu == "0" || fpu == "68881" || fpu == "68882") {
+        text += "fpu_model=" + fpu + "\n";
+    } else if (fpu == "cpu" && cpu >= 68040) {
+        text += "fpu_model=" + std::to_string(cpu) + "\n";
+    } else if (cpuChanged && rowFpu != 0) {
+        if (cpu >= 68040)
+            text += "fpu_model=" + std::to_string(cpu) + "\n";
+        else if (cpu >= 68020)
+            text += "fpu_model=68882\n";
+    } else if (!fpu.empty() && fpu != "auto" && fpu != "cpu") {
+        AddMissing(missing, "puae_fpu_model " + fpu);
+    }
+    // PAL or NTSC; "PAL auto" leaves the row's (and the launch .uae's) standard.
+    if (machine.videoStandard == "PAL")
+        text += "ntsc=false\n";
+    else if (machine.videoStandard == "NTSC")
+        text += "ntsc=true\n";
+    else if (!machine.videoStandard.empty() && machine.videoStandard != "PAL auto")
+        AddMissing(missing, "puae_video_standard " + machine.videoStandard);
+    // A sound card is an expansion board, named as WinUAE's own rows name it.
+    if (OneOf(machine.soundBoard, {"toccata", "prelude", "prelude1200", "uaesnd_z2", "uaesnd_z3"}))
+        text += machine.soundBoard + "_rom_file=:ENABLED\n";
+    else if (!machine.soundBoard.empty() && machine.soundBoard != "disabled")
+        AddMissing(missing, "puae_sound_board " + machine.soundBoard);
+    if (machine.flickerFixer)
+        text += "gfx_flickerfixer=true\n";
+    if (machine.cdSpeed == "100" || machine.cdSpeed == "0")
+        text += "cd_speed=" + machine.cdSpeed + "\n";
+    else if (!machine.cdSpeed.empty())
+        AddMissing(missing, "puae_cd_speed " + machine.cdSpeed);
+    return text;
+}
+
 } // namespace
+
+int NativeCpuModel(const NativeMachine& machine)
+{
+    for (const char* model : {"68000", "68010", "68020", "68030", "68040", "68060"})
+        if (machine.cpuModel == model)
+            return std::stoi(model);
+    const ModelRow* row = FindRow(machine.modelId);
+    return row ? RowNumber(row->lines, "cpu_model=") : 0;
+}
+
+std::string NativeLiveLines(const NativeMachine& machine, std::string* unmapped)
+{
+    const NativeLive& live = machine.live;
+    std::string text;
+    std::string missing;
+    const auto bad = [&](const char* option, const std::string& value) {
+        if (!value.empty())
+            AddMissing(missing, std::string(option) + " " + value);
+    };
+    if (OneOf(live.collisionLevel, {"none", "sprites", "playfields", "full"}))
+        text += "collision_level=" + live.collisionLevel + "\n";
+    else
+        bad("puae_collision_level", live.collisionLevel);
+    // PuAE's one option is WinUAE's two: the blitter done at once, or the CPU held on a blit it
+    // hasn't waited for.
+    if (live.blits == "false")
+        text += "immediate_blits=false\nwaiting_blits=disabled\n";
+    else if (live.blits == "waiting")
+        text += "immediate_blits=false\nwaiting_blits=automatic\n";
+    else if (live.blits == "immediate")
+        text += "immediate_blits=true\nwaiting_blits=disabled\n";
+    else
+        bad("puae_immediate_blits", live.blits);
+    // 0% to 100% in tens; WinUAE's 0 to 10.
+    if (const int separation = Percent(live.stereoSeparation); separation >= 0)
+        text += "sound_stereo_separation=" + std::to_string(separation / 10) + "\n";
+    else
+        bad("puae_sound_stereo_separation", live.stereoSeparation);
+    if (OneOf(live.interpolation, {"none", "anti", "sinc", "rh", "crux"}))
+        text += "sound_interpol=" + live.interpolation + "\n";
+    else
+        bad("puae_sound_interpol", live.interpolation);
+    if (OneOf(live.soundFilter, {"emulated", "off", "on"}))
+        text += "sound_filter=" + live.soundFilter + "\n";
+    else
+        bad("puae_sound_filter", live.soundFilter);
+    // Auto: the chipset's, as WinUAE's quickstart configurations have it (an AGA machine the
+    // A1200's enhanced filter, the rest the A500's).
+    if (live.soundFilterType == "auto") {
+        const ModelRow* row = FindRow(machine.modelId);
+        const bool aga = machine.chipset.empty()
+                             ? row && row->lines.find("chipset=aga\n") != std::string_view::npos
+                             : machine.chipset == "aga";
+        text += std::string("sound_filter_type=") + (aga ? "enhanced" : "standard") + "\n";
+    } else if (OneOf(live.soundFilterType, {"standard", "enhanced"})) {
+        text += "sound_filter_type=" + live.soundFilterType + "\n";
+    } else {
+        bad("puae_sound_filter_type", live.soundFilterType);
+    }
+    // A level; WinUAE's row is an attenuation.
+    if (const int volume = Percent(live.cdVolume); volume >= 0)
+        text += "sound_volume_cd=" + std::to_string(100 - volume) + "\n";
+    else
+        bad("puae_sound_volume_cd", live.cdVolume);
+    if (OneOf(live.floppySpeed, {"100", "200", "400", "800", "0"}))
+        text += "floppy_speed=" + live.floppySpeed + "\n";
+    else
+        bad("puae_floppy_speed", live.floppySpeed);
+    // The drive sounds, WinUAE's built-in A500 set in every drive (floppyNsound=1); silent, none.
+    // An empty drive's seek noise follows the disk's level unless it is muted.
+    if (live.floppySoundAttenuation >= 0) {
+        const int level = std::min(live.floppySoundAttenuation, 100);
+        for (int i = 0; i < 4; ++i) {
+            const std::string n = std::to_string(i);
+            text += "floppy" + n + "sound=" + (level >= 100 ? "0" : "1") + "\n";
+            text += "floppy" + n + "soundvolume_disk=" + std::to_string(level) + "\n";
+            text += "floppy" + n +
+                    "soundvolume_empty=" + std::to_string(live.floppySoundEmptyMute ? 100 : level) +
+                    "\n";
+        }
+    }
+    if (unmapped && !missing.empty()) {
+        if (!unmapped->empty())
+            *unmapped += ", ";
+        *unmapped += missing;
+    }
+    return text;
+}
 
 std::string NativeMachineLines(const NativeMachine& machine, std::string* unmapped)
 {
@@ -186,6 +355,7 @@ std::string NativeMachineLines(const NativeMachine& machine, std::string* unmapp
         text += row->lines;
     else
         AddMissing(missing, "model " + machine.modelId);
+    text += PowerOnLines(machine, row, missing);
     if (!machine.chipMemory.empty())
         text += "chipmem_size=" + machine.chipMemory + "\n";
     if (!machine.slowMemory.empty())
@@ -195,12 +365,7 @@ std::string NativeMachineLines(const NativeMachine& machine, std::string* unmapp
     // The MMU (core-api.md F52 (c)): "full" or "ec" for the row's CPU, if a 68030 or later.
     // WinUAE takes mmu_model= as 68030 or 68ec030; with it, m68k_run() takes the MMU loops.
     if (row && (machine.mmuModel == "full" || machine.mmuModel == "ec")) {
-        const std::string_view lines = row->lines;
-        const size_t at = lines.find("cpu_model=");
-        int cpu = 0;
-        for (size_t i = at == std::string_view::npos ? lines.size() : at + 10;
-             i < lines.size() && std::isdigit(static_cast<unsigned char>(lines[i])); ++i)
-            cpu = cpu * 10 + (lines[i] - '0');
+        const int cpu = NativeCpuModel(machine); // the option's CPU, else the row's
         if (cpu >= 68030)
             text += std::string("mmu_model=") + (machine.mmuModel == "ec" ? "68ec0" : "680") +
                     std::to_string(cpu % 100) + "\n";
@@ -246,10 +411,12 @@ std::string NativeMachineLines(const NativeMachine& machine, std::string* unmapp
         if (type >= 0)
             drives = static_cast<int>(i) + 1;
     }
-    text += "nr_floppies=" + std::to_string(drives) + "\nfloppy_speed=100\n";
+    text += "nr_floppies=" + std::to_string(drives) + "\n";
     if (!machine.df0.empty() && !(row && row->cd))
         text += "floppy0=" + machine.df0 + "\n";
     text += "sound_output=exact\nsound_channels=stereo\nsound_frequency=44100\n";
+    // The options a running machine takes, sent again on a change (NativeLiveLines).
+    text += NativeLiveLines(machine, &missing);
     text += PictureLines(machine, missing);
     // The chipset revisions (PuAE's 1190) after the launch's rows, as PuAE puts its overrides
     // after the content's: chipset_compatible= first, since WinUAE applies the bundle as it reads

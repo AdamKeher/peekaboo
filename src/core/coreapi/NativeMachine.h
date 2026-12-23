@@ -28,6 +28,24 @@ struct NativePicture
     std::string verticalPos = "auto";   // auto or -26..70
 };
 
+// The options a running machine takes (F75), in the values EmulatorOptions.cpp gives them:
+// written at configure, and sent again through apply_config when one changes. An empty value
+// writes no row (WinUAE's default, or the launch .uae's, stands).
+struct NativeLive
+{
+    std::string collisionLevel;   // puae_collision_level: none, sprites, playfields, full
+    std::string blits;            // puae_immediate_blits: false, waiting, immediate
+    std::string stereoSeparation; // puae_sound_stereo_separation: "0%" .. "100%"
+    std::string interpolation;    // puae_sound_interpol: none, anti, sinc, rh, crux
+    std::string soundFilter;      // puae_sound_filter: emulated, off, on
+    std::string soundFilterType;  // puae_sound_filter_type: auto (the chipset's), standard, ...
+    std::string cdVolume;         // puae_sound_volume_cd: "0%" .. "100%"
+    std::string floppySpeed;      // puae_floppy_speed: 100, 200, 400, 800, 0 (turbo)
+    // The drive sounds (puae_floppy_sound): an attenuation, 100 silent; -1 writes no row.
+    int floppySoundAttenuation = -1;
+    bool floppySoundEmptyMute = false; // puae_floppy_sound_empty_mute: an empty drive is silent
+};
+
 struct NativeMachine
 {
     std::string modelId;       // AmigaModelInfo::id: "A500", "A1200", ...
@@ -62,6 +80,14 @@ struct NativeMachine
     bool bsdsocket = false;
     std::string a2065;
     bool sana2 = false;
+    // The options a power-on reads (F75), the host's values; empty, or the option's auto, keeps
+    // the model row's. cpuModel 68000..68060; fpuModel "0" (none), 68881, 68882 or "cpu" (a
+    // 68040's or 68060's own); videoStandard PAL or NTSC ("PAL auto": the row's); soundBoard
+    // toccata, prelude, prelude1200, uaesnd_z2 or uaesnd_z3 ("disabled": none); cdSpeed 100
+    // (real) or 0 (turbo).
+    std::string cpuModel, fpuModel, videoStandard, soundBoard, cdSpeed;
+    bool flickerFixer = false; // puae_gfx_flickerfixer: WinUAE's scandoubler
+    NativeLive live;
     std::array<int, 4> floppyTypes{0, -1, -1, -1}; // -1 none, 0 3.5" DD, 1 3.5" HD
     std::string df0;                               // a floppy image to boot, or empty
     NativePicture picture;
@@ -74,6 +100,14 @@ struct NativeMachine
 // The .uae text. `unmapped` (optional) is set to what the table has no row for, empty if
 // nothing.
 std::string NativeMachineLines(const NativeMachine& machine, std::string* unmapped = nullptr);
+
+// The rows of machine.live, for configure (NativeMachineLines writes them) and for apply_config
+// while the machine runs. A value the table has no row for is left out and named in `unmapped`.
+std::string NativeLiveLines(const NativeMachine& machine, std::string* unmapped = nullptr);
+
+// The CPU the machine gets: machine.cpuModel's, else the model row's (68000 .. 68060), 0 for a
+// model with no row.
+int NativeCpuModel(const NativeMachine& machine);
 
 // The picture's peekaboo.picture.* lines, for configure and for apply_config while the machine
 // runs. A value the core doesn't take is left out (its default holds) and named in `unmapped`.

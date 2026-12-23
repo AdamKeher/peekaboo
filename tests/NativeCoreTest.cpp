@@ -108,7 +108,8 @@ protected:
         }
 
         std::string error;
-        library = pkc::OpenCoreLibrary(corePath, &error);
+        // A machine per test, each in an image of its own (CoreLoader.h).
+        library = pkc::OpenCoreLibraryForMachine(corePath, &error);
         ASSERT_NE(library, nullptr) << error;
         ASSERT_EQ(pkc::DetectCoreKind(library), pkc::CoreKind::Native);
         ASSERT_EQ(pkc::MakeCore(library, pkc::CoreKind::Native, &host, made, &error), PKC_OK)
@@ -966,6 +967,138 @@ TEST_F(NativeCore, AFrameStartStateLoadsBackToTheSameMachine)
     ASSERT_EQ(api->knob_set(core, PKC_KNOB_STATE_CAPTURE, 0, 0), PKC_OK);
     EXPECT_EQ(api->get_snapshot(core, PKC_SNAP_FRAME_START_STATE, 0, nullptr, 0, &needed),
               PKC_E_NOT_FOUND);
+}
+
+// F76: a bare WinUAE stream, what a .uss holds, loads. The fork's state is its header and
+// WinUAE's stream ("ASF " to the END chunk), then Paula's block and padding, which a restore
+// stops before; given from "ASF " on, as a .uss with WinUAE's CONF and LOG chunks after END is,
+// it restores to the same RAM, and the frame count goes on from the machine's.
+TEST_F(NativeCore, ABareWinuaeStreamLoads)
+{
+    ASSERT_EQ(api->configure(core, A500Text().c_str()), PKC_OK) << api->last_error();
+    RunFrames(300); // Kickstart 1.3's insert-disk screen
+    DrainAudio(api, core);
+    size_t size = 0;
+    ASSERT_EQ(api->state_size(core, &size), PKC_OK) << api->last_error();
+    std::vector<uint8_t> saved(size);
+    ASSERT_EQ(api->state_save(core, saved.data(), saved.size()), PKC_OK) << api->last_error();
+    const uint8_t asf[4] = {'A', 'S', 'F', ' '};
+    const auto at = std::search(saved.begin(), saved.end(), std::begin(asf), std::end(asf));
+    ASSERT_NE(at, saved.end());
+    ASSERT_NE(at, saved.begin()); // the fork's own header is first
+    const std::vector<uint8_t> uss(at, saved.end());
+    std::vector<uint8_t> chipBefore(512 * 1024);
+    ASSERT_EQ(api->read_memory(core, PKC_SPACE_CPU, 0, chipBefore.data(), chipBefore.size(),
+                               PKC_MEM_PEEK),
+              PKC_OK);
+
+    RunFrames(100); // the machine moves on: its RAM is not the save's
+    const uint64_t framesBefore = RunFrames(1).frame;
+    ASSERT_EQ(api->state_load(core, uss.data(), uss.size()), PKC_OK) << api->last_error();
+    std::vector<uint8_t> chipAfter(512 * 1024);
+    ASSERT_EQ(
+        api->read_memory(core, PKC_SPACE_CPU, 0, chipAfter.data(), chipAfter.size(), PKC_MEM_PEEK),
+        PKC_OK);
+    EXPECT_TRUE(chipAfter == chipBefore);
+    // No frame count in a bare stream: the machine's goes on, never back to 0.
+    EXPECT_GT(RunFrames(1).frame, framesBefore);
+    // Something that is neither is still refused.
+    const std::vector<uint8_t> junk(64, 0x55);
+    EXPECT_EQ(api->state_load(core, junk.data(), junk.size()), PKC_E_ARGUMENT);
+}
+
+// The drive sounds come from the library (2.0.8): upstream's loader, which reads WinUAE's A500
+// samples from od-win32/resources by path and logs "Unix driveclick: ..." either way, never runs,
+// and they reach the sound. Kickstart 1.3 with DF0 empty steps the drive to look for a disk while
+// Paula is silent, so every sample that isn't 0 is the drive's.
+TEST_F(NativeCore, TheDriveSoundsAreBuiltIn)
+{
+    const std::string text = A500Text() + "floppy0sound=1\nfloppy0soundvolume_disk=0\n"
+                                          "floppy0soundvolume_empty=0\n";
+    ASSERT_EQ(api->configure(core, text.c_str()), PKC_OK) << api->last_error();
+    std::vector<int16_t> sound;
+    for (int i = 0; i < 6; i++) {
+        RunFrames(50);
+        DrainAudio(api, core, &sound);
+    }
+    const std::string log = CoreLog();
+    EXPECT_EQ(log.find("Unix driveclick"), std::string::npos) << log;
+    EXPECT_EQ(log.find("didn't decode"), std::string::npos) << log;
+    ASSERT_FALSE(sound.empty());
+    EXPECT_TRUE(std::any_of(sound.begin(), sound.end(), [](int16_t s) { return s != 0; }));
+}
+
+// F75: Preferences' Video Standard reaches the machine. NTSC runs at NTSC's field rate and
+// sound a frame (44100 / 59.83), PAL at PAL's.
+TEST_F(NativeCore, TheVideoStandardOptionBuildsAnNtscMachine)
+{
+    pkc::NativeMachine machine;
+    machine.modelId = "A500";
+    machine.kickstartPath = (romDir / "kick34005.A500").string();
+    machine.videoStandard = "NTSC";
+    ASSERT_EQ(api->configure(core, pkc::NativeMachineLines(machine).c_str()), PKC_OK)
+        << api->last_error();
+    RunFrames(100);
+    PkcAvInfo av{};
+    av.size = sizeof(av);
+    ASSERT_EQ(api->get_av_info(core, &av), PKC_OK) << api->last_error();
+    EXPECT_GT(av.fps, 59.0);
+    EXPECT_LT(av.fps, 61.0);
+    std::vector<int16_t> sound;
+    DrainAudio(api, core);
+    RunFrames(60);
+    DrainAudio(api, core, &sound);
+    EXPECT_NEAR(double(sound.size()) / 2 / 60, 44100.0 / 59.83, 4.0);
+}
+
+// F75: the drive volume reaches a running machine through apply_config (WinUAE's
+// driveclick_check_prefs at the frame end): silent at configure, heard once it is turned up.
+TEST_F(NativeCore, TheDriveVolumeChangesOnARunningMachine)
+{
+    pkc::NativeMachine machine;
+    machine.modelId = "A500";
+    machine.kickstartPath = (romDir / "kick34005.A500").string();
+    machine.live.floppySoundAttenuation = 100; // silent
+    ASSERT_EQ(api->configure(core, pkc::NativeMachineLines(machine).c_str()), PKC_OK)
+        << api->last_error();
+    const auto loud = [](const std::vector<int16_t>& s) {
+        return std::any_of(s.begin(), s.end(), [](int16_t v) { return v != 0; });
+    };
+    std::vector<int16_t> silent;
+    for (int i = 0; i < 6; i++) {
+        RunFrames(50);
+        DrainAudio(api, core, &silent);
+    }
+    ASSERT_FALSE(silent.empty());
+    EXPECT_FALSE(loud(silent)) << "the drive is silent at 100";
+    machine.live.floppySoundAttenuation = 0;
+    ASSERT_EQ(api->apply_config(core, pkc::NativeLiveLines(machine).c_str(), nullptr), PKC_OK)
+        << api->last_error();
+    std::vector<int16_t> heard;
+    for (int i = 0; i < 6; i++) {
+        RunFrames(50);
+        DrainAudio(api, core, &heard);
+    }
+    EXPECT_TRUE(loud(heard)) << "Kickstart 1.3 steps the empty drive";
+}
+
+// F75 and 2.0.8: a sound card is an expansion board on the machine (WinUAE's autoconfig log).
+TEST_F(NativeCore, ASoundCardIsFitted)
+{
+    PkcCaps caps{};
+    caps.size = sizeof(caps);
+    ASSERT_EQ(api->get_caps(core, &caps), PKC_OK);
+    ASSERT_NE(caps.features & PKC_FEATURE_SOUND_BOARD, 0u);
+    pkc::NativeMachine machine;
+    machine.modelId = "A500";
+    machine.kickstartPath = (romDir / "kick34005.A500").string();
+    machine.soundBoard = "toccata";
+    ASSERT_EQ(api->configure(core, pkc::NativeMachineLines(machine).c_str()), PKC_OK)
+        << api->last_error();
+    RunFrames(100);
+    const std::string log = CoreLog();
+    EXPECT_TRUE(std::regex_search(log, std::regex(R"(Card \d+: 'Toccata')"))) << log;
+    EXPECT_NE(log.find("Z2 0x00e90000"), std::string::npos) << log; // its Zorro II slot
 }
 
 // Phase 4, E1: PuAE halves its sound rate for good after one VPOSW write (custom.c's "someone
@@ -2132,6 +2265,87 @@ TEST(NativeCoreHost, APuaeStateIsRefusedWithAMessage)
     EXPECT_TRUE(emu.IsGameLoaded());
     EXPECT_GT(emu.GetTotalFrameCount(), before);
     fs::remove_all(dir, ec);
+}
+
+// A native core builds its machine in its first frame and refuses a restore before it ("no
+// machine"): a snapshot loaded onto a machine that has just started, before any frame has run (an
+// MCP start straight followed by load_state), runs that frame first.
+TEST(NativeCoreHost, ASnapshotLoadsOntoAMachineThatHasNotRunYet)
+{
+    const std::string corePath = WinuaeCorePath();
+    if (corePath.empty())
+        GTEST_SKIP() << "PEEKABOO_TEST_WINUAE_CORE is not set";
+    auto emulator = std::make_unique<adm::AmigaEmulator>();
+    auto& emu = *emulator;
+    emu.SetMuted(true);
+    emu.SetSystemDirectory(fs::absolute("emulation").string());
+    ASSERT_TRUE(emu.SelectModelPreset(adm::AmigaModel::A500));
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+    for (int i = 0; i < 100; ++i)
+        emu.StepOneFrame(false);
+    const fs::path dir = fs::temp_directory_path() / "peekaboo-native-fresh-load";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    adm::core::EmulatorStateStore store(dir);
+    const auto saved = adm::core::SaveEmulatorState(emu, store, "at100", "", false);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    const auto chip = [&emu]() {
+        for (const auto& region : emu.GetMemoryRegions())
+            if (region.hostPtr && region.amigaAddr == 0)
+                return std::vector<uint8_t>(region.hostPtr, region.hostPtr + region.size);
+        return std::vector<uint8_t>{};
+    };
+    // The snapshot restored onto the machine that took it: the chip RAM it holds.
+    ASSERT_TRUE(adm::core::LoadEmulatorState(emu, store, "at100", "").ok);
+    const std::vector<uint8_t> expected = chip();
+    ASSERT_FALSE(expected.empty());
+
+    ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+    ASSERT_EQ(emu.GetTotalFrameCount(), 0u);
+    const auto r = adm::core::LoadEmulatorState(emu, store, "at100", "");
+    EXPECT_TRUE(r.ok) << r.error;
+    EXPECT_TRUE(chip() == expected) << "the fresh machine is not the snapshot's";
+    emu.StepOneFrame(false);
+    EXPECT_TRUE(emu.IsGameLoaded());
+    fs::remove_all(dir, ec);
+}
+
+// Start, Stop and Start again, and a start over a running machine: the core builds one machine per
+// loaded image, so each is built in an image of its own. On macOS (and Linux, once a core
+// thread_local's destructor has run on a thread) the system kept the closed library loaded, and
+// the second machine was refused ("a machine already exists"); CoreLoader.h opens a private copy
+// there.
+TEST(NativeCoreHost, StartStopStartBuildsTheNextMachine)
+{
+    const std::string corePath = WinuaeCorePath();
+    if (corePath.empty())
+        GTEST_SKIP() << "PEEKABOO_TEST_WINUAE_CORE is not set";
+    auto emulator = std::make_unique<adm::AmigaEmulator>();
+    auto& emu = *emulator;
+    emu.SetMuted(true);
+    emu.SetSystemDirectory(fs::absolute("emulation").string());
+    ASSERT_TRUE(emu.SelectModelPreset(adm::AmigaModel::A500));
+    const auto runs = [&emu](const char* which) {
+        SCOPED_TRACE(which);
+        ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+        const uint64_t before = emu.GetTotalFrameCount();
+        for (int i = 0; i < 20; ++i)
+            emu.StepOneFrame(false);
+        EXPECT_TRUE(emu.IsGameLoaded());
+        EXPECT_EQ(emu.GetTotalFrameCount(), before + 20);
+    };
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    runs("the first machine");
+    emu.UnloadCore(); // Stop
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    runs("the machine after a stop");
+    runs("a machine started over a running one"); // StartEmpty takes the last one down first
+    emu.UnloadCore();
+    // Every image left loaded was followed by one of its own: never the old one again.
+    const pkc::CoreImageCounts images = pkc::GetCoreImageCounts();
+    EXPECT_LE(images.stillLoaded, images.opened);
+    EXPECT_LE(images.copies, images.stillLoaded);
 }
 
 TEST(NativeCoreHost, TheWriteShadowFollowsARestore)

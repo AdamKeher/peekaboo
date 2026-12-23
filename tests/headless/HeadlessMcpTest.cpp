@@ -268,6 +268,25 @@ void ExerciseConsoleLoad(Client& c, const std::filesystem::path& scratch)
     Check(volume() == "VolumeB", "B is still the disk after the .uss", volume());
 }
 
+// Machine after machine in one process, as a user's Start, Stop and Start again builds them: the
+// core builds one machine per loaded image, so each needs a fresh one. macOS (and Linux, once a
+// thread has run a core thread_local's destructor) kept the closed library loaded, and the second
+// start was refused ("a machine already exists").
+void ExerciseNextMachines(Client& c)
+{
+    for (int round = 1; round <= 2; ++round) {
+        const std::string which = "machine " + std::to_string(round + 1);
+        const json stop = c.Tool("stop");
+        Check(stop.value("ok", false) && !stop.value("running", true), which + ": stop",
+              stop.dump());
+        const json start = c.Tool("start");
+        Check(start.value("ok", false) && start.value("running", false), which + ": start",
+              start.dump());
+        const json ran = RunFor(c, 50);
+        Check(ran.value("reached", false), which + " runs its frames", ran.dump());
+    }
+}
+
 void Exercise(Client& c, const std::filesystem::path& scratch)
 {
     Check(c.Status("/tools", false) == 401, "GET /tools without the token is refused");
@@ -364,6 +383,7 @@ void Exercise(Client& c, const std::filesystem::path& scratch)
     ExerciseSavedStates(c);
     ExerciseLoadStateAfterSeek(c);
     ExerciseConsoleLoad(c, scratch);
+    ExerciseNextMachines(c);
 }
 
 } // namespace

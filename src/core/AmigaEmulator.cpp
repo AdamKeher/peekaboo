@@ -12,6 +12,7 @@
 #include "HostExecutableLauncher.h"
 #include "KickstartRoms.h"
 #include "Latin1Text.h"
+#include "LaunchOptions.h"
 #include "Logger.h"
 #include "PortDeviceInput.h"
 #include "WaveformCapture.h"
@@ -32,6 +33,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -284,6 +287,35 @@ std::string& CorePathOverride()
     static std::string path;
     return path;
 }
+
+// The library for a new machine (LoadCore, ReinitCore). Where the last machine's image was still
+// loaded (macOS and Linux can keep one: CoreLoader.h), the machine runs in a private copy, and the
+// log says so: each image left loaded keeps its memory until the program exits.
+void* OpenCoreForMachine(const std::string& path, std::string& error)
+{
+    const pkc::CoreImageCounts before = pkc::GetCoreImageCounts();
+    void* library = pkc::OpenCoreLibraryForMachine(path, &error);
+    const pkc::CoreImageCounts after = pkc::GetCoreImageCounts();
+    if (library && after.copies > before.copies)
+        core::Logger::Info("Emulator: the last machine's core image is still loaded, so this "
+                           "machine runs in a private copy of {} (core images this run: {} "
+                           "opened, {} left loaded)",
+                           path, after.opened, after.stillLoaded);
+    return library;
+}
+
+// Closes a library OpenCoreForMachine opened, and says when the system kept its image.
+void CloseCoreForMachine(void* library)
+{
+    const int before = pkc::GetCoreImageCounts().stillLoaded;
+    pkc::CloseCoreLibrary(library);
+    const pkc::CoreImageCounts after = pkc::GetCoreImageCounts();
+    if (after.stillLoaded > before)
+        core::Logger::Info("Emulator: the core library stayed loaded after it was closed; the "
+                           "next machine gets a fresh copy (core images this run: {} opened, {} "
+                           "left loaded)",
+                           after.opened, after.stillLoaded);
+}
 } // namespace
 
 void AmigaEmulator::SetDefaultCorePath(const std::string& path) { CorePathOverride() = path; }
@@ -364,7 +396,7 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
         UnloadCore();
 
     std::string openError;
-    m_libHandle = pkc::OpenCoreLibrary(corePath, &openError);
+    m_libHandle = OpenCoreForMachine(corePath, openError);
     if (!m_libHandle) {
         core::Logger::Error("Emulator: Failed to load core: {}", openError);
         return false;
@@ -375,7 +407,7 @@ bool AmigaEmulator::LoadCore(const std::string& corePath)
         core::Logger::Error("Emulator: core '{}' is not a Peekaboo core (no "
                             "peekaboo_core_get_api export)",
                             corePath);
-        pkc::CloseCoreLibrary(m_libHandle);
+        CloseCoreForMachine(m_libHandle);
         m_libHandle = nullptr;
         return false;
     }
@@ -557,7 +589,7 @@ void AmigaEmulator::DropCoreImage(bool closeLibrary)
     m_core.Reset();
     m_gameLoaded = false;
     if (closeLibrary) {
-        pkc::CloseCoreLibrary(m_libHandle);
+        CloseCoreForMachine(m_libHandle);
         m_libHandle = nullptr;
     }
     // The library's stops, latches, taps and what it was told go with it.
@@ -660,7 +692,7 @@ bool AmigaEmulator::ReinitCore()
     DropCoreImage(!m_coreReconfigure);
     if (!m_coreReconfigure) {
         std::string openError;
-        m_libHandle = pkc::OpenCoreLibrary(m_corePath, &openError);
+        m_libHandle = OpenCoreForMachine(m_corePath, openError);
         if (!m_libHandle) {
             core::Logger::Error("Emulator: ReinitCore: {}", openError);
             UnloadCore();
@@ -3718,8 +3750,6 @@ std::string AmigaEmulator::NativeMachineText(const char* contentPath) const
             if (machine.extendedRomPath.empty())
                 core::Logger::Warn("Emulator: no {} extended ROM in {}", info.id, m_systemDir);
         }
-        if (!m_saveDir.empty())
-            machine.flashPath = NvramPath(std::filesystem::u8path(m_saveDir), cdtv).string();
     }
     // The MMU (core-api.md F52 (c)): only an explicit "full" or "ec". PuAE's "auto" (the CPU's
     // own MMU) stays none on the fork, so the A4030 and A4040 keep the loops it is checked on.
@@ -3796,6 +3826,17 @@ std::string AmigaEmulator::NativeMachineText(const char* contentPath) const
     machine.slowMemory = memory("puae_bogomem_size");
     machine.fastMemory = memory("puae_fastmem_size");
     machine.picture = NativePictureFromOptions();
+    // What a power-on reads (F75): the CPU and FPU over the preset's, PAL or NTSC, the sound
+    // card (where the core has them), the flicker fixer and the CD drive's speed. Then what a
+    // running machine takes, which PushCoreOptionsIfChanged sends again on a change.
+    machine.cpuModel = ResolveCoreVariable("puae_cpu_model");
+    machine.fpuModel = ResolveCoreVariable("puae_fpu_model");
+    machine.videoStandard = ResolveCoreVariable("puae_video_standard");
+    if ((m_coreFeatures & PKC_FEATURE_SOUND_BOARD) != 0)
+        machine.soundBoard = ResolveCoreVariable("puae_sound_board");
+    machine.flickerFixer = ResolveCoreVariable("puae_gfx_flickerfixer") == "enabled";
+    machine.cdSpeed = ResolveCoreVariable("puae_cd_speed");
+    machine.live = NativeLiveFromOptions().live;
     for (int i = 0; i < 4; i++)
         machine.floppyTypes[static_cast<size_t>(i)] =
             m_driveEnabled[i] ? GetEffectiveFloppyDriveType(i) : -1;
@@ -3820,6 +3861,19 @@ std::string AmigaEmulator::NativeMachineText(const char* contentPath) const
                            "not {}",
                            contentPath);
     }
+    // A CD32's or CDTV's NVRAM, its saved games and settings, kept between sessions in the
+    // profile's nvram folder (F75): one file for every disc with Shared NVRAM on, else one per
+    // disc, named for the disc the launch .uae puts in the drive (none: the shared file).
+    if (core::MachineRoms::IsCdMachine(info.id)) {
+        std::error_code ec;
+        auto dir = std::filesystem::absolute(core::ProfilePath("nvram"), ec);
+        if (ec)
+            dir = core::ProfilePath("nvram");
+        std::filesystem::create_directories(dir, ec);
+        const bool shared = ResolveCoreVariable("puae_shared_nvram") == "enabled";
+        machine.flashPath =
+            NvramPath(dir, cdtv, shared ? std::string{} : CdImageName(machine.uaeText)).string();
+    }
     std::string unmapped;
     std::string text = pkc::NativeMachineLines(machine, &unmapped);
     if (!unmapped.empty())
@@ -3827,11 +3881,41 @@ std::string AmigaEmulator::NativeMachineText(const char* contentPath) const
     return text;
 }
 
+std::string AmigaEmulator::CdImageName(const std::string& uaeText)
+{
+    // The last cdimage0= row wins, as in WinUAE: a path, quoted or not, then its options.
+    std::string path;
+    std::istringstream in(uaeText);
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("cdimage0=", 0) != 0)
+            continue;
+        std::string value = line.substr(9);
+        if (!value.empty() && value.front() == '"') {
+            const size_t end = value.find('"', 1);
+            value = value.substr(1, end == std::string::npos ? std::string::npos : end - 1);
+        } else if (const size_t comma = value.find(','); comma != std::string::npos) {
+            value.resize(comma);
+        }
+        path = value;
+    }
+    if (path.empty())
+        return {};
+    const auto stem = std::filesystem::u8path(path).stem().u8string();
+    std::string name(stem.begin(), stem.end());
+    for (char& c : name)
+        if (std::string_view("<>:\"/\\|?*").find(c) != std::string_view::npos ||
+            static_cast<unsigned char>(c) < 0x20)
+            c = '_';
+    return name;
+}
+
 bool AmigaEmulator::ConfigureMachine(const char* contentPath)
 {
     // The machine as .uae lines (NativeMachine.h), from the options as the host has them now,
     // the drives, and what to boot. The core never sees the puae_* keys themselves (F21).
     m_nativePictureSent = pkc::NativePictureKeys(NativePictureFromOptions());
+    m_nativeLiveSent = pkc::NativeLiveLines(NativeLiveFromOptions());
+    m_allFloppiesProtectedSent = AllFloppiesWriteProtected();
     m_cartridgeAtStart = ResolveCoreVariable("puae_cartridge"); // the machine's at power-on
     if (m_cartridgeAtStart == "ar5" && BuiltinCartridgeRomPath().empty())
         core::Logger::Warn("Freezer cartridge: the built-in Action Replay 5 ROM "
@@ -3846,8 +3930,21 @@ bool AmigaEmulator::ConfigureMachine(const char* contentPath)
     const pkc::Status status = m_core.Configure(text);
     m_startError.clear();
     if (!status) {
-        core::Logger::Warn("Emulator: configure: {}", status.error());
-        m_startError = "the core refused the machine: " + status.error();
+        const std::string& refusal = status.error();
+        if (refusal.find("a machine already exists") != std::string::npos ||
+            refusal.find("a machine has run") != std::string::npos) {
+            // The core builds one machine per loaded image: this one is the image an earlier
+            // machine ran in, which closing the library did not unload.
+            const pkc::CoreImageCounts images = pkc::GetCoreImageCounts();
+            core::Logger::Error("Emulator: configure: the core library was not reloaded: {} is "
+                                "still the image an earlier machine ran in, and the core builds "
+                                "one machine per image (core images this run: {} opened, {} "
+                                "left loaded). The core said: {}",
+                                m_corePath, images.opened, images.stillLoaded, refusal);
+        } else {
+            core::Logger::Warn("Emulator: configure: {}", refusal);
+        }
+        m_startError = "the core refused the machine: " + refusal;
     }
     if (status && m_nativePcmcia.kind != 0 && HasMediaSlot(PKC_MEDIA_PCMCIA))
         (void)m_core.MediaInsert(PKC_MEDIA_PCMCIA, m_nativePcmcia.path.c_str(),
@@ -3866,6 +3963,7 @@ void AmigaEmulator::ApplyCoreAvInfo()
     if (av->aspect > 0.0f)
         m_aspectRatio = m_fullFrameAspect = av->aspect;
     m_geometryPictureW = m_geometryPictureH = 0; // a new machine: no picture announced yet
+    UpdatePictureAspect();                       // the pixel aspect option's
     if (av->fps > 0.0)
         m_targetFps = av->fps;
     m_refreshHz = m_refreshHzLogged = m_targetFps; // a new machine: no frame has run yet
@@ -3946,12 +4044,7 @@ void AmigaEmulator::SetFloppySoundVolume(int percent)
     // A user variable: PreferencesView pushes its whole page into the user map, which the
     // machine's options are read from.
     m_userVariables["puae_floppy_sound"] = std::to_string(100 - percent);
-    // The only sample set guaranteed to exist is the one compiled into the core. Any other value
-    // sends PuAE hunting for drive_click_<name>.wav under <system>/uae_data, and a miss doesn't
-    // fall back - it clears dfxclick and drive sound stops entirely. emplace, so this only fills a
-    // gap: a deliberate External choice from Preferences stays where the user put it.
-    m_userVariables.emplace("puae_floppy_sound_type", "internal");
-    m_variablesUpdated = true;
+    m_variablesUpdated = true; // PushCoreOptionsIfChanged sends it to a running machine
 }
 
 int AmigaEmulator::GetFloppySoundVolume() const
@@ -4173,21 +4266,63 @@ pkc::NativePicture AmigaEmulator::NativePictureFromOptions() const
     return picture;
 }
 
+pkc::NativeMachine AmigaEmulator::NativeLiveFromOptions() const
+{
+    pkc::NativeMachine machine;
+    machine.modelId = GetAmigaModelInfo(m_currentModel).id;
+    if (const std::string chipset = ResolveCoreVariable("puae_chipset"); chipset != "auto")
+        machine.chipset = chipset;
+    pkc::NativeLive& live = machine.live;
+    live.collisionLevel = ResolveCoreVariable("puae_collision_level");
+    live.blits = ResolveCoreVariable("puae_immediate_blits");
+    live.stereoSeparation = ResolveCoreVariable("puae_sound_stereo_separation");
+    live.interpolation = ResolveCoreVariable("puae_sound_interpol");
+    live.soundFilter = ResolveCoreVariable("puae_sound_filter");
+    live.soundFilterType = ResolveCoreVariable("puae_sound_filter_type");
+    live.cdVolume = ResolveCoreVariable("puae_sound_volume_cd");
+    live.floppySpeed = ResolveCoreVariable("puae_floppy_speed");
+    live.floppySoundAttenuation = 100 - GetFloppySoundVolume();
+    live.floppySoundEmptyMute = ResolveCoreVariable("puae_floppy_sound_empty_mute") == "enabled";
+    return machine;
+}
+
 void AmigaEmulator::PushCoreOptionsIfChanged()
 {
     if (!m_variablesUpdated || !m_core)
         return;
     m_variablesUpdated = false;
-    // The core is given .uae lines at configure, and while it runs only what changes the
-    // picture (crop, position, the auto resolutions).
+    // The core is given .uae lines at configure; while it runs, what changes the picture (crop,
+    // position, the auto resolutions) and the options a running machine takes (F75: the
+    // chipset's, the sound's, the drives' speed and sounds). The rest wait for the next
+    // power-on (Preferences marks them).
     const std::string keys = pkc::NativePictureKeys(NativePictureFromOptions());
-    if (keys == m_nativePictureSent)
+    if (keys != m_nativePictureSent) {
+        const auto applied = m_core.ApplyConfig(keys);
+        if (!applied)
+            core::Logger::Warn("Emulator: picture options: {}", applied.error());
+        else
+            m_nativePictureSent = keys;
+    }
+    // Only a running machine: before its first run the configure gave them.
+    if (!m_gameLoaded)
         return;
-    const auto applied = m_core.ApplyConfig(keys);
-    if (!applied)
-        core::Logger::Warn("Emulator: picture options: {}", applied.error());
-    else
-        m_nativePictureSent = keys;
+    // Preferences' Write Protection (F75) protects every drive over its padlock; each
+    // frame's AssertFloppyWriteProtect() pushes it. A disk whose protection that changes goes
+    // out and back in, as the padlock's does (ReinsertDisk), so AmigaDOS re-reads the tab.
+    if (const bool all = AllFloppiesWriteProtected(); all != m_allFloppiesProtectedSent) {
+        m_allFloppiesProtectedSent = all;
+        for (unsigned i = 0; i < 4; ++i)
+            if (!m_floppyWriteProtect[i] && m_diskInserted[i] && !m_bridgeDrive[i])
+                (void)ReinsertDisk(i);
+    }
+    const std::string live = pkc::NativeLiveLines(NativeLiveFromOptions());
+    if (live != m_nativeLiveSent) {
+        const auto applied = m_core.ApplyConfig(live);
+        if (!applied)
+            core::Logger::Warn("Emulator: machine options: {}", applied.error());
+        else
+            m_nativeLiveSent = live;
+    }
 }
 
 void AmigaEmulator::DrainCoreEvents()
@@ -4251,23 +4386,60 @@ void AmigaEmulator::DrainCoreEvents()
 // when the event came, it took a frame's size that had not caught up: the CD32's boot screen
 // going laced announced 1440x574 while the frame was still 1440x287, and the picture was drawn
 // at half its width from then on.
+//
+// The pixel aspect option (puae_video_aspect, F75) scales it last: PixelAspect().
 void AmigaEmulator::UpdatePictureAspect()
 {
     const unsigned w = m_geometryPictureW;
     const unsigned h = m_geometryPictureH;
     const float full = m_fullFrameAspect;
-    if (full <= 0.0f || w == 0 || h == 0)
+    if (full <= 0.0f)
         return;
-    const DisplayGeometry frame = GetDisplayGeometry();
-    if (frame.fullW <= 0 || frame.fullH <= 0)
-        return;
-    const float aspect = full * (static_cast<float>(w) / static_cast<float>(h)) /
-                         (static_cast<float>(frame.fullW) / static_cast<float>(frame.fullH));
+    float aspect = full * PixelAspect();
+    DisplayGeometry frame{};
+    if (w != 0 && h != 0) {
+        frame = GetDisplayGeometry();
+        if (frame.fullW <= 0 || frame.fullH <= 0)
+            return;
+        aspect *= (static_cast<float>(w) / static_cast<float>(h)) /
+                  (static_cast<float>(frame.fullW) / static_cast<float>(frame.fullH));
+    }
     if (aspect != m_aspectRatio) {
         core::Logger::Debug("Emulator: picture {}x{} of {}x{}, aspect {:.4f} (was {:.4f})", w, h,
                             frame.fullW, frame.fullH, aspect, m_aspectRatio);
         m_aspectRatio = aspect;
     }
+}
+
+int AmigaEmulator::FramesToSkip() const
+{
+    // WinUAE's gfx_framerate isn't used: its 6.1 Denise draws every line whatever it says
+    // (nodraw() is unused), and only the frame's presentation is skipped, which the core
+    // doesn't do anyway. The host's presentation is the work left to save.
+    const std::string skip = ResolveCoreVariable("puae_gfx_framerate");
+    return skip == "1" ? 1 : skip == "2" ? 2 : 0;
+}
+
+bool AmigaEmulator::FrameSkipPresents(int framesToSkip, int& skipped)
+{
+    if (framesToSkip <= 0 || skipped >= framesToSkip) {
+        skipped = 0;
+        return true;
+    }
+    ++skipped;
+    return false;
+}
+
+float AmigaEmulator::PixelAspect() const
+{
+    // A pixel's width against its height, against the square pixel the window draws by
+    // default: PuAE's for a PAL television (26:25, 4% wider) and an NTSC one.
+    const std::string aspect = ResolveCoreVariable("puae_video_aspect");
+    if (aspect == "PAL")
+        return 9600000.0f / 9221927.0f;
+    if (aspect == "NTSC")
+        return 28512.0f / 33173.0f;
+    return 1.0f; // auto and 1:1: square, as Peekaboo has always drawn the picture
 }
 
 void AmigaEmulator::PollHostMountActivity()
@@ -5415,9 +5587,13 @@ bool AmigaEmulator::RunExecutable(const std::vector<uint8_t>& exeData, const std
     return LoadADF(adfData);
 }
 
-std::filesystem::path AmigaEmulator::NvramPath(const std::filesystem::path& saveDir, bool cdtv)
+std::filesystem::path AmigaEmulator::NvramPath(const std::filesystem::path& saveDir, bool cdtv,
+                                               const std::string& disc)
 {
-    const auto nvram = saveDir / (cdtv ? "cdtv.nvr" : "cd32.nvr");
+    const char* machine = cdtv ? "cdtv" : "cd32";
+    if (!disc.empty())
+        return saveDir / std::filesystem::u8path(disc + "." + machine + ".nvr");
+    const auto nvram = saveDir / (std::string(machine) + ".nvr");
     // PuAE kept it under its own name: the machine's saved settings carry over, once.
     const auto puae = saveDir / (cdtv ? "puae_libretro_cdtv.nvr" : "puae_libretro.nvr");
     std::error_code ec;
@@ -6544,7 +6720,14 @@ void AmigaEmulator::Update()
         }
         // Older compatible cores without the redraw export keep their original presentation
         // cadence so a mid-frame breakpoint can never hide its last video callback.
-        const bool presentFrame = finalFrame || !m_coreCanRedraw;
+        bool presentFrame = finalFrame || !m_coreCanRedraw;
+        // Preferences' Frame Skip (F75): at normal speed the batch's own frame is shown one
+        // time in two or three; the rest run whole and harvest, but aren't copied, uploaded or
+        // filtered. Never a frame a run stops on, and never while a recording takes them all.
+        if (presentFrame && finalFrame && m_coreCanRedraw) {
+            const bool skipping = !capped && m_speedMultiplier == 1.0 && !IsVideoRecording();
+            presentFrame = FrameSkipPresents(skipping ? FramesToSkip() : 0, m_framesSkipped);
+        }
         const bool completed = RunOneRetroFrame(true, presentFrame, finalFrame);
         // The emulated time the run covered: the field's own length when it ended a measured one,
         // else a field at the current rate. A long field (a mode switch made a 131 ms one) holds
@@ -7397,16 +7580,17 @@ bool AmigaEmulator::InsertDisk(unsigned driveIndex, const std::vector<uint8_t>& 
     ApplyFloppyDriveType(static_cast<int>(driveIndex));
 
     // The core puts back the slot's write protection, which the insert clears.
-    const pkc::Status inserted = m_core.MediaInsert(
-        PKC_MEDIA_DF0 + driveIndex, tempPath.c_str(),
-        m_floppyWriteProtect[driveIndex] ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
+    const bool protect = FloppyWriteProtected(static_cast<int>(driveIndex));
+    const pkc::Status inserted =
+        m_core.MediaInsert(PKC_MEDIA_DF0 + driveIndex, tempPath.c_str(),
+                           protect ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
     if (!inserted) {
         core::Logger::Error("Emulator: InsertDisk: {}", inserted.error());
         return false;
     }
 
     core::Logger::Info("Emulator: InsertDisk: SUCCESS — mounted ADF in DF{} ({}){}", driveIndex,
-                       tempPath, m_floppyWriteProtect[driveIndex] ? " [write-protected]" : "");
+                       tempPath, protect ? " [write-protected]" : "");
     return true;
 }
 
@@ -7445,17 +7629,17 @@ bool AmigaEmulator::ReinsertDisk(unsigned driveIndex)
     // eject has just cleared. The insert clears the slot's protection too, and the core puts it
     // back now rather than at the next frame's assert, so the value is already right when the
     // delayed drive_insert() reads changed_prefs two seconds from here.
-    const pkc::Status inserted = m_core.MediaInsert(
-        PKC_MEDIA_DF0 + driveIndex, path.c_str(),
-        PKC_MEDIA_REINSERT |
-            (m_floppyWriteProtect[driveIndex] ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u));
+    const bool protect = FloppyWriteProtected(static_cast<int>(driveIndex));
+    const pkc::Status inserted =
+        m_core.MediaInsert(PKC_MEDIA_DF0 + driveIndex, path.c_str(),
+                           PKC_MEDIA_REINSERT | (protect ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u));
     if (!inserted) {
         core::Logger::Error("Emulator: ReinsertDisk: {}", inserted.error());
         return false;
     }
 
     core::Logger::Info("Emulator: DF{} re-inserted so the guest re-reads the disk{}", driveIndex,
-                       m_floppyWriteProtect[driveIndex] ? " [write-protected]" : " [writable]");
+                       protect ? " [write-protected]" : " [writable]");
     return true;
 }
 
@@ -7704,7 +7888,7 @@ void AmigaEmulator::PollDiskState()
         // non-zero drift names the core path that needs its own fix. Only this
         // direction is tested - the core legitimately reports "protected" for an
         // empty drive and under the global floppy_read_only option.
-        if (m_floppyWriteProtect[i] && m_diskInserted[i] && !m_diskWriteProtected[i] &&
+        if (FloppyWriteProtected(i) && m_diskInserted[i] && !m_diskWriteProtected[i] &&
             !m_bridgeDrive[i] && m_coreMediaFlags) {
             (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(i),
                                        PKC_MEDIA_WRITE_PROTECT);
@@ -7735,15 +7919,28 @@ void AmigaEmulator::AssertFloppyWriteProtect()
 {
     if (!m_coreMediaFlags)
         return;
+    const bool all = AllFloppiesWriteProtected();
     for (int i = 0; i < 4; ++i) {
         // A live drive's protection is the tab on the physical disk, reported by the
         // bridge. Forcing the core's flag would override the hardware's own answer.
         if (m_bridgeDrive[i])
             continue;
-        (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(i),
-                                   m_floppyWriteProtect[i] ? uint32_t{PKC_MEDIA_WRITE_PROTECT}
-                                                           : 0u);
+        (void)m_core.MediaSetFlags(
+            PKC_MEDIA_DF0 + static_cast<uint32_t>(i),
+            all || m_floppyWriteProtect[i] ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
     }
+}
+
+bool AmigaEmulator::AllFloppiesWriteProtected() const
+{
+    return ResolveCoreVariable("puae_floppy_write_protection") == "enabled";
+}
+
+bool AmigaEmulator::FloppyWriteProtected(int driveIndex) const
+{
+    if (driveIndex < 0 || driveIndex > 3)
+        return true;
+    return m_floppyWriteProtect[driveIndex] || AllFloppiesWriteProtected();
 }
 
 void AmigaEmulator::SetFloppyWriteProtect(int driveIndex, bool writeProtected)
@@ -7752,8 +7949,9 @@ void AmigaEmulator::SetFloppyWriteProtect(int driveIndex, bool writeProtected)
         return;
     m_floppyWriteProtect[driveIndex] = writeProtected;
     if (m_coreMediaFlags) {
-        (void)m_core.MediaSetFlags(PKC_MEDIA_DF0 + static_cast<uint32_t>(driveIndex),
-                                   writeProtected ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
+        (void)m_core.MediaSetFlags(
+            PKC_MEDIA_DF0 + static_cast<uint32_t>(driveIndex),
+            FloppyWriteProtected(driveIndex) ? uint32_t{PKC_MEDIA_WRITE_PROTECT} : 0u);
         return;
     }
     // A padlock the emulated machine cannot see is worse than no padlock: the host

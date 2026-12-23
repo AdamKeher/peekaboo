@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -231,6 +232,58 @@ TEST(EmulatorStateOpsTest, ImportUssLatin1RomPathIsANote)
     }
     EXPECT_TRUE(rom);
     EXPECT_TRUE(disk);
+    emu.UnloadCore();
+    fs::remove_all(dir, ec);
+}
+
+// F76: a WinUAE .uss is restored on the fork. The machine's own state cut to WinUAE's stream ("ASF
+// " on, what WinUAE writes to a .uss) imports as a .uss does, and is kept as a snapshot.
+TEST(EmulatorStateOpsTest, ImportsAWinuaeUss)
+{
+    const char* corePath = std::getenv("PEEKABOO_TEST_WINUAE_CORE");
+    if (!corePath || !*corePath)
+        GTEST_SKIP() << "PEEKABOO_TEST_WINUAE_CORE is not set";
+    namespace fs = std::filesystem;
+    auto emulator = std::make_unique<adm::AmigaEmulator>();
+    auto& emu = *emulator;
+    emu.SetMuted(true);
+    emu.SetSystemDirectory(fs::absolute("emulation").string());
+    ASSERT_TRUE(emu.SelectModelPreset(adm::AmigaModel::A500));
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+    for (int i = 0; i < 100; ++i)
+        emu.StepOneFrame(false);
+    const std::vector<uint8_t> saved = emu.SaveState();
+    const uint8_t asf[4] = {'A', 'S', 'F', ' '};
+    const auto at = std::search(saved.begin(), saved.end(), std::begin(asf), std::end(asf));
+    ASSERT_NE(at, saved.end());
+
+    const fs::path dir = fs::temp_directory_path() / "peekaboo-uss-bare";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const fs::path file = dir / "bare.uss";
+    {
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&*at),
+                  static_cast<std::streamsize>(saved.end() - at));
+    }
+    // Onto a machine that has run no frame yet, as a .uss opened with none running is: the
+    // import runs its first frame, where the core builds it.
+    emu.UnloadCore();
+    ASSERT_TRUE(emu.LoadCore(corePath));
+    ASSERT_TRUE(emu.StartEmpty()) << emu.GetStartError();
+    ASSERT_EQ(emu.GetTotalFrameCount(), 0u);
+    adm::core::EmulatorStateStore store(dir / "states");
+    const auto r = adm::core::ImportUssState(emu, store, file, "bare");
+    EXPECT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.error, "");
+    bool written = false;
+    for (const auto& note : r.notes)
+        written = written || note.rfind("written by UAE", 0) == 0;
+    EXPECT_TRUE(written);
+    EXPECT_TRUE(store.Info("bare").has_value());
+    emu.StepOneFrame(false); // the restored machine runs on
     emu.UnloadCore();
     fs::remove_all(dir, ec);
 }

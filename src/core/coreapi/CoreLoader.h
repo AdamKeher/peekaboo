@@ -18,9 +18,31 @@ enum class CoreKind {
 
 const char* CoreKindName(CoreKind kind);
 
-// LoadLibrary / dlopen. nullptr, with `error` set, when the library won't open.
+// LoadLibrary / dlopen. nullptr, with `error` set, when the library won't open. For a look at
+// the library (its exports, its version): a machine is built in one OpenCoreLibraryForMachine
+// opened.
 void* OpenCoreLibrary(const std::string& path, std::string* error = nullptr);
+// Closes either kind of open; one OpenCoreLibraryForMachine made is counted (CoreImageCounts).
 void CloseCoreLibrary(void* library);
+
+// The library opened to build a machine in. The WinUAE fork's state is global and it builds one
+// machine per loaded image (core-api.md F23), so each machine needs an image no machine has used
+// yet, and closing the library has to unload it. Windows does. macOS's dyld never unloads an image
+// with thread-local variables (cores before 2.0.9 have them), and glibc keeps one loaded while a
+// thread still has a thread_local destructor to run. On those systems an image that built a
+// machine and is still loaded is never handed out again: a private copy of the library is opened
+// instead (a new image, with globals of its own) and deleted once it is open.
+void* OpenCoreLibraryForMachine(const std::string& path, std::string* error = nullptr);
+
+// What OpenCoreLibraryForMachine and CloseCoreLibrary have seen this run. All zero on Windows,
+// where closing the library unloads it.
+struct CoreImageCounts
+{
+    int opened = 0;      // images opened for a machine
+    int stillLoaded = 0; // of those, closed but still loaded: each one's memory stays in use
+    int copies = 0;      // private copies opened, because the last image was still loaded
+};
+CoreImageCounts GetCoreImageCounts();
 
 // From the library's exports: peekaboo_core_get_api makes it native, whatever else it has.
 CoreKind DetectCoreKind(void* library);

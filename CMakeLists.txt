@@ -1038,7 +1038,7 @@ endif()
 # The core is built in its own CMake tree (ExternalProject): Release whatever the host's build
 # type, with the host's compilers and vcpkg's installed tree, and nothing of its CMake (CPack, its
 # options, its writes to the build dir) in the host's.
-set(PEEKABOO_WINUAE_PIN d42dad4910f2119e9ce99f703121d49713de4e19)
+set(PEEKABOO_WINUAE_PIN 396f63d6f024d6172084eaa58b6472d2f43e3005)
 if(DEFINED ENV{PEEKABOO_WINUAE_GIT_REPOSITORY})
     set(_winuae_url_default "$ENV{PEEKABOO_WINUAE_GIT_REPOSITORY}")
 else()

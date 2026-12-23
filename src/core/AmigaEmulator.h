@@ -241,9 +241,16 @@ public:
     // PuAE one is our patched fork with every adm_* export. Returns false and fills outError if
     // the file is the wrong build. Used at startup to fail fast instead of failing later.
     static bool VerifyCore(const std::string& corePath, std::string& outError);
-    // A CD32's (cd32.nvr) or CDTV's (cdtv.nvr) NVRAM in `saveDir`. PuAE's file
-    // (puae_libretro.nvr, puae_libretro_cdtv.nvr) is copied to it first when it isn't there.
-    static std::filesystem::path NvramPath(const std::filesystem::path& saveDir, bool cdtv);
+    // A CD32's (cd32.nvr) or CDTV's (cdtv.nvr) NVRAM in `saveDir`, shared by every disc; with
+    // `disc` (CdImageName's), that disc's own (<disc>.cd32.nvr). PuAE's shared file
+    // (puae_libretro.nvr, puae_libretro_cdtv.nvr) is copied to the shared one first when it
+    // isn't there.
+    static std::filesystem::path NvramPath(const std::filesystem::path& saveDir, bool cdtv,
+                                           const std::string& disc = {});
+    // The CD image a .uae text puts in the drive (its last cdimage0= row), as a file name:
+    // the image's own name without the extension, any character a file name can't hold as _.
+    // Empty when there is none.
+    static std::string CdImageName(const std::string& uaeText);
 
     // The version the core reports (a native core's PkcApi::version, PuAE's adm_get_version)
     // without making one. Returns "" if the core file cannot be opened or has none.
@@ -1015,6 +1022,11 @@ public:
             return true;
         return m_floppyWriteProtect[driveIndex];
     }
+    // The protection the core is given: the slot's own, or every drive's while Preferences'
+    // Write Protection (puae_floppy_write_protection, F75) is on. The slot keeps its own
+    // setting for when the switch goes off.
+    bool FloppyWriteProtected(int driveIndex) const;
+    bool AllFloppiesWriteProtected() const;
     // What the core itself reports, from gui_data - the same flag its status line
     // uses, and therefore what the emulated machine actually sees. Also true for an
     // empty drive and while the global floppy_read_only option is on.
@@ -2840,7 +2852,14 @@ private:
     // peekaboo.picture.* lines it was last given (at configure or since), so only a change is
     // sent.
     pkc::NativePicture NativePictureFromOptions() const;
+    // The options a running machine takes (F75), as the host has them now: the model and the
+    // chipset (the filter type's auto) and NativeMachine::live, for NativeLiveLines.
+    pkc::NativeMachine NativeLiveFromOptions() const;
     std::string m_nativePictureSent;
+    // NativeLiveLines as the core was last given them, at configure or by apply_config.
+    std::string m_nativeLiveSent;
+    // AllFloppiesWriteProtected() when the disks were last re-inserted for it, or configured.
+    bool m_allFloppiesProtectedSent = false;
     // PuAE's analog stick mouse for a native core (PuAE does its own): the motion the pads'
     // sticks add to each port's mouse this frame, and each stick's sub-pixel remainder
     // [mouse port][left, right][x, y].
@@ -3249,6 +3268,20 @@ private:
     unsigned int m_geometryPictureW = 0;
     unsigned int m_geometryPictureH = 0;
     void UpdatePictureAspect();
+    // Preferences' Pixel Aspect Ratio (puae_video_aspect): the factor the picture's aspect is
+    // scaled by, 1 for square pixels.
+    float PixelAspect() const;
+    // Preferences' Frame Skip (puae_gfx_framerate): the frames left unshown after each shown
+    // one, 0 to 2. m_framesSkipped counts them since the last one shown.
+    int FramesToSkip() const;
+    int m_framesSkipped = 0;
+
+public:
+    // Whether the next frame is shown, skipping `framesToSkip` after each shown one; `skipped`
+    // is the count kept between calls.
+    static bool FrameSkipPresents(int framesToSkip, int& skipped);
+
+private:
     std::vector<uint8_t> m_videoBuffer;
     retro_pixel_format m_pixelFormat = RETRO_PIXEL_FORMAT_UNKNOWN;
 

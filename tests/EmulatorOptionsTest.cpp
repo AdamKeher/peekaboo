@@ -135,7 +135,7 @@ TEST(EmulatorOptions, ResetToDefaultsPutsEveryOptionBackToTheTableValue)
     auto emulator = MakeEmulator();
     emulator->SetUserVariables({{"puae_collision_level", "none"},
                                 {"puae_video_standard", "NTSC"},
-                                {"puae_floppy_sound_type", "LOUD"}});
+                                {"puae_floppy_speed", "0"}});
     emulator->ClearAllUserVariables(); // the dialog's "Reset to Defaults"
 
     for (const auto& option : GetEmulatorOptions()) {

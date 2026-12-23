@@ -259,9 +259,6 @@ constexpr std::array kA2065{Value{"disabled", "Off"}, Value{"slirp", "NAT"},
 // The core takes exactly these three. "internal" plays samples compiled into the DLL; the other
 // two read drive_click_<name>.wav and friends from <system>/uae_data, and a missing file silences
 // drive sound altogether rather than falling back to the built-in set.
-constexpr std::array kFloppySoundType{Value{"internal", "Internal (built in)"},
-                                      Value{"A500", "External: A500"},
-                                      Value{"LOUD", "External: LOUD"}};
 
 // An attenuation, not a volume: 0 is full loudness and 100 is silence, so the values descend as
 // the labels climb. Every step the core offers, so a value already in the settings file always
@@ -362,16 +359,14 @@ std::vector<EmulatorOptionInfo> BuildOptions()
         Option("puae_sound_filter_type", "auto", kSoundFilterType),
         Option("puae_sound_board", "disabled", kSoundBoard),
 
-        // Floppy. write_redirect stays "disabled" because Peekaboo's own disk-write capture
-        // depends on it: the core only calls adm_record_disk_write() when writes are allowed
-        // through to the image, and that is what marks a document dirty.
+        // Floppy. write_redirect stays "disabled": on, the Amiga's writes to a disk never reach
+        // its document (Application::ProcessDiskWriteEvents), so nothing marks it changed.
         Option("puae_floppy_speed", "100", kFloppySpeed),
         Option("puae_floppy_write_protection", "disabled", kOffOn),
         Option("puae_floppy_write_redirect", "disabled", kOffOn),
         Option("puae_floppy_multidrive", "enabled", kOffOn),
         Option("puae_floppy_sound", "80", kFloppySoundVolume),
         Option("puae_floppy_sound_empty_mute", "enabled", kOffOn),
-        Option("puae_floppy_sound_type", "internal", kFloppySoundType),
 
         // Network (core 1.91.0). bsdsocket.library through the host's TCP/IP stack.
         Option("puae_bsdsocket", "disabled", kOffOn),
@@ -381,7 +376,6 @@ std::vector<EmulatorOptionInfo> BuildOptions()
 
         // CD, for CD32/CDTV and a CD on any other machine. The core's own defaults.
         Option("puae_cd_speed", "100", kCdSpeed),
-        Option("puae_cd_startup_delayed_insert", "disabled", kOffOn),
         Option("puae_shared_nvram", "disabled", kOffOn),
         Option("puae_sound_volume_cd", "100%", kCdVolume),
     };

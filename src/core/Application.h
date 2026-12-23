@@ -836,6 +836,10 @@ public:
     // the first goes in. Failures are shown, as for anything done with the mouse.
     // False when nothing went in (the error is shown).
     bool DropOnDrive(int drive, const std::vector<std::string>& paths);
+    // Multi-Drive (Preferences, puae_floppy_multidrive; F75): once a set has become the drive's
+    // list, its second to fourth disks go into the fitted drives after it, as PuAE put them, for
+    // the games that read a later disk from DF1. The list stays the drive's to swap through.
+    void InsertDiskSetInFittedDrives(int drive);
     // Files dropped where nothing took them: opened as documents, a playlist into DF0.
     void HandleUnclaimedFileDrop();
     void OnSwapAction(int drive, ui::FloppyDrivesView::SwapAction action, int index);
