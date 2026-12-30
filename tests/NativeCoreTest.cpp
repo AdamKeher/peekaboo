@@ -5128,6 +5128,10 @@ TEST(NativeCoreHost, TheMidiDevicesAreTried)
                      " baud");
         const Seen s = run(corePath, c.serper, 4000);
         ASSERT_TRUE(s.ran) << "the probe never ran";
+#ifndef _WIN32
+        EXPECT_FALSE(s.midiCap) << "PKC_CAP_MIDI";
+        GTEST_SKIP() << "the core has MIDI on Windows only";
+#endif
         EXPECT_TRUE(s.midiCap) << "PKC_CAP_MIDI";
         ASSERT_TRUE(s.status && s.status->hasMidi);
         EXPECT_EQ(s.status->serialBaud, c.baud);
