@@ -397,6 +397,13 @@ json Decrunch(const std::string& key, const json& args, const McpHost& host)
         return Err("replace works on a disk file (path)");
     if (replace && !host.rip.replaceDiskFile)
         return Unavailable("No disk document that can be written.");
+    // replace writes when the job ends: to this disk's file as it is now, or not at all
+    ArDiskFileRef fileRef;
+    if (replace) {
+        std::string refError;
+        if (!RefDiskFile(host.rip, src.diskPath, src.bytes, fileRef, refError))
+            return Err(refError);
+    }
     uint32_t writeAddr = 0;
     const bool toMemory = GetAddr(args, "writeAddr", writeAddr);
     const std::string saveTo = args.value("saveTo", std::string());
@@ -453,7 +460,7 @@ json Decrunch(const std::string& key, const json& args, const McpHost& host)
         }
         if (replace) {
             std::string rerr;
-            if (host.rip.replaceDiskFile(diskPath, res.output, rerr))
+            if (ReplaceDiskFileIfUnchanged(host.rip, fileRef, res.output, rerr))
                 j["replaced"] = diskPath;
             else
                 j["replaceError"] = rerr;

@@ -25,55 +25,18 @@ bool DebugInline::LoadFromElf(const std::string& path)
 bool DebugInline::LoadFromElf(std::span<const uint8_t> data)
 {
     Clear();
-    if (data.size() < 52 || std::memcmp(data.data(), kElfMag, 4) != 0)
+    std::unordered_map<std::string, std::span<const uint8_t>> sections;
+    if (!FindElfSections(data, sections))
         return false;
-    if (data[kEiClass] != kElfClass32 || data[kEiData] != kElfData2Msb)
-        return false;
-
-    auto beU16 = [&](size_t o) { return static_cast<uint16_t>((data[o] << 8) | data[o + 1]); };
-    auto beU32 = [&](size_t o) {
-        return (static_cast<uint32_t>(data[o]) << 24) | (static_cast<uint32_t>(data[o + 1]) << 16) |
-               (static_cast<uint32_t>(data[o + 2]) << 8) | static_cast<uint32_t>(data[o + 3]);
+    auto section = [&sections](const char* name) {
+        auto it = sections.find(name);
+        return it == sections.end() ? std::span<const uint8_t>{} : it->second;
     };
-
-    const uint32_t shoff = beU32(0x20);
-    const uint16_t shentsize = beU16(0x2e);
-    const uint16_t shnum = beU16(0x30);
-    const uint16_t shstrndx = beU16(0x32);
-    if (shentsize < kShdrSize || shnum == 0 || shstrndx >= shnum)
-        return false;
-    if (shoff == 0 || shoff > data.size() ||
-        static_cast<uint64_t>(shnum) * shentsize > data.size() - shoff)
-        return false;
-
-    const size_t shstrSh = shoff + static_cast<size_t>(shstrndx) * shentsize;
-    const size_t shstrOff = beU32(shstrSh + kShOffset);
-    const size_t shstrSize = beU32(shstrSh + kShSize);
-    if (shstrOff > data.size() || shstrSize > data.size() - shstrOff)
-        return false;
-
-    std::span<const uint8_t> info, abbrev, str, lineStr, rnglists;
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        uint32_t nameOff = beU32(sh + kShName);
-        std::string name = (nameOff < shstrSize) ? StrAt(data.subspan(shstrOff, shstrSize), nameOff)
-                                                 : std::string();
-        const size_t off = beU32(sh + kShOffset);
-        const size_t sz = beU32(sh + kShSize);
-        if (off > data.size() || sz > data.size() - off)
-            continue;
-        auto sec = data.subspan(off, sz);
-        if (name == ".debug_info")
-            info = sec;
-        else if (name == ".debug_abbrev")
-            abbrev = sec;
-        else if (name == ".debug_str")
-            str = sec;
-        else if (name == ".debug_line_str")
-            lineStr = sec;
-        else if (name == ".debug_rnglists")
-            rnglists = sec;
-    }
+    const std::span<const uint8_t> info = section(".debug_info");
+    const std::span<const uint8_t> abbrev = section(".debug_abbrev");
+    const std::span<const uint8_t> str = section(".debug_str");
+    const std::span<const uint8_t> lineStr = section(".debug_line_str");
+    const std::span<const uint8_t> rnglists = section(".debug_rnglists");
     if (info.empty() || abbrev.empty())
         return false;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -19,7 +20,9 @@ namespace adm::ui {
 // any rows the blit skipped visible rather than silently reading as background.
 //
 // Textures are cached by the identity of each captured word buffer, so a row redrawn every frame
-// with unchanged data uploads nothing. Entries not touched for a few draws are released, which
+// with unchanged data uploads nothing. An entry holds its buffer: the profiler hands a buffer
+// nothing else holds to the next frame's blit, and a freed one's address is the heap's to reuse,
+// so the address alone names no frame. Entries not touched for a few draws are released, which
 // bounds the cache to roughly the number of rows on screen.
 class BlitDestPreview
 {
@@ -53,6 +56,8 @@ public:
     DestWords(const adm::core::BlitRecord& rec);
 
 private:
+    using WordBuffer = std::shared_ptr<const std::vector<adm::AmigaEmulator::BlitWord>>;
+
     struct Entry
     {
         unsigned int texId = 0;
@@ -60,11 +65,17 @@ private:
         uint32_t baseAddr = 0;
         uint32_t rowStride = 0;
         uint64_t lastUsedFrame = 0;
+        // The buffer the texture was built from, held so its address (the key) stays its own
+        // while the entry lives.
+        WordBuffer words;
     };
 
+    // The buffer behind one channel's words ('A'..'D'; 'D' as DestWords() picks it), or a null
+    // one when the channel has none.
+    static const WordBuffer& BufferOf(const adm::core::BlitRecord& rec, char channel);
+
     // Builds (or returns the cached) texture for one channel's words ('A'..'D').
-    const Entry* Acquire(const adm::core::BlitRecord& rec, char channel,
-                         const std::vector<adm::AmigaEmulator::BlitWord>* words);
+    const Entry* Acquire(const adm::core::BlitRecord& rec, char channel, const WordBuffer& words);
 
     // Draws an entry over a checkerboard, so never-written pixels read as a hole.
     static void DrawChecked(const Entry& entry, const ImVec2& size);

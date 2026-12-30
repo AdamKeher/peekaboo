@@ -37,7 +37,8 @@ struct AudioLogSnapshot
     std::string backend;     // "wasapi-push" or "miniaudio"
     double coreSampleRate = 0.0;
     uint32_t deviceSampleRate = 0;
-    double targetFps = 0.0;
+    double targetFps = 0.0; // the machine's configured frame rate
+    double refreshHz = 0.0; // the live field rate the host paces by
 
     // Producer side (main thread, inside retro_run)
     uint64_t framesProduced = 0;

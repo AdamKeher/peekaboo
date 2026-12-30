@@ -86,6 +86,67 @@ int16_t AnalogAxisFromUnit(double v)
     return static_cast<int16_t>(std::llround(std::clamp(v, -1.0, 1.0) * 32767.0));
 }
 
+AnalogPots PuaeAnalogDeadzone(int x, int y, int deadzonePercent)
+{
+    // PuAE's own arithmetic, types included: the deadzone and the length go through float, and
+    // adjust_analog_deadzone takes the length as an int.
+    AnalogPots out;
+    const int deadzone = static_cast<int>(deadzonePercent * 32768.0f / 100.0f);
+    const float mag =
+        static_cast<float>(std::sqrt(static_cast<double>(int64_t{x} * x + int64_t{y} * y)));
+    if (mag <= deadzone)
+        return out;
+    const int length = static_cast<int>(mag);
+    const auto adjust = [&](int axis) {
+        const float max = 32768.0f;
+        const float range = max - deadzone;
+        const float norm = (length - deadzone) / range;
+        const float scale = norm / length * max;
+        return static_cast<int>(axis * scale);
+    };
+    if (x != 0) {
+        out.sendX = true;
+        out.x = adjust(x);
+    }
+    if (y != 0) {
+        out.sendY = true;
+        out.y = adjust(y);
+    }
+    return out;
+}
+
+MouseStep PuaeAnalogMouse(int x, int y, int deadzonePercent, float speed, float remainder[2])
+{
+    const int deadzone = static_cast<int>(deadzonePercent * 32768.0f / 100.0f);
+    const float mag =
+        static_cast<float>(std::sqrt(static_cast<double>(int64_t{x} * x + int64_t{y} * y)));
+    if (mag <= deadzone)
+        x = y = 0;
+    const int length = static_cast<int>(mag);
+    const auto axis = [&](int value, float& rest) {
+        if (value == 0) {
+            rest = 0;
+            return 0;
+        }
+        const float max = 32768.0f;
+        const float norm = (length - deadzone) / (max - deadzone);
+        const int adjusted = static_cast<int>(value * (norm / length * max));
+        const float delta = adjusted * 10.0f * speed / (32768.0f / 1.0f);
+        const int out = static_cast<int>(delta + rest);
+        if (std::fabs(delta) < 0.1f)
+            rest = 0;
+        else
+            rest += delta - out;
+        if (std::fabs(rest) > 1.0f)
+            rest = 0;
+        return out;
+    };
+    MouseStep step;
+    step.dx = axis(x, remainder[0]);
+    step.dy = axis(y, remainder[1]);
+    return step;
+}
+
 // ---- MCP -----------------------------------------------------------------------------------
 
 namespace {

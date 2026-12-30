@@ -296,7 +296,7 @@ const std::vector<McpConsoleToolSpec>& McpConsoleToolSpecs()
         {"clear_console", {"CLS", "CLEAR"}, "Clear the debugger console and restore its banner."},
         {"get_versions",
          {"VERSION", "VER", "V"},
-         "Return PEEKaboo, PuAE core, and debugger-console versions."},
+         "Return PEEKaboo, core, and debugger-console versions."},
         {"read_disk_track",
          {"RT"},
          "Read disk tracks into emulator memory: <track> (<count> <address>)."},

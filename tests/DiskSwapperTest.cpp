@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 using adm::core::DiskSwapper;
 
@@ -112,4 +114,57 @@ TEST(DiskSwapper, FloppyPaths)
     EXPECT_FALSE(DiskSwapper::IsFloppyPath("Game.lha"));
     EXPECT_FALSE(DiskSwapper::IsFloppyPath("Game.hdf"));
     EXPECT_FALSE(DiskSwapper::IsFloppyPath("noext"));
+}
+
+// EMU-10: an .m3u saved as ANSI by Notepad (only .m3u8 is defined as UTF-8). Its lines are read
+// as Windows-1252 rather than thrown on.
+TEST(DiskSwapper, ParseM3uLatin1LineDoesNotThrow)
+{
+    std::vector<std::string> disks;
+    ASSERT_NO_THROW(disks = DiskSwapper::ParseM3u("Zak\x96"
+                                                  "Disk1.adf\n",
+                                                  "C:/games"));
+    ASSERT_EQ(disks.size(), 1u);
+    EXPECT_EQ(Generic(disks[0]), "C:/games/Zak\xE2\x80\x93"
+                                 "Disk1.adf"); // U+2013, the en dash
+}
+
+TEST(DiskSwapper, AnAnsiPlaylistNamesItsDisksInUtf8)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "peekaboo_swapper_ansi";
+    std::filesystem::create_directories(dir);
+    const auto list = dir / "games.m3u";
+    {
+        std::ofstream out(list, std::ios::binary);
+        out << "F\xF6rs\xF6k 1.adf\r\nF\xF6rs\xF6k 2.adf\r\n";
+    }
+    std::string error;
+    std::vector<std::string> disks;
+    ASSERT_NO_THROW(disks = DiskSwapper::ExpandPlaylists({list.string()}, &error));
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(error.empty()) << error;
+    ASSERT_EQ(disks.size(), 2u);
+    EXPECT_EQ(std::filesystem::path(std::u8string(disks[0].begin(), disks[0].end())).filename(),
+              std::filesystem::path(u8"F\u00F6rs\u00F6k 1.adf"));
+    EXPECT_EQ(std::filesystem::path(std::u8string(disks[1].begin(), disks[1].end())).filename(),
+              std::filesystem::path(u8"F\u00F6rs\u00F6k 2.adf"));
+}
+
+// A list's text from elsewhere (a console's SWAP in the ANSI code page) is compared, sorted and
+// classed without throwing.
+TEST(DiskSwapper, TextThatIsNotUtf8DoesNotThrow)
+{
+    const std::string ansi = "C:/J\xFCrgen/Disk 2.adf";
+    EXPECT_NO_THROW(EXPECT_TRUE(DiskSwapper::IsFloppyPath(ansi)));
+    EXPECT_NO_THROW(EXPECT_FALSE(DiskSwapper::IsPlaylist(ansi)));
+    EXPECT_NO_THROW(EXPECT_TRUE(DiskSwapper::NaturalLess("Disk 1.adf", ansi)));
+    DiskSwapper s;
+    s.Set(0, {"C:/J\xC3\xBCrgen/Disk 1.adf", ansi});
+    EXPECT_NO_THROW(s.NoteInserted(0, ansi));
+    EXPECT_EQ(s.Get(0).current, 1);
+    std::string error;
+    std::vector<std::string> disks;
+    EXPECT_NO_THROW(disks = DiskSwapper::ExpandPlaylists({"C:/J\xFCrgen/missing.m3u"}, &error));
+    EXPECT_TRUE(disks.empty());
+    EXPECT_FALSE(error.empty());
 }

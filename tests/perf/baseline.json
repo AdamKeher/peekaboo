@@ -1,28 +1,28 @@
 {
   "benchmarks": {
     "a1200-boot": {
-      "fps": 143.6,
+      "fps": 173.7,
       "frames": 500,
       "model": "A1200"
     },
     "a4040-boot": {
-      "fps": 121.3,
+      "fps": 154.4,
       "frames": 500,
       "model": "A4040"
     },
     "a500-boot": {
-      "fps": 316.2,
+      "fps": 332.7,
       "frames": 1000,
       "model": "A500"
     },
     "a500-cosmicorbs": {
-      "fps": 239.1,
+      "fps": 277.8,
       "frames": 2000,
       "media": "tests/smoke/fixtures/local/enchantedglitch-cosmicorbs.adf",
       "model": "A500"
     },
     "a500-validation": {
-      "fps": 319.0,
+      "fps": 330.9,
       "frames": 900,
       "media": "tests/amiga_validation/fixtures/peekaboo_validation.adf",
       "model": "A500"
@@ -30,11 +30,11 @@
   },
   "recorded": {
     "arch": "x86_64",
-    "core": "1.130.0+2b0ed42",
-    "date": "2026-12-14",
+    "core": "2.0.4+winuae-6.1.0-a74db9a",
+    "date": "2026-12-21",
     "os": "windows",
-    "otherLoadPercent": 5,
-    "peekaboo": "0.9.4",
+    "otherLoadPercent": 6,
+    "peekaboo": "0.9.5",
     "runs": 8,
     "threads": 24
   },

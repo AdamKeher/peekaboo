@@ -1,4 +1,5 @@
 #include "McpFaultTools.h"
+#include "CoreWords.h"
 
 #include <fmt/format.h>
 
@@ -12,7 +13,8 @@ using nlohmann::json;
 
 namespace {
 
-json Err(const std::string& message) { return json{{"error", message}}; }
+// A native core is told what it lacks, not which PuAE version added it (CoreWords.h).
+json Err(const std::string& message) { return json{{"error", CoreWords(message)}}; }
 
 json Listing(const AmigaEmulator& emu)
 {

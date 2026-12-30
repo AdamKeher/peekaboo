@@ -6,16 +6,17 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 // TRAP #0's exception vector. Kickstart rewrites the whole vector table while it comes up, so a
@@ -73,7 +74,7 @@ TEST(EmulatorWarmReset, KeepsDiskInDriveAndRebootsMachine)
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     const auto adfPath = std::filesystem::absolute("images/OFS.adf");
     const auto adf = ReadFixtureAdf(adfPath);
@@ -132,7 +133,7 @@ TEST(EmulatorHardReset, KeepsTheCdDriveAGeneratedConfigGave)
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     // A data disc of nothing: sixteen empty sectors, then an ISO 9660 descriptor set
     std::error_code ec;
@@ -166,6 +167,67 @@ TEST(EmulatorHardReset, KeepsTheCdDriveAGeneratedConfigGave)
     emulator.HardReset();
     RunFrames(emulator, 5);
     EXPECT_TRUE(emulator.HasCdDrive()) << "Hard Reset dropped the CD drive";
+
+    emulator.UnloadCore();
+    std::filesystem::remove_all(folder, ec);
+}
+
+// Emulator > Configurations ticks the model unless the user chose a .uae (GetUaeConfigName). A
+// CD32, a CD image or a host mount boots from a .uae Peekaboo generates; that one was taken for
+// the user's, so powering a CD32 on left no configuration ticked. The name is the base .uae the
+// user chose, if any, and stays so across a Hard Reset.
+TEST(EmulatorUaeConfig, AGeneratedConfigIsNotTheUsersChoice)
+{
+    const auto systemDirectory = std::filesystem::absolute("emulation");
+    const auto corePath = systemDirectory / kCoreName;
+    if (!std::filesystem::is_regular_file(corePath))
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
+
+    std::error_code ec;
+    const auto folder = std::filesystem::temp_directory_path() / "adm-uae-config-name";
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+    const auto iso = folder / "blank.iso";
+    {
+        std::vector<char> image(2048 * 20, 0);
+        const char pvd[7] = {'\x01', 'C', 'D', '0', '0', '1', '\x01'};
+        std::copy(pvd, pvd + 7, image.begin() + 2048 * 16);
+        const char end[7] = {'\xFF', 'C', 'D', '0', '0', '1', '\x01'};
+        std::copy(end, end + 7, image.begin() + 2048 * 17);
+        std::ofstream(iso, std::ios::binary).write(image.data(), image.size());
+    }
+    const auto base = folder / "My Machine.uae";
+    std::ofstream(base) << "; a .uae the user chose\n";
+
+    auto emulatorPtr = std::make_unique<adm::AmigaEmulator>(); // ~5 MB: not on the stack
+    auto& emulator = *emulatorPtr;
+    emulator.SetMuted(true);
+    emulator.SetSystemDirectory(systemDirectory.string());
+    ASSERT_TRUE(emulator.SelectModelPreset(adm::AmigaModel::A1200));
+    ASSERT_TRUE(emulator.LoadCore(corePath.string()));
+
+    // No .uae chosen: the generated config runs the machine, and the menu ticks the model.
+    adm::core::EmulatorLaunchProfile profile = emulator.CreateLaunchProfile();
+    profile.modelId = "A1200";
+    profile.cdImage = iso;
+    std::string error;
+    ASSERT_TRUE(emulator.StartHostMountProfile(profile, error)) << error;
+    EXPECT_TRUE(emulator.HasUaeConfig()) << "the generated config is what the core loaded";
+    EXPECT_EQ(emulator.GetUaeConfigName(), "");
+    RunFrames(emulator, 5);
+    emulator.HardReset();
+    EXPECT_EQ(emulator.GetUaeConfigName(), "") << "after a Hard Reset";
+
+    // A .uae chosen as the base: that is the configuration the menu ticks.
+    profile.baseUaeConfig = base;
+    ASSERT_TRUE(emulator.StartHostMountProfile(profile, error)) << error;
+    EXPECT_EQ(emulator.GetUaeConfigName(), "My Machine");
+    emulator.HardReset();
+    EXPECT_EQ(emulator.GetUaeConfigName(), "My Machine") << "after a Hard Reset";
+
+    // Choosing a model again forgets it.
+    emulator.ClearUaeConfig();
+    EXPECT_EQ(emulator.GetUaeConfigName(), "");
 
     emulator.UnloadCore();
     std::filesystem::remove_all(folder, ec);

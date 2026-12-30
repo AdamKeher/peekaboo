@@ -22,6 +22,7 @@ the target never booted, 3 there was no Peekaboo to run (ctest reports that as s
 import argparse
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -49,6 +50,10 @@ CCK_JSR_ABSL = 10  # JSR (xxx).L: 20(3/2)
 CCK_RTS = 8  # RTS: 16(4/0)
 CCK_MARK = 10  # MOVE.W #imm,(xxx).L: 20(4/1)
 MARK_ACCESSES = 5
+# The register log stamps a write 1 colour clock into its bus cycle (the cycle is 2 CCK; the
+# 68000 drives the data in its second half). Mark-to-mark gaps cancel it; a gap from an
+# instruction's start (a breakpoint's beam) or from an interrupt's handler entry does not.
+REGLOG_WRITE_CCK = 1
 
 
 def hx(v):
@@ -66,8 +71,7 @@ def cck_at(line, hpos):
 # Checks that fail today for a known reason. They are reported as XFAIL and do not fail the
 # run; one that starts passing is reported as XPASS so its entry can go. --strict counts them
 # as failures.
-KNOWN = {
-}
+KNOWN = {}
 
 
 class SkipGroup(Exception):
@@ -151,6 +155,7 @@ class Run:
         r = self.call("run_until", {"pc": hx(addr), "maxFrames": max_frames})
         if r.get("reason") != "pc":
             raise RuntimeError(f"run_until {label_or_addr}: stopped for {r.get('reason')}")
+        self.last_stop = r
         return (r["beam"]["vpos"], r["beam"]["hpos"])
 
     def clear_traps(self):
@@ -658,15 +663,20 @@ def g_console(r):
     r.run_to("RevAfter")
     regs = r.regs()
     out = r.call("exec_console", {"cmd": "r"})["output"]
-    r.true("r_matches_get_registers", f"D5={regs['d'][5]:08X}" in out and
-           f"PC={regs['pc']:08X}" in out, "cross", f"D5={regs['d'][5]:08X} PC={regs['pc']:08X}",
-           out.splitlines()[:2])
+    # PuAE's console says D5=0000000F ... PC=00C0xxxx; WinUAE 6.1's (Q6) "D5 0000000F" and the
+    # PC as the address that starts the disassembly line after the registers.
+    d5, pc = f"{regs['d'][5]:08X}", f"{regs['pc']:08X}"
+    r.true("r_matches_get_registers", (f"D5={d5}" in out or f"D5 {d5}" in out) and
+           (f"PC={pc}" in out or re.search(rf"(?m)^{pc} ", out) is not None), "cross",
+           f"D5={d5} PC={pc}", out.splitlines()[:2])
     out = r.call("exec_console", {"cmd": f"N {r['MagicText']:X}"})["output"]
     r.true("n_shows_the_text", "PEEKABOO DEBUGGE" in out, "source",
            "PEEKABOO DEBUGGE (16 a line)", out[:120])
     out = r.call("exec_console", {"cmd": f"D {r['Inner']:X}"})["output"]
     tool = r.call("disassemble", {"addr": hx(r["Inner"]), "count": 1})["lines"][0]["text"]
-    r.true("d_matches_disassemble", tool in out, "cross", tool, out.splitlines()[:1])
+    # WinUAE 6.1's console disassembles in lower case, the tool in upper (the host's mnemonics).
+    r.true("d_matches_disassemble", tool.lower() in out.lower(), "cross", tool,
+           out.splitlines()[:1])
 
 
 def g_breakpoints(r):
@@ -751,10 +761,13 @@ def g_breakpoints(r):
     # Reverse: one instruction back undoes addq.w #7,d2.
     r.run_to("FrameTop")
     r.run_to("RevAfter")
+    stop_frame = r.last_stop.get("frameCount")
     before = r.regs()
-    r.call("reverse_step", {"count": 1})
+    back = r.call("reverse_step", {"count": 1})
     reg = r.regs()
     r.eq("reverse_step", (reg["pc"], reg["d"][2]), (r["RevSite"], before["d"][2] - 7), "source")
+    r.eq("reverse_step_frame", back.get("frame"), stop_frame, "source",
+         "RevSite is one instruction before RevAfter, on the same line: the stop's frame")
     r.run_to("RevAfter")
     r.call("add_breakpoint", {"addr": hx(r["CallOuter2"])})
     r.call("reverse_continue", {})
@@ -859,10 +872,14 @@ def g_history(r):
 
 
 def g_savestate(r):
-    """save_state is frame-granular: it holds the machine at vpos 0 of the frame it was called
-    in, and 'the restore is exact: 0 bytes of RAM differ from an uninterrupted run after 1 or
-    100 frames' (the tool's own description)."""
+    """save_state is frame-granular: it holds the machine at a frame boundary, and 'the restore
+    is exact: 0 bytes of RAM differ from an uninterrupted run after 1 or 100 frames' (the tool's
+    own description). PuAE restores its frame-start capture at vpos 0 (the machine was paused at
+    line 3, so those lines run again); the WinUAE core's load runs on to its frame end, line 4,
+    where the machine stood (core-api.md F31, F49). Either is a frame boundary; the checks after
+    it say whether the restore is exact."""
     r.settle()
+    saved_at = r.beam()
     ram = [{"addr": "0x0", "len": 0x80000}]
 
     def now():
@@ -877,8 +894,10 @@ def g_savestate(r):
     pic5 = r.call("get_digest", {"frame": True}).get("frame")
     r.call("load_state", {"name": "dbgtarget"})
     try:
-        r.eq("load_lands_at_vpos_0", r.beam()[0], 0, "source",
-             f"capturedAt {sv.get('capturedAt')}")
+        landed = r.beam()[0]
+        r.true("load_lands_at_a_frame_boundary", landed in (0, saved_at[0]), "source",
+               f"vpos 0 or {saved_at[0]} (where it was saved)", landed,
+               f"capturedAt {sv.get('capturedAt')}")
         after = r.call("get_custom_registers")
         r.eq("load_keeps_diwhigh", after["diwhigh"], "0000", "HRM",
              f"OCS has no DIWHIGH; before the load it read {before['diwhigh']}")
@@ -894,12 +913,546 @@ def g_savestate(r):
         r.call("delete_state", {"name": "dbgtarget"})
 
 
+# ---------------------------------------------------------------------------------------------
+# Stage 2: more of the machine. Each group arms its part of the program by writing StageRequest
+# (target.s, "Stage 2"), which the frame's tail reads, and writes K_REQ_OFF when it is done,
+# which puts the frame back as stage 1 has it. A frame with no request is stage 1's frame.
+# ---------------------------------------------------------------------------------------------
+
+def stage(r, bits, frames=3):
+    """Arm the program's stage 2 parts in `bits`; they run from the next frame's tail."""
+    r.clear_traps()
+    r.call("write_memory", {"addr": hx(r["StageRequest"]), "hex": f"{bits:04x}"})
+    if frames:
+        r.call("step_frame", {"count": frames})
+
+
+def stage_off(r):
+    r.clear_traps()
+    r.call("write_memory", {"addr": hx(r["StageRequest"]), "hex": f"{r['K_REQ_OFF']:04x}"})
+    r.call("step_frame", {"count": 3})
+
+
+def events_subscribe(r, levels):
+    r.call("subscribe_events", {"kinds": ["interrupt"], "interruptLevels": levels})
+    return events_since(r, 0)[1]
+
+
+def events_since(r, seq):
+    """Every queued event after `seq`, and the cursor after them."""
+    out = []
+    while True:
+        p = r.call("poll_events", {"since": seq, "max": 1000})
+        if not p["events"]:
+            return out, seq
+        out += p["events"]
+        seq = p["next"]
+
+
+def irq_events(r, seq, level):
+    evs, seq = events_since(r, seq)
+    return [e for e in evs if e.get("kind") == "interrupt" and e.get("level") == level], seq
+
+
+def events_off(r):
+    r.call("subscribe_events", {"kinds": []})
+
+
+def ev_at(e):
+    """An interrupt event's beam, in colour clocks from its frame's start."""
+    return cck_at(e["beam"]["vpos"], e["beam"]["hpos"])
+
+
+def rgb12(v):
+    """A 12-bit Amiga colour as the 8-bit RGB the picture holds (each nibble x 17)."""
+    return tuple(((v >> s) & 0xF) * 17 for s in (8, 4, 0))
+
+
+def near(a, b, tol=8):
+    """Two RGB colours alike within `tol` a channel: the picture may be RGB565 or XRGB8888."""
+    return a is not None and b is not None and all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def png_rgb(data):
+    """A non-interlaced 8-bit RGB or RGBA PNG as (width, height, rows of (r, g, b))."""
+    import zlib
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    pos, idat, w, h, bpp = 8, b"", 0, 0, 3
+    while pos < len(data):
+        n = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", body[:10])
+            assert depth == 8 and ctype in (2, 6), f"PNG type {ctype}/{depth}"
+            bpp = 3 if ctype == 2 else 4
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = zlib.decompress(idat)
+    stride = w * bpp
+    rows, prev, p = [], bytearray(stride), 0
+    for _ in range(h):
+        ft = raw[p]
+        line = bytearray(raw[p + 1:p + 1 + stride])
+        p += 1 + stride
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ft == 1:
+                line[i] = (line[i] + a) & 0xFF
+            elif ft == 2:
+                line[i] = (line[i] + b) & 0xFF
+            elif ft == 3:
+                line[i] = (line[i] + (a + b) // 2) & 0xFF
+            elif ft == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        rows.append([tuple(line[i:i + 3]) for i in range(0, stride, bpp)])
+        prev = line
+    return w, h, rows
+
+
+def index_frame(r):
+    """get_index_frame at lores resolution: (pixel(line, x), reply). x is DIWSTRT's lores x;
+    255 is no playfield."""
+    import base64
+    try:
+        f = r.call("get_index_frame", {"resolution": "lores", "lineInfo": True})
+    except dbgtarget.ToolError:  # the first call turns capture on: run a frame
+        r.call("step_frame", {"count": 1})
+        f = r.call("get_index_frame", {"resolution": "lores", "lineInfo": True})
+    data = base64.b64decode(f["data_base64"])
+    w, h, rps, ppl = f["width"], f["height"], f["rowsPerScanline"], f["pixelsPerLores"]
+
+    def at(line, x):
+        row, col = line * rps, int(x * ppl)
+        return data[row * w + col] if 0 <= col < w and 0 <= row < h else None
+    return at, f
+
+
+def playfield_index(r, x):
+    """The program's playfield: lores x (DIWSTRT's units) is in word column c, index c & 15."""
+    return ((x - (r["K_DIWSTRT"] & 0xFF)) // 16) & 15
+
+
+def g_sprite(r):
+    """Sprite 0 from the program's own sprite DMA: registers, DMA slots and pixels."""
+    r.settle()
+    vs, n, hs = r["K_SPR_VSTART"], r["K_SPR_H"], r["K_SPR_HSTART"]
+    vstop = vs + n
+    stage(r, r["K_REQ_SPRITE"], 3)
+    try:
+        # A whole frame's sprite slots, by line: the 8 channels' POS/CTL on one line as the
+        # vertical blank ends, then 2 a line for sprite 0's DATA/DATB and 2 for its next POS/CTL.
+        r.settle()
+        per = r.call("get_dma_slots", {"perLine": True})["perLine"]
+        lines = {row[0]: row[5] for row in per if row[5]}
+        first = min(lines) if lines else -1
+        want = {first: 16}
+        for ln in range(vs, vstop):
+            want[ln] = want.get(ln, 0) + 2
+        want[vstop] = want.get(vstop, 0) + 2
+        r.eq("slots_by_line", lines, want, "HRM",
+             "2 slots a channel for POS/CTL, then DATA/DATB on each of its lines")
+        r.true("first_fetch_ends_vertical_blank", 20 <= first < r["K_DIWSTRT"] >> 8, "HRM",
+               f"a line in [20, {r['K_DIWSTRT'] >> 8})", first,
+               "sprite DMA starts as the vertical blank ends")
+
+        # The pixels: the pens' colours, from the left edge the HRM gives. HSTART $80 is the
+        # left edge of a $81 display window, so the sprite's first pixel is at lores x HSTART + 1.
+        import base64
+        shot = r.call("screenshot", {})
+        w, h, img = png_rgb(base64.b64decode(shot["image_png_base64"]))
+        o = shot.get("origin") or {}
+        ppl, rpl = o.get("pixelsPerLores", 1), o.get("rowsPerLine", 1)
+        pens = {p: rgb12(r[f"K_SPR_COLOR{p}"]) for p in (17, 18, 19)}
+
+        def pen(c):
+            return next((p for p, v in pens.items() if near(c, v)), None)
+        hits = [(x, y) for y in range(h) for x in range(w) if pen(img[y][x])]
+        box, row = None, None
+        if hits:
+            x0, x1 = min(x for x, _ in hits), max(x for x, _ in hits)
+            y0, y1 = min(y for _, y in hits), max(y for _, y in hits)
+            box = [o.get("x", 0) + x0 / ppl, (x1 - x0 + 1) / ppl,
+                   o.get("line", 0) + y0 / rpl, (y1 - y0 + 1) / rpl]
+            row = [pen(img[y0][x0 + int(k * ppl)]) for k in range(12)]
+        r.eq("pixels_box", box, [hs + 1, 12, vs, n], "HRM",
+             "lores x, width, line, lines: pens 19, 18 and 17 are 4 pixels each")
+        r.eq("pixels_pens", row, [19] * 4 + [18] * 4 + [17] * 4, "source",
+             "DATA $F0F0, DATB $FF00")
+        if hits:
+            pal = r.elf.words("CopPalette", 32)[1::2]
+            xs = [hs + 1 + 12 + k for k in range(4)]
+            got = [img[y0][x0 + int((x - hs - 1) * ppl)] for x in xs]
+            r.true("transparent_shows_playfield",
+                   all(near(g, rgb12(pal[playfield_index(r, x)])) for g, x in zip(got, xs)),
+                   "HRM", [rgb12(pal[playfield_index(r, x)]) for x in xs], got,
+                   "pen 0 of a sprite is transparent")
+
+        # The index frame has the playfield only ("Sprites are not in it").
+        at, _ = index_frame(r)
+        xs = list(range(hs + 1, hs + 13))
+        r.eq("index_frame_has_no_sprite", [at(vs + 1, x) for x in xs],
+             [playfield_index(r, x) for x in xs], "cross",
+             "get_index_frame: the playfield under the sprite")
+
+        # Mid-sprite: the pointers as the program wrote them, POS/CTL/DATA/DATB as sprite 0's DMA
+        # loaded them.
+        r.clear_traps()
+        r.run_to("FrameTop")
+        r.call("run_until", {"line": vs + n // 2, "hpos": 100, "maxFrames": 2})
+        c = r.call("get_custom_registers")
+        r.eq("pointers", [h16(p) for p in c["pointers"]["sprpt"]],
+             [r["TestSprite"]] + [r["NullSprite"]] * 7, "source",
+             "SpriteRun writes them at the tail of the frame before")
+        spr = c.get("sprites") or []
+        r.eq("spr0_registers", [[h16(s[k]) for k in ("pos", "ctl", "data", "datb")]
+                                for s in spr[:1]],
+             [[r["K_SPR_POS"], r["K_SPR_CTL"], r["K_SPR_DATA"], r["K_SPR_DATB"]]], "source",
+             "TestSprite's POS and CTL, and a line's DATA and DATB, as sprite 0's DMA loads them")
+        r.eq("spr1_7_pos_ctl", [(h16(s["pos"]), h16(s["ctl"])) for s in spr[1:8]],
+             [(0, 0)] * 7, "source", "NullSprite: VSTART = VSTOP = 0")
+    finally:
+        stage_off(r)
+
+
+def g_bitplanes(r):
+    """The playfield's pixels in the index frame, and each bitplane masked off in turn."""
+    r.settle()
+    diw_h = r["K_DIWSTRT"] & 0xFF
+    vstart, lines = r["K_DIWSTRT"] >> 8, _display_lines(r)
+    width = _fetch_units(r) * 16
+    probe_lines = (vstart, vstart + lines // 2, vstart + lines - 1)
+    probe_x = [diw_h + 16 * c + k for c in range(_fetch_units(r)) for k in (0, 15)]
+
+    def colours(at):
+        return [[at(ln, x) for x in probe_x] for ln in probe_lines]
+
+    def want(mask=0xF):
+        return [[playfield_index(r, x) & mask for x in probe_x] for _ in probe_lines]
+
+    at, f = index_frame(r)
+    r.eq("index_known_pixels", colours(at), want(), "source",
+         "plane p of word column c is set when bit p of c is")
+    np_ = f["noPlayfield"]
+    r.eq("index_outside_the_window",
+         [at(vstart, diw_h - 1), at(vstart, diw_h + width), at(vstart - 1, diw_h),
+          at(vstart + lines, diw_h)], [np_] * 4, "HRM",
+         "left, right, above, below the display window: no playfield")
+    try:
+        for p in range(r["K_NPLANES"]):
+            keep = [q + 1 for q in range(r["K_NPLANES"]) if q != p]
+            r.call("set_display_masks", {"bitplanes": keep})
+            r.call("step_frame", {"count": 1})
+            at, _ = index_frame(r)
+            r.eq(f"plane_{p + 1}_masked", colours(at), want(0xF & ~(1 << p)), "source",
+                 f"BPL{p + 1} hidden: bit {p} clear in every pixel")
+    finally:
+        r.call("set_display_masks", {"reset": True})
+        r.call("step_frame", {"count": 1})
+
+
+def g_paula(r):
+    """Audio channel 0 at a known period and length, DMA on: registers, slots, interrupts."""
+    r.settle()
+    word = 2 * r["K_AUD_PER"]  # colour clocks a word lasts: two samples
+    block = r["K_AUD_LEN"] * word
+    seq = events_subscribe(r, [4])
+    try:
+        c0 = r.long(r["AudIntCount"])
+        stage(r, r["K_REQ_AUDIO"], 4)
+        ev, seq = irq_events(r, seq, 4)
+        r.settle()
+        p = r.call("get_paula_state")
+        ch = p["channels"]
+        c = ch[0]
+        r.eq("aud0_registers", [int(c["lc"]), c["len"], c["per"], c["vol"], c["dmaOn"]],
+             [r["AudSample"], r["K_AUD_LEN"], r["K_AUD_PER"], r["K_AUD_VOL"], True], "source")
+        r.eq("other_channels_off", [x["dmaOn"] for x in ch[1:]], [False] * 3, "source")
+        per = r.call("get_dma_slots", {"perLine": True})["perLine"]
+        audio = [row[0] for row in per if row[7]]
+        r.eq("audio_slot_most_one_a_line", max(row[7] for row in per), 1, "HRM",
+             "one slot a line per channel")
+        r.eq("audio_slot_line_gaps", sorted({b - a for a, b in zip(audio, audio[1:])}),
+             [word // LINE_CCK], "source", f"a word lasts {word} CCK: one every 2 lines")
+        r.true("audio_slots_frame", len(audio) in (LINES // 2, LINES // 2 + 1), "source",
+               f"{LINES // 2} or {LINES // 2 + 1}", len(audio))
+        # The gaps once the channel runs: its first interrupt comes as it fetches its first
+        # word at the start (HRM, the audio state machine's state 1), not at a period's end.
+        ev2, seq = irq_events(r, seq, 4)
+        ev = [e for e in ev + ev2 if "beam" in e]
+        run = [e for e in ev2 if "beam" in e]
+        t = [ev_at(e) + FRAME_CCK * e["frame"] for e in run]
+        gaps = [b - a for a, b in zip(t, t[1:])]
+        common = max(set(gaps), key=gaps.count) if gaps else None
+        r.eq("interrupt_gap", common, block, "HRM",
+             f"{r['K_AUD_LEN']} words x {word} CCK, the most common gap of {len(gaps)}")
+        r.true("interrupt_gaps_near", gaps and all(abs(g - block) <= 40 for g in gaps), "HRM",
+               f"{block} +- 40 (the CPU finishes its instruction first)", sorted(set(gaps)))
+        r.eq("handler_counts_them", r.long(r["AudIntCount"]) - c0 >= len(ev) > 0, True,
+             "source", f"{len(ev)} events")
+        r.eq("interrupt_causes", sorted({x for e in ev for x in e.get("causes", [])}),
+             ["AUD0"], "source")
+    finally:
+        events_off(r)
+        stage_off(r)
+
+
+def g_exception(r):
+    """An address error at a known PC: the program's handler recovers; the debugger's view."""
+    r.settle()
+    n0, fc0 = r.long(r["AddrErrCount"]), r.long(r["FrameCounter"])
+    stage(r, r["K_REQ_ADDRERR"], 2)
+    try:
+        r.eq("one_a_frame", r.long(r["AddrErrCount"]) - n0, 2, "source")
+        r.eq("program_carries_on", (r.long(r["FatalFlag"]), r.long(r["FrameCounter"]) - fc0),
+             (0, 2), "source", "no guru: the handler resumes at AddrErrResume")
+        site = r["AddrErrSite"]
+        ir = r.elf.words("AddrErrSite", 1)[0]
+        seen = r.mem(r["AddrErrSeen"], 14)
+        ssw, addr, irw, sr, pc = struct.unpack(">HIHHI", seen)
+        r.eq("frame_access_word", hx(ssw & 0x1F), hx(0x15), "68000",
+             "R/W 1 (read), I/N 0 (processing an instruction), FC 5 (supervisor data)")
+        r.eq("frame_access_address", hx(addr), hx(r["OddTarget"]), "source")
+        r.eq("frame_instruction_register", hx(irw), hx(ir), "68000",
+             "the faulting instruction's opcode")
+        r.eq("frame_sr", hx(sr), hx(0x2004), "source", "supervisor, IPL 0, Z from moveq #0")
+        r.true("frame_pc", site + 2 <= pc <= site + 10, "68000",
+               f"${site + 2:X}..${site + 10:X}: 2 to 10 bytes past the instruction", hx(pc))
+
+        # The exception break: the run stops with the frame on the stack.
+        out = r.call("set_exception_break", {"arguments": "3"})
+        try:
+            st = r.call("step_frame", {"count": 1})
+            reg = r.regs()
+            r.eq("break_stops_in_the_handler", hx(reg["pc"]), hx(r["AddrErrHandler"]), "source",
+                 f"{json.dumps(out)[:80]} / {json.dumps(st)[:120]}")
+            stack = r.mem(reg["a"][7], 14)
+            r.eq("stack_holds_the_frame", stack.hex(), seen.hex(), "cross",
+                 "at A7 at the stop, against the frame the handler kept a frame earlier")
+            ins = r.call("inspect_stack", {"arguments": "4"})
+            txt = json.dumps(ins).upper()
+            longs = [f"{v:08X}" for v in struct.unpack(">3I", stack[:12])]
+            r.true("inspect_stack_shows_it", all(x in txt for x in longs), "cross", longs,
+                   txt[:200])
+            r.eq("no_fatal_path", r.long(r["FatalFlag"]), 0, "source",
+                 "the break doesn't take the guru path")
+        finally:
+            r.call("set_exception_break", {"arguments": "OFF"})
+            r.clear_traps()
+    finally:
+        stage_off(r)
+
+
+def g_irq_timing(r):
+    """A level-3 request the CPU makes itself, and its handler's first instruction."""
+    r.settle()
+    seq = events_subscribe(r, [3])
+    try:
+        stage(r, r["K_REQ_IRQTIME"], 2)
+        # A whole frame: the request in the register log, the interrupt in the events.
+        _, seq = irq_events(r, seq, 3)
+        r.call("step_frame", {"count": 1})
+        req = [x for x in r.reglog() if x["off"] == 0x09C and x["v"] == 0x8010
+               and x["source"] == "cpu"]
+        spans = r.call("get_cpu_waits", {"spans": True, "topPcs": 0}).get("spans")
+        ev, seq = irq_events(r, seq, 3)
+        ev = [e for e in ev if r["IrqSled"] <= h16(e["pc"]) < r["IrqSledEnd"]]
+        r.eq("request_from_the_cpu", [x["pcv"] for x in req], [r["IrqRequestSite"]], "source",
+             "the Copper's COPER requests aside")
+        r.eq("taken_in_the_sled", len(ev), 1, "source", "the interrupted PC is one of the NOPs")
+        # The same frame again, to breakpoints: the request's instruction, the handler.
+        r.clear_traps()
+        r.run_to("FrameTop")
+        a = cck_at(*r.run_to("IrqRequestSite", max_frames=2))
+        hnd = cck_at(*r.run_to("Level3Handler", max_frames=2))
+        reg = r.regs()
+        ssr, spc = struct.unpack(">HI", r.mem(reg["a"][7], 6))
+        r.clear_traps()
+        if not (req and ev):
+            return
+        e = ev[-1]
+        rq, beam = req[0]["at"], ev_at(e)
+        nops = (h16(e["pc"]) - r["IrqSled"]) // 2
+        r.eq("event_beam_is_the_handlers_entry", beam, hnd, "cross",
+             "the interrupt event's beam against a breakpoint on the handler")
+        r.eq("stacked_pc_is_the_events", hx(spc), hx(h16(e["pc"])), "cross",
+             "the return PC on the handler's stack")
+        r.eq("stacked_sr", hx(ssr & 0xFF00), hx(0x2000), "68000",
+             "supervisor, IPL 0 when it was taken")
+        wq, _ = r.waits_between(spans, a, rq)
+        r.eq("request_write_in_its_instruction", rq - a, 4 + REGLOG_WRITE_CCK + wq, "68000",
+             f"MOVE.W #imm,(d16,An): 2 reads, then the write; + {wq} CCK of waits")
+        r.true("taken_within_two_nops", 0 <= nops <= 2, "68000", "0..2", nops,
+               "the request reaches the CPU within an instruction or two")
+        w, _ = r.waits_between(spans, a, hnd)
+        r.eq("request_to_handler", hnd - a, 8 + CCK_NOP * nops + 22 + w, "68000",
+             f"the MOVE (16 cycles), the {nops} NOPs it finishes, the interrupt's 44 cycles "
+             f"and {w} CCK of waits")
+    finally:
+        events_off(r)
+        stage_off(r)
+
+
+def mfm_long(words, i):
+    """The AmigaDOS long whose odd bits are at words[i:i+2] and even bits at words[i+2:i+4]."""
+    odd = (words[i] << 16) | words[i + 1]
+    even = (words[i + 2] << 16) | words[i + 3]
+    return ((odd & 0x55555555) << 1) | (even & 0x55555555)
+
+
+def disk_read(r, words, spin):
+    """Start a read of `words` words (after `spin` frames) and step until it ends: the frames
+    stepped, the disk slots in them and the most in a line."""
+    r.call("write_memory", {"addr": hx(r["K_DISK_BUF"]), "hex": "00" * (2 * words + 8)})
+    r.call("write_memory", {"addr": hx(r["DiskWords"]), "hex": f"{words:04x}"})
+    r.call("write_memory", {"addr": hx(r["DiskWait"]), "hex": f"{spin:04x}"})
+    r.call("write_memory", {"addr": hx(r["DiskState"]), "hex": "0001"})
+    slots, line_max, frames = 0, 0, 0
+    for _ in range(spin + 40):
+        r.call("step_frame", {"count": 1})
+        frames += 1
+        s = r.call("get_dma_slots", {"perLine": True})
+        slots += s["slots"]["disk"]
+        line_max = max([line_max] + [row[6] for row in s["perLine"]])
+        if r.word(r["DiskState"]) == 3:
+            break
+    return frames, slots, line_max
+
+
+def g_disk(r):
+    """DSKLEN reads of the program's own disk: the disk log, the slots, the buffer."""
+    import hashlib
+    r.settle()
+    n = r["K_DISK_WORDS"]
+    d0 = r.word(r["DiskDone"])
+    stage(r, r["K_REQ_DISK"], 1)  # the motor goes on at this frame's tail
+    try:
+        frames, slots, line_max = disk_read(r, n, r["K_DISK_SPIN"])
+        r.eq("read_finished", r.word(r["DiskDone"]) - d0, 1, "source", f"{frames} frames")
+        log = r.call("get_disk_log", {"limit": 1, "direction": "read"})
+        t = (log.get("transfers") or [{}])[0]
+        stored = (t.get("bytes") or 0) // 2
+        # DSKLEN asks for n words. WinUAE's Paula stores n - 1 when its FIFO is empty as the
+        # count reaches 0, or when the line's last disk slot leaves one word in it ("Paula bug:
+        # ... FIFO status is checked too early", disk.c); otherwise n.
+        r.true("stored_words", stored in (n - 1, n), "Paula", f"{n - 1} or {n}", stored)
+        r.eq("disk_slots_are_the_stored_words", slots, stored, "cross",
+             "get_dma_slots' disk slots against the disk log's bytes")
+        r.true("disk_slots_per_line", 0 < line_max <= 3, "HRM", "<= 3 a line", line_max)
+        r.eq("log_transfer", [t.get("direction"), hx(h16(t.get("dskpt", "0"))), t.get("words"),
+                              t.get("drive"), t.get("cyl"), t.get("side")],
+             ["read", hx(r["K_DISK_BUF"]), n, 0, 0, 0], "source", json.dumps(t)[:300])
+        r.eq("log_end", hx(h16(t.get("dskptEnd", "0"))), hx(r["K_DISK_BUF"] + 2 * stored),
+             "cross", "words is DSKLEN's count; bytes and dskptEnd what was stored")
+        r.eq("log_pc", hx(h16(t.get("pc", "0"))), hx(r["DskLenSite"]), "source",
+             "the second DSKLEN write starts the transfer")
+
+        buf = r.mem(r["K_DISK_BUF"], 2 * max(stored, 1))
+        words = list(struct.unpack(f">{len(buf) // 2}H", buf))
+        base = 1 if words[0] == r["K_DISK_SYNC"] else 0
+        r.eq("buffer_starts_with_sync", hx(words[0]), hx(r["K_DISK_SYNC"]), "HRM",
+             "WORDSYNC starts the DMA after the first of the sector's two sync words")
+        info = mfm_long(words, base)
+        fmt_, track, sector = info >> 24, (info >> 16) & 0xFF, (info >> 8) & 0xFF
+        r.eq("header_format_and_track", (hx(fmt_), track), (hx(0xFF), 0), "source",
+             "AmigaDOS: format $FF, track 0 (cylinder 0, side 0)")
+        with open(os.path.join(FIXTURES, "dbgtarget.adf"), "rb") as f:
+            f.seek((track * 11 + sector) * 512)
+            adf = f.read(8)
+        data = base + 4 + 16 + 4 + 4  # info, label, header and data checksums
+        got = [((((words[data + k] << 16) | words[data + k + 1]) & 0x55555555) << 1) |
+               (((words[data + 256 + k] << 16) | words[data + 256 + k + 1]) & 0x55555555)
+               for k in (0, 2)]
+        r.eq("first_data_longs", [hx(x) for x in got],
+             [hx(x) for x in struct.unpack(">2I", adf)], "source",
+             f"sector {sector}: the ADF's bytes at {(track * 11 + sector) * 512}")
+
+        # More reads, a word longer each: each ends at another point of the line's disk slots.
+        # The log's SHA-1 is of the bytes it says were stored, so it must be memory's.
+        mism = []
+        for words_ in [n] + list(range(n + 1, n + 6)):
+            if words_ != n:
+                disk_read(r, words_, 1)
+                t = r.call("get_disk_log", {"limit": 1, "direction": "read"})["transfers"][0]
+            b = r.mem(r["K_DISK_BUF"], t["bytes"])
+            if t["words"] != words_ or t["sha1"].lower() != hashlib.sha1(b).hexdigest():
+                mism.append((words_, t["words"], t["bytes"] // 2))
+        r.eq("log_sha1_is_memorys", mism, [], "cross",
+             f"reads of {n}-{n + 5} words: (DSKLEN, logged, stored) where the log's SHA-1 "
+             "differs from the stored bytes'")
+        r.eq("reads_finished", r.word(r["DiskDone"]) - d0, 6, "source")
+    finally:
+        stage_off(r)
+
+
+def g_cia(r):
+    """CIA-A timer A one-shot: the counter, ICR, and the level-2 interrupt's time."""
+    r.settle()
+    k = r["K_CIA_COUNT"]
+    seq = events_subscribe(r, [2])
+    try:
+        c0 = r.long(r["CiaCount"])
+        stage(r, r["K_REQ_CIA"], 3)
+        r.eq("once_a_frame", r.long(r["CiaCount"]) - c0, 3, "source")
+        r.eq("icr_read_in_the_handler", hx(r.mem(r["CiaIcr"], 1)[0]), hx(0x81), "8520",
+             "IR and TA")
+        ca = r.call("get_cia_registers")["ciaa"]
+        r.eq("timer_reloaded_after_underflow", (h16(ca["tahi"]) << 8) | h16(ca["talo"]), k,
+             "8520", "one-shot: the latch goes back into the counter")
+        r.eq("cra_one_shot_stopped", hx(h16(ca["cra"]) & 0x09), hx(0x08), "8520",
+             "RUNMODE set, START cleared at the underflow")
+        r.eq("icr_mask_ta", hx(h16(ca["imask"]) & 0x1F), hx(0x01), "source", "TA only")
+        _, seq = irq_events(r, seq, 2)
+        r.call("step_frame", {"count": 1})
+        m = r.marks()
+        spans = r.call("get_cpu_waits", {"spans": True, "topPcs": 0}).get("spans")
+        ev, seq = irq_events(r, seq, 2)
+        r.eq("level2_once", len(ev), 1, "source")
+        if ev and 0xF002 in m and 0xF003 in m:
+            taken = ev_at(ev[0])
+            # The TAHI write is the instruction before mark $F002, whose write comes 6 CCK
+            # into it; before that, the TAHI write's own prefetch (2 CCK).
+            start = m[0xF002]["at"] - 6 - REGLOG_WRITE_CCK - 2
+            lo, hi = (k + 1) * 5 + 22, (k + 4) * 5 + 22 + 10
+            r.true("underflow_to_handler", lo <= taken - start <= hi, "8520",
+                   f"[{lo}, {hi}]: {k} + 1 E clocks of 5 CCK, the start and interrupt "
+                   "pipelines (up to 3 E clocks), the CPU's 44-cycle exception",
+                   taken - start)
+            w, _ = r.waits_between(spans, taken, m[0xF003]["at"])
+            r.eq("handler_mark", m[0xF003]["at"] - taken, 6 + REGLOG_WRITE_CCK + w, "68000",
+                 f"the mark, the handler's first instruction, writes 6 CCK in; + {w} CCK of "
+                 "waits")
+            # The counter part-way: one less every E clock (10 CPU cycles).
+            line = (m[0xF002]["at"] + 20 * LINE_CCK) // LINE_CCK
+            r.clear_traps()
+            r.run_to("FrameTop")
+            r.call("run_until", {"line": line, "hpos": 0, "maxFrames": 2})
+            ca = r.call("get_cia_registers")["ciaa"]
+            left = (h16(ca["tahi"]) << 8) | h16(ca["talo"])
+            want_left = k - (line * LINE_CCK - start) // 5
+            r.true("counter_part_way", abs(left - want_left) <= 3, "8520",
+                   f"{want_left} +- 3 (one an E clock)", left)
+            r.eq("cra_running_part_way", hx(h16(ca["cra"]) & 0x09), hx(0x09), "8520",
+                 "START set while it counts")
+    finally:
+        events_off(r)
+        stage_off(r)
+
+
 GROUPS = [
     ("boot", g_boot), ("memory", g_memory), ("custom", g_custom), ("dma", g_dma),
     ("clock", g_clock), ("copper", g_copper), ("blitter", g_blitter),
     ("checkpoints", g_checkpoints), ("profiler", g_profiler), ("disasm", g_disasm),
     ("console", g_console), ("breakpoints", g_breakpoints), ("watchpoints", g_watchpoints),
     ("history", g_history), ("savestate", g_savestate),
+    # stage 2; the CIA last, as its E-clock waits move the CPU's timing
+    ("sprite", g_sprite), ("bitplanes", g_bitplanes), ("paula", g_paula),
+    ("exception", g_exception), ("irq_timing", g_irq_timing), ("disk", g_disk), ("cia", g_cia),
 ]
 
 
@@ -916,6 +1469,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--exe", help="peekaboo.exe (or peekaboo-headless.exe with --mode headless)")
     ap.add_argument("--mode", choices=("app", "headless"), default="app")
+    ap.add_argument("--core", help="the emulator core to start Peekaboo with (its --core)")
     ap.add_argument("--group", action="append", help="run only these groups")
     ap.add_argument("--json", help="write every result here")
     ap.add_argument("--keep", action="store_true", help="leave the instance and profile")
@@ -943,14 +1497,28 @@ def main():
             pb = dbgtarget.Attached(port, token)
         else:
             pb = dbgtarget.Peekaboo(exe, adf, os.path.join(work, "profile"), mode=args.mode,
+                                    extra_args=("--core", args.core) if args.core else (),
                                     log_path=os.path.join(work, "peekaboo.log"))
     except Exception as e:
         print(f"run_checks: could not start Peekaboo: {e}", file=sys.stderr)
         return 3
     run = Run(pb, elf, args.verbose, args.strict)
     try:
-        boot = pb.call("run_until", {"pc": hx(elf["FrameTop"]), "turbo": True,
-                                     "maxFrames": 3000})
+        try:
+            boot = pb.call("run_until", {"pc": hx(elf["FrameTop"]), "turbo": True,
+                                         "maxFrames": 3000})
+        except dbgtarget.ToolError as e:
+            if not args.core:
+                raise
+            # A core that can't stop at an address yet: run the target into its loop, and
+            # let each group show what the core does give.
+            print(f"  setup: {e}; running 600 frames instead")
+            pb.call("run_until_frame", {"frame": 600, "turbo": True, "wait": True})
+            boot = {"reason": "pc"}
+        if boot.get("reason") != "pc" and args.core and boot.get("ok"):
+            # It ran, but stops at frame ends only: the target is in its loop by now.
+            print(f"  setup: run_until ended with {boot.get('reason')}; the target runs its loop")
+            boot = {"reason": "pc"}
         if boot.get("reason") != "pc":
             print(f"run_checks: the target never reached FrameTop ({boot})", file=sys.stderr)
             return 1

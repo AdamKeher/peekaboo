@@ -5,7 +5,8 @@ param(
     [string]$Artifacts = "validation-artifacts",
     [int]$Repetitions = 1,
     [switch]$Real,
-    [string]$Core = "emulation/puae_libretro.dll",
+    # The core the build deploys (the source tree's emulation\ holds only the Kickstart ROMs).
+    [string]$Core = (Join-Path $PSScriptRoot "..\build\default\emulation\peekaboo_core.dll"),
     [int]$FrameBudget = 900,
     [switch]$UpdateGoldens
 )

@@ -1,4 +1,5 @@
 #include "FloppyDrivesView.h"
+#include "../../core/CoreWords.h"
 
 #include <filesystem>
 
@@ -16,7 +17,7 @@ namespace {
 const char* const kBridgeModes[] = {"Fast", "Compatible", "Turbo AmigaDOS", "Stalling"};
 
 // Driver index of "XCopy Standalone (buffered)" in the core's driver list
-// (patches/floppybridge/floppybridge_lib.cpp). Its measured-best configuration is
+// (the fork's od-peekaboo/floppybridge_lib.cpp). Its measured-best configuration is
 // Fast mode with read-ahead and smart speed OFF: raw per-track performance, no background
 // caching. Choosing it applies those as the starting point; the other drivers keep whatever
 // was set.
@@ -601,10 +602,10 @@ void FloppyDrivesView::DrawLivePanel(int slot)
     // Only a core that is actually loaded can tell us it lacks support. Reporting
     // this before one is loaded is the bug this guard exists to prevent.
     if (m_coreLoaded && !st.supported) {
-        ImGui::TextColored(ErrColor(), ICON_FA_TRIANGLE_EXCLAMATION
-                           " This PuAE core has no FloppyBridge support.");
-        ImGui::TextWrapped("Rebuild the core with scripts/build_puae.ps1 (or .sh). Live drive "
-                           "support needs PuAE 1.36.0 or newer.");
+        ImGui::TextColored(ErrColor(), "%s",
+                           adm::core::CoreWords(ICON_FA_TRIANGLE_EXCLAMATION
+                                                " This PuAE core has no FloppyBridge support.")
+                               .c_str());
         return;
     }
 

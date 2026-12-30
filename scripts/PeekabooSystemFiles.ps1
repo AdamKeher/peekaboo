@@ -20,8 +20,12 @@ function Get-SystemFileKind([IO.FileInfo]$f) {
     if ($n.EndsWith(".key")) { return "a ROM key" }
     if ($n -match '\.(hdf|hdz|vhd)$') { return "a hardfile" }
     # The presets' names (kick34005.A500) and Amiga Forever's / TOSEC's .rom - not "Kickstart Disk
-    # A1000 ...bin", which is a 1 KB boot block in bootblocks\
-    if ($n -match '^kick\d{5}\.' -or $n.EndsWith(".rom")) { return "named as a ROM" }
+    # A1000 ...bin", which is a 1 KB boot block in bootblocks\, nor WHDLoad's relocation tables
+    # (whdload\WHDLoad_files\Devs\Kickstarts\kick34005.A500.RTB, WHDLoad's own files). A Kickstart
+    # renamed to either is still caught by its content, below.
+    if (($n -match '^kick\d{5}\.' -and -not $n.EndsWith(".rtb")) -or $n.EndsWith(".rom")) {
+        return "named as a ROM"
+    }
     $len = $f.Length
     if (@(262144, 524288, 1048576, 262155, 524299, 1048587) -contains $len) {
         $head = New-Object byte[] 11

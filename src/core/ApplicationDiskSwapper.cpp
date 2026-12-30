@@ -213,6 +213,8 @@ bool Application::DropOnDrive(int drive, const std::vector<std::string>& paths)
     if (disks.size() > 1 || playlist) {
         error.clear();
         ok = SetSwapList(drive, paths, /*append*/ false, error) && SwapToDisk(drive, 0, error);
+        if (ok)
+            InsertDiskSetInFittedDrives(drive);
     } else if (disks.size() == 1) {
         ok = InsertFloppyPath(drive, disks.front(), error);
         if (ok)
@@ -224,6 +226,26 @@ bool Application::DropOnDrive(int drive, const std::vector<std::string>& paths)
         m_showErrorModal = true;
     }
     return ok;
+}
+
+void Application::InsertDiskSetInFittedDrives(int drive)
+{
+    auto* emu = m_emulatorView ? m_emulatorView->GetEmulator() : nullptr;
+    if (!emu || emu->ResolveCoreVariable("puae_floppy_multidrive") != "enabled")
+        return;
+    const std::vector<std::string> disks = m_diskSwapper.Get(drive).disks;
+    size_t next = 1;
+    for (int other = drive + 1; other < DiskSwapper::kDrives && next < disks.size(); ++other) {
+        const auto& state = m_emulatorView->GetDriveState(other);
+        if (!state.enabled || state.isBridged)
+            continue; // not fitted, or a live drive with its own disk
+        std::string error;
+        if (InsertFloppyPath(other, disks[next], error))
+            Logger::Info("Multi-drive: DF{} has {}", other, disks[next]);
+        else
+            Logger::Warn("Multi-drive: DF{}: {}", other, error);
+        ++next;
+    }
 }
 
 void Application::HandleUnclaimedFileDrop()

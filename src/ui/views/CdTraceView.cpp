@@ -1,4 +1,5 @@
 #include "CdTraceView.h"
+#include "../../core/CoreWords.h"
 
 #include <algorithm>
 #include <vector>
@@ -71,7 +72,9 @@ void CdTraceView::Draw()
     if (sel != trace.end())
         DrawDetails(*sel, hz);
     else if (m_emu && m_emu->IsGameLoaded() && !supported)
-        ImGui::TextWrapped("The loaded core has no CD trace (PuAE 1.132.0 or later).");
+        ImGui::TextWrapped(
+            "%s", adm::core::CoreWords("The loaded core has no CD trace (PuAE 1.132.0 or later).")
+                      .c_str());
     else if (usable && trace.empty())
         ImGui::TextWrapped("No CD commands yet. A CD32 sends them once its Kickstart starts the "
                            "drive; CDTV commands are not traced.");

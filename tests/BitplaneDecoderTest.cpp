@@ -176,6 +176,22 @@ TEST(FetchWidthTest, ResolutionSpansTheSameColorClocks)
 
 // --- Screen mode summary -----------------------------------------------------------------
 
+// The Bitplanes window read 4 GB past chip RAM and closed Peekaboo: 44-byte rows with a modulo of
+// -176 reached address -24, and -24 + 44 passed for an address inside.
+TEST(BitplaneRowTest, ARowBelowAddressZeroIsNotInRam)
+{
+    constexpr uint32_t kChip = 0x80000;
+    EXPECT_FALSE(RowInRam(0xFFFFFFE8u, 44, 0, kChip));
+    EXPECT_FALSE(RowInRam(0xFFFFFFFFu, 1, 0, kChip));
+    EXPECT_FALSE(RowInRam(0xFFFFFFD4u, 44, 0, kChip)); // ends at 4 GB exactly
+    EXPECT_TRUE(RowInRam(0, 44, 0, kChip));
+    EXPECT_TRUE(RowInRam(kChip - 44, 44, 0, kChip));
+    EXPECT_FALSE(RowInRam(kChip - 43, 44, 0, kChip));
+    EXPECT_FALSE(RowInRam(0, kChip + 1, 0, kChip));
+    EXPECT_FALSE(RowInRam(0xBFFFFF, 2, 0xC00000, kChip));
+    EXPECT_TRUE(RowInRam(0xC00000, 2, 0xC00000, kChip));
+}
+
 TEST(ScreenModeTest, HiresScreenReportsNativePixelsNotLoresUnits)
 {
     // A 640x256 hires screen has exactly the same DIW as a 320x256 lores one — reading the

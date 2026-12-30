@@ -48,17 +48,9 @@ recent_files.txt
 
 # Project specific
 external/adflib_build/
-external/libretro-uae/
-# The build script downloads a zip and extracts to a sha-named directory before renaming;
-# both are build artefacts and neither was covered by the line above.
-external/libretro-uae-*/
-external/libretro-uae.zip
 external/*.zip
-# Same story for the pinned FloppyBridge driver sources.
-external/FloppyDriveBridge/
-external/FloppyDriveBridge-*/
-# And for WinUAE's Picasso96 module, fetched by @vendor-picasso96.
-external/winuae-picasso96/
+# The WinUAE core's fork (AdamKeher/peekaboo-winuae), its own repository
+external/winuae/
 # the 68000 conformance corpus (scripts/fetch_cpu_corpus): no licence, never committed
 external/680x0/
 .firecrawl/

@@ -1,14 +1,17 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <map>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 
+#include "../src/core/AmigaEmulator.h"
 #include "../src/core/CopperDisassembler.h"
 #include "../src/core/EmulatorStateStore.h"
 #include "../src/core/ExocetPack.h"
@@ -34,6 +37,32 @@ McpHost MakeHost(adm::core::MemoryAnnotations* ann)
     // No emulator wired — emulator-dependent tools should report errors gracefully.
     host.emulator = []() -> adm::AmigaEmulator* { return nullptr; };
     return host;
+}
+
+#if defined(_WIN32)
+constexpr const char* kCoreName = "peekaboo_core.dll";
+#elif defined(__APPLE__)
+constexpr const char* kCoreName = "peekaboo_core.dylib";
+#else
+constexpr const char* kCoreName = "peekaboo_core.so";
+#endif
+
+// An A500 with no disk, one frame in, for the tools that need a machine; null when the bundled
+// core or its Kickstart is not in emulation/. On the heap: AmigaEmulator is several megabytes.
+std::unique_ptr<adm::AmigaEmulator> BootA500()
+{
+    const auto dir = std::filesystem::absolute("emulation");
+    if (!std::filesystem::is_regular_file(dir / kCoreName) ||
+        !std::filesystem::is_regular_file(dir / "kick34005.A500"))
+        return nullptr;
+    auto emu = std::make_unique<adm::AmigaEmulator>();
+    emu->SetMuted(true); // StartEmpty() opens a real host playback device
+    emu->SetSystemDirectory(dir.string());
+    if (!emu->SelectModelPreset(adm::AmigaModel::A500) ||
+        !emu->LoadCore((dir / kCoreName).string()) || !emu->StartEmpty())
+        return nullptr;
+    emu->StepOneFrame(false); // the core builds the machine at its first frame
+    return emu;
 }
 
 // Exocet's and the crAss engine's tools only exist with private features on, and the manifest is
@@ -301,6 +330,35 @@ TEST(McpToolHandlerTest, UnknownToolReportsError)
     McpToolHandler handler(MakeHost(nullptr));
     json r = handler.Handle("does_not_exist", json::object());
     ASSERT_TRUE(r.contains("error"));
+}
+
+// DBG-10: a tool's strings need not be UTF-8 - a disk's Latin-1 file names, names from guest
+// memory, an ANSI MIDI device name, a file name from a cp1252 GDB terminal. The activity log
+// dumped the args and the result strictly, which threw after the tool had done its work: the
+// caller got the exception text, and the GDB monitor path, which catches nothing, terminated.
+TEST(McpToolHandlerTest, RecordSurvivesInvalidUtf8)
+{
+    McpHost host = MakeHost(nullptr);
+    const std::string name = "Gr\xFC\xDF"
+                             "e"; // Latin-1 "Grüße", as an AmigaDOS header holds it
+    host.lineCoverage = [&name](const std::string& file, uint32_t line, uint64_t) {
+        return json{{"file", file}, {"line", line}, {"function", name}, {"hits", 0}};
+    };
+    McpToolHandler handler(std::move(host));
+    const std::string file = "d\xE9mo.c";
+    json r;
+    ASSERT_NO_THROW(r = handler.Handle("line_coverage", json{{"file", file}, {"line", 1}}));
+    ASSERT_TRUE(r.is_object());
+    EXPECT_FALSE(r.contains("error"));
+    EXPECT_EQ(r.value("file", std::string{}), file);
+    EXPECT_EQ(r.value("function", std::string{}), name);
+    ASSERT_FALSE(handler.Activity().empty());
+    const auto& entry = handler.Activity().back();
+    EXPECT_EQ(entry.tool, "line_coverage");
+    EXPECT_TRUE(entry.ok) << entry.result;
+    // The server sends it with U+FFFD for each byte that is not UTF-8: valid JSON for the client.
+    const json wire = json::parse(adm::core::DumpToolJson(r));
+    EXPECT_EQ(wire.value("file", std::string{}), "d\xEF\xBF\xBDmo.c");
 }
 
 TEST(McpToolHandlerTest, AnnotationRoundTrip)
@@ -1078,6 +1136,43 @@ TEST(McpToolHandlerTest, StepSupportsConsoleParityCount)
     EXPECT_EQ(result.value("stepped", 0), 4);
 }
 
+// step_over answered {"ok": false} after stepping an instruction that is not a call (the second
+// WinUAE run's end checks, on both cores): the host's bool says whether it set the machine
+// running, not whether it worked.
+TEST(McpToolHandlerTest, StepOverAnswersOkWhetherItStepsOrRunsToTheReturn)
+{
+    McpHost host = MakeHost(nullptr);
+    bool running = true, paused = true, call = false;
+    int stepOvers = 0;
+    host.isRunning = [&running]() { return running; };
+    host.isPaused = [&paused]() { return paused; };
+    host.stepOver = [&]() {
+        ++stepOvers;
+        return call;
+    };
+    McpToolHandler handler(std::move(host));
+
+    json r = handler.Handle("step_over", json::object());
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_TRUE(r.value("ok", false));
+    EXPECT_EQ(r.value("stepped", -1), 1);
+    EXPECT_FALSE(r.value("running", true));
+
+    call = true;
+    r = handler.Handle("step_over", json::object());
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_TRUE(r.value("ok", false));
+    EXPECT_EQ(r.value("stepped", -1), 0);
+    EXPECT_TRUE(r.value("running", false));
+    EXPECT_EQ(stepOvers, 2);
+
+    paused = false;
+    EXPECT_TRUE(handler.Handle("step_over", json::object()).contains("error"));
+    running = false;
+    EXPECT_TRUE(handler.Handle("step_over", json::object()).contains("error"));
+    EXPECT_EQ(stepOvers, 2) << "a refused step_over steps nothing";
+}
+
 TEST(McpToolHandlerTest, AddBreakpointSupportsConditionsIgnoreCountAndOneShot)
 {
     McpHost host = MakeHost(nullptr);
@@ -1196,11 +1291,29 @@ TEST(McpToolHandlerTest, StartRunsWhenStopped)
     s.running = false;
     McpHost host = MakeFrameControlHost(&s);
     bool started = false;
-    host.startEmulator = [&started]() { started = true; };
+    host.startEmulator = [&started, &s]() {
+        started = true;
+        s.running = true;
+    };
     McpToolHandler handler(std::move(host));
     json r = handler.Handle("start", json::object());
     ASSERT_FALSE(r.contains("error"));
     EXPECT_TRUE(started);
+    EXPECT_TRUE(r.value("running", false));
+}
+
+// A start that gives no machine (a core that refused its configuration) is an error, never
+// "ok" with running false (phase 1 part H, Q6).
+TEST(McpToolHandlerTest, StartSaysWhenTheMachineDidntStart)
+{
+    FrameControlState s;
+    s.running = false;
+    McpHost host = MakeFrameControlHost(&s);
+    host.startEmulator = []() {};
+    McpToolHandler handler(std::move(host));
+    json r = handler.Handle("start", json::object());
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("didn't start"), std::string::npos) << r.dump();
 }
 
 TEST(McpToolHandlerTest, StopRequiresRunning)
@@ -1271,6 +1384,31 @@ TEST(McpToolHandlerTest, CloseDocumentValidatesIndexAndForce)
     ASSERT_FALSE(ok.contains("error"));
     EXPECT_EQ(ok.value("closed", -1), 1);
     EXPECT_TRUE(forceSeen);
+}
+
+TEST(McpToolHandlerTest, RunDocumentRefusesAnIndexPastTheList)
+{
+    McpHost host = MakeHost(nullptr);
+    std::vector<std::string> docs{"a.adf", "b.adf"};
+    host.listDocuments = [&docs]() { return docs; };
+    int ran = -1;
+    host.runDocument = [&ran](int idx) { ran = idx; };
+    McpToolHandler handler(std::move(host));
+
+    json past = handler.Handle("run_document", json{{"index", 2}});
+    EXPECT_TRUE(past.contains("error"));
+    EXPECT_NE(past.value("error", std::string()).find("0-1"), std::string::npos);
+    json negative = handler.Handle("run_document", json{{"index", -1}});
+    EXPECT_TRUE(negative.contains("error"));
+    EXPECT_EQ(ran, -1);
+
+    json ok = handler.Handle("run_document", json{{"index", 1}});
+    ASSERT_FALSE(ok.contains("error"));
+    EXPECT_EQ(ran, 1);
+
+    docs.clear();
+    json none = handler.Handle("run_document", json{{"index", 0}});
+    EXPECT_EQ(none.value("error", std::string()), "no open documents");
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,6 +2420,269 @@ TEST(McpToolHandlerTest, AddBreakpointReportsArmedStateAndReplacesOneAlreadyTher
     r = handler.Handle("remove_breakpoint", json{{"addr", "40000"}});
     EXPECT_FALSE(r.value("ok", true));
     EXPECT_FALSE(r.value("reason", std::string{}).empty());
+}
+
+// DBG-11: a negative line wrapped through size_t and read the DMA record |line| lines before its
+// start; a far one is an access violation no catch stops. A mark outside the record is refused.
+TEST(McpToolHandlerTest, DmaSlotsRefuseAMarkOutsideTheRecord)
+{
+    auto emu = BootA500();
+    if (!emu)
+        GTEST_SKIP() << "needs the bundled core and kick34005.A500 in emulation/";
+    if (!emu->HasDmaDebug())
+        GTEST_SKIP() << "the bundled core does not record DMA slots";
+    McpHost host = MakeHost(nullptr);
+    host.emulator = [&emu]() { return emu.get(); };
+    McpToolHandler handler(std::move(host));
+    // The first call turns recording on; a whole frame after that there is a record.
+    handler.Handle("get_dma_slots", json::object());
+    for (int i = 0; i < 3; ++i)
+        emu->StepOneFrame(false);
+    json r = handler.Handle("get_dma_slots", json::object());
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_GT(r.value("total", 0u), 0u);
+
+    for (const json& bad :
+         {json{{"from", {{"line", -1}}}}, json{{"to", {{"line", -1}}}},
+          json{{"from", {{"line", 0}, {"hpos", -5}}}}, json{{"from", {{"line", -100000}}}},
+          json{{"from", {{"line", 4294967296LL}}}}, json{{"to", {{"line", 100000}}}}}) {
+        r = handler.Handle("get_dma_slots", bad);
+        EXPECT_TRUE(r.contains("error")) << bad.dump() << " -> " << r.dump();
+    }
+    // A mark inside the record still counts.
+    r = handler.Handle("get_dma_slots", json{{"from", {{"line", 10}}}, {"to", {{"line", 20}}}});
+    EXPECT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_GT(r.value("total", 0u), 0u);
+    emu->UnloadCore();
+}
+
+// DBG-12: get_digest's region check summed x + width and y + height in int, so a corner near
+// INT_MAX wrapped negative, passed and hashed gigabytes past the picture: an access violation.
+TEST(McpToolHandlerTest, DigestRegionNotInsideThePictureIsRefused)
+{
+    auto emu = BootA500();
+    if (!emu)
+        GTEST_SKIP() << "needs the bundled core and kick34005.A500 in emulation/";
+    // A picture is kept only from a presented frame.
+    for (int i = 0; i < 3; ++i)
+        emu->StepOneFrame(true);
+    McpHost host = MakeHost(nullptr);
+    host.emulator = [&emu]() { return emu.get(); };
+    McpToolHandler handler(std::move(host));
+    constexpr int64_t kMax = 2147483647;
+    for (const json& region : {json{{"x", kMax}, {"y", 0}, {"width", 1}, {"height", 1}},
+                               json{{"x", 0}, {"y", kMax}, {"width", 1}, {"height", 1}},
+                               json{{"x", 1}, {"y", 0}, {"width", kMax}, {"height", 1}},
+                               json{{"x", 0}, {"y", 1}, {"width", 1}, {"height", kMax}},
+                               json{{"x", 4294967296LL}, {"y", 0}, {"width", 1}, {"height", 1}}}) {
+        const json r = handler.Handle("get_digest", json{{"region", region}});
+        ASSERT_TRUE(r.contains("error")) << region.dump() << " -> " << r.dump();
+        EXPECT_NE(r["error"].get<std::string>().find("not inside the"), std::string::npos)
+            << r.dump();
+    }
+    const json r = handler.Handle(
+        "get_digest", json{{"region", {{"x", 0}, {"y", 0}, {"width", 8}, {"height", 8}}}});
+    EXPECT_FALSE(r.contains("error")) << r.dump();
+    EXPECT_TRUE(r.contains("region")) << r.dump();
+    emu->UnloadCore();
+}
+
+// DBG-13: add_breakpoint removed the breakpoint already at the address before it checked the
+// new one, so a bad condition lost the user's breakpoint. The condition is checked first now, and
+// an add the store refuses after the replace (a register name the core does not know) puts the
+// old one back.
+TEST(McpToolHandlerTest, AddBreakpointBadConditionKeepsExisting)
+{
+    McpHost host = MakeHost(nullptr);
+    std::map<uint32_t, adm::core::PcBreakpointInfo> set;
+    int removes = 0;
+    host.addBreakpoint = [&](uint32_t a) {
+        adm::core::PcBreakpointInfo b;
+        b.addr = a;
+        return set.emplace(a, b).second;
+    };
+    host.addSmartBreakpoint = [&](uint32_t a, bool cond, const std::string& reg,
+                                  const std::string& oper, uint32_t value, uint32_t mask,
+                                  int ignoreCount, bool oneShot) {
+        if (reg == "Q9")
+            return false; // the core judges register names
+        adm::core::PcBreakpointInfo b;
+        b.addr = a;
+        b.condEnabled = cond;
+        b.condReg = reg;
+        b.condOper = oper;
+        b.condValue = value;
+        b.condMask = mask;
+        b.ignoreCount = ignoreCount;
+        b.oneShot = oneShot;
+        return set.emplace(a, b).second;
+    };
+    host.removeBreakpoint = [&](uint32_t a) {
+        ++removes;
+        return set.erase(a) > 0;
+    };
+    host.listBreakpoints = [&]() {
+        std::vector<adm::core::PcBreakpointInfo> out;
+        for (const auto& [a, b] : set)
+            out.push_back(b);
+        return out;
+    };
+    McpToolHandler handler(std::move(host));
+
+    // The user's conditional, counted breakpoint.
+    json r = handler.Handle("add_breakpoint", json{{"addr", "30000"},
+                                                   {"register", "D0"},
+                                                   {"operator", "=="},
+                                                   {"value", 5},
+                                                   {"ignoreCount", 3}});
+    ASSERT_TRUE(r.value("ok", false)) << r.dump();
+    removes = 0;
+
+    // A memory operand that does not parse, and operators that are not ones: refused, and the
+    // user's breakpoint is never touched.
+    for (const auto& [reg, oper] : {std::pair<const char*, const char*>{"[$1000", "=="},
+                                    std::pair<const char*, const char*>{"M$123456789", "=="},
+                                    std::pair<const char*, const char*>{"D1", "=>"},
+                                    std::pair<const char*, const char*>{"D1", "="}}) {
+        r = handler.Handle(
+            "add_breakpoint",
+            json{{"addr", "30000"}, {"register", reg}, {"operator", oper}, {"value", 1}});
+        EXPECT_TRUE(r.contains("error")) << reg << " " << oper << " -> " << r.dump();
+    }
+    EXPECT_EQ(removes, 0);
+    ASSERT_EQ(set.count(0x30000), 1u);
+    EXPECT_EQ(set[0x30000].condReg, "D0");
+    EXPECT_EQ(set[0x30000].ignoreCount, 3);
+
+    // A register the store refuses: the old breakpoint is back, on its own terms.
+    r = handler.Handle("add_breakpoint", json{{"addr", "30000"},
+                                              {"register", "Q9"},
+                                              {"operator", "=="},
+                                              {"value", 1},
+                                              {"oneShot", true}});
+    EXPECT_FALSE(r.value("ok", true)) << r.dump();
+    EXPECT_TRUE(r.value("replaced", false));
+    EXPECT_TRUE(r.value("restored", false)) << r.dump();
+    ASSERT_EQ(set.count(0x30000), 1u);
+    EXPECT_EQ(set[0x30000].condReg, "D0");
+    EXPECT_EQ(set[0x30000].condOper, "==");
+    EXPECT_EQ(set[0x30000].condValue, 5u);
+    EXPECT_EQ(set[0x30000].ignoreCount, 3);
+    EXPECT_FALSE(set[0x30000].oneShot);
+}
+
+// DBG-14: get_digest summed the lens in uint64 before the 16 MB check, so three lens near 2^63
+// wrapped to a small total, passed, and the first range allocated and read 2^63 bytes.
+TEST(McpToolHandlerTest, DigestMemoryLensThatWrapAreRefused)
+{
+    auto emu = BootA500();
+    if (!emu)
+        GTEST_SKIP() << "needs the bundled core and kick34005.A500 in emulation/";
+    McpHost host = MakeHost(nullptr);
+    host.emulator = [&emu]() { return emu.get(); };
+    McpToolHandler handler(std::move(host));
+    constexpr int64_t kHuge = 9223372036854775807LL; // two of these and a 3 total 1 in uint64
+    json r;
+    ASSERT_NO_THROW(r = handler.Handle("get_digest",
+                                       json{{"memory", json::array({{{"addr", 0}, {"len", kHuge}},
+                                                                    {{"addr", 0}, {"len", kHuge}},
+                                                                    {{"addr", 0}, {"len", 3}}})}}));
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("more than 16 MB"), std::string::npos);
+    // Up to 16 MB in all is still hashed.
+    r = handler.Handle("get_digest",
+                       json{{"memory", json::array({{{"addr", 0}, {"len", 0x800000}},
+                                                    {{"addr", 0}, {"len", 0x800000}}})}});
+    EXPECT_FALSE(r.contains("error")) << r.dump();
+    r = handler.Handle("get_digest",
+                       json{{"memory", json::array({{{"addr", 0}, {"len", 0x800000}},
+                                                    {{"addr", 0}, {"len", 0x800001}}})}});
+    EXPECT_TRUE(r.contains("error")) << r.dump();
+    emu->UnloadCore();
+}
+
+// DBG-16: load_binary pauses a running machine for the load, but resumed it only on success and
+// on a failed state restore: every later refusal left the agent's machine paused.
+TEST(McpToolHandlerTest, LoadBinaryRefusedAfterThePauseResumes)
+{
+    auto emu = BootA500();
+    if (!emu)
+        GTEST_SKIP() << "needs the bundled core and kick34005.A500 in emulation/";
+    const auto dir = std::filesystem::temp_directory_path() / "peekaboo_load_binary_resume";
+    std::filesystem::create_directories(dir);
+    const auto program = dir / "prog.bin";
+    {
+        std::ofstream out(program, std::ios::binary);
+        const char code[] = {0x4E, 0x71, 0x60, (char)0xFE}; // nop; bra.s *
+        out.write(code, sizeof(code));
+    }
+    adm::core::EmulatorStateStore store(dir / "states");
+    McpHost host = MakeHost(nullptr);
+    int pauses = 0, resumes = 0;
+    bool paused = false;
+    host.emulator = [&emu]() { return emu.get(); };
+    host.isPaused = [&paused]() { return paused; };
+    host.pause = [&]() {
+        ++pauses;
+        paused = true;
+    };
+    host.resume = [&]() {
+        ++resumes;
+        paused = false;
+    };
+    host.states = &store;
+    // A snapshot whose machine maps memory differently: here, none at all.
+    std::string restoreError;
+    host.loadState = [&](const std::string&) {
+        adm::core::StateOpResult r;
+        if (!restoreError.empty()) {
+            r.error = restoreError;
+            return r;
+        }
+        emu->UnloadCore();
+        r.ok = true;
+        return r;
+    };
+    McpToolHandler handler(std::move(host));
+    const json args{{"path", program.string()}, {"addr", "$40000"}, {"state", "other"}};
+
+    // The restore fails: resumed, as before.
+    restoreError = "no such state";
+    json r = handler.Handle("load_binary", args);
+    EXPECT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_EQ(pauses, 1);
+    EXPECT_EQ(resumes, 1);
+
+    // The range is not writable after the restore: resumed too.
+    restoreError.clear();
+    r = handler.Handle("load_binary", args);
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("after restoring other"), std::string::npos)
+        << r.dump();
+    EXPECT_EQ(pauses, 2);
+    EXPECT_EQ(resumes, 2);
+    EXPECT_FALSE(paused);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// A refused breakpoint says why, as the breakpoint store has it: a core that can't stop at an
+// address is not "no free breakpoint slot" (phase 1 part H, Q6).
+TEST(McpToolHandlerTest, ARefusedBreakpointSaysWhy)
+{
+    FrameControlState s;
+    McpHost host = MakeFrameControlHost(&s);
+    host.addBreakpoint = [](uint32_t) { return false; };
+    host.removeBreakpoint = [](uint32_t) { return false; };
+    host.breakpointAddError = []() {
+        return std::string("this core can't stop at an address or a memory access");
+    };
+    McpToolHandler handler(std::move(host));
+    json r = handler.Handle("add_breakpoint", json{{"addr", "30000"}});
+    EXPECT_FALSE(r.value("ok", true));
+    EXPECT_EQ(r.value("reason", std::string{}),
+              "this core can't stop at an address or a memory access");
+    EXPECT_FALSE(r.value("armed", true));
 }
 
 TEST(McpToolHandlerTest, ExtendedCpuRegistersCarryOnlyWhatTheCpuHas)

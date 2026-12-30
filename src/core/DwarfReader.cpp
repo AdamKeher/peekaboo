@@ -4,6 +4,14 @@
 
 namespace adm::core::dwarf {
 
+namespace {
+
+// DW_FORM_indirect hops followed before the form is taken as damaged. The format allows an
+// indirect form to name DW_FORM_indirect again; nothing writes more than one.
+constexpr int kMaxIndirectHops = 64;
+
+} // namespace
+
 std::string StrAt(std::span<const uint8_t> section, uint64_t off)
 {
     std::string s;
@@ -147,7 +155,15 @@ FormVal ReadForm(Cursor& c, uint32_t form, uint32_t addrSize, int64_t implicitCo
             v.num = c.U32();
             break;
         case kFormIndirect: {
-            uint32_t f = static_cast<uint32_t>(c.Uleb());
+            // The form is in the data, and the file sets how long a chain of indirect forms is:
+            // follow it in a loop (each hop was a recursion), and only so far.
+            uint32_t f = kFormIndirect;
+            for (int hop = 0; hop < kMaxIndirectHops && f == kFormIndirect && c.Ok(); ++hop)
+                f = static_cast<uint32_t>(c.Uleb());
+            if (f == kFormIndirect || !c.Ok()) {
+                c.Invalidate();
+                return v;
+            }
             return ReadForm(c, f, addrSize, 0, debugStr, debugLineStr);
         }
         default:
@@ -205,47 +221,81 @@ void ParseRnglist(std::span<const uint8_t> rnglists, uint64_t off, uint32_t cuBa
     }
 }
 
-bool FindElfSections(std::span<const uint8_t> data,
-                     std::unordered_map<std::string, std::span<const uint8_t>>& out)
+bool ReadElfSections(std::span<const uint8_t> data, std::vector<ElfSection>& out, bool anyByteOrder)
 {
     out.clear();
     if (data.size() < 52 || std::memcmp(data.data(), kElfMag, 4) != 0)
         return false;
-    if (data[kEiClass] != kElfClass32 || data[kEiData] != kElfData2Msb)
+    if (data[kEiClass] != kElfClass32)
+        return false;
+    const bool be = data[kEiData] == kElfData2Msb;
+    if (!be && !(anyByteOrder && data[kEiData] == kElfData2Lsb))
         return false;
 
-    auto beU16 = [&](size_t o) { return static_cast<uint16_t>((data[o] << 8) | data[o + 1]); };
-    auto beU32 = [&](size_t o) {
-        return (static_cast<uint32_t>(data[o]) << 24) | (static_cast<uint32_t>(data[o + 1]) << 16) |
-               (static_cast<uint32_t>(data[o + 2]) << 8) | static_cast<uint32_t>(data[o + 3]);
+    // Every offset below is inside the header (52 bytes) or the section header table, which is
+    // checked to fit before it is read.
+    auto u16 = [&](size_t o) {
+        return be ? static_cast<uint16_t>((data[o] << 8) | data[o + 1])
+                  : static_cast<uint16_t>((data[o + 1] << 8) | data[o]);
+    };
+    auto u32 = [&](size_t o) {
+        return be ? (static_cast<uint32_t>(data[o]) << 24) |
+                        (static_cast<uint32_t>(data[o + 1]) << 16) |
+                        (static_cast<uint32_t>(data[o + 2]) << 8) |
+                        static_cast<uint32_t>(data[o + 3])
+                  : (static_cast<uint32_t>(data[o + 3]) << 24) |
+                        (static_cast<uint32_t>(data[o + 2]) << 16) |
+                        (static_cast<uint32_t>(data[o + 1]) << 8) | static_cast<uint32_t>(data[o]);
     };
 
-    const uint32_t shoff = beU32(0x20);
-    const uint16_t shentsize = beU16(0x2e);
-    const uint16_t shnum = beU16(0x30);
-    const uint16_t shstrndx = beU16(0x32);
-    if (shentsize < kShdrSize || shnum == 0 || shstrndx >= shnum)
+    const uint32_t shoff = u32(0x20);
+    const uint16_t shentsize = u16(0x2e);
+    const uint16_t shnum = u16(0x30);
+    const uint16_t shstrndx = u16(0x32);
+    if (shentsize < kShdrSize || shnum == 0)
         return false;
+    // Subtraction form: shoff + the table's size can pass a sum check by wrapping.
     if (shoff == 0 || shoff > data.size() ||
         static_cast<uint64_t>(shnum) * shentsize > data.size() - shoff)
         return false;
 
-    const size_t shstrSh = shoff + static_cast<size_t>(shstrndx) * shentsize;
-    const size_t shstrOff = beU32(shstrSh + kShOffset);
-    const size_t shstrSize = beU32(shstrSh + kShSize);
-    if (shstrOff > data.size() || shstrSize > data.size() - shstrOff)
-        return false;
-
+    out.resize(shnum);
+    std::vector<uint32_t> nameOffsets(shnum);
     for (uint16_t i = 0; i < shnum; ++i) {
         const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        uint32_t nameOff = beU32(sh + kShName);
-        std::string name = (nameOff < shstrSize) ? StrAt(data.subspan(shstrOff, shstrSize), nameOff)
-                                                 : std::string();
-        const size_t off = beU32(sh + kShOffset);
-        const size_t sz = beU32(sh + kShSize);
-        if (name.empty() || off > data.size() || sz > data.size() - off)
-            continue;
-        out.emplace(std::move(name), data.subspan(off, sz));
+        ElfSection& s = out[i];
+        nameOffsets[i] = u32(sh + kShName);
+        s.type = u32(sh + kShType);
+        s.flags = u32(sh + kShFlags);
+        s.address = u32(sh + kShAddr);
+        s.offset = u32(sh + kShOffset);
+        s.size = u32(sh + kShSize);
+        s.link = u32(sh + kShLink);
+        s.entsize = u32(sh + kShEntsize);
+        s.inFile = s.offset <= data.size() && s.size <= data.size() - s.offset;
+        if (s.inFile)
+            s.bytes = data.subspan(s.offset, s.size);
+    }
+    if (shstrndx < shnum && out[shstrndx].inFile) {
+        const std::span<const uint8_t> names = out[shstrndx].bytes;
+        for (uint16_t i = 0; i < shnum; ++i) {
+            if (nameOffsets[i] < names.size())
+                out[i].name = StrAt(names, nameOffsets[i]);
+        }
+    }
+    return true;
+}
+
+bool FindElfSections(std::span<const uint8_t> data,
+                     std::unordered_map<std::string, std::span<const uint8_t>>& out)
+{
+    out.clear();
+    std::vector<ElfSection> sections;
+    if (!ReadElfSections(data, sections))
+        return false;
+    for (ElfSection& s : sections) {
+        if (!s.name.empty() && s.inFile)
+            out.emplace(std::move(s.name), s.bytes);
     }
     return true;
 }

@@ -12,6 +12,7 @@
 #include "../FontRoles.h"
 #include "../HyperlinkText.h"
 #include "../IconsFontAwesome6.h"
+#include "CoreLacksScope.h"
 #include "EmulatorView.h"
 #include "TurboSuppressedPlaceholder.h"
 
@@ -340,18 +341,13 @@ void DebuggerCPUView::DrawContent()
     // back to live the moment execution stops.
     bool paused = m_emulatorView && m_emulatorView->IsPaused();
     bool freeze = running && !paused;
+    bool lacking = false; // the core gives no CPU state: the panel greyed, the reason a tooltip
     if (running) {
         if (freeze && m_haveLastState) {
             state = m_lastState;
             stateValid = true;
         } else if (!m_emulatorView->GetCpuState(state)) {
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            const char* msg = "CPU State unavailable (core does not export it)";
-            ImVec2 textSize = ImGui::CalcTextSize(msg);
-            ImGui::SetCursorPos(
-                ImVec2((avail.x - textSize.x) * 0.5f, (avail.y - textSize.y) * 0.5f));
-            ImGui::TextDisabled("%s", msg);
-            return;
+            lacking = true;
         } else {
             stateValid = true;
             if (!freeze) {
@@ -374,7 +370,7 @@ void DebuggerCPUView::DrawContent()
             p.cpuModel = m_lastExt.cpuModel;
             p.fpuModel = m_lastExt.fpuModel;
         } else if (emu && !emu->HasCpuExtState()) {
-            p.extNote = "The loaded core predates 1.102.0 and doesn't export these registers";
+            p.extNote = "The loaded core doesn't give these registers";
         } else {
             p.extNote = "Registers unavailable";
         }
@@ -387,6 +383,7 @@ void DebuggerCPUView::DrawContent()
         ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), ICON_FA_PLAY " Running...");
         ImGui::Separator();
     }
+    CoreLacksScope lacks(lacking, "The loaded core doesn't give the CPU's registers");
     ImGui::BeginDisabled(freeze);
     p.d = state.d;
     p.a = state.a;

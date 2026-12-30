@@ -14,6 +14,11 @@ namespace adm::ui {
 struct RasterSettings
 {
     bool enabled = false;
+    // ENGINE9000's Copper visualiser: the beam view's layout (the picture inset in the whole
+    // beam, blanking included) with the Copper layer alone, opaque, and a legend beside or under
+    // it. One or the other with `enabled` (they share the raster); `enabled` wins if both are set.
+    // Not saved, like the other picture overlays (Geometry, Sprite BBoxes).
+    bool copperOverlay = false;
     bool showCopper = true;
     bool showWaitSpans = false; // dense: a WAIT can span most of a line
     bool showCopperWanted = true;

@@ -169,7 +169,10 @@ Machine::Machine(std::filesystem::path stateDirectory)
         m_breakpoints.OnDebugBreak();
         m_registry->Notify([](auto& l) { l.OnDebugBreak(); });
     };
-    m_emulator->SetOnFrameComplete([registry](uint64_t frame) {
+    m_emulator->SetOnFrameComplete([this, registry](uint64_t frame) {
+        // A new core image's first frame has built its machine: the breakpoints go back in now,
+        // not at the next host frame, a catch-up batch later.
+        m_breakpoints.RearmOnNewCoreImage();
         registry->Notify([frame](auto& l) { l.OnFrameComplete(frame); });
     });
     m_catches.Bind([this]() { return m_emulator.get(); }, &m_breakpoints);
@@ -227,7 +230,7 @@ bool Machine::EnsureCoreLoaded(std::string& outError)
         return false;
     }
     if (!m_emulator->LoadCore(corePath)) {
-        outError = "failed to load the bundled PuAE core";
+        outError = "failed to load the bundled core";
         Logger::Error("Emulator: {}", outError);
         return false;
     }
@@ -307,6 +310,10 @@ bool Machine::Reset()
 // addresses mean nothing on the new machine, so the task catches wait for AddTask again.
 void Machine::NotifyNewMachine()
 {
+    const uint64_t image = m_emulator->GetCoreImageGeneration();
+    m_lastNewMachine.coreImageGeneration = image;
+    m_lastNewMachine.coreImageReplaced = image != m_notifiedCoreImage;
+    m_notifiedCoreImage = image;
     m_breakpoints.NotifyEmulatorReset();
     m_dosBreakpoints.Clear();
     m_catches.OnEmulatorReset();
@@ -316,6 +323,10 @@ void Machine::NotifyNewMachine()
 void Machine::BeginHostFrame()
 {
     m_run.BeginHostFrame();
+    // The emulator rebuilt the machine by itself (a restart inside it, not a Boot or Reset of
+    // ours): a new machine all the same, and the same hook tells everyone.
+    if (m_emulator->IsGameLoaded() && m_emulator->GetCoreImageGeneration() != m_notifiedCoreImage)
+        NotifyNewMachine();
     m_breakpoints.Tick();
 }
 

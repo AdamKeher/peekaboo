@@ -70,6 +70,15 @@ struct BlitRecord
     bool HasChannelWords() const { return Channel(0) || Channel(1) || Channel(2) || Channel(3); }
 };
 
+// Bytes from the start of one row of a blit channel to the start of the next: the row's words
+// plus the channel's modulo, a signed word with bit 0 ignored ($FFB0 steps back 80 bytes).
+// Unsigned so that it adds onto a pointer with the usual 32-bit wrap.
+inline uint32_t BlitRowStep(uint16_t wordsPerRow, uint16_t modulo)
+{
+    return static_cast<uint32_t>(static_cast<int32_t>(wordsPerRow) * 2 +
+                                 static_cast<int16_t>(modulo & 0xFFFE));
+}
+
 class BlitProfiler
 {
 public:

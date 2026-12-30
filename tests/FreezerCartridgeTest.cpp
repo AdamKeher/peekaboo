@@ -14,11 +14,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 // An Action Replay 2/3 board: its ROM at $400000 (256 KB for an AR3), its RAM after it at
@@ -40,6 +40,8 @@ std::unique_ptr<adm::AmigaEmulator> BootA500WithCartridge(const std::string& car
     emulator->SetUserVariable("puae_cartridge", cartridge);
     if (!emulator->LoadCore(corePath.string()) || !emulator->StartEmpty())
         return nullptr;
+    emulator->StepOneFrame(
+        false); // the core builds the machine at its first frame: the board is mapped there
     return emulator;
 }
 
@@ -67,31 +69,14 @@ TEST(FreezerCartridge, TheShippedRomIsFound)
     EXPECT_EQ(std::filesystem::file_size(rom), 262144u) << rom;
 }
 
-TEST(FreezerCartridge, TheCoreIsHandedTheShippedRomAsAFile)
+// The setting reads back as chosen: set_core_option and the dialog report "ar5". (Phase 5 F5:
+// the two tests of PuAE's answers, "ar5" handed over as "file", went with its GET_VARIABLE
+// path; the machine's .uae lines name the ROM, and the next test boots it.)
+TEST(FreezerCartridge, TheSettingReadsBackAsChosen)
 {
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     emulator->SetUserVariable("puae_cartridge", "ar5");
-    // A ROM chosen earlier for "ROM image file" stays in the settings; "ar5" does not use it.
-    emulator->SetUserVariable("puae_cartridge_file", "C:/roms/some-other-cartridge.rom");
-
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge"), "file");
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge_file"),
-              adm::AmigaEmulator::BuiltinCartridgeRomPath());
-    // The setting reads back as chosen: set_core_option and the dialog report "ar5".
     EXPECT_EQ(emulator->ResolveCoreVariable("puae_cartridge"), "ar5");
-}
-
-TEST(FreezerCartridge, OtherChoicesReachTheCoreUnchanged)
-{
-    auto emulator = std::make_unique<adm::AmigaEmulator>();
-    emulator->SetUserVariable("puae_cartridge", "file");
-    emulator->SetUserVariable("puae_cartridge_file", "C:/roms/ar3.rom");
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge"), "file");
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge_file"), "C:/roms/ar3.rom");
-
-    emulator->SetUserVariable("puae_cartridge", "hrtmon");
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge"), "hrtmon");
-    EXPECT_EQ(emulator->AnswerCoreVariable("puae_cartridge_file"), "C:/roms/ar3.rom");
 }
 
 // The whole way: the board is mapped from the shipped ROM, is named for what it is, and its
@@ -100,7 +85,7 @@ TEST(FreezerCartridge, AnA500StartedWithActionReplay5FreezesIntoIt)
 {
     auto emulator = BootA500WithCartridge("ar5");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!emulator->HasCartridgeButton())
         GTEST_SKIP() << "core is older than 1.124.0";
 
@@ -128,7 +113,7 @@ TEST(FreezerCartridge, TheNameIsTheBoardThatWasPluggedInAtPowerOn)
 {
     auto emulator = BootA500WithCartridge("hrtmon");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!emulator->HasCartridgeButton())
         GTEST_SKIP() << "core is older than 1.124.0";
 

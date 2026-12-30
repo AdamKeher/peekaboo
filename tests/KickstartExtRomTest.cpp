@@ -15,11 +15,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 std::unique_ptr<adm::AmigaEmulator> BootCd32(const std::string& extendedRom)
@@ -38,6 +38,7 @@ std::unique_ptr<adm::AmigaEmulator> BootCd32(const std::string& extendedRom)
         emulator->SetUserVariable("puae_kickstart_ext", extendedRom);
     if (!emulator->LoadCore(corePath.string()) || !emulator->StartEmpty())
         return nullptr;
+    emulator->StepOneFrame(false); // the core builds the machine at its first frame
     return emulator;
 }
 
@@ -58,7 +59,7 @@ TEST(KickstartExtRom, AutoLeavesTheModelPresetsOwnExtendedRom)
 
     auto emulator = BootCd32("auto");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     EXPECT_TRUE(HasExtendedRomBank(*emulator))
         << "a CD32 on 'auto' should still get the preset's extended ROM";
 }
@@ -86,7 +87,7 @@ TEST(KickstartExtRom, AnAbsolutePathOutsideTheSystemDirectoryIsUsedAsGiven)
 
     auto emulator = BootCd32(elsewhere.string());
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     EXPECT_TRUE(HasExtendedRomBank(*emulator))
         << "the machine should have taken the extended ROM at " << elsewhere.string();
 
@@ -104,7 +105,7 @@ TEST(KickstartExtRom, AnUnresolvablePathDoesNotKillTheMachine)
 
     auto emulator = BootCd32((systemDirectory / "no-such-extended-rom.ext").string());
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     for (int i = 0; i < 20; ++i)
         emulator->StepOneFrame(false);
     EXPECT_TRUE(emulator->IsGameLoaded());

@@ -1140,8 +1140,8 @@ uint16_t BitplanesView::PreviewColor(int index) const
 void BitplanesView::DecodeRow(uint32_t rowAddr, int bytesPerRow, uint8_t* pixelRow,
                               const std::vector<adm::AmigaEmulator::MemoryRegion>& regions) const
 {
-    if (m_chipRamHostPtr && rowAddr >= m_chipRamAmigaBase &&
-        (rowAddr + (uint32_t)bytesPerRow) <= (m_chipRamAmigaBase + m_chipRamSize)) {
+    if (m_chipRamHostPtr && core::RowInRam(rowAddr, static_cast<uint32_t>(bytesPerRow),
+                                           m_chipRamAmigaBase, m_chipRamSize)) {
         const uint8_t* src = m_chipRamHostPtr + (rowAddr - m_chipRamAmigaBase);
         for (int b = 0; b < bytesPerRow; b++) {
             uint8_t byte = src[b];

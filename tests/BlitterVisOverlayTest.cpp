@@ -2,7 +2,7 @@
 // (src/core/BlitVisRaster.h).
 //
 // The core hands us spans that are already in native output coordinates (see
-// patches/adm_blitvis.c and AdmBlitVisTest.cpp), so there is no coordinate mapping to verify
+// the fork's od-peekaboo/blitvis.cpp and BlitVisParityTest.cpp), so no coordinate mapping to verify
 // here. What is left is the painting itself: clipping, per-blit colouring, the isolation
 // dimming used when a blit is selected, and the decay that keeps a one-shot blit visible for
 // more than a single frame.
@@ -340,11 +340,10 @@ TEST(BlitterVisOverlayDecay, ASingleFrameDecayClearsImmediately)
 
 // ---- painted-id collection ----------------------------------------------------------------
 //
-// The overlay's answer to "which blits could I NOT show". A blit in the frame whose id is absent
-// from this list was never fetched for display, so the caller falls back to a geometry box for
-// it (see Application::DrawBlitOverlay). Getting this wrong in either direction is visible:
-// a false positive loses the box and the blit disappears from the overlay entirely, a false
-// negative double-draws a box over a fill that is already showing it.
+// The overlay's answer to "which blits did the display show this frame". A blit in the frame
+// whose id is absent from this list was never fetched for display this frame. It feeds the
+// Display window's counts and the Frame Scrubber's on-screen strip, so getting it wrong in
+// either direction misreports a blit as shown or as off screen.
 
 TEST(BlitterVisOverlayPaintedIds, IsEmptyForNoSpans)
 {

@@ -1,6 +1,7 @@
 #include "OnboardingView.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 
@@ -35,8 +36,28 @@ bool IsWritable(const fs::path& file)
     return !ec && (perms & fs::perms::owner_write) != fs::perms::none;
 }
 
-constexpr const char* kPageNames[] = {"Welcome",   "System files", "Machine",
-                                      "Workbench", "Controls",     "Done"};
+constexpr const char* kPageNames[] = {"Welcome",  "System files", "Machine", "Workbench",
+                                      "Controls", "Workspace",    "Done"};
+
+// What the workspaces Peekaboo comes with are for
+struct WorkspaceAbout
+{
+    const char* name;
+    const char* about;
+};
+constexpr WorkspaceAbout kWorkspaceAbouts[] = {
+    {"Tosec", "Finding software and running it: the TOSEC Browser beside the emulator"},
+    {"Big Screen", "Playing and watching: the emulator across most of the window"},
+    {"Disk", "Looking inside a disk: its files, its blocks and maps of what is where"},
+    {"Debugger", "Taking a program apart: CPU, disassembly, memory, Copper and Blitter"},
+    {"Graphics", "Seeing how a picture is made: bitplanes, sprites and DMA, frame by frame"},
+};
+
+#ifdef __APPLE__
+constexpr const char* kModKey = "Cmd";
+#else
+constexpr const char* kModKey = "Ctrl";
+#endif
 
 } // namespace
 
@@ -80,6 +101,19 @@ void OnboardingView::Open()
     // A pick from an earlier run is not this one's: the machine page starts from the one in use
     m_model.clear();
     m_applied = m_emulatorView ? m_emulatorView->GetCurrentModelId() : std::string();
+    // A first run has a workspace on screen that nobody picked, so none is: the user has to. Run
+    // again later, the wizard keeps the one in use.
+    m_skipping = false;
+    m_workspaceLoaded = false;
+    m_workspace.clear();
+    RefreshWorkspaces();
+    if (m_userPrefs && m_userPrefs->Get().onboardingDone && m_currentWorkspace) {
+        const std::string current = m_currentWorkspace();
+        for (const auto& row : m_workspaces) {
+            if (row.name == current)
+                m_workspace = current;
+        }
+    }
 }
 
 void OnboardingView::EnterPage(int page)
@@ -87,6 +121,9 @@ void OnboardingView::EnterPage(int page)
     // Moving on from the machine page puts the machine picked on the emulator
     if (m_page == Machines && page > m_page)
         ApplyMachine();
+    if (m_page == Workspaces && page > m_page)
+        ApplyWorkspace();
+    m_skipping = false;
     m_page = std::clamp(page, 0, PageCount - 1);
     if (m_page == Files && !m_finder.HasScanned() && !m_finder.IsScanning())
         m_finder.Scan();
@@ -148,6 +185,34 @@ void OnboardingView::ApplyMachine()
     }
 }
 
+void OnboardingView::RefreshWorkspaces()
+{
+    m_workspaces.clear();
+    if (!m_workspaceNames)
+        return;
+    for (const auto& name : m_workspaceNames()) {
+        WorkspaceRow row{name, "", {}};
+        for (const auto& known : kWorkspaceAbouts) {
+            if (name == known.name)
+                row.about = known.about;
+        }
+        if (m_workspacePicture)
+            row.picture = m_workspacePicture(name);
+        m_workspaces.push_back(std::move(row));
+    }
+}
+
+void OnboardingView::ApplyWorkspace()
+{
+    // The one on screen stays as it is: loading it again would undo what the user has moved
+    if (m_workspace.empty() || !m_onChooseWorkspace ||
+        (m_currentWorkspace && m_currentWorkspace() == m_workspace))
+        return;
+    m_onChooseWorkspace(m_workspace);
+    m_workspaceLoaded = true;
+    core::Logger::Info("Setup wizard: workspace {}", m_workspace);
+}
+
 void OnboardingView::UseAsDh0(const fs::path& hardfile)
 {
     if (!m_emulatorView)
@@ -167,9 +232,22 @@ void OnboardingView::UseAsDh0(const fs::path& hardfile)
     core::Logger::Info("Setup wizard: DH0 is {}{}", m_dh0, dh0.readOnly ? " (read-only)" : "");
 }
 
+void OnboardingView::Skip()
+{
+    if (!MustPickWorkspace()) {
+        Finish();
+        return;
+    }
+    if (m_page != Workspaces) {
+        EnterPage(Workspaces);
+        m_skipping = true;
+    }
+}
+
 void OnboardingView::Finish()
 {
     ApplyMachine();
+    ApplyWorkspace();
     m_isOpen = false;
     if (m_userPrefs)
         m_userPrefs->SetOnboardingDone(true);
@@ -192,11 +270,20 @@ void OnboardingView::Draw()
             return;
         ImGui::OpenPopup(kId);
     }
+    // Closing, a popup gives the focus back to the window that had it. With another workspace
+    // loaded since, that one is gone, and ImGui would focus the newest window instead and bring
+    // its tab to the front, whichever tab the workspace saved.
+    if (m_workspaceLoaded) {
+        for (ImGuiPopupData& popup : ImGui::GetCurrentContext()->OpenPopupStack)
+            popup.RestoreNavWindow = nullptr;
+    }
     ImGui::SetNextWindowSize(ImVec2(Em(800), Em(560)), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
                             ImVec2(0.5f, 0.5f));
+    // The workspace page of a first run has one way out: a workspace
+    const bool held = m_page == Workspaces && MustPickWorkspace();
     bool open = true;
-    if (ImGui::BeginPopupModal(kId, &open,
+    if (ImGui::BeginPopupModal(kId, held ? nullptr : &open,
                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         DrawSteps();
         ImGui::Separator();
@@ -221,6 +308,9 @@ void OnboardingView::Draw()
                 case Controls:
                     DrawControls();
                     break;
+                case Workspaces:
+                    DrawWorkspaces();
+                    break;
                 default:
                     DrawDone();
                     break;
@@ -230,8 +320,12 @@ void OnboardingView::Draw()
         ImGui::EndChild();
 
         ImGui::Separator();
-        if (m_page != Done && ImGui::Button("Skip setup"))
-            Finish();
+        if (m_page != Done) {
+            ImGui::BeginDisabled(held);
+            if (ImGui::Button("Skip setup"))
+                Skip();
+            ImGui::EndDisabled();
+        }
         const float navW = Em(90);
         ImGui::SameLine();
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - navW * 2 - ImGui::GetStyle().ItemSpacing.x -
@@ -241,18 +335,20 @@ void OnboardingView::Draw()
             EnterPage(m_page - 1);
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (m_page == Done) {
+        ImGui::BeginDisabled(m_page == Workspaces && MustPickWorkspace());
+        if (m_page == Done || m_skipping) {
             if (ImGui::Button("Finish", ImVec2(navW, 0)))
                 Finish();
         } else if (ImGui::Button("Next", ImVec2(navW, 0))) {
             EnterPage(m_page + 1);
         }
+        ImGui::EndDisabled();
         if (!m_isOpen) // finished by a button this frame
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     if (!open && m_isOpen)
-        Finish(); // closed: done, as Skip is
+        Skip(); // closed: the same as Skip setup
 }
 
 void OnboardingView::DrawSteps()
@@ -284,10 +380,9 @@ void OnboardingView::DrawWelcome()
         "because they are still sold. Bring your own: Amiga Forever, AmigaOS 3.2, or ROMs and "
         "disks read from your own Amiga.");
     ImGui::Spacing();
-    ImGui::TextUnformatted("The next pages find them on this computer, set up a machine and show "
-                           "the controls. Anything chosen here can be changed later in Emulator > "
-                           "Preferences > System Files, and this wizard runs again from Help > "
-                           "Setup Wizard.");
+    ImGui::TextUnformatted("The next pages find them on this computer, set up a machine, show the "
+                           "controls and lay out Peekaboo's windows. Anything chosen here can be "
+                           "changed later, and this wizard runs again from Help > Setup Wizard.");
 }
 
 void OnboardingView::DrawFiles()
@@ -486,6 +581,77 @@ void OnboardingView::DrawControls()
     ImGui::TextUnformatted("File > Open an ADF, or drop one on the window, then run it.");
 }
 
+void OnboardingView::DrawWorkspaces()
+{
+    ImGui::TextUnformatted(
+        "A workspace is an arrangement of Peekaboo's windows: which are open, and where. Each of "
+        "these suits a different job. Pick the one to start in.");
+    ImGui::Spacing();
+
+    const WorkspaceRow* shown = nullptr; // the row under the mouse, else the one picked
+    ImGui::BeginDisabled(m_workspaces.empty());
+    if (ImGui::BeginTable("##workspaces", 2,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Workspace", ImGuiTableColumnFlags_WidthFixed, Em(110));
+        ImGui::TableSetupColumn("Good for", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for (const auto& row : m_workspaces) {
+            ImGui::PushID(row.name.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(row.name.c_str(), row.name == m_workspace,
+                                  ImGuiSelectableFlags_SpanAllColumns))
+                m_workspace = row.name;
+            if (ImGui::IsItemHovered() || (!shown && row.name == m_workspace))
+                shown = &row;
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(row.about.empty() ? "One you saved" : row.about.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+
+    // The picture, with how to change workspace beside it
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float pictureW = avail.x * 0.62f;
+    if (ImGui::BeginChild("##picture", ImVec2(pictureW, 0))) {
+        const ImVec2 room = ImGui::GetContentRegionAvail();
+        if (shown && !shown->picture.frames.empty()) {
+            DrawWorkspacePicture(shown->picture, room);
+        } else {
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            WorkspacePicture blank;
+            DrawWorkspacePicture(blank, room);
+            const char* hint = m_workspaces.empty() ? "No workspaces are saved yet"
+                               : shown              ? "No picture of this one"
+                                                    : "Point at a workspace to see its windows";
+            const ImVec2 text = ImGui::CalcTextSize(hint);
+            const ImVec2 box = ImGui::GetItemRectSize();
+            ImGui::SetCursorScreenPos(
+                ImVec2(at.x + (box.x - text.x) * 0.5f, at.y + (box.y - text.y) * 0.5f));
+            ImGui::TextDisabled("%s", hint);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    if (ImGui::BeginChild("##changing", ImVec2(0, 0))) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted("Changing it later");
+        ImGui::Bullet();
+        ImGui::TextUnformatted("View > Workspaces lists them. Click one to switch to it.");
+        ImGui::Bullet();
+        ImGui::Text("Or hold %s and tap W to step through them.", kModKey);
+        ImGui::Bullet();
+        ImGui::TextUnformatted("Move, dock and close windows as you like. View > Workspaces > "
+                               "Save Current As... keeps the result as a workspace of your own.");
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::EndChild();
+}
+
 void OnboardingView::DrawDone()
 {
     const auto dir = RomDirectory();
@@ -514,6 +680,7 @@ void OnboardingView::DrawDone()
                                                     core::HostMountDevice::DH0)
                               : nullptr;
         row("DH0", dh0 && dh0->enabled ? Utf8(dh0->HostPath()) : std::string("none"));
+        row("Workspace", m_workspace.empty() ? std::string("none") : m_workspace);
         ImGui::EndTable();
     }
     ImGui::Spacing();

@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <thread>
 
 #ifdef _WIN32
 #include <process.h>
@@ -314,7 +316,8 @@ std::string SanitizeUtf8(std::string_view text)
     return out;
 }
 
-RipToolInfo LocateRipTool(RipToolKind kind, const std::string& overridePath, const fs::path& exeDir)
+RipToolInfo LocateRipTool(RipToolKind kind, const std::string& overridePath, const fs::path& exeDir,
+                          const std::function<bool()>& stop, std::chrono::milliseconds timeout)
 {
     RipToolInfo info;
     info.kind = kind;
@@ -353,12 +356,61 @@ RipToolInfo LocateRipTool(RipToolKind kind, const std::string& overridePath, con
         return info;
     }
 
+    if (stop && stop()) {
+        info.problem = "the look for it was cancelled";
+        return info;
+    }
+    // Ended when it has not answered in time or `stop` says so (APP-14): nothing else can end it,
+    // and every later job, and the service's destructor, would wait on it
     Subprocess child;
+    struct Watchdog
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool finished = false;
+        bool timedOut = false;
+        bool stopped = false;
+        std::thread thread;
+
+        void Finish()
+        {
+            {
+                std::lock_guard lock(mutex);
+                finished = true;
+            }
+            cv.notify_all();
+            if (thread.joinable())
+                thread.join();
+        }
+        ~Watchdog() { Finish(); }
+    } watch;
+    watch.thread = std::thread([&] {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock lock(watch.mutex);
+        while (!watch.finished) {
+            watch.timedOut = watch.timedOut || std::chrono::steady_clock::now() >= deadline;
+            watch.stopped = watch.stopped || (stop && stop());
+            // Again each round: a cancel that comes before Run has started the child is lost
+            if (watch.timedOut || watch.stopped)
+                child.Cancel();
+            watch.cv.wait_for(lock, std::chrono::milliseconds(50));
+        }
+    });
     std::string output;
     const int rc = child.Run({info.path, "--version"}, [&](const std::string& line) {
         if (output.empty())
             output = line;
     });
+    watch.Finish();
+    if (watch.stopped) {
+        info.problem = "the look for it was cancelled";
+        return info;
+    }
+    if (watch.timedOut && rc != 0) { // 0: it answered just as the time ran out
+        info.problem = info.path + " did not answer --version within " +
+                       std::to_string((timeout.count() + 999) / 1000) + " s";
+        return info;
+    }
     if (rc != 0) {
         info.problem = rc < 0 ? "could not start " + info.path
                               : info.path + " --version failed (exit " + std::to_string(rc) + ")";

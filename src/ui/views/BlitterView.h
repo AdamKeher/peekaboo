@@ -9,6 +9,7 @@
 
 #include "../../core/BlitProfiler.h"
 #include "../BlitDestPreview.h"
+#include "../ShownWindow.h"
 
 namespace adm::ui {
 
@@ -25,6 +26,8 @@ public:
     }
     void Close() { m_isOpen = false; }
     bool IsOpen() const { return m_isOpen; }
+    // On screen: open, and not a tab behind another or collapsed (ShownWindow).
+    bool IsShown() const { return m_isOpen && m_window.IsShown(); }
     bool* GetOpenStatePtr() { return &m_isOpen; }
 
     void Draw();
@@ -77,6 +80,7 @@ private:
     adm::core::BlitProfiler* m_profiler = nullptr;
 
     bool m_isOpen = false;
+    ShownWindow m_window;
     bool m_noFocusOnAppearing = false;
 
     // Selection state

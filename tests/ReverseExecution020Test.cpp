@@ -8,23 +8,21 @@
 #include <string>
 #include <vector>
 
-// next-ten #1 (core 1.129.0, patch 1660): reverse execution on a 68020 or later.
-//
-// Reverse execution is a frame-start state restored and replayed to an instruction count. Before
-// 1660 only the two 68000 CPU loops took that state at an instruction boundary and counted, so on
-// any 68020+ machine frame history fell back to a mid-field serialize and reverse execution was
-// refused. Each case below picks one of the other CPU loops m68k_go can choose (the preset's CPU
-// plus the compatibility and MMU options decide which) and checks the one thing reverse execution
-// rests on: run to a position P, go back to an earlier frame-start state, replay to P, and the
-// machine is the same - registers, PC and every byte of RAM.
+// Reverse execution on each CPU loop m68k_go can choose (the preset's CPU plus the
+// compatibility and MMU options decide which). Reverse execution is a frame-start state
+// restored and replayed to an instruction count: run to a position P, go back to the state,
+// replay to P, and the machine is the same - registers, PC and every byte of RAM. The WinUAE core
+// counts on the cycle-exact 68000 and the A1200's cycle-exact 68020 (core-api.md F51, phase 5's
+// B1) and refuses the rest, which the host reports as unsupported; the compatible 68000 since
+// its replays were found to part (F69).
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 struct LoopCase
@@ -33,6 +31,7 @@ struct LoopCase
     adm::AmigaModel model;
     const char* compatibility; // puae_cpu_compatibility
     const char* mmu;           // puae_mmu_model ("auto" = the preset's)
+    bool reversible;           // the core counts instructions in it
 };
 
 std::unique_ptr<adm::AmigaEmulator> Boot(const LoopCase& c)
@@ -114,108 +113,89 @@ class ReverseExecution020 : public ::testing::TestWithParam<LoopCase>
 {
 };
 
-TEST_P(ReverseExecution020, ReplayFromAFrameStartLandsOnTheSameMachine)
+void ReplayCase(const LoopCase& c, int framesBefore, int framesOn, uint64_t ahead)
 {
-    const LoopCase& c = GetParam();
     auto emulator = Boot(c);
     if (!emulator)
-        GTEST_SKIP() << "PuAE core or Kickstart ROM not available";
-    if (!emulator->HasReverse())
-        GTEST_SKIP() << "core predates reverse execution";
-    ASSERT_TRUE(emulator->IsReverseSupported()) << c.name << ": the core still refuses this CPU";
-
+        GTEST_SKIP() << "The core or Kickstart ROM is not available";
+    ASSERT_TRUE(emulator->HasReverse());
     emulator->SetStateCaptureEnabled(true);
     // Into Kickstart's boot: plenty of instructions, interrupts and chip RAM writes a frame.
-    for (int i = 0; i < 120; ++i)
+    for (int i = 0; i < framesBefore; ++i)
         emulator->StepOneFrame(false);
+    if (!c.reversible) {
+        EXPECT_FALSE(emulator->IsReverseSupported()) << c.name << " counts now: update the table";
+        EXPECT_EQ(emulator->GetReversePosition(), 0u);
+        return;
+    }
+    ASSERT_TRUE(emulator->IsReverseSupported()) << c.name << ": the core refuses this CPU";
 
-    // A frame-start state, taken at an instruction boundary in this loop.
     std::vector<uint8_t> start;
     ASSERT_TRUE(emulator->SaveStateForRestoreInto(start));
     uint64_t startPos = 0;
     ASSERT_TRUE(emulator->GetFrameStartPosition(startPos))
         << c.name << ": no frame-start state, so the capture never ran in this loop";
-    const uint64_t endOfFrame = emulator->GetReversePosition();
-    ASSERT_GT(endOfFrame, startPos) << c.name << ": the loop does not count instructions";
+    // The capture loads to the frame end the machine stands at (F31): its position.
+    ASSERT_EQ(emulator->GetReversePosition(), startPos);
 
-    // The reference: run on past the end of this frame to a target in the next one.
-    const uint64_t target = endOfFrame + 1234;
+    // The reference: run on to a target past `framesOn` frame ends.
+    for (int i = 0; i < framesOn; ++i)
+        emulator->StepOneFrame(false);
+    const uint64_t target = emulator->GetReversePosition() + ahead;
     ASSERT_TRUE(RunToStop(*emulator, target, 4)) << c.name << ": the stop at a position never hit";
     EXPECT_EQ(emulator->GetReversePosition(), target);
     const Snapshot reference = Take(*emulator);
     uint32_t referenceRingPc = 0;
-    const bool haveRing = emulator->GetRecordedPc(target - 1, referenceRingPc);
+    ASSERT_TRUE(emulator->GetRecordedPc(target - 1, referenceRingPc));
 
-    // Back to the frame start and replay the whole way: a frame and a bit.
-    ASSERT_TRUE(emulator->LoadState(start));
-    emulator->SetReversePosition(startPos);
-    emulator->SetReverseQuiet(true);
-    ASSERT_TRUE(RunToStop(*emulator, target, 4))
-        << c.name << ": the replay never reached the target";
-    emulator->SetReverseQuiet(false);
-    EXPECT_EQ(emulator->GetReversePosition(), target);
-
-    if (haveRing) {
-        // The instruction before the target ran at the same PC both times.
+    // Back to the state and replay the whole way, twice.
+    Snapshot replays[2];
+    for (Snapshot& replay : replays) {
+        ASSERT_TRUE(emulator->LoadState(start));
+        emulator->SetReversePosition(startPos);
+        emulator->SetReverseQuiet(true);
+        ASSERT_TRUE(RunToStop(*emulator, target, framesOn + 4))
+            << c.name << ": the replay never reached the target";
+        emulator->SetReverseQuiet(false);
+        EXPECT_EQ(emulator->GetReversePosition(), target);
+        // The instruction before the target ran at the same PC each time.
         uint32_t replayRingPc = 0;
         ASSERT_TRUE(emulator->GetRecordedPc(target - 1, replayRingPc));
         EXPECT_EQ(referenceRingPc, replayRingPc);
+        replay = Take(*emulator);
     }
-    ExpectSame(reference, Take(*emulator));
+    {
+        SCOPED_TRACE("one replay against another");
+        ExpectSame(replays[0], replays[1]);
+    }
+    SCOPED_TRACE("a replay against the live run");
+    ExpectSame(reference, replays[0]);
+}
+
+TEST_P(ReverseExecution020, ReplayFromAFrameStartLandsOnTheSameMachine)
+{
+    ReplayCase(GetParam(), 120, 0, 1234);
 }
 
 // The same across several frame boundaries: the restored machine has to keep in step with history
 // through VBlank, the copper's restart and the CIA's TOD ticks, not just to the next one.
 TEST_P(ReverseExecution020, ReplayAcrossFramesLandsOnTheSameMachine)
 {
-    const LoopCase& c = GetParam();
-    // Known open: a 68040 cycle-exact replay
-    // drifts. The path stays the same, but a CIA timer read some 21,000 instructions in comes out
-    // different, at 21 of 26 frame counts from 140 to 165, on the boot ROM before core 1.134.9 as
-    // well as after; 150 matched by luck until the boot ROM moved. m68k_run_3p matches at all 26.
-    if (std::string(c.name) == "m68k_run_3ce")
-        GTEST_SKIP() << "known open: a 68040 CE replay across frames drifts (next-ten.md #1)";
-    auto emulator = Boot(c);
-    if (!emulator)
-        GTEST_SKIP() << "PuAE core or Kickstart ROM not available";
-    if (!emulator->HasReverse())
-        GTEST_SKIP() << "core predates reverse execution";
-
-    emulator->SetStateCaptureEnabled(true);
-    for (int i = 0; i < 150; ++i)
-        emulator->StepOneFrame(false);
-    std::vector<uint8_t> start;
-    ASSERT_TRUE(emulator->SaveStateForRestoreInto(start));
-    uint64_t startPos = 0;
-    ASSERT_TRUE(emulator->GetFrameStartPosition(startPos));
-
-    for (int i = 0; i < 3; ++i)
-        emulator->StepOneFrame(false);
-    const uint64_t target = emulator->GetReversePosition() + 777;
-    ASSERT_TRUE(RunToStop(*emulator, target, 2)) << c.name << ": the stop at a position never hit";
-    const Snapshot reference = Take(*emulator);
-
-    ASSERT_TRUE(emulator->LoadState(start));
-    emulator->SetReversePosition(startPos);
-    emulator->SetReverseQuiet(true);
-    ASSERT_TRUE(RunToStop(*emulator, target, 6))
-        << c.name << ": the replay never reached the target";
-    emulator->SetReverseQuiet(false);
-    EXPECT_EQ(emulator->GetReversePosition(), target);
-    ExpectSame(reference, Take(*emulator));
+    ReplayCase(GetParam(), 150, 3, 777);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     CpuLoops, ReverseExecution020,
-    ::testing::Values(LoopCase{"m68k_run_1_ce", adm::AmigaModel::A500, "exact", "auto"},
-                      LoopCase{"m68k_run_1", adm::AmigaModel::A500, "compatible", "auto"},
-                      LoopCase{"m68k_run_2ce", adm::AmigaModel::A1200, "exact", "auto"},
-                      LoopCase{"m68k_run_2p", adm::AmigaModel::A1200, "compatible", "auto"},
-                      LoopCase{"m68k_run_2_020", adm::AmigaModel::A1200, "normal", "auto"},
-                      LoopCase{"m68k_run_mmu030", adm::AmigaModel::A4030, "compatible", "full"},
-                      LoopCase{"m68k_run_mmu040", adm::AmigaModel::A4040, "compatible", "full"},
-                      LoopCase{"m68k_run_3ce", adm::AmigaModel::A4040, "exact", "none"},
-                      LoopCase{"m68k_run_3p", adm::AmigaModel::A4040, "compatible", "none"}),
+    ::testing::Values(
+        LoopCase{"m68k_run_1_ce", adm::AmigaModel::A500, "exact", "auto", true},
+        LoopCase{"m68k_run_1", adm::AmigaModel::A500, "compatible", "auto", false},
+        LoopCase{"m68k_run_2ce", adm::AmigaModel::A1200, "exact", "auto", true},
+        LoopCase{"m68k_run_2p", adm::AmigaModel::A1200, "compatible", "auto", false},
+        LoopCase{"m68k_run_2_020", adm::AmigaModel::A1200, "normal", "auto", false},
+        LoopCase{"m68k_run_mmu030", adm::AmigaModel::A4030, "compatible", "full", false},
+        LoopCase{"m68k_run_mmu040", adm::AmigaModel::A4040, "compatible", "full", false},
+        LoopCase{"m68k_run_3ce", adm::AmigaModel::A4040, "exact", "none", false},
+        LoopCase{"m68k_run_3p", adm::AmigaModel::A4040, "compatible", "none", false}),
     [](const ::testing::TestParamInfo<LoopCase>& info) { return std::string(info.param.name); });
 
 } // namespace

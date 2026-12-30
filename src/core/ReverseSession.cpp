@@ -1,4 +1,5 @@
 #include "ReverseSession.h"
+#include "CoreWords.h"
 
 #include "AmigaEmulator.h"
 #include "FrameTimeline.h"
@@ -27,12 +28,13 @@ bool ReverseSession::Available(std::string& why) const
         return false;
     }
     if (!emu->HasReverse()) {
-        why = "this core cannot run backwards (needs PuAE 1.117.0 or later)";
+        why = "this core cannot run backwards";
         return false;
     }
     if (!emu->IsReverseSupported()) {
-        why = "reverse execution is not available on this machine: a 68020 or later needs "
-              "PuAE 1.129.0 or later";
+        why = emu->ReverseRefusal();
+        if (why.empty())
+            why = "reverse execution is not available on this machine's CPU";
         return false;
     }
     uint64_t oldest = 0;

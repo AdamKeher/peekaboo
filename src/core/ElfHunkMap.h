@@ -67,7 +67,8 @@ public:
     [[nodiscard]] bool IsRelocated() const { return m_relocated; }
     [[nodiscard]] const std::vector<MappedSection>& Sections() const { return m_sections; }
 
-    /// `-s .text 0x21b48 -s .rodata 0x29000 ...` for GDB's add-symbol-file. Empty until relocated.
+    /// `-s .text 0x21b48 -s .rodata 0x29000 ...` for GDB's add-symbol-file. Empty until relocated;
+    /// names only the sections that are placed.
     [[nodiscard]] std::string AddSymbolFileArgs() const;
 
     /// A human-readable table, for `monitor sections` and the log.

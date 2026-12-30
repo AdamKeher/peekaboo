@@ -1,3 +1,5 @@
+#include "core/AmigaCustom.h"
+#include "core/PaulaState.h"
 #include "core/PaulaStateSnapshot.h"
 
 #include <gtest/gtest.h>
@@ -119,6 +121,95 @@ TEST(PaulaSnapshot, DefaultsToUnavailableWithAllVoicesAudible)
     EXPECT_FALSE(snap.traceAvailable);
     EXPECT_EQ(snap.channelMask, 0x0F);
     EXPECT_EQ(snap.channels.size(), 4u);
+}
+
+// --- the flags come from the live registers -----------------------------------------------
+//
+// INTREQ, INTENA and ADKCON are SET/CLR registers: the word last written says "set" or "clear"
+// by its bit 15. What is set now is INTREQR, INTENAR and ADKCONR.
+
+TEST(PaulaState, AnAcknowledgedRequestIsNotPending)
+{
+    // An AUD0 handler acks with move.w #$0080,$dff09c: the written word has bit 7 up, the
+    // request itself is clear.
+    adm::core::Custom regs{};
+    regs.intreq = 0x0080;
+    regs.intreqr = 0;
+    const auto snap = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    for (const auto& c : snap.channels)
+        EXPECT_FALSE(c.intPending) << "channel " << c.index;
+}
+
+TEST(PaulaState, ARequestPaulaRaisedIsPending)
+{
+    // Paula raises AUD1's request itself: nothing was written to INTREQ.
+    adm::core::Custom regs{};
+    regs.intreq = 0;
+    regs.intreqr = 0x0100;
+    const auto snap = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    EXPECT_FALSE(snap.channels[0].intPending);
+    EXPECT_TRUE(snap.channels[1].intPending);
+    EXPECT_FALSE(snap.channels[2].intPending);
+    EXPECT_FALSE(snap.channels[3].intPending);
+}
+
+TEST(PaulaState, ClearedInterruptsAreNotEnabled)
+{
+    // Startup code's move.w #$7fff,$dff09a disables every interrupt.
+    adm::core::Custom regs{};
+    regs.intena = 0x7FFF;
+    regs.intenar = 0;
+    const auto snap = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    for (const auto& c : snap.channels)
+        EXPECT_FALSE(c.intEnabled) << "channel " << c.index;
+
+    regs.intenar = 0x0200; // AUD2
+    const auto on = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    EXPECT_TRUE(on.channels[2].intEnabled);
+    EXPECT_FALSE(on.channels[0].intEnabled);
+}
+
+TEST(PaulaState, AClearedAdkconAttachesNothing)
+{
+    // Startup code's move.w #$7fff,$dff09e clears every modulation bit.
+    adm::core::Custom regs{};
+    regs.adkcon = 0x7FFF;
+    regs.adkconr = 0;
+    const auto snap = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    for (const auto& c : snap.channels) {
+        EXPECT_FALSE(c.attachVolume) << "channel " << c.index;
+        EXPECT_FALSE(c.attachPeriod) << "channel " << c.index;
+    }
+
+    regs.adkconr = 0x0001 | 0x0020; // USE0V1, USE1P2
+    const auto on = adm::core::PaulaStateFromCustom(regs, 0x0F);
+    EXPECT_TRUE(on.channels[0].attachVolume);
+    EXPECT_FALSE(on.channels[0].attachPeriod);
+    EXPECT_FALSE(on.channels[1].attachVolume);
+    EXPECT_TRUE(on.channels[1].attachPeriod);
+}
+
+TEST(PaulaState, ChannelFieldsComeFromTheRegisters)
+{
+    adm::core::Custom regs{};
+    regs.dmaconr = 0x0200 | 0x0004; // DMAEN, AUD2EN
+    regs.aud[2].ac_per = 428;
+    regs.aud[2].ac_vol = 0x7F; // Paula saturates at 64
+    regs.aud[2].ac_len = 1234;
+    const auto snap = adm::core::PaulaStateFromCustom(regs, 0x0B);
+    EXPECT_TRUE(snap.masterDmaOn);
+    EXPECT_EQ(snap.channelMask, 0x0B);
+    EXPECT_TRUE(snap.channels[2].dmaOn);
+    EXPECT_FALSE(snap.channels[1].dmaOn);
+    EXPECT_EQ(snap.channels[2].index, 2);
+    EXPECT_EQ(snap.channels[2].per, 428);
+    EXPECT_EQ(snap.channels[2].vol, 64);
+    EXPECT_EQ(snap.channels[2].len, 1234);
+    EXPECT_EQ(snap.channels[2].note, "C-2");
+    EXPECT_FALSE(snap.channels[2].audible); // bit 2 is off in the mask
+    EXPECT_TRUE(snap.channels[3].audible);
+    // A register snapshot alone says nothing of the machine: BuildPaulaState sets that.
+    EXPECT_FALSE(snap.available);
 }
 
 } // namespace

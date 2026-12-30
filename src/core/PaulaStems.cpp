@@ -72,9 +72,10 @@ bool WavWriter::Close()
     const uint64_t bytes = std::min<uint64_t>(m_samples * 2, 0xFFFFFFFFull - 36);
     m_out.seekp(0);
     Header(m_out, m_rate, m_channels, static_cast<uint32_t>(bytes));
-    const bool ok = static_cast<bool>(m_out);
+    // close() writes what is still buffered, the header included: its failure is a short or
+    // stale file (EMU-14).
     m_out.close();
-    return ok;
+    return !m_out.fail();
 }
 
 void PaulaVoiceRenderer::RunTo(double at, std::vector<int16_t>& out)
@@ -94,7 +95,7 @@ void PaulaVoiceRenderer::Add(int16_t sample, uint8_t volume, double at, std::vec
 }
 
 bool PaulaStemRecorder::Open(const std::filesystem::path& prefix, uint32_t rate,
-                             double samplesPerFrame, std::string& error)
+                             double samplesPerFrame, std::string& error, double colourClockHz)
 {
     m_paths.clear();
     for (int ch = 0; ch < 4; ++ch) {
@@ -109,6 +110,7 @@ bool PaulaStemRecorder::Open(const std::filesystem::path& prefix, uint32_t rate,
         m_paths.push_back(reinterpret_cast<const char*>(path.u8string().c_str()));
     }
     m_samplesPerFrame = samplesPerFrame > 0 ? samplesPerFrame : 882.0;
+    m_samplesPerClock = colourClockHz > 0 ? rate / colourClockHz : 0.0;
     m_base = 0.0;
     m_open = true;
     return true;
@@ -122,7 +124,19 @@ void PaulaStemRecorder::AddFrame(const std::array<std::vector<Event>, 4>& voices
     // Differences, not the counts themselves: the core's colour clock is 32 bits and wraps
     // every 20 minutes. A sample a little outside the frame is held to its edge.
     const auto length = static_cast<int32_t>(frameEnd - frameStart);
-    const double scale = length > 0 ? m_samplesPerFrame / length : 0.0;
+    // On the colour clock a frame is its own clocks' worth. One of none is the native core's
+    // first stop after power-on, a few lines into its first frame (whose start is the counter's
+    // 0): no sound yet, and the next frame's clocks count from 0. One that can't be a frame (a
+    // frame start the core didn't give) is a frame of the usual length.
+    double samples = m_samplesPerFrame;
+    if (m_samplesPerClock > 0 && length == 0) {
+        samples = 0.0;
+    } else if (m_samplesPerClock > 0 && length > 0) {
+        const double own = length * m_samplesPerClock;
+        if (own > m_samplesPerFrame / 2 && own < m_samplesPerFrame * 2)
+            samples = own;
+    }
+    const double scale = length > 0 ? samples / length : 0.0;
     for (size_t ch = 0; ch < 4; ++ch) {
         m_scratch.clear();
         for (const auto& e : voices[ch]) {
@@ -130,10 +144,10 @@ void PaulaStemRecorder::AddFrame(const std::array<std::vector<Event>, 4>& voices
                 std::clamp(static_cast<int32_t>(e.cycle - frameStart), 0, std::max(length, 0));
             m_voices[ch].Add(e.sample, e.volume, m_base + d * scale, m_scratch);
         }
-        m_voices[ch].RunTo(m_base + m_samplesPerFrame, m_scratch);
+        m_voices[ch].RunTo(m_base + samples, m_scratch);
         m_wav[ch].Write(m_scratch.data(), m_scratch.size());
     }
-    m_base += m_samplesPerFrame;
+    m_base += samples;
 }
 
 bool PaulaStemRecorder::Close()

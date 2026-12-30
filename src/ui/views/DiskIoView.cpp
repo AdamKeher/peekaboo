@@ -1,4 +1,5 @@
 #include "DiskIoView.h"
+#include "../../core/CoreWords.h"
 #include "../TableLayout.h"
 
 #include <fmt/format.h>
@@ -61,7 +62,6 @@ void DiskIoView::DrawStatsBar(const adm::core::DiskProfiler::Stats& stats)
 {
     if (stats.totalTransfers == 0) {
         ImGui::TextDisabled("No disk transfers recorded. Run the emulator and load something.");
-        ImGui::TextDisabled("(Requires a core built from PuAE 1.19.0 or later.)");
         return;
     }
 

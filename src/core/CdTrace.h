@@ -7,7 +7,7 @@
 
 namespace adm::core {
 
-// The CD command trace (core 1.132.0, patches/adm_cdtrace.inc): every Akiko (CD32) command with
+// The CD command trace (the fork's od-peekaboo/cdtrace.cpp): every Akiko (CD32) command with
 // emulated timestamps for the four points in its life - accepted (its last byte and checksum
 // came in over TX DMA), executed (the drive ran it), replied (the whole reply is in the guest's
 // RX ring) and, for a data read, the first unit (the first sector DMA'd to the guest). A reply no
@@ -75,7 +75,7 @@ std::string FormatCdTraceLine(const CdTraceRecord& r, double cckHz);
 // reached are left out.
 nlohmann::json CdTraceToJson(const CdTraceRecord& r, double cckHz);
 
-// The bus error ring (core 1.132.0, patches/adm_fault.inc): every bus error the CPU was given,
+// The bus error ring (the fork's od-peekaboo/fault.cpp): every bus error the CPU was given,
 // a fault rule's or the machine's own.
 struct BusEventRecord // wire format of adm_bus_event_t
 {

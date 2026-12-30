@@ -8,6 +8,7 @@
 
 using adm::core::DecodeDelta;
 using adm::core::EncodeDelta;
+using adm::core::EncodeDeltaAndAdvance;
 using adm::core::FrameHistory;
 using adm::core::FrameInput;
 
@@ -73,6 +74,73 @@ TEST(FrameHistoryDelta, RoundTripsScatteredChanges)
     auto out = base;
     ASSERT_TRUE(DecodeDelta(delta.data(), delta.size(), out.data(), out.size()));
     EXPECT_EQ(out, cur);
+}
+
+// The encoder as it was written first, a byte at a time: the word-wise one must produce the
+// same stream, byte for byte.
+std::vector<uint8_t> ReferenceDelta(const std::vector<uint8_t>& base,
+                                    const std::vector<uint8_t>& cur)
+{
+    auto putVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+        while (v >= 0x80) {
+            out.push_back(static_cast<uint8_t>(v | 0x80));
+            v >>= 7;
+        }
+        out.push_back(static_cast<uint8_t>(v));
+    };
+    std::vector<uint8_t> out;
+    const size_t size = base.size();
+    size_t pos = 0;
+    while (pos < size) {
+        size_t runStart = pos;
+        while (runStart < size && base[runStart] == cur[runStart])
+            ++runStart;
+        if (runStart >= size)
+            break;
+        size_t runEnd = runStart + 1;
+        size_t gap = 0;
+        for (size_t i = runStart + 1; i < size; ++i) {
+            if (base[i] == cur[i]) {
+                if (++gap >= FrameHistory::kMinRunGap)
+                    break;
+            } else {
+                gap = 0;
+                runEnd = i + 1;
+            }
+        }
+        putVarint(out, runStart - pos);
+        putVarint(out, runEnd - runStart);
+        out.insert(out.end(), cur.begin() + static_cast<std::ptrdiff_t>(runStart),
+                   cur.begin() + static_cast<std::ptrdiff_t>(runEnd));
+        pos = runEnd;
+    }
+    return out;
+}
+
+TEST(FrameHistoryDelta, MatchesTheByteWiseEncoder)
+{
+    // Sizes off the word and block lengths, and changes spaced 1-20 bytes apart, so every
+    // gap length either side of kMinRunGap falls on every byte of a word.
+    std::mt19937 rng(7);
+    for (int round = 0; round < 400; ++round) {
+        const size_t size = 1 + rng() % 700;
+        const auto base = MakeBlob(size, static_cast<uint32_t>(round));
+        auto cur = base;
+        const size_t spacing = 1 + rng() % 20;
+        for (size_t at = rng() % 16; at < size; at += 1 + rng() % (2 * spacing))
+            cur[at] = static_cast<uint8_t>(cur[at] + 1 + rng() % 255);
+
+        const auto expected = ReferenceDelta(base, cur);
+        std::vector<uint8_t> delta;
+        EncodeDelta(base.data(), cur.data(), size, delta);
+        ASSERT_EQ(delta, expected) << "round " << round << ", size " << size;
+
+        auto advanced = base;
+        std::vector<uint8_t> delta2;
+        EncodeDeltaAndAdvance(advanced.data(), cur.data(), size, delta2);
+        ASSERT_EQ(delta2, expected) << "round " << round;
+        ASSERT_EQ(advanced, cur) << "round " << round << ": the base is left equal to cur";
+    }
 }
 
 TEST(FrameHistoryDelta, IdenticalBlobsEncodeToNothing)

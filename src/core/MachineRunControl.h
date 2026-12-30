@@ -67,6 +67,10 @@ public:
     // After any run of the core - Step(), a frame step, an instruction step, EndFrame() - with
     // that run's debug data still in the emulator.
     std::function<void()> onMachineRan;
+    // The frame timeline is playing recorded frames into the paused machine as one unbroken
+    // stream (core::FrameTimeline::IsPlayingContinuously). A host frame that Step() did not
+    // advance is then not a stop.
+    std::function<bool()> isTimelinePlaying;
 
     // --- Pause and turbo -------------------------------------------------------------------
     void TogglePause();

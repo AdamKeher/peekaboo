@@ -25,6 +25,10 @@ std::string FrameName(const CallFrame& f)
 
 double Us(uint32_t lRef) { return static_cast<double>(lRef) * kCckMicroseconds; }
 
+// Function names come from the program's symbols and DWARF, which need not be UTF-8: a strict
+// dump would throw on them (and the Frame Scrubber's export catches nothing).
+std::string Dump(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
+
 } // namespace
 
 std::string Speedscope(const std::vector<CallFrame>& frames, const std::string& name)
@@ -82,7 +86,7 @@ std::string Speedscope(const std::vector<CallFrame>& frames, const std::string& 
              {"name", name},
              {"activeProfileIndex", 0},
              {"exporter", "Peekaboo"}};
-    return doc.dump();
+    return Dump(doc);
 }
 
 std::string ChromeTrace(const std::vector<CallFrame>& frames, const std::string& name)
@@ -106,7 +110,7 @@ std::string ChromeTrace(const std::vector<CallFrame>& frames, const std::string&
                        {"tid", 1},
                        {"args", args}});
     }
-    return json{{"traceEvents", evs}, {"displayTimeUnit", "ns"}}.dump();
+    return Dump(json{{"traceEvents", evs}, {"displayTimeUnit", "ns"}});
 }
 
 std::string Lcov(const DebugLines& lines, const ToRuntimeFn& toRuntime,
@@ -193,7 +197,7 @@ size_t WriteTrace(const CpuTraceHistory& history, std::ostream& out, uint64_t fr
             j["a"] = a;
             if (!text.empty())
                 j["text"] = text;
-            out << j.dump() << '\n';
+            out << Dump(j) << '\n';
         } else {
             out << fmt::format("{:>8} {:>6} {:3}:{:3} {:08X} {:<20} {:<32} SR={:04X}", r.frame,
                                r.lRef, r.vpos, r.hpos, r.pc, bytes, text, r.sr);
@@ -254,7 +258,8 @@ nlohmann::json Export(const Sources& s, const std::string& kind, const std::stri
             WriteTrace(*s.history, out, frame, kind == "trace-jsonl", s.disasm);
     else
         out << body;
-    if (!out)
+    out.close(); // writes the last of it: a full disk shows up here
+    if (out.fail())
         return {{"error", "writing " + path + " failed"}};
     return result;
 }

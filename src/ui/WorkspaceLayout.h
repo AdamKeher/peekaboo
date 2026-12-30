@@ -10,6 +10,7 @@
 
 #include "../core/ScreenProfile.h"
 #include "MainLayout.h"
+#include "WorkspacePicture.h"
 
 namespace adm::core {
 class WorkspaceManager;
@@ -74,6 +75,9 @@ public:
     /// profile's scaled to this screen. The ImGui half is deferred to ApplyPending() on the next
     /// frame, before any DockSpace is submitted.
     void Load(const std::string& name);
+
+    /// The windows of @p name's layout, as Load() would show it, as boxes (WorkspacePicture.h).
+    WorkspacePicture Picture(const std::string& name) const;
 
     /// Re-apply the table column store on the next ApplyPending(), for when it changed without
     /// a layout load (a screen profile switch with no workspace selected).

@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include "ArCommandInterpreter.h"
+#include "DocumentPackers.h"
 #include "RipToolsService.h"
 
 namespace adm::core {
@@ -68,6 +69,43 @@ std::string BaseName(const std::string& path)
 }
 
 } // namespace
+
+bool RefDiskFile(const ArRipHost& host, const std::string& path, std::span<const uint8_t> bytes,
+                 ArDiskFileRef& out, std::string& error)
+{
+    ArDiskListing listing;
+    if (!host.listDisk || !host.listDisk(listing, error)) {
+        if (error.empty())
+            error = "No disk document is open";
+        return false;
+    }
+    out.documentId = listing.documentId;
+    out.path = path;
+    out.contentHash = ContentHash(bytes);
+    return true;
+}
+
+bool ReplaceDiskFileIfUnchanged(const ArRipHost& host, const ArDiskFileRef& ref,
+                                const std::vector<uint8_t>& data, std::string& error)
+{
+    if (!host.replaceDiskFile) {
+        error = "No disk document that can be written";
+        return false;
+    }
+    // Both on this thread, just before the write: nothing can change the disk in between
+    ArDiskListing listing;
+    std::vector<uint8_t> now;
+    std::string ignored;
+    const bool same = host.listDisk && host.listDisk(listing, ignored) &&
+                      listing.documentId == ref.documentId && host.readDiskFile &&
+                      host.readDiskFile(ref.path, now, ignored) &&
+                      ContentHash(now) == ref.contentHash;
+    if (!same) {
+        error = "The disk changed since " + ref.path + " was read: it was not replaced";
+        return false;
+    }
+    return host.replaceDiskFile(ref.path, data, error);
+}
 
 bool ArCommandInterpreter::PostRipJob(bool needsProwiz, std::function<void(RipToolRunner&)> work,
                                       std::function<void()> done)
@@ -306,16 +344,22 @@ void ArCommandInterpreter::CmdXfd(const std::string& args)
         auto bytes = std::make_shared<std::vector<uint8_t>>();
         if (!readFile(path, *bytes))
             return;
+        const bool inPlace = sub == "R";
+        // XFD R writes when the job ends: to this disk's file as it is now, or not at all
+        ArDiskFileRef ref;
+        if (std::string rerr; inPlace && !RefDiskFile(m_host.rip, path, *bytes, ref, rerr)) {
+            Error(rerr);
+            return;
+        }
         auto results = std::make_shared<std::vector<PackerResult>>();
         auto error = std::make_shared<std::string>();
         auto ok = std::make_shared<bool>(false);
-        const bool inPlace = sub == "R";
         PostRipJob(
             false,
             [=](RipToolRunner& r) {
                 *ok = r.Decrunch({*bytes}, true, XfdAddressHeader::None, *results, *error);
             },
-            [this, results, error, ok, path, hostFile, inPlace] {
+            [this, results, error, ok, path, hostFile, inPlace, ref] {
                 if (!*ok || results->empty()) {
                     Error("xfd-native: " + *error);
                     return;
@@ -330,7 +374,7 @@ void ArCommandInterpreter::CmdXfd(const std::string& args)
                                  res.output.size()));
                 std::string werr;
                 if (inPlace) {
-                    if (m_host.rip.replaceDiskFile(path, res.output, werr))
+                    if (ReplaceDiskFileIfUnchanged(m_host.rip, ref, res.output, werr))
                         Info("Replaced " + path + " on the disk");
                     else
                         Error(werr);

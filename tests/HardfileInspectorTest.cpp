@@ -28,6 +28,29 @@ uint32_t GetBe32(const std::vector<uint8_t>& image, size_t offset)
            (uint32_t(image[offset + 2]) << 8) | uint32_t(image[offset + 3]);
 }
 
+// One gzip member holding `data`.
+std::vector<uint8_t> GzipMember(const std::vector<uint8_t>& data, int level = Z_DEFAULT_COMPRESSION)
+{
+    z_stream zs{};
+    EXPECT_EQ(deflateInit2(&zs, level, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY), Z_OK);
+    std::vector<uint8_t> out(deflateBound(&zs, static_cast<uLong>(data.size())) + 32);
+    zs.next_in = const_cast<Bytef*>(data.data());
+    zs.avail_in = static_cast<uInt>(data.size());
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    EXPECT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+    out.resize(out.size() - zs.avail_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+void WriteBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
+{
+    std::ofstream stream(path, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+}
+
 // Writes the RDB checksum longword so the `size` longs of the block sum to zero.
 void SealBlock(std::vector<uint8_t>& image, uint32_t block, uint32_t sizeLongs)
 {
@@ -324,6 +347,129 @@ TEST_F(HardfileInspectorFileTest, InspectsPlainAndCompressedFiles)
     EXPECT_TRUE(bytes.empty());
     EXPECT_EQ(HardfileInspector::Gunzip(root / "missing.hdz", 1ull << 30, bytes, error),
               HardfileInspector::GunzipResult::CannotOpen);
+}
+
+// EMU-13: gzip allows members one after another (`cat a.gz b.gz`, bgzip's BGZF blocks), and
+// gunzip ignores what follows the last member when it is not another one (zero padding). Each
+// member's own trailer is what checks it; the file's last eight bytes check only the last member,
+// or are padding.
+TEST_F(HardfileInspectorFileTest, GunzipConcatenatedMembersIsOk)
+{
+    const std::vector<uint8_t> a(1024, 'A');
+    const std::vector<uint8_t> b(1024, 'B');
+    std::vector<uint8_t> both = a;
+    both.insert(both.end(), b.begin(), b.end());
+
+    std::vector<uint8_t> file = GzipMember(a);
+    const std::vector<uint8_t> second = GzipMember(b);
+    file.insert(file.end(), second.begin(), second.end());
+    WriteBytes(root / "two.hdz", file);
+    std::vector<uint8_t> bytes;
+    std::string error;
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "two.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Ok)
+        << error;
+    EXPECT_EQ(bytes.size(), 2048u);
+    EXPECT_EQ(bytes, both);
+
+    // BGZF ends on an empty member.
+    const std::vector<uint8_t> empty = GzipMember({});
+    file.insert(file.end(), empty.begin(), empty.end());
+    WriteBytes(root / "bgzf.hdz", file);
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "bgzf.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Ok)
+        << error;
+    EXPECT_EQ(bytes, both);
+
+    // The cap still counts every member.
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "two.hdz", 2047, bytes, error),
+              HardfileInspector::GunzipResult::TooLarge);
+}
+
+TEST_F(HardfileInspectorFileTest, GunzipFindsAMemberThatStartsAcrossAReadBoundary)
+{
+    // Gunzip reads the file 1 MB at a time. A first member that ends 1 or 0 bytes before a read's
+    // end leaves the next member's magic in the read after it. Stored (level 0) deflate grows a
+    // byte a byte of input, so the first member's length can be set to the byte.
+    constexpr size_t kRead = 1u << 20;
+    const std::vector<uint8_t> tail(300, 'T');
+    const std::vector<uint8_t> second = GzipMember(tail);
+    for (const size_t before : {size_t{0}, size_t{1}}) {
+        const size_t target = kRead - before;
+        std::vector<uint8_t> data(target - 200, 'S');
+        std::vector<uint8_t> first = GzipMember(data, Z_NO_COMPRESSION);
+        for (int i = 0; i < 8 && first.size() != target; ++i) {
+            const auto off =
+                static_cast<std::ptrdiff_t>(target) - static_cast<std::ptrdiff_t>(first.size());
+            data.resize(static_cast<size_t>(static_cast<std::ptrdiff_t>(data.size()) + off), 'S');
+            first = GzipMember(data, Z_NO_COMPRESSION);
+        }
+        ASSERT_EQ(first.size(), target) << "no stored member of that length";
+
+        std::vector<uint8_t> file = first;
+        file.insert(file.end(), second.begin(), second.end());
+        WriteBytes(root / "boundary.hdz", file);
+        std::vector<uint8_t> bytes;
+        std::string error;
+        EXPECT_EQ(HardfileInspector::Gunzip(root / "boundary.hdz", 1ull << 30, bytes, error),
+                  HardfileInspector::GunzipResult::Ok)
+            << before << " bytes before the read's end: " << error;
+        std::vector<uint8_t> both = data;
+        both.insert(both.end(), tail.begin(), tail.end());
+        EXPECT_TRUE(bytes == both)
+            << before << " bytes before the read's end: " << bytes.size() << " bytes";
+    }
+}
+
+TEST_F(HardfileInspectorFileTest, GunzipIgnoresPaddingAfterTheLastMember)
+{
+    const std::vector<uint8_t> image(4096, 0x5A);
+    std::vector<uint8_t> file = GzipMember(image);
+    file.insert(file.end(), 512, 0);
+    WriteBytes(root / "padded.hdz", file);
+    std::vector<uint8_t> bytes;
+    std::string error;
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "padded.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Ok)
+        << error;
+    EXPECT_EQ(bytes, image);
+}
+
+TEST_F(HardfileInspectorFileTest, GunzipChecksEveryMembersTrailer)
+{
+    const std::vector<uint8_t> a(1024, 'A');
+    const std::vector<uint8_t> b(1024, 'B');
+    std::vector<uint8_t> first = GzipMember(a);
+    const std::vector<uint8_t> second = GzipMember(b);
+
+    // The first member's CRC-32 is wrong; the file's last eight bytes are the second's, intact.
+    std::vector<uint8_t> file = first;
+    file[file.size() - 8] ^= 0xFF;
+    file.insert(file.end(), second.begin(), second.end());
+    WriteBytes(root / "badcrc.hdz", file);
+    std::vector<uint8_t> bytes;
+    std::string error;
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "badcrc.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Damaged);
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(bytes.empty());
+
+    // The second member cut short, inside its trailer.
+    file = first;
+    file.insert(file.end(), second.begin(), second.end() - 3);
+    WriteBytes(root / "cut2.hdz", file);
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "cut2.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Damaged);
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(bytes.empty());
+
+    // A file that is not gzip at all reads as it is, as zlib's gzread reads it.
+    const std::vector<uint8_t> raw = {'R', 'D', 'S', 'K', 0, 1, 2, 3};
+    WriteBytes(root / "raw.hdz", raw);
+    EXPECT_EQ(HardfileInspector::Gunzip(root / "raw.hdz", 1ull << 30, bytes, error),
+              HardfileInspector::GunzipResult::Ok)
+        << error;
+    EXPECT_EQ(bytes, raw);
 }
 
 } // namespace

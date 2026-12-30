@@ -1,8 +1,12 @@
 name: Linux build
 
-# Builds Peekaboo, peekaboo-headless and the PuAE core for Linux (x86-64), and makes the Linux
+# Builds Peekaboo, peekaboo-headless and the emulator core for Linux (x86-64), and makes the Linux
 # download with scripts/package_linux.sh from the Windows public package of the same release, as
 # the macOS build does.
+#
+# The core: building fetches Peekaboo's WinUAE fork (AdamKeher/peekaboo-winuae) at
+# CMakeLists.txt's PEEKABOO_WINUAE_PIN. The fork is public (GPL-2), from 0.9.6, the first
+# release built on it.
 #
 # The programs are built in an Ubuntu 22.04 container - the oldest Linux a release supports, as
 # its glibc and C++ runtime are what the programs link against - and the finished package is

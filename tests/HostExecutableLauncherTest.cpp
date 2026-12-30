@@ -130,7 +130,7 @@ TEST_F(HostExecutableLauncherTest, BuildsBootableDh0AndReadOnlyNonBootableDh1)
                          boot,
                          "PeekabooBoot",
                          false,
-                         0,
+                         adm::core::kDirectoryBootPriority,
                          adm::core::HostMountSource::TransientBartman};
     profile.mounts[1] = {adm::core::HostMountBackingType::Directory,
                          adm::core::HostMountDevice::DH1,
@@ -148,7 +148,7 @@ TEST_F(HostExecutableLauncherTest, BuildsBootableDh0AndReadOnlyNonBootableDh1)
     const std::string& config = *built;
 
     EXPECT_NE(config.find("boot_rom_uae=min\n"), std::string::npos);
-    EXPECT_NE(config.find("filesystem2=rw,DH0:PeekabooBoot:\"" + boot.generic_string() + "\",0\n"),
+    EXPECT_NE(config.find("filesystem2=rw,DH0:PeekabooBoot:\"" + boot.generic_string() + "\",6\n"),
               std::string::npos);
     EXPECT_NE(
         config.find("filesystem2=ro,DH1:PeekabooBuild:\"" + output.generic_string() + "\",-128\n"),
@@ -203,7 +203,7 @@ TEST_F(HostExecutableLauncherTest, ReusesWorkspaceAcrossRepeatedCompileAndRunCyc
         ASSERT_TRUE(launch.has_value())
             << "generation " << static_cast<int>(generation) << ": " << error;
         EXPECT_EQ(ReadText(launch->startupSequencePath), "\"DH1:a.exe\"\n");
-        EXPECT_EQ(launch->profile.mounts[0].bootPriority, 0);
+        EXPECT_EQ(launch->profile.mounts[0].bootPriority, 6); // above DF0's 5 (F32)
         EXPECT_EQ(launch->profile.mounts[1].bootPriority, -128);
     }
 }
@@ -449,14 +449,16 @@ TEST_F(HostExecutableLauncherTest, WritesGeneratedConfigAtomicallyAcrossRepeated
 
 TEST_F(HostExecutableLauncherTest, BundledCoreLoadsHostMountAcrossRepeatedRuns)
 {
-#ifdef _WIN32
-    const auto coreName = "puae_libretro.dll";
+#if defined(_WIN32)
+    const auto coreName = "peekaboo_core.dll";
+#elif defined(__APPLE__)
+    const auto coreName = "peekaboo_core.dylib";
 #else
-    const auto coreName = "puae_libretro.dylib";
+    const auto coreName = "peekaboo_core.so";
 #endif
     const auto corePath = std::filesystem::absolute(std::filesystem::path("emulation") / coreName);
     if (!std::filesystem::exists(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     const auto program = std::filesystem::absolute(root / "build" / "a.exe");
     WriteHunk(program);
@@ -499,7 +501,7 @@ TEST_F(HostExecutableLauncherTest, EmulatorCoreSaveDirectoryIsIsolatedPerSession
         if (expectedTempDirectory.filename().empty())
             expectedTempDirectory = expectedTempDirectory.parent_path();
         EXPECT_EQ(firstSaveDirectory.parent_path().lexically_normal(), expectedTempDirectory);
-        EXPECT_TRUE(firstSaveDirectory.filename().string().starts_with("adm_puae_session_"));
+        EXPECT_TRUE(firstSaveDirectory.filename().string().starts_with("peekaboo_session_"));
         EXPECT_TRUE(std::filesystem::is_directory(firstSaveDirectory));
         std::ofstream(firstSaveDirectory / "adm_emulator_0_df0_save.adf.gz", std::ios::binary)
             << "stale media";
@@ -519,10 +521,12 @@ TEST_F(HostExecutableLauncherTest, RunsExternalProgramWhenSmokePathIsProvided)
     if (!configuredProgram || !*configuredProgram)
         GTEST_SKIP() << "Set PEEKABOO_SMOKE_PROGRAM for a real-program host-mount smoke test";
 
-#ifdef _WIN32
-    const auto coreName = "puae_libretro.dll";
+#if defined(_WIN32)
+    const auto coreName = "peekaboo_core.dll";
+#elif defined(__APPLE__)
+    const auto coreName = "peekaboo_core.dylib";
 #else
-    const auto coreName = "puae_libretro.dylib";
+    const auto coreName = "peekaboo_core.so";
 #endif
     const auto corePath = std::filesystem::absolute(std::filesystem::path("emulation") / coreName);
     const auto program = std::filesystem::absolute(configuredProgram);

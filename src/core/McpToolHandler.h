@@ -155,6 +155,8 @@ struct McpHost
     // Breakpoints / watchpoints (wired to the machine's BreakpointModel, which the Breakpoints
     // window draws).
     std::function<bool(uint32_t addr)> addBreakpoint;
+    // Why the last add (plain or smart) was refused, said for a person.
+    std::function<std::string()> breakpointAddError;
     // Conditional / smart PC breakpoint (shared signature with ArHost::addSmartBreakpoint).
     std::function<bool(uint32_t addr, bool condEnabled, const std::string& reg,
                        const std::string& oper, uint32_t value, uint32_t mask, int ignoreCount,

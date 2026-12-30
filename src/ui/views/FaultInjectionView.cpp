@@ -1,4 +1,5 @@
 #include "FaultInjectionView.h"
+#include "../../core/CoreWords.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -62,7 +63,10 @@ void FaultInjectionView::Draw()
     if (!m_message.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", m_message.c_str());
     if (m_emu && m_emu->IsGameLoaded() && !status.supported)
-        ImGui::TextWrapped("The loaded core has no fault injection (PuAE 1.131.2 or later).");
+        ImGui::TextWrapped(
+            "%s", adm::core::CoreWords("The loaded core has no fault injection (PuAE 1.131.2 or "
+                                       "later).")
+                      .c_str());
     ImGui::TextWrapped("%s", core::DescribeLastBusFault(status.last).c_str());
     ImGui::End();
 }

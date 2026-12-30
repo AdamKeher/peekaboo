@@ -98,6 +98,14 @@ inline int FetchWidthPx(uint16_t ddfstrt, uint16_t ddfstop, BitplaneResolution r
     return FetchWordsPerRow(ddfstrt, ddfstop, resolution) * 16;
 }
 
+// Whether a whole row lies in the RAM of `size` bytes at `base`. A negative modulo can take a
+// row's address below zero, so to just under 4 GB, where address + length wraps to a small
+// number: the end is never computed.
+inline bool RowInRam(uint32_t rowAddr, uint32_t rowBytes, uint32_t base, uint32_t size)
+{
+    return rowAddr >= base && rowBytes <= size && rowAddr - base <= size - rowBytes;
+}
+
 enum class BitplaneDisplayMode {
     Indexed,
     ExtraHalfBrite,

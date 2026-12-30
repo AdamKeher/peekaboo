@@ -35,6 +35,17 @@ constexpr uint8_t kOpAddr = 0x03;
 constexpr uint8_t kOpCallFrameCfa = 0x9c;
 
 constexpr int kMaxOriginHops = 8;
+// Type-graph hops (a pointer's target, an array's element, a qualifier's type, an unnamed
+// member's struct) before the walk stops: the graph comes from the file and can loop.
+constexpr int kMaxTypeDepth = 64;
+// A DWARF expression may branch backwards, so one from the file can loop: what it may run, and
+// how deep its stack may grow, before it is an error. GCC's take a handful of operations.
+constexpr int kMaxExpressionSteps = 10000;
+constexpr size_t kMaxExpressionStack = 1024;
+// What a client may ask to evaluate (print, evaluate_expression, DAP evaluate): the parser
+// recurses once per `(`, `*` or `&`, and a stack overflow is not an exception.
+constexpr size_t kMaxExpressionText = 4096;
+constexpr int kMaxParseDepth = 64;
 constexpr int kMaxDepth = 4;        // nested structs/arrays printed before "{...}"
 constexpr size_t kMaxElements = 64; // array elements / struct members printed
 constexpr size_t kMaxString = 200;  // chars of a C string printed
@@ -92,6 +103,23 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The most bytes a value may take when it is held rather than simply in guest memory (in a
+// register, a constant, pieces), and the most one read fetches. Sizes come from the file (a
+// piece's ULEB, DW_AT_byte_size, array counts), up to 4 GB, and each was allocated whole; no 68k
+// value held that way comes near this.
+constexpr uint64_t kMaxValueBytes = 64 * 1024;
+
+void CheckValueSize(uint64_t n)
+{
+    if (n > kMaxValueBytes)
+        throw EvalError(fmt::format("a {}-byte value is too large to show", n));
+}
+
+uint64_t SaturatingMul(uint64_t a, uint64_t b)
+{
+    return (a != 0 && b > UINT64_MAX / a) ? UINT64_MAX : a * b;
+}
+
 /// Where a value is, once its location has been evaluated.
 struct Value
 {
@@ -105,6 +133,7 @@ struct Value
 
 std::vector<uint8_t> LowBytes(uint64_t v, uint32_t n)
 {
+    CheckValueSize(n);
     std::vector<uint8_t> out(n, 0);
     for (uint32_t i = 0; i < n && i < 8; ++i)
         out[n - 1 - i] = static_cast<uint8_t>(v >> (8 * i));
@@ -117,6 +146,18 @@ uint64_t BigEndian(const std::vector<uint8_t>& b, size_t off, size_t n)
     for (size_t i = 0; i < n && off + i < b.size(); ++i)
         v = (v << 8) | b[off + i];
     return v;
+}
+
+/// A DWARF register number (a ULEB) as an int that keeps its meaning: one past INT_MAX is not
+/// cut to a negative or to a small number, it stays out of every register's range.
+int RegisterNumber(uint64_t r) { return static_cast<int>(std::min<uint64_t>(r, INT32_MAX)); }
+
+/// Why a value in register `reg`, outside d0-a7, cannot be shown. fp0-fp7 are 16-23.
+std::string RegisterUnavailable(int reg)
+{
+    if (reg >= 16 && reg < 24)
+        return "held in an FPU register";
+    return fmt::format("in register {}, which is not available", reg);
 }
 
 std::string RegName(int reg)
@@ -159,6 +200,11 @@ std::optional<std::span<const uint8_t>> FindLocation(std::span<const uint8_t> lo
         return std::nullopt;
     size_t off = static_cast<size_t>(d.locValue);
     if (d.locKind == LocKind::LocListIndex) {
+        // The index is a ULEB from the file: bound it before `* 4`, which wraps for one of 2^62
+        // and up and would read another list's entry.
+        if (u.loclistsBase > loclists.size() ||
+            d.locValue >= (loclists.size() - u.loclistsBase) / 4)
+            return std::nullopt;
         Cursor t(loclists, u.loclistsBase + static_cast<size_t>(d.locValue) * 4, loclists.size());
         off = u.loclistsBase + t.U32();
         if (!t.Ok())
@@ -258,12 +304,12 @@ std::vector<int64_t> Dims(const std::vector<Die>& dies, uint32_t arrayDie)
     return dims;
 }
 
-uint32_t SizeOf(const std::vector<Die>& dies, TypeRef t)
+uint32_t SizeOf(const std::vector<Die>& dies, TypeRef t, int depth = 0)
 {
     if (t.ptr > 0)
         return 4;
     const uint32_t die = Strip(dies, t.die);
-    if (die == kNone)
+    if (die == kNone || depth > kMaxTypeDepth)
         return 0;
     const Die& d = dies[die];
     switch (d.tag) {
@@ -271,44 +317,49 @@ uint32_t SizeOf(const std::vector<Die>& dies, TypeRef t)
         case kTagReferenceType:
             return d.haveByteSize ? d.byteSize : 4;
         case kTagArrayType: {
+            // Saturating, not wrapping: a product past 4 GB that wrapped to a small size passed
+            // every size check after it.
             const auto dims = Dims(dies, die);
             uint64_t n = 1;
             for (size_t i = static_cast<size_t>(t.dim); i < dims.size(); ++i)
-                n *= static_cast<uint64_t>(std::max<int64_t>(dims[i], 0));
-            return static_cast<uint32_t>(n * SizeOf(dies, TypeRef{d.type}));
+                n = SaturatingMul(n, static_cast<uint64_t>(std::max<int64_t>(dims[i], 0)));
+            n = SaturatingMul(n, SizeOf(dies, TypeRef{d.type}, depth + 1));
+            return static_cast<uint32_t>(std::min<uint64_t>(n, UINT32_MAX));
         }
         default:
             return d.byteSize;
     }
 }
 
-std::string TypeName(const std::vector<Die>& dies, TypeRef t);
+std::string TypeName(const std::vector<Die>& dies, TypeRef t, int depth = 0);
 
 /// "T *", except that a pointer to an array is spelled "T (*)[N]".
-std::string PointerTo(const std::vector<Die>& dies, TypeRef target)
+std::string PointerTo(const std::vector<Die>& dies, TypeRef target, int depth)
 {
     const uint32_t to = Strip(dies, target.die);
     if (target.ptr == 0 && to != kNone && dies[to].tag == kTagArrayType) {
-        std::string s = TypeName(dies, TypeRef{dies[to].type}) + " (*)";
+        std::string s = TypeName(dies, TypeRef{dies[to].type}, depth + 1) + " (*)";
         const auto dims = Dims(dies, to);
         for (size_t i = static_cast<size_t>(target.dim); i < dims.size(); ++i)
             s += dims[i] > 0 ? fmt::format("[{}]", dims[i]) : std::string("[]");
         return s;
     }
     if (target.ptr == 0 && to != kNone && dies[to].tag == kTagSubroutineType)
-        return TypeName(dies, TypeRef{dies[to].type}) + " (*)()";
-    std::string s = TypeName(dies, target);
+        return TypeName(dies, TypeRef{dies[to].type}, depth + 1) + " (*)()";
+    std::string s = TypeName(dies, target, depth + 1);
     return s.ends_with('*') ? s + "*" : s + " *";
 }
 
-std::string TypeName(const std::vector<Die>& dies, TypeRef t)
+std::string TypeName(const std::vector<Die>& dies, TypeRef t, int depth)
 {
+    if (depth > kMaxTypeDepth)
+        return "?";
     if (t.ptr > 0)
-        return PointerTo(dies, TypeRef{t.die, t.ptr - 1, t.dim});
+        return PointerTo(dies, TypeRef{t.die, t.ptr - 1, t.dim}, depth);
     if (t.die == kNone)
         return "void";
     const Die& d = dies[t.die];
-    auto target = [&]() { return TypeName(dies, TypeRef{d.type}); };
+    auto target = [&]() { return TypeName(dies, TypeRef{d.type}, depth + 1); };
     switch (d.tag) {
         case kTagBaseType:
         case kTagTypedef:
@@ -321,7 +372,7 @@ std::string TypeName(const std::vector<Die>& dies, TypeRef t)
             return "enum " + (d.name.empty() ? std::string("{...}") : d.name);
         case kTagPointerType:
         case kTagReferenceType:
-            return PointerTo(dies, TypeRef{d.type});
+            return PointerTo(dies, TypeRef{d.type}, depth);
         case kTagConstType:
         case kTagVolatileType:
         case kTagRestrictType:
@@ -371,8 +422,12 @@ public:
     {
         VariableValue out;
         try {
+            if (text.size() > kMaxExpressionText)
+                throw EvalError(fmt::format("expression too long ({} characters, at most {})",
+                                            text.size(), kMaxExpressionText));
             m_text = text;
             m_pos = 0;
+            m_parseDepth = 0;
             Value v = ParseUnary();
             SkipSpace();
             if (m_pos < m_text.size())
@@ -441,6 +496,8 @@ private:
                 std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : ch - 'a' + 10;
             if (digit >= base)
                 break;
+            if (v > (INT64_MAX - digit) / base)
+                throw EvalError("number too large");
             v = v * base + digit;
             ++m_pos;
         }
@@ -451,6 +508,13 @@ private:
 
     Value ParseUnary()
     {
+        if (++m_parseDepth > kMaxParseDepth)
+            throw EvalError("expression nested too deeply");
+        struct Leave
+        {
+            int& depth;
+            ~Leave() { --depth; }
+        } leave{m_parseDepth};
         if (Accept("*"))
             return Deref(ParseUnary());
         if (Accept("&"))
@@ -527,6 +591,7 @@ private:
                 v.where = "constant";
                 return v;
             case LocKind::ConstBlock:
+                CheckValueSize(size);
                 v.bytes.assign(d.expr.begin(), d.expr.end());
                 v.bytes.resize(size, 0);
                 v.where = "constant";
@@ -563,7 +628,7 @@ private:
             m_inFrameBase = false;
             if (e.kind == Evaluated::Kind::Memory || e.kind == Evaluated::Kind::Value)
                 return e.value;
-            if (e.kind == Evaluated::Kind::Register && e.reg < 16)
+            if (e.kind == Evaluated::Kind::Register && e.reg >= 0 && e.reg < 16)
                 return m_frame.regs[static_cast<size_t>(e.reg)];
             return std::nullopt;
         }
@@ -618,7 +683,12 @@ private:
         };
 
         Cursor c(expr, 0, expr.size());
+        int steps = 0;
         while (!c.AtEnd() && c.Ok()) {
+            if (++steps > kMaxExpressionSteps)
+                throw EvalError("DWARF expression too long (does it loop?)");
+            if (st.size() > kMaxExpressionStack)
+                throw EvalError("DWARF expression stack too deep");
             const uint8_t op = c.U8();
             if (op >= 0x30 && op <= 0x4f) {
                 st.push_back(op - 0x30u);
@@ -821,7 +891,7 @@ private:
                 }
                 case 0x90: // regx
                     isReg = true;
-                    reg = static_cast<int>(c.Uleb());
+                    reg = RegisterNumber(c.Uleb());
                     break;
                 case 0x91: { // fbreg
                     const int64_t off = c.Sleb();
@@ -832,17 +902,20 @@ private:
                     break;
                 }
                 case 0x92: { // bregx
-                    const int r = static_cast<int>(c.Uleb());
+                    const int r = RegisterNumber(c.Uleb());
                     const int64_t off = c.Sleb();
                     st.push_back(regVal(r) + static_cast<uint32_t>(off));
                     break;
                 }
                 case 0x93: { // piece
-                    const uint32_t n = static_cast<uint32_t>(c.Uleb());
+                    const uint64_t size = c.Uleb();
+                    CheckValueSize(size);
+                    CheckValueSize(composite.size() + size);
+                    const uint32_t n = static_cast<uint32_t>(size);
                     pieces = true;
                     if (isReg) {
-                        if (reg >= 16)
-                            return unavailable("held in an FPU register");
+                        if (reg < 0 || reg >= 16)
+                            return unavailable(RegisterUnavailable(reg));
                         auto b = LowBytes(regVal(reg), n);
                         composite.insert(composite.end(), b.begin(), b.end());
                     } else if (isValue && !st.empty()) {
@@ -927,8 +1000,8 @@ private:
                 v.where = fmt::format("${:08X}", e.value);
                 break;
             case Evaluated::Kind::Register:
-                if (e.reg >= 16) {
-                    v.unavailable = "held in an FPU register";
+                if (e.reg < 0 || e.reg >= 16) {
+                    v.unavailable = RegisterUnavailable(e.reg);
                     break;
                 }
                 v.bytes = LowBytes(m_frame.regs[static_cast<size_t>(e.reg)], size);
@@ -939,6 +1012,7 @@ private:
                 v.where = "computed";
                 break;
             case Evaluated::Kind::Bytes:
+                CheckValueSize(size);
                 v.bytes = std::move(e.bytes);
                 v.bytes.resize(size, 0);
                 v.where = "computed";
@@ -956,6 +1030,7 @@ private:
     {
         if (!v.unavailable.empty())
             throw EvalError("value is " + v.unavailable);
+        CheckValueSize(n);
         if (!v.inMemory) {
             std::vector<uint8_t> out(n, 0);
             for (uint32_t i = 0; i < n && offset + i < v.bytes.size(); ++i)
@@ -981,6 +1056,7 @@ private:
             out.where = fmt::format("${:08X}", out.address);
         } else {
             const uint32_t n = SizeOf(m_dies, t);
+            CheckValueSize(n);
             out.bytes.assign(n, 0);
             for (uint32_t i = 0; i < n && offset + i < v.bytes.size(); ++i)
                 out.bytes[i] = v.bytes[offset + i];
@@ -1040,20 +1116,24 @@ private:
             TypeRef element = dim + 1 < dims.size() ? TypeRef{die, 0, static_cast<int>(dim + 1)}
                                                     : TypeRef{m_dies[die].type};
             const uint32_t stride = SizeOf(m_dies, element);
-            return Slice(v, static_cast<uint32_t>(index * static_cast<int64_t>(stride)), element);
+            // In uint64: the index is the client's, and a signed product can overflow. The
+            // offset wraps at 32 bits, as the 68k's address does.
+            return Slice(v, static_cast<uint32_t>(static_cast<uint64_t>(index) * stride), element);
         }
         // A pointer: index from where it points.
         Value base = Deref(v);
         const uint32_t stride = std::max<uint32_t>(SizeOf(m_dies, base.type), 1);
-        base.address += static_cast<uint32_t>(index * static_cast<int64_t>(stride));
+        base.address += static_cast<uint32_t>(static_cast<uint64_t>(index) * stride);
         base.where = fmt::format("${:08X}", base.address);
         return base;
     }
 
     /// The member DIE called `name` in a struct/union, looking inside anonymous members too.
     bool FindMember(uint32_t record, const std::string& name, uint32_t& outMember,
-                    int64_t& outOffset)
+                    int64_t& outOffset, int depth = 0)
     {
+        if (depth > kMaxTypeDepth)
+            return false;
         for (uint32_t j = record + 1; j < m_dies[record].end; j = m_dies[j].end) {
             const Die& m = m_dies[j];
             if (m.tag != kTagMember)
@@ -1068,7 +1148,7 @@ private:
                 if (inner != kNone && (m_dies[inner].tag == kTagStructureType ||
                                        m_dies[inner].tag == kTagUnionType)) {
                     int64_t innerOffset = 0;
-                    if (FindMember(inner, name, outMember, innerOffset)) {
+                    if (FindMember(inner, name, outMember, innerOffset, depth + 1)) {
                         outOffset = m.memberOffset + innerOffset;
                         return true;
                     }
@@ -1316,6 +1396,7 @@ private:
     ValueFormat m_format;
     std::string_view m_text;
     size_t m_pos = 0;
+    int m_parseDepth = 0;
     bool m_inFrameBase = false;
 };
 

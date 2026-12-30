@@ -27,8 +27,8 @@ std::optional<LockMode> LockModeFromString(const std::string& s);
 /**
  * @brief One protection entry, as stored and as shown in the Trainer window.
  *
- * Block and Set are enforced inside the core's memory write path (see
- * patches/adm_protect.inc), so they hold sub-frame rather than being a once-per-frame clamp.
+ * Block and Set are enforced inside the core's memory write path (the fork's
+ * od-peekaboo/stops.cpp), so they hold sub-frame rather than being a once-per-frame clamp.
  * Patch is applied host-side through ArMemoryAccess, the same way the TF/TFD console command
  * already NOPs instructions.
  */

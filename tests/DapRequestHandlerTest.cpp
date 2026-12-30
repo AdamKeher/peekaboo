@@ -326,6 +326,46 @@ TEST_F(DapHandlerTest, RequestsBeforeInitializeAreRefused)
     EXPECT_FALSE(r.messages[0]["success"].get<bool>());
 }
 
+TEST_F(DapHandlerTest, WronglyTypedEnvelopeFieldsAreAnsweredNotThrown)
+{
+    // DBG-02: value() throws when the key holds another type. type and command were read before
+    // Handle's try, and seq and command in every answer, the catch's included.
+    auto check = [&](const char* text) {
+        const json request = json::parse(text);
+        DapRequestHandler::Result r;
+        EXPECT_NO_THROW(r = handler.Handle(request, ops)) << text;
+        for (const auto& m : r.messages) {
+            if (m.value("type", "") != "response")
+                continue;
+            EXPECT_TRUE(m["request_seq"].is_number_integer()) << text;
+            EXPECT_TRUE(m["command"].is_string()) << text;
+        }
+        return r;
+    };
+    check(R"({"seq":"1","type":"request","command":"threads"})");
+    check(R"({"type":5})");
+    check(R"({"seq":1,"type":["request"],"command":"threads"})");
+    check(R"({"seq":1,"type":"request","command":5})");
+    check(R"([1,2,3])");
+    check(R"("request")");
+    check(R"(null)");
+    // A null seq on a good request: answered, numbered 0.
+    const auto init = check(R"({"seq":null,"type":"request","command":"initialize"})");
+    ASSERT_FALSE(init.messages.empty());
+    EXPECT_EQ(init.messages[0]["request_seq"], 0);
+    EXPECT_TRUE(init.messages[0]["success"].get<bool>());
+    // Inside the try: a bad argument is a failed response that still names its request.
+    const auto bad =
+        check(R"({"seq":"x","type":"request","command":"evaluate","arguments":{"expression":5}})");
+    ASSERT_EQ(bad.messages.size(), 1u);
+    EXPECT_FALSE(bad.messages[0]["success"].get<bool>());
+    EXPECT_EQ(bad.messages[0]["command"], "evaluate");
+    const auto seqText = check(R"({"seq":"2","type":"request","command":"threads"})");
+    ASSERT_EQ(seqText.messages.size(), 1u);
+    EXPECT_TRUE(seqText.messages[0]["success"].get<bool>());
+    EXPECT_EQ(seqText.messages[0]["request_seq"], 0);
+}
+
 TEST_F(DapHandlerTest, InitializeAnswersCapabilitiesThenTheInitializedEvent)
 {
     auto r = Send("initialize", {{"adapterID", "peekaboo"}});
@@ -731,6 +771,25 @@ TEST_F(DapHandlerTest, EvaluateRunsConsoleCommandsAfterAChevron)
     EXPECT_TRUE(r["success"].get<bool>());
     EXPECT_EQ(target.lastConsole, "d $c00000");
     EXPECT_EQ(r["body"]["result"], "console said d $c00000");
+}
+
+TEST_F(DapHandlerTest, ConsoleCommandsThatReachHostFilesAreNotRunOverDap)
+{
+    // DAP has no token: SM/LM and the other host-file commands stay with Peekaboo's own
+    // console and MCP (DBG-A1).
+    Attach();
+    for (const char* line : {">SM C:/x.bin,0 FFFF", "> lm C:/x.bin,0", ">SCEN PLAY x.pkscn",
+                             ">HD MOUNT DH0 C:/", ">  swap df1: add b.adf"}) {
+        const json r = ResponseOf(Send("evaluate", {{"expression", line}, {"context", "repl"}}));
+        EXPECT_FALSE(r["success"].get<bool>()) << line;
+        EXPECT_NE(r["message"].get<std::string>().find("not run over DAP"), std::string::npos)
+            << line;
+    }
+    EXPECT_EQ(target.lastConsole, "");
+    // The machine's own commands still run.
+    const json ok = ResponseOf(Send("evaluate", {{"expression", ">m 0"}, {"context", "repl"}}));
+    EXPECT_TRUE(ok["success"].get<bool>());
+    EXPECT_EQ(target.lastConsole, "m 0");
 }
 
 TEST_F(DapHandlerTest, ReadMemoryStopsAtTheFirstUnmappedByte)

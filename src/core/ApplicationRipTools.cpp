@@ -443,22 +443,27 @@ void Application::HandleRipAction(DiskDocument* doc, int action, uint32_t sector
     const uint32_t docId = doc->id;
 
     if (act == Action::DecrunchInPlace) {
+        // The write comes when the job ends: only over the bytes read now (APP-02)
+        const uint64_t hash = ContentHash(job->bytes);
         m_ripTools->Post(
             [job](RipToolRunner& r) {
                 job->ok = r.Decrunch({job->bytes}, true, XfdAddressHeader::None, job->results,
                                      job->error);
             },
-            [this, job, docId, sector, name] {
+            [this, job, docId, sector, name, hash] {
                 auto* doc = FindDocumentById(docId);
                 if (!doc)
                     return;
                 std::string error = job->error;
                 const PackerResult* r = job->results.empty() ? nullptr : &job->results.front();
-                if (job->ok && r && r->status == "decrunched" &&
-                    ReplaceDocumentFile(doc, sector, r->output, error)) {
-                    Logger::Info("Decrunched {} in place ({} -> {} bytes, {})", name,
-                                 job->bytes.size(), r->output.size(), r->PackerChain());
-                    return;
+                if (job->ok && r && r->status == "decrunched") {
+                    if (ContentHash(ReadDocumentFile(doc, sector)) != hash) {
+                        error = "The disk changed since it was read: it was not replaced";
+                    } else if (ReplaceDocumentFile(doc, sector, r->output, error)) {
+                        Logger::Info("Decrunched {} in place ({} -> {} bytes, {})", name,
+                                     job->bytes.size(), r->output.size(), r->PackerChain());
+                        return;
+                    }
                 }
                 if (r && error.empty())
                     error = r->error.empty() ? "it is not crunched" : r->error;
@@ -564,7 +569,16 @@ void Application::StartRipScan(const ui::RipScanView::ScanRequest& req)
     if (req.source == ui::RipScanView::Source::Memory) {
         if (!m_memorySearcher)
             return;
-        auto bytes = m_memorySearcher->ReadBytes(req.start, req.end - req.start);
+        constexpr uint32_t kMax = ui::RipScanView::kMaxMemoryBytes;
+        if (req.end <= req.start || req.end - req.start > kMax) {
+            const std::string why = req.end <= req.start
+                                        ? "The range needs a start below its end"
+                                        : fmt::format("The range is at most {} MB", kMax >> 20);
+            m_ripScanView->ScanFinished(req.source, "memory", req.start, {}, why);
+            return;
+        }
+        // Where each byte sits, gaps and all: a find is shown at the start plus its offset
+        auto bytes = m_memorySearcher->ReadRange(req.start, req.end, kMax);
         if (bytes.empty()) {
             m_ripScanView->ScanFinished(req.source, "memory", req.start, {},
                                         "Nothing to read there - is the machine running?");
@@ -626,6 +640,7 @@ ArRipHost Application::MakeArRipHost()
                          ? doc->volume.GetDiskInfo().name
                          : root.name;
         ListDiskTree(root, std::string(), 0, out);
+        out.documentId = doc->id;
         out.waiting = doc->packers.pending.size();
         out.packersKnown = m_xfdUsable && m_userPrefs.Get().identifyPackers;
         if (doc->packers.identifying)

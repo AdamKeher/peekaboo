@@ -17,11 +17,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 std::unique_ptr<adm::AmigaEmulator> LoadCoreOnly()
@@ -48,7 +48,7 @@ TEST(KickstartRoms, IdentifiesABundledKickstartByItsContents)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 
@@ -82,7 +82,7 @@ TEST(KickstartRoms, TheFilenameIsNotConsulted)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 
@@ -116,7 +116,7 @@ TEST(KickstartRoms, AFileThatIsNotARomIsReportedAsUnidentifiedNotAsAnError)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 
@@ -144,7 +144,7 @@ TEST(KickstartRoms, MissingFileIsDistinguishedFromAnUnknownRom)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 
@@ -156,7 +156,7 @@ TEST(KickstartRoms, ScanFindsTheBundledRoms)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 
@@ -187,7 +187,7 @@ TEST(KickstartRoms, ExtendedRomIsDistinguishedFromAKickstart)
 {
     auto emulator = LoadCoreOnly();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!adm::core::KickstartRoms::Available(*emulator))
         GTEST_SKIP() << "this core predates adm_identify_rom (core 1.96.0)";
 

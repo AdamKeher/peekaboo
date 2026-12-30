@@ -5,6 +5,7 @@
 #include "../../core/GreaseweazelReader.h"
 #include "../../core/GreaseweazelWriter.h"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -96,9 +97,9 @@ public:
         m_onReadComplete = std::move(callback);
     }
 
-    // Load saved settings from preferences
-    void SetDriveIndex(int index) { m_driveIndex = index; }
-    void SetFormatIndex(int index) { m_formatIndex = index; }
+    // Load saved settings from preferences. Each indexes a table of two (APP-07).
+    void SetDriveIndex(int index) { m_driveIndex = std::clamp(index, 0, s_numDrives - 1); }
+    void SetFormatIndex(int index) { m_formatIndex = std::clamp(index, 0, s_numFormats - 1); }
     void SetVerify(bool verify) { m_verify = verify; }
     void SetPreErase(bool preErase) { m_preErase = preErase; }
     void SetEraseEmpty(bool eraseEmpty) { m_eraseEmpty = eraseEmpty; }

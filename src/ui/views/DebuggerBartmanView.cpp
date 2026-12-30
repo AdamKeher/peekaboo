@@ -1,4 +1,5 @@
 #include "DebuggerBartmanView.h"
+#include "../../core/CoreWords.h"
 
 #include <glad/glad.h>
 #include <imgui.h>
@@ -107,7 +108,7 @@ void DebuggerBartmanView::DrawDrawingSection(adm::AmigaEmulator& emu)
     ImGui::Checkbox("Show debug drawing", &m_showDrawing);
     ImGui::SameLine();
     if (!supported)
-        ImGui::TextDisabled("needs core 1.116.0 or later");
+        ImGui::TextDisabled("%s", adm::core::CoreWords("needs core 1.116.0 or later").c_str());
     else if (m_draw.dropped)
         ImGui::TextDisabled("%d rect%s, %d text%s, %u more did not fit", rects,
                             rects == 1 ? "" : "s", texts, texts == 1 ? "" : "s", m_draw.dropped);
@@ -361,9 +362,7 @@ void DebuggerBartmanView::Draw()
 
     // --- Availability / opt-in gate --------------------------------------------------------
     if (!emu->HasBartmanDebug()) {
-        ImGui::TextWrapped(
-            "This PuAE core does not export the Bartman debug-resource registry. Rebuild the "
-            "core (scripts/build_puae) to enable this window.");
+        ImGui::TextWrapped("This core has no Bartman debug-resource registry.");
         ImGui::End();
         return;
     }
@@ -387,9 +386,8 @@ void DebuggerBartmanView::Draw()
         for (size_t i = 0; i < missingSyms.size(); ++i)
             joined += (i ? ", " : "") + missingSyms[i];
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.4f, 0.4f, 1.0f));
-        ImGui::TextWrapped("[!] Loaded core is missing %zu Bartman debug export(s): %s. Rebuild "
-                           "the core (scripts/build_puae) — the feature will not work correctly "
-                           "until then.",
+        ImGui::TextWrapped("[!] The core is missing %zu Bartman debug export(s): %s. The "
+                           "feature will not work correctly without them.",
                            missingSyms.size(), joined.c_str());
         ImGui::PopStyleColor();
     }

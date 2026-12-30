@@ -511,12 +511,27 @@ protected:
                    static_cast<std::streamsize>(bytes.size()));
     }
 
-    // Stands in for the core's archiver: copies the "archive's" contents (the src tree).
+    // Stands in for the core's archiver: copies the "archive's" contents (the src tree), and
+    // keeps the budget it was given.
     floppy_archive::Extractor FakeExtractor()
     {
-        return [this](const std::filesystem::path&, const std::filesystem::path& destination) {
+        return [this](const std::filesystem::path&, const std::filesystem::path& destination,
+                      uintmax_t maxBytes, std::string&) {
+            m_budget = maxBytes;
             std::filesystem::copy(m_dir / "src", destination,
                                   std::filesystem::copy_options::recursive);
+            return true;
+        };
+    }
+
+    // Stands in for the core's lister: the src tree's files, unpacking nothing.
+    floppy_archive::Lister FakeLister()
+    {
+        return [this](const std::filesystem::path&, std::vector<std::string>& paths) {
+            ++m_listed;
+            for (const auto& e : std::filesystem::recursive_directory_iterator(m_dir / "src"))
+                if (e.is_regular_file())
+                    paths.push_back(e.path().lexically_relative(m_dir / "src").generic_string());
             return true;
         };
     }
@@ -529,6 +544,8 @@ protected:
     }
 
     std::filesystem::path m_dir;
+    uintmax_t m_budget = 0;
+    int m_listed = 0;
 };
 
 } // namespace
@@ -544,6 +561,8 @@ TEST_F(FloppyArchiveTest, PicksTheBestFormatThenTheFirstDisk)
     ASSERT_TRUE(floppy_archive::ExtractFloppy(Archive(), FakeExtractor(), member, error)) << error;
     EXPECT_EQ(member.name, "Game (Disk 1 of 2).adf");
     EXPECT_EQ(member.bytes, std::vector<uint8_t>{1});
+    // December review EMU-05: the extraction is held to the floppy set's budget.
+    EXPECT_EQ(m_budget, floppy_archive::kMaxFloppyArchiveUnpackedBytes);
 }
 
 TEST_F(FloppyArchiveTest, FindsAnImageInASubdirectoryAndNamesItsPath)
@@ -571,6 +590,74 @@ TEST_F(FloppyArchiveTest, NoExtractorIsAnErrorNotACrash)
     std::string error;
     EXPECT_FALSE(floppy_archive::ExtractFloppy(Archive(), {}, member, error));
     EXPECT_FALSE(error.empty());
+}
+
+// December review EMU-05: the image is read whole into memory, so its size is checked first. A
+// 200 MB "floppy" (a sparse file: nothing is written to make it) is refused with a size error,
+// unread.
+TEST_F(FloppyArchiveTest, AnImageTooLargeForAFloppyIsRefusedUnread)
+{
+    const floppy_archive::Extractor bloated = [](const std::filesystem::path&,
+                                                 const std::filesystem::path& destination,
+                                                 uintmax_t, std::string&) {
+        const auto image = destination / "Huge.adf";
+        std::ofstream(image, std::ios::binary).put(0);
+        std::filesystem::resize_file(image, 200ull * 1024 * 1024);
+        return true;
+    };
+    floppy_archive::Member member;
+    std::string error;
+    EXPECT_FALSE(floppy_archive::ExtractFloppy(Archive(), bloated, member, error));
+    EXPECT_NE(error.find("too large"), std::string::npos) << error;
+    EXPECT_TRUE(member.bytes.empty());
+    EXPECT_TRUE(member.name.empty());
+}
+
+// EMU-05: an archive whose files come to more than the budget is refused by the core with nothing
+// written; its reason reaches the caller's error.
+TEST_F(FloppyArchiveTest, AnArchiveOverItsBudgetIsAnErrorThatSaysWhy)
+{
+    const floppy_archive::Extractor refusing = [](const std::filesystem::path&,
+                                                  const std::filesystem::path&, uintmax_t,
+                                                  std::string& error) {
+        error = "its files come to 21474836480 bytes, more than the 268435456 allowed";
+        return false;
+    };
+    floppy_archive::Member member;
+    std::string error;
+    EXPECT_FALSE(floppy_archive::ExtractFloppy(Archive(), refusing, member, error));
+    EXPECT_NE(error.find("could not be extracted"), std::string::npos) << error;
+    EXPECT_NE(error.find("more than the 268435456 allowed"), std::string::npos) << error;
+    EXPECT_TRUE(member.bytes.empty());
+}
+
+// EMU-05: a .7z is told apart as a floppy set or a disc set by its listing alone. One too large to
+// be a floppy set isn't listed at all; no lister, or one that fails, says no floppy.
+TEST_F(FloppyArchiveTest, ASetIsClassifiedByItsListing)
+{
+    Put("Set/Game (Disk 1 of 2).adf", {1});
+    Put("readme.txt", {2});
+    EXPECT_TRUE(floppy_archive::HoldsFloppy(Archive(), FakeLister()));
+    EXPECT_EQ(m_listed, 1);
+
+    std::filesystem::remove_all(m_dir / "src");
+    Put("Game.cue", {1});
+    Put("Game.iso", {2});
+    EXPECT_FALSE(floppy_archive::HoldsFloppy(Archive(), FakeLister()));
+
+    EXPECT_FALSE(floppy_archive::HoldsFloppy(Archive(), {}));
+    const floppy_archive::Lister failing = [](const std::filesystem::path&,
+                                              std::vector<std::string>& paths) {
+        paths = {"Game.adf"};
+        return false;
+    };
+    EXPECT_FALSE(floppy_archive::HoldsFloppy(Archive(), failing));
+
+    const auto large = Archive();
+    std::filesystem::resize_file(large, floppy_archive::kMaxFloppyArchiveBytes + 1);
+    m_listed = 0;
+    EXPECT_FALSE(floppy_archive::HoldsFloppy(large, FakeLister()));
+    EXPECT_EQ(m_listed, 0);
 }
 
 TEST(FloppyArchive, RecognisesTheSignatureAndTheMemberNames)

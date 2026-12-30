@@ -252,6 +252,9 @@ std::unique_ptr<adm::AmigaEmulator> BuildMachine(const MachineOptions& options, 
     emu->SetSystemDirectory(std::filesystem::absolute(options.systemDir).string());
     emu->SelectModelPreset(model);
     emu->SetUserVariable("puae_video_standard", options.videoStandard);
+    // The drive clicks are the host's choice of volume, not the machine's output: the goldens are
+    // of Paula alone.
+    emu->SetUserVariable("puae_floppy_sound", "100"); // an attenuation: 100 is silence
     // Plugged in before anything loads, as a recording machine had them: the core is told after
     // every load, and the analog stick mouse is a core option it reads at the start.
     {

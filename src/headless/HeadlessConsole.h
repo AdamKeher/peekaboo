@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -32,7 +33,12 @@ class HeadlessHost;
 class HeadlessConsole
 {
 public:
-    HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations);
+    // LOAD: loads a document the way the rest of the program does (main.cpp's
+    // LoadHeadlessDocument, which the load_document tool takes too). False, with why in `error`.
+    using DocumentLoader = std::function<bool(const std::string& path, std::string& error)>;
+
+    HeadlessConsole(HeadlessHost* headless, core::MemoryAnnotations* annotations,
+                    DocumentLoader loadDocument);
 
     // Runs one console line and returns what it printed. An interactive mode a command enters
     // (M's hex editor, A's assembler) stays entered for the next line, as in the window.
@@ -59,6 +65,7 @@ private:
 
     HeadlessHost* m_headless;
     core::MemoryAnnotations* m_annotations;
+    DocumentLoader m_loadDocument;
 
     core::ArMemoryAccess m_mem;
     core::Disassembler m_disassembler;

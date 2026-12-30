@@ -12,9 +12,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using adm::AmigaEmulator;
@@ -24,11 +26,11 @@ using nlohmann::json;
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 static_assert(offsetof(CpuTestState, usp) == 60);
@@ -152,10 +154,21 @@ TEST(CpuConformanceText, TheGateWantsNoFileWorse)
 
 // --- The core's test mode ---------------------------------------------------------------------
 
-std::unique_ptr<AmigaEmulator> BootA500(const char* compatibility)
+// The core to run the mode on: PEEKABOO_TEST_WINUAE_CORE's, else the bundled one.
+std::vector<std::pair<std::string, std::filesystem::path>> Cores()
+{
+    if (const char* env = std::getenv("PEEKABOO_TEST_WINUAE_CORE"); env && *env)
+        return {{"the core", env}};
+    const auto bundled = std::filesystem::absolute("emulation") / kCoreName;
+    if (std::filesystem::is_regular_file(bundled))
+        return {{"the core", bundled}};
+    return {};
+}
+
+std::unique_ptr<AmigaEmulator> BootA500(const std::filesystem::path& corePath,
+                                        const char* compatibility)
 {
     const auto systemDirectory = std::filesystem::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
         return nullptr;
     auto emu = std::make_unique<AmigaEmulator>(); // ~5 MB: not on the stack
@@ -181,13 +194,13 @@ CpuTestState Supervisor(uint32_t pc, uint16_t ir, uint16_t irc)
     return s;
 }
 
-TEST(CpuTestMode, RunsInstructionsAgainstTheTestMemory)
+void RunsInstructionsOn(const std::filesystem::path& corePath)
 {
-    auto emu = BootA500("compatible");
+    auto emu = BootA500(corePath, "compatible");
     if (!emu)
-        GTEST_SKIP() << "the bundled core or the A500's ROM is not in emulation/";
+        GTEST_SKIP() << "the core or the A500's ROM is not in emulation/";
     if (!emu->HasCpuTestMode())
-        GTEST_SKIP() << "the bundled core has no CPU test mode (1.133.0)";
+        GTEST_SKIP() << "the core has no CPU test mode (1.133.0)";
     for (int i = 0; i < 100; ++i)
         emu->StepOneFrame(false);
     const uint32_t frames = static_cast<uint32_t>(emu->GetTotalFrameCount());
@@ -271,19 +284,36 @@ TEST(CpuTestMode, RunsInstructionsAgainstTheTestMemory)
     emu->UnloadCore();
 }
 
+TEST(CpuTestMode, RunsInstructionsAgainstTheTestMemory)
+{
+    const auto cores = Cores();
+    if (cores.empty())
+        GTEST_SKIP() << "no core in emulation/";
+    for (const auto& [name, path] : cores) {
+        SCOPED_TRACE(name);
+        RunsInstructionsOn(path);
+    }
+}
+
 TEST(CpuTestMode, OnlyThePrefetchTableCanBeTested)
 {
-    auto emu = BootA500("exact");
-    if (!emu)
-        GTEST_SKIP() << "the bundled core or the A500's ROM is not in emulation/";
-    if (!emu->HasCpuTestMode())
-        GTEST_SKIP() << "the bundled core has no CPU test mode (1.133.0)";
-    EXPECT_EQ(emu->BeginCpuTest(), 0) << "the cycle-exact table waits for the chip bus";
-    EXPECT_FALSE(emu->IsCpuTestOn());
-    CpuTestState s;
-    std::vector<uint8_t> out;
-    EXPECT_FALSE(emu->RunCpuTest(s, {}, {}, out));
-    emu->UnloadCore();
+    const auto cores = Cores();
+    if (cores.empty())
+        GTEST_SKIP() << "no core in emulation/";
+    for (const auto& [name, path] : cores) {
+        SCOPED_TRACE(name);
+        auto emu = BootA500(path, "exact");
+        if (!emu || !emu->HasCpuTestMode())
+            continue;
+        for (int i = 0; i < 5; ++i) // the WinUAE core builds its machine at the first run
+            emu->StepOneFrame(false);
+        EXPECT_EQ(emu->BeginCpuTest(), 0) << "the cycle-exact table waits for the chip bus";
+        EXPECT_FALSE(emu->IsCpuTestOn());
+        CpuTestState s;
+        std::vector<uint8_t> out;
+        EXPECT_FALSE(emu->RunCpuTest(s, {}, {}, out));
+        emu->UnloadCore();
+    }
 }
 
 } // namespace

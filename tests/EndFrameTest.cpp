@@ -21,11 +21,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 std::unique_ptr<adm::AmigaEmulator> BootA500()
@@ -52,7 +52,7 @@ TEST(EndFrame, ACompletedFrameDoesNotLeaveTheBeamAtVposZero)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     bool sawNonZero = false;
     for (int i = 0; i < 8; ++i) {
@@ -71,7 +71,7 @@ TEST(EndFrame, RunToFrameEndCompletesTheFrameButNotAtVposZero)
 {
     auto emulator = BootA500();
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core or ROM is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or ROM is not present in emulation/";
 
     emulator->RunToFrameEnd();
     EXPECT_FALSE(emulator->IsPartialFrame()) << "end_frame should leave a whole frame";

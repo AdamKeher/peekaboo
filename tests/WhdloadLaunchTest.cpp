@@ -128,8 +128,9 @@ TEST_F(WhdloadLaunchTest, BuildsWhdloadAheadOfTheGameAndSavesAfter)
 
     auto config = adm::core::UaeConfigBuilder::Build(profile, error);
     ASSERT_TRUE(config.has_value()) << error;
+    // WHDLoad: boots ahead of a floppy in DF0 (DF0's priority is 5): F32.
     const auto whdload = config->find("filesystem2=rw,WHDLoad:WHDLoad:\"" +
-                                      (root / "WHDLoad").generic_string() + "\",0\n");
+                                      (root / "WHDLoad").generic_string() + "\",6\n");
     const auto game = config->find("filesystem2=ro,DH0:Superfrog:\"" +
                                    (root / "Superfrog.lha").generic_string() + "\",-128\n");
     const auto work = config->find("filesystem2=ro,DH1:Work:");

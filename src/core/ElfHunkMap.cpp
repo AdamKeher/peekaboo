@@ -228,8 +228,12 @@ std::string ElfHunkMap::AddSymbolFileArgs() const
 {
     if (!m_relocated)
         return {};
+    // Only the placed sections: gdb would put one given as 0 at 0, and every symbol in it would
+    // read wrong with no warning.
     std::string out;
     for (const auto& s : m_sections) {
+        if (!s.relocated)
+            continue;
         if (!out.empty())
             out += ' ';
         out += "-s " + s.name + " " + Hex(s.runtimeBase);
@@ -242,7 +246,8 @@ std::string ElfHunkMap::DescribeSections() const
     std::string out;
     char line[256];
     for (const auto& s : m_sections) {
-        if (m_relocated) {
+        // By the section's own placement: with only some placed, the others have no address.
+        if (m_relocated && s.relocated) {
             std::snprintf(line, sizeof(line), "%-20s link 0x%08x  runtime 0x%08x  size %-8u %s\n",
                           s.name.c_str(), s.linkAddr, s.runtimeBase, s.size, s.chip ? "CHIP" : "");
         } else {
@@ -277,6 +282,8 @@ std::string ElfHunkMap::QOffsetsReply() const
     }
     if (!text || !data || !bss)
         return {};
+    if (!text->relocated || !data->relocated || !bss->relocated)
+        return {}; // an unplaced section has no offset to give
     return "Text=" + Hex(text->runtimeBase).substr(2) +
            ";Data=" + Hex(data->runtimeBase).substr(2) + ";Bss=" + Hex(bss->runtimeBase).substr(2) +
            ";";

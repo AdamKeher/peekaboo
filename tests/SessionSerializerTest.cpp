@@ -8,6 +8,8 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <vector>
 
 using namespace adm::core;
@@ -78,6 +80,42 @@ TEST(SessionSerializer, BridgedSlotSettingsAreClamped)
     EXPECT_EQ(restored.bridgedSlots[0].bridgeDensity, 0);
     EXPECT_EQ(restored.bridgedSlots[0].driveCable, 5);
     std::filesystem::remove(path);
+}
+
+// APP-09: the ids come from the file. Duplicates, 0 and 0xFFFFFFFF (which wrapped the app's next
+// id to 0) are given fresh ids; references keep meaning the document they named.
+TEST(SessionSerializer, DocumentIdsAreMadeUnique)
+{
+    const auto path = TemporaryPeekPath();
+    WritePeek(path,
+              {{"manifest.json", R"({"format": "adm.peek", "version": 2,
+                          "activeDocumentId": 4294967295, "snapshot": {"present": false,
+                          "ownerDocumentId": 2, "df0DocumentId": 2}})"},
+               {"documents/a/doc.json", R"({"id": 2, "name": "first", "sourceKind": "hardfile"})"},
+               {"documents/b/doc.json", R"({"id": 2, "name": "second", "sourceKind": "hardfile"})"},
+               {"documents/c/doc.json", R"({"id": 0, "name": "zero", "sourceKind": "hardfile"})"},
+               {"documents/d/doc.json",
+                R"({"id": 4294967295, "name": "last", "sourceKind": "hardfile"})"},
+               {"documents/e/doc.json", R"({"id": 1, "name": "one", "sourceKind": "hardfile"})"}});
+    PeekSession restored;
+    std::string error;
+    ASSERT_TRUE(SessionSerializer::Read(path.string(), restored, error)) << error;
+    std::filesystem::remove(path);
+    ASSERT_EQ(restored.documents.size(), 5u);
+    std::set<uint32_t> ids;
+    std::map<std::string, uint32_t> idOf;
+    for (const auto& doc : restored.documents) {
+        EXPECT_NE(doc.id, 0u) << doc.name;
+        EXPECT_NE(doc.id, 0xFFFFFFFFu) << doc.name;
+        ids.insert(doc.id);
+        idOf[doc.name] = doc.id;
+    }
+    EXPECT_EQ(ids.size(), 5u);
+    EXPECT_EQ(idOf["first"], 2u);
+    EXPECT_EQ(idOf["one"], 1u);
+    EXPECT_EQ(restored.df0DocId, 2u); // still the first document with the id
+    EXPECT_EQ(restored.snapshotOwnerDocId, 2u);
+    EXPECT_EQ(restored.activeDocumentId, idOf["last"]); // followed it to its new id
 }
 
 // APP-07: a restored read-write hardfile keeps its writes only as the user's own mount

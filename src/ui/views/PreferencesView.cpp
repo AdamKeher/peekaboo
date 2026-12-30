@@ -1,4 +1,5 @@
 #include "PreferencesView.h"
+#include "../../core/CoreWords.h"
 
 #include <imgui.h>
 #include <algorithm>
@@ -9,6 +10,7 @@
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/EmulatorOptions.h"
+#include "../../core/PathUtf8.h"
 #include "../../core/UserPreferences.h"
 #include "../FontManager.h"
 #include "../FontRoles.h"
@@ -16,6 +18,13 @@
 #include "EmulatorView.h"
 
 namespace adm::ui {
+
+// The ROM folder box's text as a path, made without throwing (EMU-A3): text that is not UTF-8
+// names no folder.
+static std::filesystem::path RomFolderPath(const std::string& folder)
+{
+    return core::PathFromUtf8(folder).value_or(std::filesystem::path{});
+}
 
 // ---------------------------------------------------------------------------
 // Static Kickstart ROM table (matches PuAE's uae_kickstarts[] in libretro-core.h)
@@ -212,7 +221,7 @@ void PreferencesView::SetEmulator(AmigaEmulator* emu)
     m_emulator = emu;
     m_finder.SetEmulator(emu);
     // Copies go to the folder in the box above, Applied or not: it is the one being looked at
-    m_finder.SetRomDirectory([this]() { return std::filesystem::u8path(m_kickstartRomDir); });
+    m_finder.SetRomDirectory([this]() { return RomFolderPath(m_kickstartRomDir); });
 }
 
 void PreferencesView::Draw()
@@ -337,8 +346,8 @@ void PreferencesView::Draw()
 
 void PreferencesView::ScanKickstartRoms()
 {
-    m_hasRomKey = std::filesystem::exists(std::filesystem::path(m_kickstartRomDir) / "rom.key");
-    m_hasEncryptedRoms = core::HasEncryptedRoms(std::filesystem::u8path(m_kickstartRomDir));
+    m_hasRomKey = std::filesystem::exists(RomFolderPath(m_kickstartRomDir) / "rom.key");
+    m_hasEncryptedRoms = core::HasEncryptedRoms(RomFolderPath(m_kickstartRomDir));
 
     // What the directory holds, by content: a ROM is found whatever it is called, and reported
     // as what it really is. kKickstarts[] is no longer consulted for this - it only maps a
@@ -356,7 +365,7 @@ void PreferencesView::ScanKickstartRoms()
     m_romScanSupported = m_emulator && core::KickstartRoms::Available(*m_emulator);
     m_romScanRan = true;
     if (m_romScanSupported)
-        m_scannedRoms = core::KickstartRoms::Scan(*m_emulator, m_kickstartRomDir);
+        m_scannedRoms = core::KickstartRoms::Scan(*m_emulator, RomFolderPath(m_kickstartRomDir));
 }
 
 void PreferencesView::DrawRipToolsSettings()
@@ -541,8 +550,7 @@ void PreferencesView::ApplySettings()
             bool hasSlash =
                 (ksFile.find('/') != std::string::npos || ksFile.find('\\') != std::string::npos);
             if (!hasSlash) {
-                std::filesystem::path primaryPath =
-                    std::filesystem::path(m_kickstartRomDir) / ksFile;
+                std::filesystem::path primaryPath = RomFolderPath(m_kickstartRomDir) / ksFile;
 
                 if (std::filesystem::exists(primaryPath)) {
                     uvars["puae_kickstart"] = primaryPath.string();
@@ -551,7 +559,7 @@ void PreferencesView::ApplySettings()
                     for (int i = 0; i < kNumKickstarts; ++i) {
                         if (ksFile == kKickstarts[i].filename) {
                             std::filesystem::path alternatePath =
-                                std::filesystem::path(m_kickstartRomDir) / kKickstarts[i].alternate;
+                                RomFolderPath(m_kickstartRomDir) / kKickstarts[i].alternate;
                             if (std::filesystem::exists(alternatePath)) {
                                 uvars["puae_kickstart"] = alternatePath.string();
                             }
@@ -643,9 +651,9 @@ void PreferencesView::DrawGeneralTab()
     }
     ImGui::EndDisabled();
     HelpMarker("Text copied on the Amiga appears on this computer's clipboard, and text copied "
-               "here appears on the Amiga's (clipboard.device unit 0). Needs Kickstart 2.0 or "
-               "later and starts once the Amiga has booted to DOS. Takes effect from the next "
-               "machine start. Leaves the UAE boot rom mapped while enabled.");
+               "here appears on the Amiga's (clipboard.device unit 0). Starts once the Amiga has "
+               "booted to DOS; on the WinUAE core it needs Kickstart 2.04 or later. Takes effect "
+               "from the next machine start. Leaves the UAE boot rom mapped while enabled.");
 
     const char* launchLabels[] = {"Automatic (fast with ADF fallback)", "Host directory (fast)",
                                   "Bootable ADF (compatible)"};
@@ -1196,7 +1204,9 @@ void PreferencesView::DrawSystemFilesTab()
         if (!m_romScanSupported) {
             // Either the DLL would not load at all, or it predates adm_identify_rom.
             ImGui::TextDisabled(
-                "This PuAE core cannot identify ROMs - rebuild it (needs core 1.96.0).");
+                "%s", adm::core::CoreWords(
+                          "This PuAE core cannot identify ROMs - rebuild it (needs core 1.96.0).")
+                          .c_str());
         } else {
             ImGui::TextDisabled("No Kickstart ROMs found in the ROM directory.");
         }
@@ -1224,9 +1234,9 @@ void PreferencesView::DrawSystemFilesTab()
         if (m_emulator && core::KickstartRoms::Available(*m_emulator)) {
             const std::filesystem::path direct(value);
             for (const auto& candidate :
-                 {direct, std::filesystem::path(m_kickstartRomDir) / direct.filename()}) {
-                const auto identity =
-                    core::KickstartRoms::Identify(*m_emulator, candidate, m_kickstartRomDir);
+                 {direct, RomFolderPath(m_kickstartRomDir) / direct.filename()}) {
+                const auto identity = core::KickstartRoms::Identify(
+                    *m_emulator, candidate, RomFolderPath(m_kickstartRomDir));
                 if (identity && identity->identified)
                     return identity->DisplayName();
             }
@@ -1592,8 +1602,11 @@ void PreferencesView::DrawVideoTab()
                "Single: normal scanlines. Double: doubled lines for non-interlaced output.");
 
     Combo("Pixel Aspect Ratio##vasp", "puae_video_aspect");
-    HelpMarker("Pixel aspect ratio for display.\n"
-               "'Auto' uses the correct ratio for the video standard (recommended).");
+    HelpMarker("The shape the emulator window draws a pixel.\n"
+               "Auto and 1:1: square, the picture as Peekaboo has always shown it.\n"
+               "PAL: the pixel a PAL television shows, 4% wider than it is tall.\n"
+               "NTSC: the pixel an NTSC television shows, 14% narrower.\n"
+               "Video recordings follow it; screenshots keep the Amiga's own pixels.");
 
     ImGui::SeparatorText("Display Geometry");
 
@@ -1649,14 +1662,18 @@ void PreferencesView::DrawVideoTab()
     ImGui::SeparatorText("Performance");
 
     Combo("Frame Skip##gfxfps", "puae_gfx_framerate");
-    HelpMarker("Skip frames to improve performance. Only recommended on slow hardware.");
+    HelpMarker("Show one frame in two or three to save the work of drawing the window.\n"
+               "The Amiga still runs every frame. Only recommended on slow hardware.\n"
+               "Turbo, a video recording and a run to a frame show every frame they need.");
 
     Checkbox("Flicker Fixer##flicker", "puae_gfx_flickerfixer");
     HelpMarker("Remove interlace flicker by blending fields.\n"
                "Affects interlaced screen modes (e.g. Workbench 2.0+ in interlaced mode).");
+    ResetMarker();
 
     ImGui::Spacing();
-    ImGui::TextDisabled("Video standard and graphics card changes require an emulator restart.");
+    ImGui::TextDisabled("Video standard, flicker fixer and graphics card changes require an "
+                        "emulator restart.");
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,13 +1954,6 @@ void PreferencesView::DrawFloppyTab()
     HelpMarker("Suppress seek noise on drives that have no disk inserted.\n"
                "Reduces noise when only some drive slots are in use.");
 
-    Combo("Sound Type##fsndtype", "puae_floppy_sound_type");
-    HelpMarker("Selects the sampled drive noise profile.\n"
-               "Internal: the samples built into the core - always available.\n"
-               "External: reads drive_click_A500.wav and friends from the\n"
-               "system directory's uae_data folder. No files there means\n"
-               "no drive sound at all.");
-
     ImGui::SeparatorText("Drive Options");
 
     // Not a PuAE variable - an application preference, stored in UserPreferences.
@@ -1963,19 +1973,21 @@ void PreferencesView::DrawFloppyTab()
     HelpMarker("Make all floppy drives read-only. Prevents writes to ADF images.");
 
     Checkbox("Write Redirect##fwr", "puae_floppy_write_redirect");
-    HelpMarker("When DISABLED (default), writes flow directly into the in-memory ADF buffer. The\n"
-               "document is marked dirty (\xe2\x97\x8f in title bar) and can be saved via File "
-               "\xe2\x86\x92 Save.\n"
+    HelpMarker("Off (the default): the Amiga's writes go into the disk's document. It is marked\n"
+               "changed (\xe2\x97\x8f in the title bar) and File \xe2\x86\x92 Save keeps them.\n"
                "This is what captures changes the Amiga makes to its own disk (high scores,\n"
                "install routines, save files, etc.), so leave it off unless you want the "
                "opposite.\n"
-               "When enabled, floppy writes are redirected to a separate save file and the\n"
-               "document never sees them.");
-    ResetMarker();
+               "On: the writes stay in the emulator's own copy of the disk for this session and\n"
+               "the document never sees them. Inserting the disk again from its document gives\n"
+               "the Amiga the disk as the document has it.");
 
     Checkbox("Multi-Drive Mode##fmd", "puae_floppy_multidrive");
-    HelpMarker("When loading multiple disk images, insert each into a separate drive slot\n"
-               "(up to DF0:\u2013DF3:). Useful for multi-disk games without manual swapping.");
+    HelpMarker("Several disks dropped on a drive, or a playlist, go into the drives after it\n"
+               "as well: the second disk into the next fitted drive, and so on up to DF3:.\n"
+               "They stay the first drive's swap list. Useful for games that read a later disk\n"
+               "from DF1: without swapping. Drives switched off in the Floppy Drives window are\n"
+               "skipped.");
 
     ImGui::Spacing();
     ImGui::TextDisabled("Drive speed changes apply on the next disk access.");
@@ -1985,17 +1997,16 @@ void PreferencesView::DrawFloppyTab()
     Combo("CD Speed##cdspd", "puae_cd_speed");
     HelpMarker("Real: the CD32 reads at double speed and the CDTV at single speed, with seek\n"
                "delays. Turbo drops the seek delays.");
+    ResetMarker();
 
     Combo("CD Audio Volume##cdvol", "puae_sound_volume_cd");
     HelpMarker("Level of the CD's audio tracks, mixed with Paula.");
 
-    Checkbox("Insert the Disc After Power-On##cddelay", "puae_cd_startup_delayed_insert");
-    HelpMarker("Some titles refuse to start when the machine powers on with a disc already in\n"
-               "the drive. This inserts it during the boot animation instead.");
-
     Checkbox("Shared NVRAM##cdnvram", "puae_shared_nvram");
-    HelpMarker("Off: each disc keeps its own CD32/CDTV save memory. On: every disc shares one.\n"
-               "Takes effect at the next power-on.");
+    HelpMarker("The CD32's and CDTV's save memory: saved games and settings, kept between\n"
+               "sessions in the nvram folder beside Peekaboo's other per-user files.\n"
+               "Off: each disc keeps its own. On: every disc shares one.");
+    ResetMarker();
 
     DrawCd32FmvSettings();
 }
@@ -2026,8 +2037,7 @@ const core::Cd32FmvRomLookup& PreferencesView::Cd32FmvLookup()
             return core::KickstartRoms::Identify(*m_emulator, file, keyDir);
         };
     }
-    m_fmvLookup =
-        core::FindCd32FmvRom(m_fmvDraft.rom, std::filesystem::path(m_kickstartRomDir), identify);
+    m_fmvLookup = core::FindCd32FmvRom(m_fmvDraft.rom, RomFolderPath(m_kickstartRomDir), identify);
     return m_fmvLookup;
 }
 

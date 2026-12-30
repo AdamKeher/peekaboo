@@ -10,6 +10,8 @@
 
 #include "../core/Logger.h"
 #include "../core/WorkspaceManager.h"
+#include "IconsFontAwesome6.h"
+#include "OrphanDockIds.h"
 #include "PanelManager.h"
 #include "TableLayout.h"
 #include "WorkspaceTransitionManager.h"
@@ -79,8 +81,16 @@ void WorkspaceLayout::ApplyPending()
 
     // The user's column layout rides along with every layout we load - including a legacy
     // workspace or .peek session that still carries [Table] sections of its own, which ApplyTo
-    // drops in favour of the store.
-    const std::string layout = GlobalTableLayout().ApplyTo(m_pendingLayout);
+    // drops in favour of the store. A window drawn last frame whose saved dock node the layout
+    // doesn't define opens undocked instead: ImGui re-docks it during the load and dereferences
+    // the missing node (see OrphanDockIds.h).
+    std::vector<std::string> undocked;
+    const std::string layout =
+        LayoutSafeToLoadNow(GlobalTableLayout().ApplyTo(m_pendingLayout), &undocked);
+    for (const auto& name : undocked)
+        core::Logger::Info("Layout: '{}' was docked in a node the layout doesn't define; it "
+                           "opens undocked",
+                           name);
     ImGui::LoadIniSettingsFromMemory(layout.c_str(), layout.size());
     m_pendingLayout.clear();
 
@@ -264,6 +274,36 @@ void WorkspaceLayout::ReassertTabSelection()
 
     if (m_tabSelectFrames == 0)
         m_tabSelection.clear();
+}
+
+WorkspacePicture WorkspaceLayout::Picture(const std::string& name) const
+{
+    const auto* ws = m_workspaceManager->FindLayout(name, m_profile);
+    if (!ws) // Load() scales the other profile's, and the picture has no size of its own
+        ws = m_workspaceManager->FindLayout(name, core::OtherScreenProfile(m_profile));
+    if (!ws)
+        return {};
+    std::vector<PictureWindow> open;
+    const auto panelIni = [](const std::string& panel, uint32_t id) {
+        return fmt::format("{}##panel_{:08X}", panel, id);
+    };
+    // Every workspace has the Documents panel, whatever it saved: it can't be closed
+    open.push_back({m_documentsPanel->GetName(),
+                    panelIni(m_documentsPanel->GetName(), m_documentsPanel->GetId()),
+                    ICON_FA_FOLDER_OPEN, false});
+    for (const auto& window : m_ops.windowStates()) {
+        if (window.isWindow && WorkspaceHasOpen(ws->windowStates, window))
+            open.push_back({window.name, window.imguiId.empty() ? window.name : window.imguiId,
+                            window.icon, window.name == "Amiga Emulator"});
+    }
+    for (const auto& panel : ws->panels) {
+        const auto state = ws->windowStates.find(panel.name);
+        const bool isOpen =
+            panel.open >= 0 ? panel.open != 0 : state == ws->windowStates.end() || state->second;
+        if (isOpen)
+            open.push_back({panel.name, panelIni(panel.name, panel.id), "", false});
+    }
+    return BuildWorkspacePicture(ws->imguiLayout, open);
 }
 
 void WorkspaceLayout::Load(const std::string& name)

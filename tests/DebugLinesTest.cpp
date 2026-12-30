@@ -524,3 +524,34 @@ TEST(DebugLinesPreV5Test, ANegativeLineRegisterIsNotAHugeLineNumber)
     ASSERT_TRUE(at.has_value());
     EXPECT_EQ(at->line, 0u) << "negative line register surfaced as " << at->line;
 }
+
+TEST(DebugLinesTest, RowAtSequenceStartWhereLaterSequenceEnds)
+{
+    // Function B's sequence is numbered before A's, but B is laid out right after A: at B's
+    // entry, A's end_sequence row sorted after B's first row (the tie-break was the sequence
+    // number only), so RowAt and ResolveLine found the end row and said "no line" (DBG-25).
+    DebugLines lines;
+    lines.AddSequence("b.c", {{0x200, 20}, {0x210, 21}}, 0x300); // B: $200-$300
+    lines.AddSequence("a.c", {{0x100, 10}}, 0x200);              // A: $100-$200
+
+    const auto row = lines.RowAt(0x200);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->file, "b.c");
+    EXPECT_EQ(row->line, 20u);
+    EXPECT_TRUE(row->stmtStart);
+    const auto src = lines.ResolveLine(0x200);
+    ASSERT_TRUE(src.has_value());
+    EXPECT_EQ(src->line, 20u);
+
+    // Either side of the seam is unchanged.
+    ASSERT_TRUE(lines.RowAt(0x1FF).has_value());
+    EXPECT_EQ(lines.RowAt(0x1FF)->line, 10u);
+    EXPECT_FALSE(lines.RowAt(0x300).has_value());
+    // And A's row still runs to its end, B's first row to B's next.
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    lines.ForEachRange(
+        [&](uint32_t lo, uint32_t hi, uint32_t, uint32_t) { ranges.emplace_back(lo, hi); });
+    const std::vector<std::pair<uint32_t, uint32_t>> expected = {
+        {0x100, 0x200}, {0x200, 0x210}, {0x210, 0x300}};
+    EXPECT_EQ(ranges, expected);
+}

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -148,6 +149,9 @@ public:
         if (m_thread.joinable())
             m_thread.join();
     }
+
+    // The thread standing in for the main thread.
+    std::thread::id ThreadId() const { return m_thread.get_id(); }
 
 private:
     GdbServer& m_server;
@@ -407,6 +411,80 @@ TEST(GdbServerTest, AnAbruptlyDroppedClientDoesNotWedgeThePort)
     RspClient second;
     ASSERT_TRUE(second.Connect(kTestPort + 7));
     EXPECT_EQ(second.Exchange("?"), "T05thread:1;");
+
+    server.Stop();
+}
+
+TEST(GdbServerTest, AnHttpRequestIsRefusedBeforeAnyPacketInItRuns)
+{
+    // A web page can make the browser POST to the GDB port with RSP packets in the body. Every
+    // such request opens with an HTTP request line; gdb never does (DBG-A1).
+    Fixture fx;
+    GdbServer server;
+    server.SetTargetOps(fx.Ops());
+    ASSERT_TRUE(server.Start(kTestPort + 9)) << server.LastError();
+    PumpDriver pump(server);
+
+    {
+        RspClient page;
+        ASSERT_TRUE(page.Connect(kTestPort + 9));
+        // The request line arrives in two pieces: the server waits for enough to tell.
+        page.SendRaw("PO");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        page.SendRaw("ST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n"
+                     "Content-Length: 18\r\n\r\n$M10,4:deadbeef#68");
+        EXPECT_EQ(page.ReadPacket(500), ""); // no ack, no answer
+    }
+    for (int attempt = 0; attempt < 100 && server.IsClientConnected(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(fx.mem[0x10], 0xAB); // the write in the body never ran
+    EXPECT_EQ(fx.mem[0x13], 0xAB);
+
+    // gdb itself still gets in.
+    RspClient gdb;
+    ASSERT_TRUE(gdb.Connect(kTestPort + 9));
+    EXPECT_EQ(gdb.Exchange("M10,4:deadbeef"), "OK");
+    EXPECT_EQ(fx.mem[0x10], 0xDE);
+
+    server.Stop();
+}
+
+TEST(GdbServerTest, CtrlCPausesOnThePumpThreadThenAnswersTheResume)
+{
+    // APP-04: the interrupt hook pauses through EmulatorView, the core and GLFW, so it must run
+    // where Pump runs (the main thread), not on the socket thread that read the 0x03.
+    Fixture fx;
+    std::mutex threadMutex;
+    std::thread::id ranOn;
+    std::atomic<int> interrupts{0};
+    GdbTargetOps ops = fx.Ops();
+    ops.cont = [&] { fx.halted.store(false); };
+    ops.interrupt = [&] {
+        {
+            std::lock_guard<std::mutex> lock(threadMutex);
+            ranOn = std::this_thread::get_id();
+        }
+        fx.halted.store(true);
+        ++interrupts;
+    };
+
+    GdbServer server;
+    server.SetTargetOps(ops);
+    ASSERT_TRUE(server.Start(kTestPort + 10)) << server.LastError();
+    PumpDriver pump(server);
+
+    RspClient client;
+    ASSERT_TRUE(client.Connect(kTestPort + 10));
+    client.SendPacket("c"); // resume: no reply until the target stops
+    for (int i = 0; i < 200 && !server.IsTargetResumed(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(server.IsTargetResumed());
+
+    client.SendRaw(std::string(1, '\x03'));
+    EXPECT_EQ(client.ReadPacket(), "T02thread:1;"); // the stop reply answers the resume
+    EXPECT_EQ(interrupts.load(), 1);
+    std::lock_guard<std::mutex> lock(threadMutex);
+    EXPECT_EQ(ranOn, pump.ThreadId());
 
     server.Stop();
 }

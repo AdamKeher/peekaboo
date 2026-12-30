@@ -27,6 +27,12 @@ namespace adm::core {
  * Recording is refused outright in the two cases where the result could not be replayed:
  * while any drive is bridged to real hardware (a physical platter cannot be rewound - the
  * same rule FrameTimeline::RecordFrame applies), and when the machine is not running.
+ *
+ * A recording breaks where the machine it records is replaced: a new core image (a hard reset,
+ * new media, a model change) or a state put under it (load_state, a rewind, a replayed frame).
+ * The input after it belongs to another run, under the old manifest and seed, and a file of both
+ * would diverge at the splice on every replay: nothing more is recorded, and Stop writes nothing
+ * and says why (BrokenReason).
  */
 class ScenarioRecorder : public MachineListener
 {
@@ -52,19 +58,32 @@ public:
     // One completed frame, from the machine it listens to. Cheap: it copies the input the core
     // already resolved.
     void OnFrameComplete(uint64_t frame) override;
-    // Writes the file and disarms. Fails (and keeps recording) if nothing was captured.
+    void OnNewMachine() override;
+    void OnStateRestored() override;
+    // Writes the file and disarms. Fails (and keeps recording) if nothing was captured. A broken
+    // recording is not written: it fails with the reason, and disarms.
     bool Stop(const std::filesystem::path& path, std::string& error);
     // Disarms without writing anything.
     void Abandon();
 
     bool IsRecording() const { return m_emulator != nullptr; }
+    // Why the recording broke, and at which frame; empty while it is whole.
+    const std::string& BrokenReason() const { return m_broken; }
     size_t FrameCount() const { return m_scenario.input.size(); }
     const ScenarioManifest& Manifest() const { return m_scenario.manifest; }
 
 private:
     void Disarm();
+    // Breaks the recording if the machine was replaced since Start (CheckMachine), or for
+    // `why`.
+    void CheckMachine();
+    void Break(const std::string& why);
 
     AmigaEmulator* m_emulator = nullptr;
+    // The core image and the state restores Start saw; BrokenReason.
+    uint64_t m_coreImage = 0;
+    uint64_t m_stateRestores = 0;
+    std::string m_broken;
     ScenarioFile m_scenario;
     Options m_options;
     // What the machine's capture flags were before Start armed them, so stopping puts the
@@ -147,9 +166,12 @@ struct ScenarioComparison
 };
 
 // presentMarkers: compare the presented pictures in order instead of every frame (the
-// scenario's manifest says which).
+// scenario's manifest says which). No default: a caller that forgot it compared a present-mode
+// scenario frame by frame.
 ScenarioComparison CompareToGolden(const ScenarioGolden& golden, const ScenarioPlayer::Result& run,
-                                   bool presentMarkers = false);
+                                   bool presentMarkers);
+// The scenario's own goldens, compared the way its manifest says.
+ScenarioComparison CompareToGolden(const ScenarioFile& scenario, const ScenarioPlayer::Result& run);
 
 /**
  * @brief Which pictures a program marked as complete (ENGINE9000's cooperative smoke mode).

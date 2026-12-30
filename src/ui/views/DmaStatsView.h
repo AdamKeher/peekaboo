@@ -3,11 +3,9 @@
 #include <imgui.h>
 #include <array>
 #include <cstdint>
-#include <optional>
-#include <string>
-#include <vector>
 
 #include "../../core/AmigaEmulator.h"
+#include "../ShownWindow.h"
 
 namespace adm::ui {
 
@@ -50,6 +48,9 @@ private:
     bool m_isOpen = false;
     bool m_noFocusOnAppearing = false;
     bool m_wasOpen = false; // track previous state for auto-enable/disable of debug_dma
+    // Whether the window is on screen: a tab behind another, or a collapsed window, is open
+    // but shows nothing, and keeps no DMA record on.
+    ShownWindow m_window;
 
     adm::AmigaEmulator::DmaFrameStats m_stats{};
 
@@ -65,15 +66,7 @@ private:
     std::array<float, kChannelCount> m_peaks{};
 
     void UpdateStats();
-    void DrawCpuWaits(float contentWidth);
-
-    // CPU wait attribution (core 1.113.0): refreshed once per emulated run, like the stats.
-    std::optional<adm::core::CpuWaitReport> m_cpuWaits;
-    std::vector<std::string> m_cpuWaitText; // disassembly per m_cpuWaits->topPcs entry
-    uint64_t m_lastCpuWaitRun = UINT64_MAX;
     void PushHistory();
-    void DrawChannelBar(ImDrawList* dl, const char* label, uint32_t slots, uint32_t maxSlots,
-                        ImU32 color, float peakSlots, ImVec2 pos, float barWidth, float barHeight);
     void DrawStackedBar(ImDrawList* dl, ImVec2 pos, float barWidth, float barHeight);
     void DrawGraph(ImDrawList* dl, ImVec2 pos, float graphWidth, float graphHeight);
 };

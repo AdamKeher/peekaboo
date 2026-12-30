@@ -45,9 +45,10 @@ struct FrameTimelineOps
     std::function<void()> stepFrame;
 
     /// Arming policy the timeline cannot decide for itself: whether a human has a debugger
-    /// window open, and whether an agent could reach in over MCP. See UpdateSettings().
+    /// window open, and whether an agent is connected over MCP (McpServer::HasClient(): a
+    /// call in flight, or one within its idle span). See UpdateSettings().
     std::function<bool()> debuggerOpen;
-    std::function<bool()> mcpRunning;
+    std::function<bool()> mcpClient;
 
     /// Whether any floppy drive is bridged to a real, physical drive. A physical platter
     /// cannot be rewound, so frame history must not record while one is attached - see
@@ -91,6 +92,11 @@ public:
         ClearMachineHoldsReplayedFrame();
         ClearLoop();
     }
+    // A new machine (a start, a reset, new media, a model change) is not the one recorded: its
+    // frames, the loop over them and a playback replaying them all go (Clear), or the next
+    // AdvancePlayback would put an old machine's frame - another model's, after a model change -
+    // into the new one.
+    void OnNewMachine() override { Clear(); }
 
     FrameTimeline(const FrameTimeline&) = delete;
     FrameTimeline& operator=(const FrameTimeline&) = delete;
@@ -150,6 +156,16 @@ public:
     /// True while the timeline owns the machine: playback is running or an A-B range is armed,
     /// so the emulator is held paused and its frames come from the recording.
     bool IsDrivingMachine() const { return m_playing || m_loopEnd != 0; }
+
+    /// True while playback hands the sound card one unbroken stream: playing forward at the
+    /// machine's own speed or faster. Slower, the frames land further apart than the audio
+    /// cushion lasts; backwards, each costs a state restore and its sound runs the wrong way
+    /// round its neighbours. Either way each frame is a burst of its own and ends with a fade,
+    /// like any other stop.
+    bool IsPlayingContinuously() const
+    {
+        return m_playing && m_speed >= 1.0 && !PlayingBackwards();
+    }
 
     /// Hand the machine back to live running: stops playback and disarms any A-B range. Every
     /// path that resumes, steps or otherwise runs the machine has to call this first, or the
@@ -267,6 +283,12 @@ public:
     int ReplayTowardPosition(uint64_t target, std::string& error);
 
 private:
+    /// Which way playback is travelling: reverse, or the return leg of a ping-pong.
+    bool PlayingBackwards() const
+    {
+        return m_mode == PlayMode::Reverse || (m_mode == PlayMode::PingPong && m_pingPongBackwards);
+    }
+
     /// The seek itself. The public SeekTo() takes the transport off play first; playback's own
     /// wraps and reverse steps come through here so they do not stop the playback that asked.
     std::string SeekInternal(uint64_t frame);
@@ -296,7 +318,7 @@ private:
     bool RunningMachine() const;
     void SetPaused(bool paused);
     bool DebuggerOpen() const;
-    bool McpRunning() const;
+    bool McpClient() const;
 
     /// The Frame History settings, from the preferences store or, without one, m_ownSettings.
     struct Settings

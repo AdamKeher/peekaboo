@@ -30,6 +30,8 @@ public:
         uint32_t start = 0; // Memory: the range
         uint32_t end = 0;
     };
+    // The longest memory range a scan reads: 64 MB, as the console's RIP and MCP's scan_rips
+    static constexpr uint32_t kMaxMemoryBytes = 64u * 1024 * 1024;
 
     struct Callbacks
     {

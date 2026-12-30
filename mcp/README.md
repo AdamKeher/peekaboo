@@ -175,17 +175,16 @@ bridge sends `notifications/tools/list_changed`.
   `add_disk_breakpoint` / `remove_disk_breakpoint` trap a transfer as it starts, so a disk write
   halts on the instruction that caused it; `access`/`track`/`cyl`/`side`/`addrLo`/`addrHi` are
   evaluated when DSKLEN is written, while a `sector` filter needs the MFM headers and so halts at
-  transfer completion instead (the log still reports the arming PC). Needs the emulator running
-  and a core built from PuAE >= 1.19.0 (`scripts/build_puae`).
+  transfer completion instead (the log still reports the arming PC). Needs the emulator running.
 - **CD32 drive:** `get_cd_trace` (the Akiko commands, newest last: the bytes sent and the reply,
   with the emulated time of each stage - accepted, executed, replied and, for a data read, the
-  first sector DMA'd - and the sectors or TOC entries it delivered; `clear` empties it). Needs
-  PuAE >= 1.132.0. CDTV commands are not traced.
+  first sector DMA'd - and the sectors or TOC entries it delivered; `clear` empties it). CDTV
+  commands are not traced.
 - **Memory, options, symbols:** `list_free_memory` (Exec's free chunks per MemHeader and the
   largest - what an AllocMem can actually get), `get_debug_resources` (what the running program
   registered with Bartman's debug_register_*), `get_debug_overlay` (what it drew with Bartman's
   debug_rect/debug_filled_rect/debug_text since its last debug_clear, in its own units and in
-  framebuffer pixels - also painted over the emulator screen), `set_core_option` (one PuAE option for this session,
+  framebuffer pixels - also painted over the emulator screen), `set_core_option` (one emulator option, by its `puae_*` name, for this session,
   or `persist:true` to save it), `attach_symbols` (an ELF's symbols and lines for a program a
   disk's own loader placed: sections at the addresses given, or found by their bytes).
 - **Console:** `exec_console` remains available for free-form input. Every command family also has

@@ -530,8 +530,8 @@ void ValidatePortDevices(const nlohmann::json& j, std::vector<std::string>& out)
             out.push_back("portDevices." + key + (d == PortDevice::Analog ? ": an " : ": a ") +
                           PortDeviceName(d) +
                           (IsLightDevice(d) ? " goes in port 1, the Amiga's light pen port"
-                                            : " goes in port 1: PuAE does not charge port 0's "
-                                              "pots"));
+                                            : " goes in port 1, the only one Peekaboo wires "
+                                              "one to"));
     }
 }
 

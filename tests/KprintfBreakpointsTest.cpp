@@ -184,6 +184,28 @@ TEST(KprintfBreakpoints, ImportReplacesExistingRules)
     EXPECT_TRUE(bps.Empty());
 }
 
+// A hand-edited or foreign .peek: a rule with a wrongly typed field is skipped and the others
+// still import, where value() threw out of the session restore (DBG-03).
+TEST(KprintfBreakpoints, ImportSkipsARuleWithAWronglyTypedField)
+{
+    const auto rules = nlohmann::json::parse(R"([
+        {"text": "first"},
+        {"text": 5},
+        {"text": "bad match", "match": 1},
+        {"text": "bad case", "caseSensitive": "yes"},
+        {"text": "bad shot", "oneShot": 1},
+        {"text": "bad enabled", "enabled": "no"},
+        7,
+        {"text": "last", "enabled": false}
+    ])");
+    KprintfBreakpoints bps;
+    EXPECT_NO_THROW(bps.Import(rules));
+    ASSERT_EQ(bps.Entries().size(), 2u);
+    EXPECT_EQ(bps.Entries()[0].text, "first");
+    EXPECT_EQ(bps.Entries()[1].text, "last");
+    EXPECT_FALSE(bps.Entries()[1].enabled);
+}
+
 TEST(KprintfBreakpoints, MatchNameAndParseMatchRoundTrip)
 {
     for (auto m :

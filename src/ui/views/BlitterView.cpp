@@ -1,4 +1,5 @@
 #include "BlitterView.h"
+#include "../../core/CoreWords.h"
 #include "../FontRoles.h"
 #include "../TableLayout.h"
 
@@ -63,7 +64,7 @@ void BlitterView::Draw()
 
     ImGui::SetNextWindowSize(ImVec2(900, 500), ImGuiCond_FirstUseEver);
     // The ###Blitter id tag keeps the imgui.ini docking identity stable across the rename.
-    if (!ImGui::Begin(ICON_FA_FILL_DRIP " Blitter Operations###Blitter", &m_isOpen, flags)) {
+    if (!m_window.Begin(ICON_FA_FILL_DRIP " Blitter Operations###Blitter", &m_isOpen, flags)) {
         ImGui::End();
         return;
     }
@@ -112,8 +113,7 @@ void BlitterView::DrawStatsBar(const adm::core::BlitProfiler::FrameStats& stats)
         ImGui::TextDisabled("Data off");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             if (!m_captureSupported)
-                ImGui::SetTooltip("The loaded PuAE core predates destination capture.\n"
-                                  "Rebuild it with scripts/build_puae to enable this.");
+                ImGui::SetTooltip("This core has no destination capture.");
             else
                 ImGui::SetTooltip("Capture the words each blit writes through its D channel to\n"
                                   "fill the Data column. Turn it on in\n"

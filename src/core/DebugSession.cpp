@@ -87,7 +87,7 @@ void DebugSession::ArmStopOnEntry(const std::string& programPath)
     m_stopOnEntryPhase = StopOnEntryPhase::WaitForCli;
     m_stopOnEntryFramesLeft = kStopOnEntryFrameBudget;
     m_stopOnEntryModuleAddr = 0;
-    m_stopOnEntryWatchSlot = -1;
+    DropStopOnEntryWatch(); // a launch before the last one finished
     m_stopOnEntryName = LowerCopy(std::filesystem::path(programPath).stem().string());
     Logger::Info("Debugger: stop-on-entry armed for \"{}\"", m_stopOnEntryName);
 }
@@ -99,14 +99,19 @@ void DebugSession::AbandonStopOnEntry(const std::string& why)
     m_stopOnEntryPhase = StopOnEntryPhase::Idle;
     if (auto* emu = Emulator())
         emu->CancelOneShotBreakpoint();
-    if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = Breakpoints())
-            bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
-        m_stopOnEntryWatchSlot = -1;
-    }
+    DropStopOnEntryWatch();
     Logger::Warn("Debugger: stop-on-entry abandoned - {}", why);
     if (m_entryListener)
         m_entryListener(false, 0, why);
+}
+
+void DebugSession::DropStopOnEntryWatch()
+{
+    if (m_stopOnEntryWatch != 0) {
+        if (auto* bps = Breakpoints())
+            bps->RemoveOwnedStop(m_stopOnEntryWatch);
+        m_stopOnEntryWatch = 0;
+    }
 }
 
 bool DebugSession::ConsumeStopOnEntryWatch()
@@ -117,10 +122,16 @@ bool DebugSession::ConsumeStopOnEntryWatch()
     if (!emu)
         return false;
 
+    // The trap is a CPU write watch on the 4 bytes of cli_Module: a write there is what set it
+    // off. A read, or an access elsewhere, is some other watchpoint's.
     AmigaEmulator::MemwatchHit hit{};
     if (!emu->GetLastMemwatchHit(hit) || hit.addr < m_stopOnEntryModuleAddr ||
-        hit.addr >= m_stopOnEntryModuleAddr + 4)
+        hit.addr >= m_stopOnEntryModuleAddr + 4 || (hit.rwi != 0 && (hit.rwi & 2) == 0))
         return false; // some other watchpoint
+    // A watchpoint of the user's on the same bytes fired on this write too: the trap does its
+    // work, and the stop is theirs to see rather than swallowed as the trap's.
+    auto* model = Breakpoints();
+    const bool swallow = !(model && model->UserWatchCovers(hit.addr, hit.size, hit.rwi));
 
     // The value written is the seglist BPTR -- but do not take it from the watchpoint. A 68020
     // splits the longword store, so the hit reports only part of it (measured: $000032D9 where
@@ -133,15 +144,11 @@ bool DebugSession::ConsumeStopOnEntryWatch()
     bool readOk = false;
     const uint32_t fromMemory = mem.ReadLong(m_stopOnEntryModuleAddr, &readOk);
     const uint32_t bptr = readOk ? fromMemory : hit.val;
-    if (m_stopOnEntryWatchSlot >= 0) {
-        if (auto* bps = Breakpoints())
-            bps->RemoveWatchpointSlot(m_stopOnEntryWatchSlot);
-        m_stopOnEntryWatchSlot = -1;
-    }
+    DropStopOnEntryWatch();
     if (bptr == 0) {
         // The CLI clears cli_Module when a command finishes; that is not our load.
         AbandonStopOnEntry("cli_Module was cleared rather than set (the command exited)");
-        return true;
+        return swallow;
     }
 
     const uint32_t entry = (bptr << 2) + 4;
@@ -158,15 +165,15 @@ bool DebugSession::ConsumeStopOnEntryWatch()
         AbandonStopOnEntry(fmt::format("the seglist pointer did not resolve to mapped memory "
                                        "(cli_Module=${:08X}, entry would be ${:08X})",
                                        bptr, entry));
-        return true;
+        return swallow;
     }
     if (!emu->ArmOneShotBreakpoint(entry, kStopOnEntryInstructionBudget)) {
         AbandonStopOnEntry("the entry breakpoint could not be armed");
-        return true;
+        return swallow;
     }
     m_stopOnEntryPhase = StopOnEntryPhase::WaitEntry;
     Logger::Info("Debugger: stop-on-entry saw the seglist, will halt at ${:08X}", entry);
-    return true; // swallow: this stop was ours, and the machine should keep running to the entry
+    return swallow; // ours: the machine runs on to the entry (after the user's stop, if theirs)
 }
 
 void DebugSession::ServiceStopOnEntry()
@@ -227,13 +234,13 @@ void DebugSession::ServiceStopOnEntry()
         spec.source = "CPU";
         std::string err;
         auto* bps = Breakpoints();
-        const int slot = bps ? bps->AddWatchpoint(spec, err) : -1;
-        if (slot < 0) {
+        const int watch = bps ? bps->AddOwnedWatchpoint(spec, "STOP ON ENTRY", err) : 0;
+        if (watch == 0) {
             AbandonStopOnEntry("no free watchpoint slot for the cli_Module trap: " + err);
             return;
         }
         m_stopOnEntryModuleAddr = moduleAddr;
-        m_stopOnEntryWatchSlot = slot;
+        m_stopOnEntryWatch = watch;
         m_stopOnEntryPhase = StopOnEntryPhase::WaitModuleWrite;
         Logger::Info("Debugger: stop-on-entry watching cli_Module at ${:08X}", moduleAddr);
         return;

@@ -355,12 +355,10 @@ void WireArEmulatorHooks(ArHost& host, std::function<adm::AmigaEmulator*()> emul
 void WireArBreakpointHooks(ArHost& host, BreakpointModel* bps,
                            std::function<adm::AmigaEmulator*()> emulator)
 {
+    // MDA: every watchpoint, exec-access ones (MS ... X / RWX) included.
     host.clearAllWatchpoints = [bps]() {
-        if (bps) {
-            bps->ClearAllByType("Read");
-            bps->ClearAllByType("Write");
-            bps->ClearAllByType("R+W");
-        }
+        if (bps)
+            bps->ClearAllWatchpoints();
     };
     WireWatchpointHostHooks(host, bps);
     host.ignoreLastWatchHit = [bps](int slot) -> std::optional<uint32_t> {

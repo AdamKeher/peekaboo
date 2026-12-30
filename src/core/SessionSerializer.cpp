@@ -10,7 +10,10 @@
 #include <algorithm>
 #include <ctime>
 #include <deque>
+#include <limits>
+#include <map>
 #include <optional>
+#include <set>
 
 namespace adm::core {
 
@@ -154,6 +157,46 @@ std::optional<std::string> ReadEntryString(zip_t* archive, const std::string& na
     if (!bytes)
         return std::nullopt;
     return std::string(bytes->begin(), bytes->end());
+}
+
+// A document's id is how the session's references (the active document, DF0's, the snapshot's
+// owner, a drive's) and every lookup in the app find it, and the ids come from the file (APP-09).
+// Two documents with one id make every lookup find the first; 0 means "no document"; 0xFFFFFFFF
+// wraps the app's next id to 0. Such a document gets the smallest id no other one has. A
+// reference to a shared id keeps meaning the first document with it; one to 0xFFFFFFFF follows
+// that document to its new id.
+void MakeDocumentIdsUnique(PeekSession& session)
+{
+    constexpr uint32_t kWraps = std::numeric_limits<uint32_t>::max();
+    std::set<uint32_t> taken;
+    for (const auto& doc : session.documents)
+        if (doc.id != 0 && doc.id != kWraps)
+            taken.insert(doc.id);
+    std::set<uint32_t> seen;
+    std::map<uint32_t, uint32_t> moved; // a reference to the key now means the value
+    uint32_t next = 1;
+    for (auto& doc : session.documents) {
+        if (doc.id != 0 && doc.id != kWraps && seen.insert(doc.id).second)
+            continue;
+        while (taken.count(next) != 0)
+            ++next;
+        taken.insert(next);
+        Logger::Warn(
+            "Session: document '{}' had the id {}, which {}; it is {} now", doc.name, doc.id,
+            doc.id == 0 || doc.id == kWraps ? "no document can have" : "another has", next);
+        if (doc.id == kWraps)
+            moved.emplace(doc.id, next);
+        doc.id = next;
+    }
+    const auto follow = [&moved](uint32_t& id) {
+        if (const auto it = moved.find(id); it != moved.end())
+            id = it->second;
+    };
+    follow(session.activeDocumentId);
+    follow(session.snapshotOwnerDocId);
+    follow(session.df0DocId);
+    for (auto& mount : session.hostMounts)
+        follow(mount.documentId);
 }
 
 } // namespace
@@ -572,6 +615,7 @@ bool SessionSerializer::Read(const std::string& path, PeekSession& out, std::str
             }
             out.documents.push_back(std::move(doc));
         }
+        MakeDocumentIdsUnique(out);
     } catch (const nlohmann::json::exception& e) {
         out = {};
         outError = std::string("Corrupt .peek session: ") + e.what();

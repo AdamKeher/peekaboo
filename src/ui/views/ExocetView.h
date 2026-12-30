@@ -43,6 +43,21 @@ public:
     // (the timeline's double-click)
     void ShowRow(int row);
 
+    // The grid has the keyboard: its window, or one in it, had the focus with a pack to key this
+    // frame or the last - MainLayout draws before the views, so it sees the last. While it holds,
+    // MainLayout leaves the grid's own keys to it: Ctrl+S, Ctrl+1-9 and Ctrl+Shift+1-9, Del
+    // (APP-15).
+    static bool HasKeyboard() { return s_keyboardFrame >= ImGui::GetFrameCount() - 1; }
+    // Inside the grid's window, between its Begin and End: whether it, or a window in it, has the
+    // focus. With `keys` too (a pack its keys edit), HasKeyboard holds this frame and the next.
+    static bool TakeKeyboard(bool keys)
+    {
+        const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+        if (focused && keys)
+            s_keyboardFrame = ImGui::GetFrameCount();
+        return focused;
+    }
+
     // Space: pause and resume the emulator.
     std::function<void()> m_onTogglePause;
     // The frame history: the machine frames a seek can land on (false: none), and the seek.
@@ -55,6 +70,8 @@ public:
     std::function<void(std::function<void(bool picked, uint32_t rgba)>)> m_pickScreenColour;
 
 private:
+    inline static int s_keyboardFrame = -2; // ImGui's frame when TakeKeyboard last took it
+
     // The machine frame of song frame `songFrame`, when the frame history holds it
     bool SeekableFrame(uint32_t songFrame, uint64_t& emuFrame) const;
     // Frame or Time: its text bright when the frame history holds it, and a click seeks there

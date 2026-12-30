@@ -14,6 +14,7 @@
 #include "EmulatorStateOps.h"
 #include "FrameProfile.h"
 #include "HunkParser.h"
+#include "McpServer.h"
 #include "McpToolHandler.h"
 #include "ProfileExport.h"
 #include "ProgramSymbols.h"
@@ -42,7 +43,8 @@ bool WriteText(const std::filesystem::path& path, const std::string& text, std::
         return false;
     }
     out << text;
-    if (!out) {
+    out.close(); // writes the last of it: a full disk shows up here
+    if (out.fail()) {
         error = "writing " + PathText(path) + " failed";
         return false;
     }
@@ -135,7 +137,7 @@ struct McpProfileTools::Stream
         line["kind"] = "frame";
         if (dma)
             line["dma"] = DmaTally(*emu);
-        out << line.dump() << '\n';
+        out << DumpToolJson(line) << '\n'; // function names come from the program's file
         out.flush(); // a reader following the file sees whole lines as they come
         if (!out)
             writeFailed = true;
@@ -181,8 +183,10 @@ json McpProfileTools::ProfileStreamTool(const json& args)
         json summary = s->profiler.SummaryJson(std::max<size_t>(s->top, 10));
         json last{{"kind", "summary"}};
         last.update(summary);
-        s->out << last.dump() << '\n';
+        s->out << DumpToolJson(last) << '\n';
         s->out.close();
+        if (s->out.fail())
+            s->writeFailed = true;
         json r{{"ok", true},
                {"path", PathText(s->path)},
                {"frames", s->profiler.Frames()},
@@ -328,7 +332,7 @@ json McpProfileTools::ProfileStateTool(const json& args)
         r["notes"] = notes;
     if (!out.empty()) {
         std::string error;
-        const std::string text = format == "json" ? profiler.SummaryJson(limit).dump(1)
+        const std::string text = format == "json" ? DumpToolJson(profiler.SummaryJson(limit), 1)
                                                   : profiler.Speedscope("state " + name);
         if (!WriteText(PathArg(out), text, error))
             r["warning"] = error;

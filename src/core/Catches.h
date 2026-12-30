@@ -30,8 +30,10 @@ class BreakpointModel;
  * whole address is in place when it fires; a different task whose low word happens to match is
  * told apart here, from the whole long and the task's name, and resumed.
  *
- * The breakpoints and watches are ordinary ones in the BreakpointModel (they show in the
- * Breakpoints window); this class knows which are its own and says what a stop on one meant.
+ * The breakpoints and watches are stops this class holds in the BreakpointModel for itself
+ * (AddOwnedBreakpoint / AddOwnedWatchpoint), by handle: the user's lists, BD, BDA, MDA and a
+ * session load leave them alone, and a breakpoint or watch of the user's at the same address is a
+ * stop of its own beside them. This class says what a stop on one meant.
  */
 class Catches
 {
@@ -43,8 +45,10 @@ public:
     {
         int id = 0;
         std::string name;
-        uint32_t task = 0;     // the Task structure, once known (0 = waiting for AddTask)
-        int watchSlot = -1;    // the ThisTask write watch, once the task is known
+        uint32_t task = 0; // the Task structure, once known (0 = waiting for AddTask)
+        // The handle of the ThisTask write watch, once the task is known (0 = none). Catches on
+        // tasks whose addresses share the low word share one.
+        int watch = 0;
         uint64_t switches = 0; // stops: times it was switched in
     };
 
@@ -74,7 +78,9 @@ public:
         bool resume = false; // ... and not one to show: run on
         std::string banner;  // the line to report a real stop with
     };
-    // From the debug-break filter.
+    // From the debug-break filter. An AddTask stop, or a ThisTask write by a task nobody waits
+    // for, is resumed - unless the user's own breakpoint or watchpoint covers it too: then the
+    // catch does its bookkeeping and the stop is the user's (ours stays false), so it is shown.
     Outcome OnBreak();
 
     // ExecBase->ThisTask, and the LVOs of the two functions.
@@ -96,8 +102,10 @@ private:
     EmulatorFn m_emulator;
     BreakpointModel* m_bps = nullptr;
     uint32_t m_alertPc = 0;
+    int m_alertStop = 0; // the owned breakpoint's handle
     uint64_t m_alertHits = 0;
     uint32_t m_addTaskPc = 0;
+    int m_addTaskStop = 0;   // the owned breakpoint's handle
     uint32_t m_execBase = 0; // the ExecBase the task watches were set against
     std::vector<TaskCatch> m_tasks;
     int m_nextId = 1;

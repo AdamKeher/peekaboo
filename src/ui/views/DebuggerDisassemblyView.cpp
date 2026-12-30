@@ -24,7 +24,9 @@
 #include "../IconsFontAwesome6.h"
 #include "../RegionColors.h"
 #include "../TableLayout.h"
+#include "../UiIntrospect.h"
 #include "AddressMenuActions.h"
+#include "CoreLacksScope.h"
 #include "EmulatorView.h"
 #include "TurboSuppressedPlaceholder.h"
 #include "imgui_md.h"
@@ -925,6 +927,11 @@ void DebuggerDisassemblyView::Draw()
             flags |= ImGuiWindowFlags_NoFocusOnAppearing;
             m_noFocus = false;
         }
+        if (m_focusFrames > 0) {
+            ImGui::SetNextWindowFocus();
+            ui::FocusContainingPanels("Disassembly##debugger");
+            --m_focusFrames;
+        }
 
         if (ImGui::Begin(ICON_FA_CODE " Disassembly###Disassembly##debugger", &m_open, flags)) {
             if (m_turboSuppressed) {
@@ -1404,18 +1411,11 @@ void DebuggerDisassemblyView::DrawLiveMode()
     bool running = m_emulatorView && m_emulatorView->IsRunning();
     adm::AmigaEmulator::CpuState state{};
     bool stateValid = false;
-    if (running) {
-        if (!m_emulatorView->GetCpuState(state)) {
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            const char* msg = "Disassembly unavailable (core does not export adm_disasm_one)";
-            ImVec2 textSize = ImGui::CalcTextSize(msg);
-            ImGui::SetCursorPos(
-                ImVec2((avail.x - textSize.x) * 0.5f, (avail.y - textSize.y) * 0.5f));
-            ImGui::TextDisabled("%s", msg);
-            return;
-        }
-        stateValid = true;
-    }
+    if (running)
+        stateValid = m_emulatorView->GetCpuState(state);
+    CoreLacksScope lacks(running && !stateValid,
+                         "The loaded core doesn't give the CPU's registers, so there is no PC to "
+                         "follow");
 
     // While the CPU is free-running (Play / TA / step-over) hold the last stopped
     // listing instead of chasing the live PC — at run speed that scrolls violently

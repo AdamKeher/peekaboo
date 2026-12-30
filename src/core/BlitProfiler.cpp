@@ -104,12 +104,12 @@ void BlitProfiler::Update(AmigaEmulator* emu)
         const bool partial = emu->IsPartialFrame();
         if (partial ? emu->IsDmaRecordLiveFromFrameStart() : emu->IsDmaRecordWholeFrame()) {
             AmigaEmulator::DmaSlotRecord* recs = nullptr;
-            int hc = 0, vc = 0;
-            const bool have =
-                partial ? emu->GetDmaRecordLive(&recs, hc, vc) : emu->GetDmaRecord(&recs, hc, vc);
+            int hc = 0, vc = 0, used = 0;
+            const bool have = partial ? emu->GetDmaRecordLive(&recs, hc, vc, &used)
+                                      : emu->GetDmaRecord(&recs, hc, vc, &used);
             if (have && recs)
-                m_sourceState = AttachChannelWords(recs, hc, vc) > 0 ? SourceState::Captured
-                                                                     : SourceState::NoBlitter;
+                m_sourceState = AttachChannelWords(recs, hc, used) > 0 ? SourceState::Captured
+                                                                       : SourceState::NoBlitter;
         }
     }
 

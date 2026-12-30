@@ -7,21 +7,23 @@ on the work below, each under its own licence. This file ships in every Peekaboo
 own (Amiga Forever, AmigaOS 3.2, or ROMs and disks dumped from your own Amiga). Amiga is a
 trademark of its owner; Peekaboo is an independent project and is not affiliated with it.
 
-## The emulator core (`emulation/puae_libretro.dll`)
+## The emulator core (`emulation/peekaboo_core.dll`, `.dylib`, `.so`)
 
 | Component | Licence | Where |
 |---|---|---|
-| PUAE / libretro-uae, patched for Peekaboo (`patches/`) | GPL-2.0 | https://github.com/libretro/libretro-uae |
-| WinUAE (the core descends from it; ROM database, Picasso96) | GPL-2.0 | https://github.com/tonioni/WinUAE |
+| WinUAE 6.1 by Toni Wilen and the UAE authors, in Peekaboo's fork (`od-peekaboo/`, the fixes listed in its `od-peekaboo/README.md`) | GPL-2.0 | https://github.com/AdamKeher/peekaboo-winuae (upstream: https://github.com/tonioni/WinUAE) |
+| PUAE / libretro-uae, the core before 2.0: the host's input mapping and picture placement, the WHDLoad install and the record formats were ported from it | GPL-2.0 | https://github.com/libretro/libretro-uae |
 | AROS Kickstart replacement, built into the core | AROS Public License 1.1 | https://aros.sourceforge.io |
 | HRTmon, built into the core | GPL | https://github.com/tonioni/WinUAE |
-| WHDLoad and its support files, as libretro-uae bundles them | see whdload.de | https://www.whdload.de |
 | FloppyBridge / FloppyDriveBridge | MPL-2.0 or GPL-2.0-or-later (Unlicense parts) | https://github.com/RobSmithDev/FloppyDriveBridge |
-| Amiberry's bsdsocket.library host layer (`bsdsocket_host.cpp`) | GPL-2.0-or-later | https://github.com/BlitterStudio/amiberry |
+| libmpeg2 0.5.1, the CD32 FMV module's MPEG decoder (`od-peekaboo/deps/libmpeg2`) | GPL-2.0-or-later | https://libmpeg2.sourceforge.io |
+| libFLAC, for CHD images (linked when the build finds it) | BSD-3-Clause | https://xiph.org/flac |
+| libpng, zlib | libpng licence, zlib | http://www.libpng.org, https://zlib.net |
+| LZMA SDK, for 7z archives | public domain | https://www.7-zip.org/sdk.html |
 | SLIRP user-mode networking by Danny Gasparovski, as WinUAE carries it (A2065 / uaenet.device, Windows) | BSD-style, notice below | https://github.com/tonioni/WinUAE |
 
-The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands and libraries
-(SetPatch, Assign, ...). They come unchanged from upstream libretro-uae, as in its RetroArch core.
+The application installs the WHDLoad files listed under it (`whdload/`), the bytes libretro-uae
+embeds in its RetroArch core, into the machine's save folder when a WHDLoad game boots.
 
 ## The application
 
@@ -58,6 +60,7 @@ The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands 
 | TinySHA1 | ISC-style | https://github.com/mohaps/TinySHA1 |
 | SPS CAPS API headers (the library itself is not shipped) | freely redistributable | http://www.softpres.org |
 | cpp-httplib | MIT | https://github.com/yhirose/cpp-httplib |
+| WHDLoad and its support files (`whdload/`), as libretro-uae bundles them: WHDLoad, a few AmigaOS commands and libraries (SetPatch, Assign, ...), the xfd and xpk libraries; owners per file in `whdload/NOTICE.md` | see whdload.de; as each file states | https://www.whdload.de |
 | libdisk (keirf/disk-utilities), copy-protection track formats | public domain (Unlicense) | https://github.com/keirf/disk-utilities |
 
 ## Data
@@ -81,8 +84,30 @@ The WHDLoad support files libretro-uae embeds also carry a few AmigaOS commands 
 
 ## Ideas and code adapted
 
-- The copper raster overlay and the blitter overlay are adapted from **ENGINE9000** by alpine9000,
-  GPL-2.0 (https://github.com/alpine9000/engine9000-public).
+- Several debugger features are adapted from **ENGINE9000** by alpine9000, GPL-2.0
+  (https://github.com/alpine9000/engine9000-public), the same licence as Peekaboo's. Their core
+  halves are in the emulator core (`od-peekaboo/` in Peekaboo's WinUAE fork), their windows in
+  this repository:
+  - blitter destination provenance (the *Blit Provenance* overlay): commit `0d8db93`'s
+    `ami9000/sources/src/{blitter,custom,drawing}.c` and `e9k-debugger/amiga_blittervis.c`;
+  - the copper / DMA raster overlay (the beam view): `e9k-debugger/emu_ami.c`
+    (`emu_ami_copperColorForRecord`, `emu_ami_copperColorForMoveOffset`,
+    `emu_ami_getCopperSlotTextureRect`, `emu_ami_dmaDebugNormalizeLineDhpos`,
+    `emu_ami_adjustVideoDst`, `emu_ami_getDmaDebugOverlayDst`, `emu_ami_buildCopperTooltip`) and
+    `ami9000/libretro/e9k_debug.c` (`e9k_debug_amiga_dma_debug_get_frame_view`);
+  - the palette visualiser and the BPLCON1 scroll override:
+    `ami9000/sources/src/{drawing,custom}.c` (`drawing_applyPaletteVisToScanline`,
+    `drawing_paletteVisEncodeDualPfColor`, and the `compute_toscr_delay` override behind
+    `custom_setBplcon1DelayScrollEnabled`);
+  - the copper and bitplane-pointer write blocks: `ami9000/sources/src/custom.c`
+    (`custom_isCopperLineLimited`, `custom_isCopperBitplanePointerWriteBlocked` and their
+    setters, ENGINE9000's *Copper Block* and *Bitplane Ptr Block*);
+  - the custom-register write log (the Register Operations window):
+    `e9k-debugger/amiga_custom_log.{c,h}`, ENGINE9000's *Chipset Log*;
+  - the guest debug registers (checkpoints, counters and frame timing), ENGINE9000's protocol.
+
+  The trainer locks' command grammar mirrors ENGINE9000's `protect <addr> block|set=0x...`; the
+  implementation is Peekaboo's own.
 - The Bartman resource and profiler conventions follow **vscode-amiga-debug** by BartmanAbyss
   (https://github.com/BartmanAbyss/vscode-amiga-debug).
 - The TOSEC data is the **TOSEC** project's (https://www.tosecdev.org).

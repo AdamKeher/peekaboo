@@ -1,4 +1,5 @@
 #include "DebuggerTrainerView.h"
+#include "../../core/CoreWords.h"
 #include "../TableLayout.h"
 
 #include <cstdio>
@@ -128,9 +129,8 @@ void DebuggerTrainerView::Draw()
             if (m_supported && m_supported() == ProtectionSupport::Unsupported) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.30f, 1.0f));
                 ImGui::TextWrapped(
-                    "This PuAE core has no protection hooks, so Block and Set locks will have "
-                    "no effect. Rebuild it with scripts/build_puae. (Patches still work — they "
-                    "are written directly to memory.)");
+                    "This core has no protection hooks, so Block and Set locks will have no "
+                    "effect. (Patches still work — they are written directly to memory.)");
                 ImGui::PopStyleColor();
                 ImGui::Separator();
             }

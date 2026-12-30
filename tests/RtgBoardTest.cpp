@@ -22,12 +22,20 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
+
+// The core builds the machine at its first frame, and Kickstart's autoconfig puts the board in
+// place: two seconds.
+void Settle(adm::AmigaEmulator& emulator)
+{
+    for (int i = 0; i < 100; ++i)
+        emulator.StepOneFrame(false);
+}
 
 std::unique_ptr<adm::AmigaEmulator> BootWithRtg(const std::string& sizeMb, const std::string& type,
                                                 const char* fastMem = nullptr)
@@ -49,6 +57,7 @@ std::unique_ptr<adm::AmigaEmulator> BootWithRtg(const std::string& sizeMb, const
         emulator->SetUserVariable("puae_fastmem_size", fastMem);
     if (!emulator->LoadCore(corePath.string()) || !emulator->StartEmpty())
         return nullptr;
+    Settle(*emulator);
     return emulator;
 }
 
@@ -85,7 +94,7 @@ TEST(RtgBoard, NoBoardIsFittedWhenTheOptionIsDisabled)
 {
     auto emulator = BootWithRtg("0", "ZorroIII");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
 
     ASSERT_TRUE(emulator->HasRtg()) << "core is older than 1.99.0 (no adm_get_rtg_state)";
     const auto state = emulator->GetRtgState();
@@ -98,7 +107,7 @@ TEST(RtgBoard, AZorroIiiBoardIsFittedAtTheRequestedSize)
 {
     auto emulator = BootWithRtg("8", "ZorroIII");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!emulator->HasRtg())
         GTEST_SKIP() << "core is older than 1.99.0";
 
@@ -123,7 +132,7 @@ TEST(RtgBoard, AZorroIiBoardLandsInZorroIiSpace)
     // constraint of the machine, not of this port - which is why Zorro III is the default.
     auto emulator = BootWithRtg("2", "ZorroII", "0");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!emulator->HasRtg())
         GTEST_SKIP() << "core is older than 1.99.0";
 
@@ -145,7 +154,7 @@ TEST(RtgBoard, TheDisplayStaysOnTheChipsetUntilTheGuestOpensAnRtgScreen)
 {
     auto emulator = BootWithRtg("8", "ZorroIII");
     if (!emulator)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
     if (!emulator->HasRtg())
         GTEST_SKIP() << "core is older than 1.99.0";
 
@@ -169,7 +178,7 @@ TEST(RtgBoard, AMachineWithNoBoardBootsExactlyAsItDidBefore)
 {
     auto withBoard = BootWithRtg("0", "ZorroIII");
     if (!withBoard)
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
 
     for (int i = 0; i < 100; i++)
         withBoard->StepOneFrame(false);
@@ -191,7 +200,7 @@ TEST(RtgBoard, TheA4040RtgPresetFitsItsOwnBoard)
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
 
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     emulator->SetMuted(true);
@@ -199,8 +208,8 @@ TEST(RtgBoard, TheA4040RtgPresetFitsItsOwnBoard)
     ASSERT_TRUE(emulator->SelectModelPreset(adm::AmigaModel::A4040RTG));
     ASSERT_TRUE(emulator->LoadCore(corePath.string()));
     ASSERT_TRUE(emulator->StartEmpty());
-    if (!emulator->HasRtg())
-        GTEST_SKIP() << "core is older than 1.99.0";
+    ASSERT_TRUE(emulator->HasRtg());
+    Settle(*emulator);
 
     EXPECT_EQ(emulator->GetRtgState().boardSize, 8u * 1024 * 1024);
     const auto* bank = FindRtgBank(*emulator);
@@ -216,7 +225,7 @@ TEST(RtgBoard, SwitchingToAPresetWithoutABoardTakesTheBoardAway)
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
 
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     emulator->SetMuted(true);
@@ -224,12 +233,13 @@ TEST(RtgBoard, SwitchingToAPresetWithoutABoardTakesTheBoardAway)
     ASSERT_TRUE(emulator->SelectModelPreset(adm::AmigaModel::A4040RTG));
     ASSERT_TRUE(emulator->LoadCore(corePath.string()));
     ASSERT_TRUE(emulator->StartEmpty());
-    if (!emulator->HasRtg())
-        GTEST_SKIP() << "core is older than 1.99.0";
+    ASSERT_TRUE(emulator->HasRtg());
+    Settle(*emulator);
     ASSERT_EQ(emulator->GetRtgState().boardSize, 8u * 1024 * 1024);
 
     ASSERT_TRUE(emulator->SelectModelPreset(adm::AmigaModel::A4040));
     ASSERT_TRUE(emulator->StartEmpty());
+    Settle(*emulator);
     EXPECT_EQ(emulator->GetRtgState().boardSize, 0u)
         << "the board followed the model switch; banks: " << RegionNames(*emulator);
 }
@@ -250,7 +260,7 @@ TEST(RtgBoard, TheBoardSurvivesABootThroughTheGeneratedConfig)
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present in emulation/";
+        GTEST_SKIP() << "The bundled core is not present in emulation/";
 
     std::error_code ec;
     const auto dh0 = std::filesystem::temp_directory_path() / "adm-rtg-generated-config" / "dh0";
@@ -278,8 +288,8 @@ TEST(RtgBoard, TheBoardSurvivesABootThroughTheGeneratedConfig)
 
     std::string error;
     ASSERT_TRUE(emulator->StartHostMountProfile(profile, error)) << error;
-    if (!emulator->HasRtg())
-        GTEST_SKIP() << "core is older than 1.99.0";
+    ASSERT_TRUE(emulator->HasRtg());
+    Settle(*emulator);
 
     EXPECT_EQ(emulator->GetRtgState().boardSize, 8u * 1024 * 1024)
         << "the board did not survive the generated-config boot";

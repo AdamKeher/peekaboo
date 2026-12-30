@@ -29,6 +29,9 @@ public:
                                    const std::filesystem::path& romDirectory);
     // Whether the preset has a CD drive of its own.
     static bool IsCdMachine(const std::string& modelId);
+    // Whether the preset has a floppy drive. The CD32 has none: a disk the host put in its
+    // DF0 would boot ahead of the CD (F32).
+    static bool HasFloppyDrive(const std::string& modelId);
 };
 
 // A disc the CD drive can take: an image used as it is, or an archive (.7z/.zip, the TOSEC CD32

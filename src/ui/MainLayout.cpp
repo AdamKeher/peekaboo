@@ -5,6 +5,7 @@
 #include "IconsFontAwesome6.h"
 #include "MenuIcons.h"
 #include "TableLayout.h"
+#include "views/ExocetView.h"
 #include "views/FileViewer.h"
 
 #include <fmt/core.h>
@@ -202,11 +203,17 @@ bool MainLayout::Draw(const DrawContext& ctx)
     // it), as its File menu shows, and its editor's Del and F2: none of them may also save the
     // disk image, open the workspace switcher, or delete or rename the file list's selection.
     const bool viewerHasKeyboard = FileViewer::IsAnyFocused();
+    // The Exocet Grid with the keyboard reads Ctrl+S (save the session), Ctrl+1-9 and
+    // Ctrl+Shift+1-9 (go to a bookmark) and Del (delete the key) itself: none of them may also
+    // save the disk image, load or overwrite a quick-save slot, or delete the file list's
+    // selection.
+    const bool exocetHasKeyboard = ExocetView::HasKeyboard();
 
     // Global actions (handled before Menu to allow shortcuts to work even if menu closed)
     // Only allow search shortcuts if a file is loaded
     bool triggerOpen = IsShortcutPressed(ImGuiKey_O, true, false, false);
-    bool triggerSave = !viewerHasKeyboard && IsShortcutPressed(ImGuiKey_S, true, false, false);
+    bool triggerSave = !viewerHasKeyboard && !exocetHasKeyboard &&
+                       IsShortcutPressed(ImGuiKey_S, true, false, false);
     bool triggerFind = hasDiskImage && IsShortcutPressed(ImGuiKey_F, true, false, false);
     bool triggerAdvancedFind = hasDiskImage && IsShortcutPressed(ImGuiKey_F, true, true, false);
     bool triggerFindNext = hasDiskImage && IsShortcutPressed(ImGuiKey_F3, false, false, false);
@@ -232,7 +239,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
     // Quick save-state slots: Ctrl+Shift+1-9 save, Ctrl+1-9 load.
     int triggerSaveSlot = 0;
     int triggerLoadSlot = 0;
-    if (isEmulatorRunning) {
+    if (isEmulatorRunning && !exocetHasKeyboard) {
         for (int i = 1; i <= 9; ++i) {
             const ImGuiKey key = static_cast<ImGuiKey>(ImGuiKey_0 + i);
             if (IsShortcutPressed(key, true, true, false))
@@ -248,6 +255,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
     bool triggerRename = editState.canRename && !viewerHasKeyboard &&
                          IsShortcutPressed(ImGuiKey_F2, false, false, false);
     bool triggerDelete = editState.canDelete && !io.WantTextInput && !viewerHasKeyboard &&
+                         !exocetHasKeyboard &&
                          IsShortcutPressed(ImGuiKey_Delete, false, false, false);
     // Interface zoom. Shift is allowed on Ctrl+= because '+' is Shift+= on most layouts.
     bool triggerTextLarger = IsShortcutPressed(ImGuiKey_Equal, true, false, false) ||
@@ -1161,6 +1169,7 @@ bool MainLayout::Draw(const DrawContext& ctx)
                 WindowToggle(windows, "Register Operations");
                 WindowToggle(windows, "Copper");
                 WindowToggle(windows, "DMA Stats");
+                WindowToggle(windows, "CPU Waits");
                 WindowToggle(windows, "Chipset Checks");
                 WindowToggle(windows, "CIA");
                 ImGui::EndMenu();
@@ -1982,7 +1991,8 @@ bool MainLayout::Draw(const DrawContext& ctx)
     // Handle file open dialog
     if (openDialog) {
         nfdchar_t* outPath;
-        nfdresult_t result = core::NfdOpenDialog(&outPath, nullptr, 0, nullptr);
+        nfdresult_t result = core::NfdOpenDialog(&outPath, core::kOpenDocumentFilters,
+                                                 core::kOpenDocumentFilterCount, nullptr);
 
         // Reset ImGui input state because NFD_OpenDialog blocks and can miss key-up events
         ImGui::GetIO().ClearInputKeys();

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace adm::core {
 namespace {
@@ -43,6 +44,22 @@ bool ValidLeafName(const std::string& name)
         return false;
     return name.find('/') == std::string::npos && name.find('\\') == std::string::npos &&
            name.find('\0') == std::string::npos;
+}
+
+// Whether two scans list the same entries the same way: what a document's tree is built from.
+// The free space is read straight from the scan, so it is left out; an entry's path, parent and
+// name all follow from its id.
+bool SameListing(const HostDirectoryScan& a, const HostDirectoryScan& b)
+{
+    return a.error == b.error &&
+           std::equal(a.entries.begin(), a.entries.end(), b.entries.begin(), b.entries.end(),
+                      [](const HostDirectoryEntry& x, const HostDirectoryEntry& y) {
+                          return x.id == y.id && x.isDirectory == y.isDirectory &&
+                                 x.isSymlink == y.isSymlink &&
+                                 x.symlinkConfined == y.symlinkConfined &&
+                                 x.amigaNameCollision == y.amigaNameCollision && x.size == y.size &&
+                                 x.modified == y.modified;
+                      });
 }
 
 } // namespace
@@ -154,15 +171,15 @@ uint64_t HostDirectoryDocument::RequestRefresh()
     if (m_pendingScan.valid() &&
         m_pendingScan.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return generation;
-    if (m_pendingScan.valid())
-        ApplyPendingRefresh();
+    // A finished scan is taken here without asking for another: this request is the next one
+    TakeFinishedScan();
     const auto root = m_canonicalRoot;
     m_pendingScan = std::async(std::launch::async,
                                [root, generation]() { return ScanDirectory(root, generation); });
     return generation;
 }
 
-bool HostDirectoryDocument::ApplyPendingRefresh()
+bool HostDirectoryDocument::TakeFinishedScan()
 {
     if (!m_pendingScan.valid() ||
         m_pendingScan.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -174,11 +191,18 @@ bool HostDirectoryDocument::ApplyPendingRefresh()
                          scan.error);
             m_available = false;
         }
+        if (!SameListing(scan, m_scan))
+            m_listingChanged = true;
         m_scan = std::move(scan);
     }
-    if (m_scan.generation < m_requestedGeneration)
-        RequestRefresh();
     return true;
+}
+
+bool HostDirectoryDocument::ApplyPendingRefresh()
+{
+    if (TakeFinishedScan() && m_scan.generation < m_requestedGeneration)
+        RequestRefresh();
+    return std::exchange(m_listingChanged, false);
 }
 
 bool HostDirectoryDocument::RefreshNow(std::string& outError)

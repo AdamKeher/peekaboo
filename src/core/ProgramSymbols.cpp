@@ -55,9 +55,16 @@ bool HunkSymbolSet::FromExecutable(const std::vector<uint8_t>& bytes, HunkSymbol
         return false;
     }
     HunkSymbolSet set;
-    set.hunkKinds.assign(parsed.numHunks, std::string{});
+    // One kind per hunk the file holds, counted from the hunks parsed rather than taken from the
+    // header's load range, so the table is bounded by the file itself.
+    size_t hunkCount = 0;
+    for (const auto& h : parsed.hunks)
+        if (h.index >= 0 &&
+            (h.type == HunkType::Code || h.type == HunkType::Data || h.type == HunkType::BSS))
+            hunkCount = std::max(hunkCount, static_cast<size_t>(h.index) + 1);
+    set.hunkKinds.assign(hunkCount, std::string{});
     for (const auto& h : parsed.hunks) {
-        if (h.index < 0 || h.index >= static_cast<int>(parsed.numHunks))
+        if (h.index < 0 || static_cast<size_t>(h.index) >= hunkCount)
             continue;
         if (h.type == HunkType::Code)
             set.hunkKinds[static_cast<size_t>(h.index)] = "CODE";

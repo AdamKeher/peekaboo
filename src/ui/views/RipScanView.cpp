@@ -141,6 +141,8 @@ void RipScanView::Draw()
             auto end = core::ArCommandInterpreter::ParseNumber(m_rangeEnd);
             if (!start || !end || *end <= *start)
                 m_formError = "The range needs a start below its end";
+            else if (*end - *start > kMaxMemoryBytes)
+                m_formError = fmt::format("The range is at most {} MB", kMaxMemoryBytes >> 20);
             else {
                 req.start = *start;
                 req.end = *end;

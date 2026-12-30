@@ -8,7 +8,10 @@
 // licence); scripts/fetch_cpu_corpus.ps1 / .sh clone it, pinned, into external/680x0.
 //
 //   peekaboo_cpu_conformance [--root DIR] [--corpus DIR] [--system DIR] [--only A,B]
-//                            [--record] [--strict] [--report FILE] [--examples N]
+//                            [--record] [--strict] [--report FILE] [--examples N] [--core FILE]
+//
+// --core runs another core library than the system folder's PuAE (the WinUAE core, the finishing
+// run's part D3), against the same baseline.
 //
 // Exit: 0 pass, 1 a file regressed, 2 a bad command line / baseline / corpus file, 3 skipped
 // (no corpus, no core, no Kickstart) - ctest reports 3 as skipped.
@@ -40,11 +43,11 @@ using namespace adm::core;
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr const char* kCorpusPin = "SingleStepTests/680x0@e0d5ece9670205cc84a0101081837deb446f86a3";
@@ -59,13 +62,15 @@ struct Options
     bool strict = false;
     fs::path report;
     int examples = 5;
+    fs::path core; // empty: the system folder's PuAE
 };
 
 int Usage(const std::string& why)
 {
     std::fprintf(stderr,
                  "%s\nusage: peekaboo_cpu_conformance [--root DIR] [--corpus DIR] [--system DIR] "
-                 "[--only A,B] [--record] [--strict] [--report FILE] [--examples N]\n",
+                 "[--only A,B] [--record] [--strict] [--report FILE] [--examples N] "
+                 "[--core FILE]\n",
                  why.c_str());
     return 2;
 }
@@ -119,6 +124,11 @@ int main(int argc, char** argv)
             for (std::string n; std::getline(ss, n, ',');)
                 if (!n.empty())
                     o.only.insert(n);
+        } else if (a == "--core") {
+            const char* v = next();
+            if (!v)
+                return Usage("--core needs a library");
+            o.core = v;
         } else if (a == "--record") {
             o.record = true;
         } else if (a == "--strict") {
@@ -182,7 +192,7 @@ int main(int argc, char** argv)
     }
 
     // A 68000 with the prefetch table: "compatible", not cycle-exact.
-    const fs::path corePath = o.system / kCoreName;
+    const fs::path corePath = o.core.empty() ? o.system / kCoreName : o.core;
     if (!fs::is_regular_file(corePath)) {
         std::printf("SKIP: no core at %s\n", corePath.string().c_str());
         return 3;

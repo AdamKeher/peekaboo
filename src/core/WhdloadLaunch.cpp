@@ -183,7 +183,8 @@ EmulatorLaunchProfile WhdloadLaunch::BuildProfile(const WhdloadSource& source,
             other.volumeLabel += std::string("_") + HostMountDeviceName(other.device);
     }
 
-    profile.volumesBefore = {{"WHDLoad", "WHDLoad", whdloadDirectory, false, 0}};
+    profile.volumesBefore = {
+        {"WHDLoad", "WHDLoad", whdloadDirectory, false, kDirectoryBootPriority}};
     profile.volumesAfter = {{"WHDSaves", "WHDSaves", savesDirectory, false, -128}};
     return profile;
 }

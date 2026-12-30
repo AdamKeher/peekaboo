@@ -1,5 +1,5 @@
 #include "DebugLines.h"
-#include "BigEndian.h"
+#include "DwarfReader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -10,16 +10,8 @@ namespace adm::core {
 
 namespace {
 
-// --- ELF32 constants (mirrors DebugSymbols; only what we need to find sections) ---
-constexpr uint8_t kElfMag[4] = {0x7f, 'E', 'L', 'F'};
-constexpr int kEiClass = 4;
-constexpr int kEiData = 5;
-constexpr uint8_t kElfClass32 = 1;
-constexpr uint8_t kElfData2Msb = 2;
-constexpr size_t kShdrSize = 40;
-constexpr size_t kShName = 0;
-constexpr size_t kShOffset = 16;
-constexpr size_t kShSize = 20;
+using dwarf::Cursor;
+using dwarf::StrAt;
 
 // --- DWARF line-number opcodes ---
 constexpr uint8_t kLnsCopy = 1;
@@ -53,139 +45,6 @@ constexpr uint64_t kFormData8 = 0x07;
 constexpr uint64_t kFormData16 = 0x1e;
 constexpr uint64_t kFormBlock = 0x09;
 constexpr uint64_t kFormLineStrp = 0x1f;
-
-// Big-endian cursor over a byte span with LEB128 and DWARF form helpers. All
-// multi-byte scalars follow the ELF container endianness (m68k ELF = big-endian).
-class Cursor
-{
-public:
-    Cursor(std::span<const uint8_t> data, size_t pos, size_t end)
-        : m_data(data), m_pos(pos), m_end(std::min(end, data.size())), m_ok(true)
-    {
-    }
-
-    bool Ok() const { return m_ok; }
-    size_t Pos() const { return m_pos; }
-    size_t Remaining() const { return m_pos < m_end ? m_end - m_pos : 0; }
-    // Clamped: several callers seek to file-derived offsets (header length, extended-opcode
-    // length), which must not escape the cursor's window.
-    void Seek(size_t p) { m_pos = std::min(p, m_end); }
-    bool AtEnd() const { return m_pos >= m_end; }
-
-    uint8_t U8()
-    {
-        if (m_pos + 1 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        return m_data[m_pos++];
-    }
-    uint16_t U16()
-    {
-        if (m_pos + 2 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        uint16_t v = be::U16(m_data.data() + m_pos);
-        m_pos += 2;
-        return v;
-    }
-    uint32_t U32()
-    {
-        if (m_pos + 4 > m_end) {
-            m_ok = false;
-            return 0;
-        }
-        uint32_t v = be::U32(m_data.data() + m_pos);
-        m_pos += 4;
-        return v;
-    }
-    uint64_t U64()
-    {
-        uint64_t hi = U32();
-        uint64_t lo = U32();
-        return (hi << 32) | lo;
-    }
-
-    uint64_t Uleb()
-    {
-        uint64_t result = 0;
-        int shift = 0;
-        while (m_pos < m_end) {
-            uint8_t b = m_data[m_pos++];
-            if (shift < 64) {
-                result |= static_cast<uint64_t>(b & 0x7f) << shift;
-            }
-            shift += 7;
-            if ((b & 0x80) == 0) {
-                return result;
-            }
-        }
-        m_ok = false;
-        return result;
-    }
-    int64_t Sleb()
-    {
-        int64_t result = 0;
-        int shift = 0;
-        uint8_t b = 0;
-        while (m_pos < m_end) {
-            b = m_data[m_pos++];
-            if (shift < 64) {
-                result |= static_cast<int64_t>(b & 0x7f) << shift;
-            }
-            shift += 7;
-            if ((b & 0x80) == 0) {
-                break;
-            }
-        }
-        if (shift < 64 && (b & 0x40)) {
-            result |= -(static_cast<int64_t>(1) << shift); // sign-extend
-        }
-        return result;
-    }
-
-    // Read an inline NUL-terminated string.
-    std::string CStr()
-    {
-        std::string s;
-        while (m_pos < m_end && m_data[m_pos] != 0) {
-            s += static_cast<char>(m_data[m_pos++]);
-        }
-        if (m_pos < m_end) {
-            ++m_pos; // consume NUL
-        } else {
-            m_ok = false;
-        }
-        return s;
-    }
-
-    void Skip(size_t n)
-    {
-        if (m_pos + n > m_end) {
-            m_ok = false;
-            m_pos = m_end;
-        } else {
-            m_pos += n;
-        }
-    }
-
-private:
-    std::span<const uint8_t> m_data;
-    size_t m_pos;
-    size_t m_end;
-    bool m_ok;
-};
-
-// Fetch a NUL-terminated string from a string-table section at a byte offset.
-std::string StrAt(std::span<const uint8_t> section, uint32_t off)
-{
-    std::string s;
-    for (size_t i = off; i < section.size() && section[i] != 0; ++i) {
-        s += static_cast<char>(section[i]);
-    }
-    return s;
-}
 
 // Read a directory/file-table entry field encoded with the given DWARF form.
 // Path-bearing forms return their string; integer forms return their value; both
@@ -241,6 +100,19 @@ FormValue ReadForm(Cursor& c, uint64_t form, std::span<const uint8_t> debugStr,
     return v;
 }
 
+// The rows' order, for a stable sort: by address; at one address the end_sequence rows first,
+// then by sequence. An end row there ends the range below it, and a sequence starting at that
+// address must be the last row at or below it, which is what RowAt and ResolveLine land on: with
+// the sequence number alone deciding, a higher-numbered sequence ending where a lower-numbered one
+// starts hid that start. Stable, so one sequence's rows at an address keep their program order.
+constexpr auto kRowOrder = [](const auto& a, const auto& b) {
+    if (a.address != b.address)
+        return a.address < b.address;
+    if (a.endSequence != b.endSequence)
+        return a.endSequence;
+    return a.seq < b.seq;
+};
+
 // Join a directory and a (possibly relative) file path for display/opening.
 std::string JoinPath(const std::string& dir, const std::string& file)
 {
@@ -276,66 +148,17 @@ bool DebugLines::LoadFromElf(const std::string& path)
 bool DebugLines::LoadFromElf(std::span<const uint8_t> data)
 {
     Clear();
-    if (data.size() < 52 || std::memcmp(data.data(), kElfMag, 4) != 0) {
-        return false;
-    }
-    if (data[kEiClass] != kElfClass32 || data[kEiData] != kElfData2Msb) {
+    std::unordered_map<std::string, std::span<const uint8_t>> sections;
+    if (!dwarf::FindElfSections(data, sections)) {
         return false; // only 32-bit big-endian (m68k) ELFs
     }
-
-    auto beU16 = [&](size_t o) -> uint16_t {
-        return static_cast<uint16_t>((data[o] << 8) | data[o + 1]);
+    auto section = [&sections](const char* name) {
+        auto it = sections.find(name);
+        return it == sections.end() ? std::span<const uint8_t>{} : it->second;
     };
-    auto beU32 = [&](size_t o) -> uint32_t {
-        return (static_cast<uint32_t>(data[o]) << 24) | (static_cast<uint32_t>(data[o + 1]) << 16) |
-               (static_cast<uint32_t>(data[o + 2]) << 8) | static_cast<uint32_t>(data[o + 3]);
-    };
-
-    const uint32_t shoff = beU32(0x20);
-    const uint16_t shentsize = beU16(0x2e);
-    const uint16_t shnum = beU16(0x30);
-    const uint16_t shstrndx = beU16(0x32);
-    if (shentsize < kShdrSize || shnum == 0 || shstrndx >= shnum) {
-        return false;
-    }
-    if (shoff == 0 || shoff > data.size() ||
-        static_cast<uint64_t>(shnum) * shentsize > data.size() - shoff) {
-        return false;
-    }
-
-    // Section-name string table.
-    const size_t shstrSh = shoff + static_cast<size_t>(shstrndx) * shentsize;
-    const size_t shstrOff = beU32(shstrSh + kShOffset);
-    const size_t shstrSize = beU32(shstrSh + kShSize);
-    if (shstrOff > data.size() || shstrSize > data.size() - shstrOff) {
-        return false;
-    }
-    auto sectionName = [&](size_t sh) -> std::string {
-        uint32_t nameOff = beU32(sh + kShName);
-        if (nameOff >= shstrSize) {
-            return {};
-        }
-        return StrAt(data.subspan(shstrOff, shstrSize), nameOff);
-    };
-
-    // Locate the sections we need by name.
-    std::span<const uint8_t> lineSec, strSec, lineStrSec;
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        std::string name = sectionName(sh);
-        const size_t off = beU32(sh + kShOffset);
-        const size_t sz = beU32(sh + kShSize);
-        if (off > data.size() || sz > data.size() - off) {
-            continue;
-        }
-        if (name == ".debug_line") {
-            lineSec = data.subspan(off, sz);
-        } else if (name == ".debug_str") {
-            strSec = data.subspan(off, sz);
-        } else if (name == ".debug_line_str") {
-            lineStrSec = data.subspan(off, sz);
-        }
-    }
+    const std::span<const uint8_t> lineSec = section(".debug_line");
+    const std::span<const uint8_t> strSec = section(".debug_str");
+    const std::span<const uint8_t> lineStrSec = section(".debug_line_str");
     if (lineSec.empty()) {
         return false; // no line info
     }
@@ -351,13 +174,9 @@ bool DebugLines::LoadFromElf(std::span<const uint8_t> data)
         off = next;
     }
 
-    // Stable, and tie-broken by sequence: rows sharing an address would otherwise land in an
+    // Stable and tie-broken (kRowOrder): rows sharing an address would otherwise land in an
     // arbitrary order, making the "next row in this sequence" lookup non-deterministic.
-    std::stable_sort(m_rows.begin(), m_rows.end(), [](const Row& a, const Row& b) {
-        if (a.address != b.address)
-            return a.address < b.address;
-        return a.seq < b.seq;
-    });
+    std::stable_sort(m_rows.begin(), m_rows.end(), kRowOrder);
     return !m_rows.empty();
 }
 
@@ -656,11 +475,7 @@ void DebugLines::AddSequence(const std::vector<SequenceRow>& rows, uint32_t end)
     for (const SequenceRow& r : rows)
         m_rows.push_back({r.address, r.line, r.fileId, false, true, seq});
     m_rows.push_back({std::max(end, rows.back().address), 0, rows.back().fileId, true, false, seq});
-    std::stable_sort(m_rows.begin(), m_rows.end(), [](const Row& a, const Row& b) {
-        if (a.address != b.address)
-            return a.address < b.address;
-        return a.seq < b.seq;
-    });
+    std::stable_sort(m_rows.begin(), m_rows.end(), kRowOrder);
 }
 
 void DebugLines::ForEachRange(

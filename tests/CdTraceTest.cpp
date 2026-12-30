@@ -31,14 +31,14 @@ namespace fs = std::filesystem;
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
-// The layout adm_cdtrace_t has in the core (patches/adm_cdtrace.inc).
+// The layout the record has in the core (the fork's od-peekaboo/cdtrace.cpp).
 static_assert(offsetof(CdTraceRecord, cmd) == 4);
 static_assert(offsetof(CdTraceRecord, units) == 8);
 static_assert(offsetof(CdTraceRecord, bytes) == 12);
@@ -222,7 +222,8 @@ TEST(CdTraceConsole, SaysSoOnACoreWithoutTheTrace)
     std::string all;
     interp.emitLine = [&all](const ArLine& l) { all += l.text + "\n"; };
     interp.ExecuteLine("CDTRACE");
-    EXPECT_NE(all.find("no CD trace (PuAE 1.132.0"), std::string::npos) << all;
+    EXPECT_NE(all.find("the loaded core has no CD trace"), std::string::npos) << all;
+    EXPECT_EQ(all.find("PuAE"), std::string::npos) << all;
 }
 
 // --- A CD32 -------------------------------------------------------------------------------------
@@ -250,7 +251,7 @@ std::unique_ptr<Cd32> BootCd32WithABlankDisc(const char* folderName)
     const auto systemDirectory = fs::absolute("emulation");
     const auto corePath = systemDirectory / kCoreName;
     if (!fs::is_regular_file(corePath)) {
-        boot->skip = "the bundled PuAE core is not in emulation/";
+        boot->skip = "the bundled core is not in emulation/";
         return boot;
     }
     if (!fs::is_regular_file(systemDirectory / "kick40060.CD32") ||

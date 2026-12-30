@@ -28,7 +28,7 @@ class CheckpointProfile;
  * What a program instrumented for ENGINE9000 asks of its debugger (breakpoints, section bases,
  * "I have finished"), its checkpoints and counters, and the per-frame phase timing - and the
  * guest_debug, get_checkpoints and get_frame_timing answers over them. The registers are the
- * core's (patches/series/1460); their events are taken once a frame by Service(). The
+ * core's (od-peekaboo/guestdbg.cpp); their events are taken once a frame by Service(). The
  * application and peekaboo-headless each own one; the application's Checkpoints window draws
  * the same profile and log.
  */

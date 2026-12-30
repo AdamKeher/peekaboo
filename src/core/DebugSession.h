@@ -68,7 +68,8 @@ public:
     void ServiceStopOnEntry();
 
     /// Handles the cli_Module watchpoint firing. Returns true to swallow the break and keep
-    /// running, which is what the debug-break filter wants.
+    /// running, which is what the debug-break filter wants - unless a watchpoint of the user's
+    /// covers the same write: the trap still does its work, and the stop is the user's to see.
     bool ConsumeStopOnEntryWatch();
 
     void AbandonStopOnEntry(const std::string& why);
@@ -141,6 +142,8 @@ private:
 
     BreakpointModel* Breakpoints();
     adm::AmigaEmulator* Emulator() const;
+    // Removes the cli_Module trap, by its handle, if it is still set.
+    void DropStopOnEntryWatch();
 
     Machine* m_machine = nullptr;
     std::function<void()> m_reportStop;
@@ -156,7 +159,9 @@ private:
     StopOnEntryPhase m_stopOnEntryPhase = StopOnEntryPhase::Idle;
     int m_stopOnEntryFramesLeft = 0;
     uint32_t m_stopOnEntryModuleAddr = 0; // &cli_Module of the CLI that will run the program
-    int m_stopOnEntryWatchSlot = -1;
+    // The cli_Module trap: a watch this session holds in the breakpoint model for itself
+    // (AddOwnedWatchpoint), by handle; 0 when none.
+    int m_stopOnEntryWatch = 0;
     std::string m_stopOnEntryName; // basename we are waiting for, lowercased
     EntryListener m_entryListener;
 

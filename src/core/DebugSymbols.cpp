@@ -1,4 +1,5 @@
 #include "DebugSymbols.h"
+#include "DwarfReader.h"
 
 #include <algorithm>
 #include <cstring>
@@ -10,12 +11,6 @@ namespace adm::core {
 namespace {
 
 // --- Minimal ELF32 constants (see the System V ABI / elf.h) ---
-constexpr uint8_t kElfMag[4] = {0x7f, 'E', 'L', 'F'};
-constexpr int kEiClass = 4; // 1 = ELFCLASS32
-constexpr int kEiData = 5;  // 1 = ELFDATA2LSB, 2 = ELFDATA2MSB
-constexpr uint8_t kElfClass32 = 1;
-constexpr uint8_t kElfData2Msb = 2;
-
 constexpr uint32_t kShtSymtab = 2;
 constexpr uint32_t kShtStrtab = 3;
 constexpr int kSttNoType = 0; // st_info & 0xf
@@ -24,16 +19,7 @@ constexpr int kSttFunc = 2;
 constexpr uint16_t kShnUndef = 0;
 constexpr uint16_t kShnLoReserve = 0xff00; // ABS, COMMON and the rest
 
-// Elf32_Shdr layout (40 bytes)
-constexpr size_t kShdrSize = 40;
-constexpr size_t kShName = 0;
-constexpr size_t kShType = 4;
-constexpr size_t kShFlags = 8;
 constexpr uint32_t kShfExecInstr = 0x4;
-constexpr size_t kShOffset = 16;
-constexpr size_t kShSize = 20;
-constexpr size_t kShLink = 24;
-constexpr size_t kShEntsize = 36;
 
 // Elf32_Sym layout (16 bytes)
 constexpr size_t kSymSize = 16;
@@ -75,18 +61,9 @@ private:
 };
 
 // Read a NUL-terminated string from a string table, bounds-checked.
-std::string ReadStr(std::span<const uint8_t> data, size_t tableOff, size_t tableSize,
-                    uint32_t nameOff)
+std::string ReadStr(std::span<const uint8_t> table, uint32_t nameOff)
 {
-    if (nameOff >= tableSize) {
-        return {};
-    }
-    size_t start = tableOff + nameOff;
-    std::string s;
-    for (size_t i = start; i < tableOff + tableSize && i < data.size() && data[i] != 0; ++i) {
-        s += static_cast<char>(data[i]);
-    }
-    return s;
+    return nameOff < table.size() ? dwarf::StrAt(table, nameOff) : std::string();
 }
 
 } // namespace
@@ -111,88 +88,47 @@ bool DebugSymbols::LoadFromElf(std::span<const uint8_t> data)
 {
     Clear();
 
-    // ELF identification.
-    if (data.size() < 52) { // minimum ELF32 header size
-        return false;
+    // Either byte order: the symbol table is all this reads.
+    std::vector<dwarf::ElfSection> sections;
+    if (!dwarf::ReadElfSections(data, sections, /*anyByteOrder=*/true)) {
+        return false; // not an ELF32 (Amiga m68k is 32-bit), or its section headers are damaged
     }
-    if (std::memcmp(data.data(), kElfMag, sizeof(kElfMag)) != 0) {
-        return false;
-    }
-    if (data[kEiClass] != kElfClass32) {
-        return false; // 64-bit ELFs are not supported (Amiga m68k is 32-bit)
-    }
-    const bool bigEndian = data[kEiData] == kElfData2Msb;
-    ElfReader r(data, bigEndian);
-
-    // ELF32 header fields we need.
-    const uint32_t shoff = r.U32(0x20);
-    const uint16_t shentsize = r.U16(0x2e);
-    const uint16_t shnum = r.U16(0x30);
-    if (shentsize < kShdrSize || shnum == 0) {
-        return false;
-    }
-    // Whole section header table must fit.
-    if (shoff == 0 || shoff > data.size() ||
-        static_cast<uint64_t>(shnum) * shentsize > data.size() - shoff) {
-        return false;
-    }
+    ElfReader r(data, data[dwarf::kEiData] == dwarf::kElfData2Msb);
 
     // Locate the .symtab section and its linked .strtab.
-    size_t symOff = 0, symSize = 0;
-    uint32_t strLink = 0;
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        if (r.U32(sh + kShType) == kShtSymtab) {
-            symOff = r.U32(sh + kShOffset);
-            symSize = r.U32(sh + kShSize);
-            strLink = r.U32(sh + kShLink);
-            // Only honour the standard 16-byte entry size.
-            if (r.U32(sh + kShEntsize) != kSymSize) {
-                return false;
-            }
+    const dwarf::ElfSection* symtab = nullptr;
+    for (const dwarf::ElfSection& sh : sections) {
+        if (sh.type == kShtSymtab) {
+            symtab = &sh;
             break;
         }
     }
-    if (symOff == 0 || symSize == 0 || strLink >= shnum) {
+    // Only honour the standard 16-byte entry size.
+    if (!symtab || symtab->entsize != kSymSize) {
+        return false;
+    }
+    if (symtab->offset == 0 || symtab->size == 0 || symtab->link >= sections.size()) {
         return false; // no symbol table
     }
-    if (symOff > data.size() || symSize > data.size() - symOff) {
+    if (!symtab->inFile) {
         return false;
     }
+    const size_t symOff = symtab->offset;
+    const size_t symSize = symtab->size;
 
     // Resolve the linked string table.
-    const size_t strSh = shoff + static_cast<size_t>(strLink) * shentsize;
-    if (r.U32(strSh + kShType) != kShtStrtab) {
-        return false;
-    }
-    const size_t strOff = r.U32(strSh + kShOffset);
-    const size_t strSize = r.U32(strSh + kShSize);
-    if (strOff > data.size() || strSize > data.size() - strOff) {
+    const dwarf::ElfSection& strtab = sections[symtab->link];
+    if (strtab.type != kShtStrtab || !strtab.inFile) {
         return false;
     }
 
     // Section names, for the Symbols window. Best effort: a missing or broken section-name
     // table just leaves them empty.
-    std::vector<std::string> sectionNames(shnum);
-    std::vector<bool> sectionIsCode(shnum, false);
-    for (uint16_t i = 0; i < shnum; ++i) {
-        const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-        sectionIsCode[i] = (r.U32(sh + kShFlags) & kShfExecInstr) != 0;
-    }
-    {
-        const uint16_t shstrndx = r.U16(0x32);
-        if (shstrndx < shnum) {
-            const size_t nsh = shoff + static_cast<size_t>(shstrndx) * shentsize;
-            const size_t nOff = r.U32(nsh + kShOffset);
-            const size_t nSize = r.U32(nsh + kShSize);
-            if (r.U32(nsh + kShType) == kShtStrtab && nOff <= data.size() &&
-                nSize <= data.size() - nOff) {
-                for (uint16_t i = 0; i < shnum; ++i) {
-                    const size_t sh = shoff + static_cast<size_t>(i) * shentsize;
-                    sectionNames[i] = ReadStr(data, nOff, nSize, r.U32(sh + kShName));
-                }
-            }
-        }
+    std::vector<std::string> sectionNames(sections.size());
+    std::vector<bool> sectionIsCode(sections.size(), false);
+    for (size_t i = 0; i < sections.size(); ++i) {
+        sectionNames[i] = sections[i].name;
+        sectionIsCode[i] = (sections[i].flags & kShfExecInstr) != 0;
     }
 
     // Walk the symbol table, keeping FUNC symbols with a non-empty name for the profiler, and
@@ -207,7 +143,7 @@ bool DebugSymbols::LoadFromElf(std::span<const uint8_t> data)
             continue;
         }
         const uint32_t nameOff = r.U32(se + kStName);
-        std::string name = ReadStr(data, strOff, strSize, nameOff);
+        std::string name = ReadStr(strtab.bytes, nameOff);
         if (name.empty()) {
             continue;
         }

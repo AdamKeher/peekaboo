@@ -19,25 +19,11 @@ uint16_t PaulaVolume(uint16_t raw)
 }
 } // namespace
 
-PaulaStateSnapshot BuildPaulaState(AmigaEmulator& emu, bool hostMuted, uint8_t channelMask)
+PaulaStateSnapshot PaulaStateFromCustom(const Custom& regs, uint8_t channelMask)
 {
     PaulaStateSnapshot snap;
-    Custom regs{};
-    if (!emu.GetCustomRegisters(regs))
-        return snap;
-
-    snap.available = true;
-    snap.traceAvailable = emu.HasAudioDebug();
     snap.masterDmaOn = (regs.dmaconr & kDmaconDmaEn) != 0;
-    // What decides what is heard: a held silence (--silent) keeps the host muted and the core's
-    // mask at 0 whatever the window says.
-    snap.hostMuted = hostMuted || emu.IsForceSilent();
-    snap.channelMask = emu.IsForceSilent() ? emu.GetAudioChannelMask() : channelMask;
-
-    const auto fs = emu.GetAudioFilterState();
-    snap.ledFilterOn = fs.ledFilterOn;
-    snap.filterModel = fs.model;
-
+    snap.channelMask = channelMask;
     for (int ch = 0; ch < 4; ++ch) {
         auto& c = snap.channels[ch];
         const auto& a = regs.aud[ch];
@@ -49,13 +35,34 @@ PaulaStateSnapshot BuildPaulaState(AmigaEmulator& emu, bool hostMuted, uint8_t c
         c.hz = PaulaPeriodToHz(c.per);
         c.note = PaulaPeriodToNote(c.per);
         c.dmaOn = snap.masterDmaOn && (regs.dmaconr & (1u << ch)) != 0;
-        c.audible = (snap.channelMask & (1u << ch)) != 0;
+        c.audible = (channelMask & (1u << ch)) != 0;
+        // The read registers: INTREQ, INTENA and ADKCON hold the last SET/CLR word written.
         const uint16_t intBit = static_cast<uint16_t>(kIntAud0 << ch);
-        c.intPending = (regs.intreq & intBit) != 0;
-        c.intEnabled = (regs.intena & intBit) != 0;
-        c.attachVolume = (regs.adkcon & (kAdkconAttachVol0 << ch)) != 0;
-        c.attachPeriod = (regs.adkcon & (kAdkconAttachPer0 << ch)) != 0;
+        c.intPending = (regs.intreqr & intBit) != 0;
+        c.intEnabled = (regs.intenar & intBit) != 0;
+        c.attachVolume = (regs.adkconr & (kAdkconAttachVol0 << ch)) != 0;
+        c.attachPeriod = (regs.adkconr & (kAdkconAttachPer0 << ch)) != 0;
     }
+    return snap;
+}
+
+PaulaStateSnapshot BuildPaulaState(AmigaEmulator& emu, bool hostMuted, uint8_t channelMask)
+{
+    Custom regs{};
+    if (!emu.GetCustomRegisters(regs))
+        return {};
+
+    // What decides what is heard: a held silence (--silent) keeps the host muted and the core's
+    // mask at 0 whatever the window says.
+    const uint8_t heard = emu.IsForceSilent() ? emu.GetAudioChannelMask() : channelMask;
+    PaulaStateSnapshot snap = PaulaStateFromCustom(regs, heard);
+    snap.available = true;
+    snap.traceAvailable = emu.HasAudioDebug();
+    snap.hostMuted = hostMuted || emu.IsForceSilent();
+
+    const auto fs = emu.GetAudioFilterState();
+    snap.ledFilterOn = fs.ledFilterOn;
+    snap.filterModel = fs.model;
     return snap;
 }
 

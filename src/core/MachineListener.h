@@ -7,6 +7,18 @@
 
 namespace adm::core {
 
+// What the last new machine was (Machine::LastNewMachine), for whoever hears OnNewMachine.
+struct NewMachine
+{
+    // The core image the machine runs in (AmigaEmulator::GetCoreImageGeneration).
+    uint64_t coreImageGeneration = 0;
+    // The core's library image was dropped and made again since the machine before - on the fork
+    // every start, hard reset, disk load and model change: nothing anyone had set in the core
+    // (stops, captures, taps) is there now, and its frame counter started again at 0. False for
+    // a warm reset, which keeps the image.
+    bool coreImageReplaced = false;
+};
+
 // What a core::Machine tells whoever is listening (Machine::Listen). Every method has an empty
 // default: a listener overrides what it serves. Called on the main thread, listeners in the
 // order they registered.
@@ -18,8 +30,11 @@ class MachineListener
 public:
     virtual ~MachineListener() = default;
 
-    // A new machine exists: one was started, or the running one was reset. The machine has
-    // re-armed its breakpoints and dropped its DOS breakpoints by then.
+    // A new machine exists: one was started, or the running one was reset, or the machine found
+    // its core image replaced with no start of its own (Machine::BeginHostFrame). The one hook for
+    // whatever holds state of the machine's; Machine::LastNewMachine says whether the core image
+    // went with it. The machine has re-armed its breakpoints and dropped its DOS breakpoints by
+    // then.
     virtual void OnNewMachine() {}
     // The machine is about to run under its own steam: resume, any step, run-until.
     virtual void OnWillRun() {}

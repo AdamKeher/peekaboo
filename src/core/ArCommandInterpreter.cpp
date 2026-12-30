@@ -6,6 +6,7 @@
 #include "BreakpointCommand.h"
 #include "Catches.h"
 #include "Constants.h"
+#include "CoreWords.h"
 #include "EmulatorOptions.h"
 #include "GuruDecode.h"
 #include "McpAgentTools.h"
@@ -606,6 +607,12 @@ void ArCommandInterpreter::Emit(const ArLine& line)
 
 void ArCommandInterpreter::Emit(const std::string& text, ArColor color)
 {
+    // A native core is told what it lacks, not which PuAE version added it (CoreWords.h).
+    if (CoreWordsApply(text)) {
+        const std::string words = CoreWords(text);
+        Emit(color == ArColor::Default ? ArLine(words) : ArLine(words, color));
+        return;
+    }
     Emit(color == ArColor::Default ? ArLine(text) : ArLine(text, color));
 }
 
@@ -2777,6 +2784,14 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
     }
 
     if (condEnabled) {
+        // The core's six comparisons. Any other token (=, =>, <>) would reach it as "no
+        // condition": a breakpoint that stops on every pass while it is listed as conditional.
+        static const char* const kOperators[] = {"==", "!=", "<", "<=", ">", ">="};
+        if (std::none_of(std::begin(kOperators), std::end(kOperators),
+                         [&oper](const char* o) { return oper == o; })) {
+            Error("Error: bad condition operator '" + oper + "' (== != < <= > >=)");
+            return;
+        }
         // A register, or memory: M$addr.W / [$addr].W (core 1.119.0).
         const auto operand = NormalizeConditionOperand(reg);
         if (!operand) {
@@ -2814,13 +2829,42 @@ void ArCommandInterpreter::CmdBreakSet(const std::string& args)
     for (const uint32_t addr : addrs) {
         // A breakpoint already at the address is replaced: the new condition, count and
         // one-shot are what was asked for, and keeping the old one armed would silently
-        // ignore them.
+        // ignore them. What it was is kept, to be put back if the new one cannot be set.
+        std::optional<PcBreakpointInfo> old;
+        if (m_host.listBreakpoints)
+            for (const auto& b : m_host.listBreakpoints())
+                if (b.addr == addr) {
+                    old = b;
+                    break;
+                }
         const bool replaced = m_host.removeBreakpoint && m_host.removeBreakpoint(addr);
         const bool ok = smart ? m_host.addSmartBreakpoint(addr, condEnabled, reg, oper, value, mask,
                                                           ignore, oneShot)
                               : m_host.addBreakpoint(addr);
         if (!ok) {
-            Error(fmt::format("Error: could not set a breakpoint at ${:08X}", addr));
+            std::string msg = fmt::format("Error: could not set a breakpoint at ${:08X}", addr);
+            if (const std::string why =
+                    m_host.breakpointAddError ? m_host.breakpointAddError() : std::string{};
+                !why.empty())
+                msg += ": " + why;
+            if (replaced) {
+                const bool oldSmart =
+                    old && (old->condEnabled || old->ignoreCount > 0 || old->oneShot);
+                bool restored = false;
+                if (old && oldSmart && m_host.addSmartBreakpoint)
+                    restored = m_host.addSmartBreakpoint(
+                        addr, old->condEnabled, old->condReg, old->condOper, old->condValue,
+                        old->condMask, old->ignoreCount, old->oneShot);
+                else if (old && !oldSmart)
+                    restored = m_host.addBreakpoint(addr);
+                if (restored)
+                    msg += old->enabled ? "; the breakpoint there is kept"
+                                        : "; the breakpoint there is kept, enabled again";
+                else
+                    msg += "; the breakpoint there was removed and could not be put back";
+                anySet = true; // the list changed under it either way
+            }
+            Error(msg);
             break;
         }
         anySet = true;
@@ -3649,6 +3693,11 @@ void ArCommandInterpreter::CmdSymbols(const std::string& args)
         Info(fmt::format("... {} more; narrow the text", matched - kMaxRows));
 }
 
+namespace {
+// WatchpointSpec::tag of the watch TRAIN sets.
+constexpr const char* kTrainTag = "TRAIN";
+} // namespace
+
 // TRAIN: ENGINE9000's trainer search. One CPU write watchpoint over every address, firing only
 // when the value in memory goes from <from> to <to> - lose a life and the game stops on the
 // instruction that wrote the counter. TRAIN IGNORE skips an address that turned out to be
@@ -3658,13 +3707,18 @@ void ArCommandInterpreter::CmdTrain(const std::string& args)
     static const char* kUsage = "Usage: TRAIN <from> <to> [B|W|L] | TRAIN IGNORE | TRAIN CLEAR | "
                                 "TRAIN OFF";
     auto tokens = Tokenize(args);
-    // The slot may have gone (MDA, the Breakpoints window): only trust it while it is listed.
+    // The TRAIN watch is the one listed with TRAIN's tag. It may have gone (MDA, the Breakpoints
+    // window), and its slot alone could name a watch of the user's set since, or move when the
+    // watch is set again in a new machine.
     auto trainInfo = [this]() -> std::optional<WatchpointInfo> {
-        if (m_trainSlot < 0 || !m_host.listWatchpointsFull)
+        m_trainSlot = -1;
+        if (!m_host.listWatchpointsFull)
             return std::nullopt;
         for (const auto& w : m_host.listWatchpointsFull())
-            if (w.slot == m_trainSlot && w.cond.addrMaskEnabled && w.cond.addrMask == 0)
+            if (w.tag == kTrainTag) {
+                m_trainSlot = w.slot;
                 return w;
+            }
         return std::nullopt;
     };
 
@@ -3754,6 +3808,7 @@ void ArCommandInterpreter::CmdTrain(const std::string& args)
     spec.cond.accessSize = width;
     spec.cond.addrMaskEnabled = true;
     spec.cond.addrMask = 0; // every address
+    spec.tag = kTrainTag;
     std::string err;
     const int slot = m_host.addWatchpointFull(spec, err);
     if (slot < 0) {
@@ -4564,8 +4619,7 @@ void ArCommandInterpreter::CmdProtect(const std::string& args)
                 Emit(fmt::format("  {}: {}", e.id, e.note), ArColor::Default);
         }
         if (m_host.supportsProtections && !m_host.supportsProtections()) {
-            Emit("Note: this PuAE core has no protection hooks - rebuild it with "
-                 "scripts/build_puae, or locks will have no effect.",
+            Emit("Note: this core has no protection hooks, so locks will have no effect.",
                  ArColor::Highlight);
         }
         return;
@@ -4792,8 +4846,7 @@ void ArCommandInterpreter::CmdProtect(const std::string& args)
         Info(fmt::format("Lock {} set: forcing ${:0{}X} at ${:08X}.", id, e.value, e.size * 2, at));
 
     if (m_host.supportsProtections && !m_host.supportsProtections()) {
-        Emit("Note: this PuAE core has no protection hooks - rebuild it with "
-             "scripts/build_puae, or the lock will have no effect.",
+        Emit("Note: this core has no protection hooks, so the lock will have no effect.",
              ArColor::Highlight);
     }
     StateChanged();
@@ -7443,7 +7496,7 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
           "This frame's custom-register writes (mirrors the Register Operations window)");
     entry("AUDIO", "Audio path health: ring level, underruns, drops, producer jitter");
     entry("AUDREC (CORE|DEVICE|BOTH) <file.wav> [secs]",
-          "Record audio: CORE = what PuAE synthesised, DEVICE = what you hear");
+          "Record audio: CORE = what the core synthesised, DEVICE = what you hear");
     entry("AUDREC STOP", "Stop audio recording and close the WAV files");
     entry("WAVE START (NOW|PC <a>|BEAM <v> (<h>)) (FRAMES n) (CLOCKS n) (FROM f) <f.vcd>",
           "VCD waveform of the chip bus per colour clock for GTKWave: beam, bus owner, address, "
@@ -7593,7 +7646,7 @@ void ArCommandInterpreter::CmdHelp(const std::string&)
     entry("CLOSE <dx>", "Close the open document dx (see DOCS)");
     entry("LM <file>,<addr>", "Load file into memory");
     entry("SM <file>,<s> <e>", "Save memory to file");
-    entry("VERSION / VER / V", "Show PEEKaboo, PuAE core and console versions");
+    entry("VERSION / VER / V", "Show PEEKaboo, core and console versions");
     entry("KEYS", "Show cursor-movement & line-editing key bindings");
     entry("CLS / CLEAR", "Clear the console (same as the Clear button)");
     entry("FRAME", "Show current emulator frame count (same as Display window overlay)");
@@ -8168,7 +8221,7 @@ void ArCommandInterpreter::CmdVersion(const std::string&)
         Emit(l);
     };
     line("PEEKaboo", app);
-    line("PuAE core", core);
+    line("Core", core);
     line("Console", std::string(constants::ConsoleVersion));
 }
 
@@ -8935,7 +8988,11 @@ bool ArCommandInterpreter::DiskReadRange(uint32_t diskByteOffset, uint32_t numBy
     }
     const DiskGeometry geometry = InsertedDiskGeometry();
     const int trackBytes = geometry.TrackBytes();
-    if (diskByteOffset + numBytes > geometry.TotalBytes()) {
+    // Here and in every disk command's range check the count is compared with what is left after
+    // the start, never added to it: a count near 2^32 wrapped the uint32 sum small, passed, and
+    // a read went on over guest memory until a write failed (December review DBG-19).
+    const uint32_t diskTotal = geometry.TotalBytes();
+    if (diskByteOffset > diskTotal || numBytes > diskTotal - diskByteOffset) {
         Error("Error: range exceeds disk size");
         return false;
     }
@@ -8977,7 +9034,8 @@ bool ArCommandInterpreter::DiskWriteRange(uint32_t diskByteOffset, uint32_t numB
         Error("Error: disk write not available");
         return false;
     }
-    if (diskByteOffset + numBytes > InsertedDiskGeometry().TotalBytes()) {
+    const uint32_t diskTotal = InsertedDiskGeometry().TotalBytes();
+    if (diskByteOffset > diskTotal || numBytes > diskTotal - diskByteOffset) {
         Error("Error: range exceeds disk size");
         return false;
     }
@@ -8988,7 +9046,10 @@ bool ArCommandInterpreter::DiskWriteRange(uint32_t diskByteOffset, uint32_t numB
         return false;
     }
     if (!m_host.writeDiskBytes(0, diskByteOffset, buf.data(), numBytes)) {
-        Error("Error: disk write failed");
+        // The emulator refuses a disk it can't read whole (EMU-08): a disk that is going in,
+        // an earlier write's own among them, reads nothing for about two seconds of running.
+        Error("Error: disk write failed (DF0 must hold a disk that reads whole; a disk change, "
+              "a write's too, takes about two seconds of running)");
         return false;
     }
     return true;
@@ -9028,7 +9089,7 @@ void ArCommandInterpreter::CmdReadTrack(const std::string& args)
         }
         numTracks = *n;
     }
-    if (*startTrack + numTracks > static_cast<uint32_t>(kDiskNumTracks)) {
+    if (numTracks > static_cast<uint32_t>(kDiskNumTracks) - *startTrack) {
         Error("Error: track range exceeds disk (0-!159)");
         return;
     }
@@ -9095,7 +9156,7 @@ void ArCommandInterpreter::CmdReadSectors(const std::string& args)
         }
         numSectors = *n;
     }
-    if (*startSector + numSectors > diskSectors) {
+    if (numSectors > diskSectors - *startSector) {
         Error(fmt::format("Error: sector range exceeds disk (0-!{})", diskSectors - 1));
         return;
     }
@@ -9161,7 +9222,7 @@ void ArCommandInterpreter::CmdReadBytes(const std::string& args)
         }
         numBytes = *n;
     }
-    if (*startOffset + numBytes > diskBytes) {
+    if (numBytes > diskBytes - *startOffset) {
         Error(fmt::format("Error: range exceeds disk size (0-!{})", diskBytes - 1));
         return;
     }
@@ -9221,7 +9282,7 @@ void ArCommandInterpreter::CmdWriteTrack(const std::string& args)
         Error("Error: bad count");
         return;
     }
-    if (*startTrack + *numTracks > static_cast<uint32_t>(kDiskNumTracks)) {
+    if (*numTracks > static_cast<uint32_t>(kDiskNumTracks) - *startTrack) {
         Error("Error: track range exceeds disk (0-!159)");
         return;
     }
@@ -9268,7 +9329,7 @@ void ArCommandInterpreter::CmdWriteSectors(const std::string& args)
         Error("Error: bad count");
         return;
     }
-    if (*startSector + *numSectors > diskSectors) {
+    if (*numSectors > diskSectors - *startSector) {
         Error(fmt::format("Error: sector range exceeds disk (0-!{})", diskSectors - 1));
         return;
     }
@@ -9314,7 +9375,7 @@ void ArCommandInterpreter::CmdWriteBytes(const std::string& args)
         Error("Error: bad count");
         return;
     }
-    if (*startOffset + *numBytes > diskBytes) {
+    if (*numBytes > diskBytes - *startOffset) {
         Error("Error: range exceeds disk size");
         return;
     }
@@ -10121,6 +10182,7 @@ void ArCommandInterpreter::CmdAudioStats(const std::string& args)
         Info("Host audio device is not open - only the core tap can capture.");
 
     Emit(fmt::format("  Target FPS      {:.4f}", s.targetFps));
+    Emit(fmt::format("  Field rate      {:.4f} (paced by)", s.refreshHz));
 
     // Producer: how evenly the core hands us audio. A guest that delivers uneven blocks starves
     // the ring even when the long-run average is correct.

@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -29,11 +31,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 constexpr uint32_t kCopperList = 0x100000; // chip RAM, clear of what Kickstart 3.1 uses
@@ -108,11 +110,12 @@ struct ChainTiming
 
 // Boots `model` to Kickstart 3.1's insert-disk screen, takes the machine over with the copper
 // chain and parks the CPU in a fast-RAM loop, then times the chain's blits over one frame.
-// nullopt when the bundled core or the model's ROM is missing.
+// nullopt when the core or the model's ROM is missing.
 std::optional<ChainTiming> RunChain(adm::AmigaModel model)
 {
     const auto systemDirectory = std::filesystem::absolute("emulation");
-    const auto corePath = systemDirectory / kCoreName;
+    const char* env = std::getenv("PEEKABOO_TEST_WINUAE_CORE");
+    const auto corePath = env && *env ? std::filesystem::path(env) : systemDirectory / kCoreName;
     if (!std::filesystem::is_regular_file(corePath))
         return std::nullopt;
     // Heap allocated: AmigaEmulator is several megabytes.
@@ -196,11 +199,12 @@ std::optional<ChainTiming> RunChain(adm::AmigaModel model)
            << what << ": A4040 " << a4040 << " colour clocks, A4030 " << a4030;
 }
 
+// PuAE got there with a poll (patch 1640); WinUAE 6.1's chipset, rewritten in 6.0, is measured.
 TEST(CeBlitterPoll, AnA4040TimesACopperChainAsAnA4030Does)
 {
     const auto a4030 = RunChain(adm::AmigaModel::A4030);
     if (!a4030)
-        GTEST_SKIP() << "Bundled PuAE core or the A4000 Kickstart is not present in emulation/";
+        GTEST_SKIP() << "The bundled core or the A4000 Kickstart is not present in emulation/";
     const auto a4040 = RunChain(adm::AmigaModel::A4040);
     ASSERT_TRUE(a4040);
 
@@ -212,6 +216,8 @@ TEST(CeBlitterPoll, AnA4040TimesACopperChainAsAnA4030Does)
     EXPECT_GT(a4030->meanBlit, 450.0);
     EXPECT_TRUE(Matches("mean blit", a4040->meanBlit, a4030->meanBlit));
     EXPECT_TRUE(Matches("mean blit-to-blit", a4040->meanInterval, a4030->meanInterval));
+    std::printf("A4030 blit %.1f, interval %.1f; A4040 blit %.1f, interval %.1f\n", a4030->meanBlit,
+                a4030->meanInterval, a4040->meanBlit, a4040->meanInterval);
 }
 
 } // namespace

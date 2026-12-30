@@ -57,16 +57,16 @@ TEST(AmigaModelConfiguration, A600AndA2000PresetsMatchTheirDisplayedKickstartVer
 TEST(AmigaModelConfiguration, BundledCoreBootsSelectedA500HardwareInsteadOfSavedOverrides)
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     // Muted: StartEmpty() opens a real host playback device. See EmulatorWarmResetTest.
@@ -80,6 +80,7 @@ TEST(AmigaModelConfiguration, BundledCoreBootsSelectedA500HardwareInsteadOfSaved
 
     ASSERT_TRUE(emulator->LoadCore(corePath.string()));
     ASSERT_TRUE(emulator->StartEmpty());
+    emulator->StepOneFrame(false); // the core builds the machine at its first frame
 
     const auto regions = emulator->GetMemoryRegions();
     const auto findRegion = [&](const char* name) {
@@ -112,16 +113,16 @@ TEST(AmigaModelConfiguration, BundledCoreBootsSelectedA500HardwareInsteadOfSaved
 TEST(AmigaModelConfiguration, KickstartTheCpuCannotRunStartsInsteadOfCrashingTheHost)
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
     if (!std::filesystem::is_regular_file(systemDirectory / "kick40068.A1200"))
         GTEST_SKIP() << "kick40068.A1200 is not present in " << systemDirectory;
 
@@ -154,16 +155,16 @@ TEST(AmigaModelConfiguration, KickstartTheCpuCannotRunStartsInsteadOfCrashingThe
 TEST(AmigaModelConfiguration, LiveSelectionColdReinitializesCoreBeforeLoadingNewMachine)
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     auto emulator = std::make_unique<adm::AmigaEmulator>();
     // Muted: StartEmpty() opens a real host playback device. See EmulatorWarmResetTest.
@@ -176,6 +177,7 @@ TEST(AmigaModelConfiguration, LiveSelectionColdReinitializesCoreBeforeLoadingNew
     ASSERT_TRUE(emulator->SelectModelPreset(adm::AmigaModel::A500));
     ASSERT_FALSE(emulator->IsGameLoaded());
     ASSERT_TRUE(emulator->StartEmpty());
+    emulator->StepOneFrame(false); // the core builds the machine at its first frame
 
     const auto regions = emulator->GetMemoryRegions();
     const auto chip = std::find_if(regions.begin(), regions.end(),
@@ -204,16 +206,16 @@ TEST(AmigaModelConfiguration, LiveSelectionColdReinitializesCoreBeforeLoadingNew
 TEST(AmigaModelConfiguration, PresetsBootWithTheAddressSpaceTheirCpuActuallyHas)
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
 
     // One model per address width and per CPU family that decides it. A4030 is the case that
     // must stay 32-bit, so this cannot pass by answering 24 to everything.
@@ -243,6 +245,7 @@ TEST(AmigaModelConfiguration, PresetsBootWithTheAddressSpaceTheirCpuActuallyHas)
         ASSERT_TRUE(emulator->SelectModelPreset(expected.model));
         ASSERT_TRUE(emulator->LoadCore(corePath.string()));
         ASSERT_TRUE(emulator->StartEmpty());
+        emulator->StepOneFrame(false); // the core builds the machine at its first frame
         if (!emulator->HasMachineConfig())
             GTEST_SKIP() << "the bundled core does not export adm_get_machine_config";
 
@@ -263,16 +266,16 @@ TEST(AmigaModelConfiguration, PresetsBootWithTheAddressSpaceTheirCpuActuallyHas)
 TEST(AmigaModelConfiguration, ACpuOptionChangedWhileRunningKeepsTheA1200At24Bits)
 {
 #if defined(_WIN32)
-    constexpr const char* coreName = "puae_libretro.dll";
+    constexpr const char* coreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-    constexpr const char* coreName = "puae_libretro.dylib";
+    constexpr const char* coreName = "peekaboo_core.dylib";
 #else
-    constexpr const char* coreName = "puae_libretro.so";
+    constexpr const char* coreName = "peekaboo_core.so";
 #endif
     const auto systemDirectory = std::filesystem::absolute("emulation");
     const auto corePath = systemDirectory / coreName;
     if (!std::filesystem::is_regular_file(corePath))
-        GTEST_SKIP() << "Bundled PuAE core is not present at " << corePath;
+        GTEST_SKIP() << "The bundled core is not present at " << corePath;
     if (!std::filesystem::is_regular_file(systemDirectory / "kick40068.A1200"))
         GTEST_SKIP() << "kick40068.A1200 is not present in " << systemDirectory;
 

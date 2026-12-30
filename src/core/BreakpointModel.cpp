@@ -1,4 +1,5 @@
 #include "BreakpointModel.h"
+#include "CoreWords.h"
 
 #include <fmt/format.h>
 #include <algorithm>
@@ -12,6 +13,9 @@
 #include "AmigaEmulator.h"
 #include "BreakpointCommand.h"
 #include "HexUtil.h"
+#include "JsonRead.h"
+#include "Logger.h"
+#include "MachineConfig.h"
 #include "MachineRunControl.h"
 #include "MemwatchSource.h"
 
@@ -21,6 +25,12 @@ bool BreakpointModel::IsMachineRunning() const { return m_run && m_run->IsRunnin
 
 adm::AmigaEmulator* BreakpointModel::Emu() const { return m_run ? m_run->Emulator() : nullptr; }
 
+bool BreakpointModel::CoreLacksStops() const
+{
+    const auto* emu = Emu();
+    return emu && emu->IsCoreLoaded() && !emu->HasDebuggerStops();
+}
+
 void BreakpointModel::Tick()
 {
     const bool emuRunning = IsMachineRunning();
@@ -29,14 +39,16 @@ void BreakpointModel::Tick()
         PullMemwatchLog();
 
     // Track running-state transitions every frame, so that a stop -> restart cycle is detected
-    // whatever the window (if any) is doing.
+    // whatever the window (if any) is doing. A new core image is detected the same way: on the
+    // fork every disk load, model change and hard reset is one, inside a single host frame, with
+    // no not-running frame in between to see.
     if (!emuRunning) {
         m_wasRunning = false;
-    } else if (!m_wasRunning) {
+    } else if (!RearmOnNewCoreImage() && !m_wasRunning) {
         // The emulator just started (or restarted). Re-inject any breakpoints we were tracking
         // so they are present in the fresh core instance.
         m_wasRunning = true;
-        if (!m_entries.empty())
+        if (HasAnythingToArm())
             ReinjectionToCore();
     }
 
@@ -181,28 +193,19 @@ const std::string* BreakpointModel::FindBreakpointOrigin(const std::string& addr
     return it != m_origins.end() ? &it->second : nullptr;
 }
 
-bool BreakpointModel::RunCoreCommand(const std::string& uaeCmd)
-{
-    if (!IsMachineRunning())
-        return false;
-    auto* emu = Emu();
-    if (!emu || !emu->HasDebugCommand())
-        return false;
-    std::string output;
-    return emu->ExecuteDebugCommand(uaeCmd, output);
-}
-
 int BreakpointModel::AllocateWatchpointSlot() const
 {
     // UAE provides MEMWATCH_TOTAL (20) memwatch slots. Pick the lowest index not
-    // already claimed by a watchpoint entry (enabled or disabled).
+    // already claimed by a watchpoint entry (enabled or disabled), the user's or a feature's.
     static constexpr int kMemwatchTotal = 20;
     for (int slot = 0; slot < kMemwatchTotal; ++slot) {
         bool used = false;
-        for (const auto& e : m_entries) {
-            if (e.type != "PC" && e.slot == slot) {
-                used = true;
-                break;
+        for (const auto* table : {&m_entries, &m_owned}) {
+            for (const auto& e : *table) {
+                if (e.type != "PC" && e.slot == slot) {
+                    used = true;
+                    break;
+                }
             }
         }
         if (!used)
@@ -222,10 +225,12 @@ int BreakpointModel::AllocateBreakpointSlot(const std::set<int>& exclude) const
         if (exclude.count(slot))
             continue;
         bool used = false;
-        for (const auto& e : m_entries) {
-            if (e.type == "PC" && (e.bpSlot == slot || e.condSlot == slot)) {
-                used = true;
-                break;
+        for (const auto* table : {&m_entries, &m_owned}) {
+            for (const auto& e : *table) {
+                if (e.type == "PC" && (e.bpSlot == slot || e.condSlot == slot)) {
+                    used = true;
+                    break;
+                }
             }
         }
         if (!used)
@@ -234,48 +239,173 @@ int BreakpointModel::AllocateBreakpointSlot(const std::set<int>& exclude) const
     return -1; // all slots in use
 }
 
-bool BreakpointModel::IssueAdd(const BreakpointEntry& e)
-{
-    if (!e.needsExplicitNode()) {
-        // A watchpoint: "w ...", then the per-access conditions, which the "w" command has
-        // just cleared for this slot. A core without them cannot honour the condition, and
-        // a watchpoint that silently fires on every access would be worse than none.
-        auto* emu = Emu();
-        const bool ext = emu && emu->HasMemwatchExt();
-        if (!ext && e.cond.NeedsCoreExt())
-            return false;
-        if (!RunCoreCommand(BuildAddCommand(e)))
-            return false;
-        if (ext) {
-            const auto addr = ParseHexAddress(e.address);
-            emu->SetMemwatchExt(
-                e.slot, core::BuildMemwatchExt(e.cond, e.valueEnabled, e.value, addr ? *addr : 0));
-        }
-        return true;
-    }
-    if (e.bpSlot < 0)
-        return false; // all 20 bpnode slots are in use
+namespace {
 
-    // A PC breakpoint, plain or not: UAE's explicit bpnode command(s) in the entry's own slot.
-    auto cmds = core::BuildPcBreakpointAddCommands(e.address, e.bpSlot, e.condEnabled, e.condReg,
-                                                   e.condOper, e.condValue, e.condMask, e.condSlot,
-                                                   e.ignoreCount);
-    bool ok = true;
-    for (const auto& c : cmds)
-        ok = RunCoreCommand(c) && ok;
-    return ok;
+uint32_t OperFromToken(const std::string& token)
+{
+    static const char* kTokens[] = {"==", "!=", "<=", ">=", "<", ">"};
+    for (uint32_t i = 0; i < std::size(kTokens); ++i) {
+        if (token == kTokens[i])
+            return PKC_OPER_EQ + i;
+    }
+    return PKC_OPER_NONE;
 }
 
-bool BreakpointModel::IssueRemove(const BreakpointEntry& e)
+// The entry as the core's stop condition. The slots it holds are asked for (PKC_SLOT_ANY when it
+// holds none). A watchpoint's value condition goes in the condition only on a core without the
+// per-access extension (PKC_KNOB_WATCH_EXT), which judges it by the access width instead.
+PkcStopCond StopCondFor(const BreakpointModel::BreakpointEntry& e, const adm::AmigaEmulator* emu)
 {
-    if (!e.needsExplicitNode())
-        return RunCoreCommand(BuildRemoveCommand(e));
+    auto c = pkc::Sized<PkcStopCond>();
+    c.slot = PKC_SLOT_ANY;
+    c.cond_slot = PKC_SLOT_ANY;
+    const uint32_t addr = ParseHexAddress(e.address).value_or(0);
+    if (e.type == "PC") {
+        c.kind = PKC_COND_PC;
+        c.addr = addr;
+        if (e.bpSlot >= 0)
+            c.slot = static_cast<uint32_t>(e.bpSlot);
+        c.count = e.ignoreCount > 0 ? static_cast<uint64_t>(e.ignoreCount) : 0;
+        if (e.condEnabled) {
+            c.cond_oper = OperFromToken(e.condOper);
+            c.cond_value = e.condValue;
+            c.cond_mask = e.condMask;
+            if (e.condSlot >= 0)
+                c.cond_slot = static_cast<uint32_t>(e.condSlot);
+            std::snprintf(c.cond_operand, sizeof(c.cond_operand), "%s", e.condReg.c_str());
+        }
+        return c;
+    }
+    c.kind = PKC_COND_MEMORY;
+    if (e.slot >= 0)
+        c.slot = static_cast<uint32_t>(e.slot);
+    bool read = false, write = false, exec = false;
+    BreakpointModel::TypeToAccess(e.type, read, write, exec);
+    c.access = (read ? PKC_ACCESS_READ : 0u) | (write ? PKC_ACCESS_WRITE : 0u) |
+               (exec ? PKC_ACCESS_EXEC : 0u);
+    if (c.access == 0)
+        c.access = PKC_ACCESS_READ | PKC_ACCESS_WRITE;
+    if (e.cond.changedOnly)
+        c.flags |= PKC_COND_CHANGED;
+    // A log-mode watchpoint on a core with the log ring never stops the machine: the core records
+    // each hit (PullMemwatchLog collects them). Older cores break, and ConsumeLogModeBreak
+    // records the hit and resumes.
+    if (e.logOnly && emu && emu->HasMemwatchLog())
+        c.flags |= PKC_COND_LOG;
+    // `size` is the watched region's length: an access touching any byte of it fires. An address
+    // pattern watches every address that can match it, and the core tests each access against the
+    // pattern (core 1.108.0).
+    uint32_t lo = addr;
+    uint32_t length = static_cast<uint32_t>(e.size > 0 ? e.size : 2);
+    if (e.cond.addrMaskEnabled) {
+        // Over the machine's address space: a 68020 or better with 32-bit addressing has its
+        // Fast RAM above $00FFFFFF (TRAIN's every address included).
+        const auto config = emu ? emu->GetMachineConfig() : std::nullopt;
+        auto [spanLo, spanHi] = e.cond.MaskedSpan(addr, config ? AddressBits(*config) : 24);
+        // The core keeps a watched range's length in an int and maps it in 64K banks below
+        // $7FFF0000: the whole 32-bit space would wrap to an empty range, a slot that never
+        // fires. No model has RAM above $7FFEFFFF, so the span ends there.
+        constexpr uint32_t kLastWatchable = 0x7FFEFFFFu;
+        if (spanLo <= kLastWatchable && spanHi > kLastWatchable)
+            spanHi = kLastWatchable;
+        lo = spanLo;
+        length = spanHi - spanLo + 1;
+    }
+    c.addr = lo;
+    c.end = lo + length - 1;
+    if (e.valueEnabled && !(emu && emu->HasMemwatchExt())) {
+        // The value's width: the access width for a byte, word or long; a range has none, so a
+        // long.
+        const uint32_t bytes = (length == 1 || length == 2 || length == 4) ? length : 4;
+        c.access |= PKC_ACCESS_VALUE;
+        c.width = bytes;
+        c.value = e.value;
+        c.mask = bytes == 4 ? 0xFFFFFFFFu : (1u << (bytes * 8)) - 1u;
+    }
+    // UAE memwatch's writer filter: only the instruction at this PC fires it.
+    if (e.cond.pcEnabled) {
+        c.access |= PKC_ACCESS_PC;
+        c.pc = e.cond.pc;
+    }
+    // Which agents trigger it: "CPU" (the default) gives a meaningful break PC; Copper, Blitter
+    // or DMA accesses stop at an unrelated CPU instruction.
+    c.source = core::MemwatchSourceMask(e.source.empty() ? "CPU" : e.source);
+    return c;
+}
 
-    auto cmds = core::BuildSmartBreakpointRemoveCommands(e.bpSlot, e.condEnabled, e.condSlot);
-    bool ok = true;
-    for (const auto& c : cmds)
-        ok = RunCoreCommand(c) && ok;
-    return ok;
+// Whether a listed stop condition is still `e`'s: its id, its kind, address and slot. An id
+// alone is not enough after a restart, when a fresh core counts ids from 1 again.
+bool StopIsEntry(const BreakpointModel::BreakpointEntry& e,
+                 const adm::AmigaEmulator::DebuggerStop& s)
+{
+    if (e.stopId == 0 || s.id != e.stopId)
+        return false;
+    if (e.type == "PC")
+        return s.cond.kind == PKC_COND_PC && FormatAddr8(s.cond.addr) == e.address &&
+               static_cast<int>(s.cond.slot) == e.bpSlot;
+    return s.cond.kind == PKC_COND_MEMORY && static_cast<int>(s.cond.slot) == e.slot;
+}
+
+} // namespace
+
+bool BreakpointModel::IssueAdd(BreakpointEntry& e)
+{
+    if (!IsMachineRunning())
+        return false;
+    auto* emu = Emu();
+    if (!emu || !emu->HasDebuggerStops())
+        return false;
+    const bool watch = !e.needsExplicitNode();
+    // A watchpoint's per-access conditions are set after its slot (the slot's making clears
+    // them). A core without them cannot honour the condition, and a watchpoint that silently
+    // fires on every access would be worse than none.
+    const bool ext = emu->HasMemwatchExt();
+    if (watch && !ext && e.cond.NeedsCoreExt())
+        return false;
+    if (!watch && e.bpSlot < 0)
+        return false; // all 20 bpnode slots are in use
+
+    PkcStopCond cond = StopCondFor(e, emu);
+    uint32_t id = emu->AddDebuggerStop(cond);
+    if (id == 0 && (cond.slot != PKC_SLOT_ANY || cond.cond_slot != PKC_SLOT_ANY)) {
+        // A slot this entry held is in use (the console set something there): the core chooses.
+        cond.slot = PKC_SLOT_ANY;
+        cond.cond_slot = PKC_SLOT_ANY;
+        id = emu->AddDebuggerStop(cond);
+    }
+    if (id == 0)
+        return false;
+    e.stopId = id;
+    e.stopImage = emu->GetCoreImageGeneration();
+    for (const auto& s : emu->ListDebuggerStops()) {
+        if (s.id != id)
+            continue;
+        if (watch) {
+            e.slot = static_cast<int>(s.cond.slot);
+        } else {
+            e.bpSlot = static_cast<int>(s.cond.slot);
+            if (e.condEnabled)
+                e.condSlot = static_cast<int>(s.cond.cond_slot);
+        }
+        break;
+    }
+    if (watch && ext) {
+        const auto addr = ParseHexAddress(e.address);
+        emu->SetMemwatchExt(
+            e.slot, core::BuildMemwatchExt(e.cond, e.valueEnabled, e.value, addr ? *addr : 0));
+    }
+    return true;
+}
+
+bool BreakpointModel::IssueRemove(BreakpointEntry& e)
+{
+    const uint32_t id = e.stopId;
+    e.stopId = 0;
+    if (!IsMachineRunning() || id == 0)
+        return false;
+    auto* emu = Emu();
+    // An id from an image since dropped went with it; in this one it names someone else's stop.
+    return emu && e.stopImage == emu->GetCoreImageGeneration() && emu->RemoveDebuggerStop(id);
 }
 
 void BreakpointModel::TypeToAccess(const std::string& type, bool& read, bool& write, bool& exec)
@@ -322,85 +452,6 @@ std::string BreakpointModel::AccessToType(bool read, bool write, bool exec)
     return out;
 }
 
-std::string BreakpointModel::BuildAddCommand(const BreakpointEntry& e) const
-{
-    // A PC breakpoint is set in its own bpnode slot (IssueAdd), never with "f <addr>".
-    if (e.type == "PC")
-        return e.bpSlot >= 0 ? fmt::format("fo {} PC == {} FFFFFFFF 0", e.bpSlot, e.address)
-                             : std::string{};
-    // Watchpoints use UAE's memwatch: "w <slot> <addr> <size> <accessmask> <flags>".
-    // R=read, W=write, I=instruction fetch (execute); they combine. `size` is the watched
-    // region length and UAE parses it as HEX — memwatch_func() breaks when an access
-    // touches any byte in [addr, addr+size), so a length of 300 watches 768 bytes.
-    bool wantRead = false, wantWrite = false, wantExec = false;
-    TypeToAccess(e.type, wantRead, wantWrite, wantExec);
-    std::string flagStr;
-    if (wantRead)
-        flagStr += "R";
-    if (wantWrite)
-        flagStr += "W";
-    if (wantExec)
-        flagStr += "I";
-    if (flagStr.empty())
-        flagStr = "RW";
-    if (e.cond.changedOnly)
-        flagStr += "C";
-    // A log-mode watchpoint on a core with the log ring is a nobreak memwatch: the core
-    // records each hit and the machine never stops for it (PullMemwatchLog collects them).
-    // Older cores break, and ConsumeLogModeBreak records the hit and resumes.
-    if (e.logOnly && Emu() && Emu()->HasMemwatchLog())
-        flagStr += "N";
-    const char* flags = flagStr.c_str();
-    int sz = e.size > 0 ? e.size : 2;
-    // An address pattern watches every address that can match it; the core then tests each
-    // access against the pattern (core 1.108.0).
-    std::string watchAddr = e.address;
-    if (e.cond.addrMaskEnabled) {
-        const auto addr = ParseHexAddress(e.address);
-        const auto [lo, hi] = e.cond.MaskedSpan(addr ? *addr : 0);
-        watchAddr = FormatAddr8(lo);
-        sz = static_cast<int>(hi - lo + 1);
-    }
-    // With the per-access extension the value is judged there, by the access width; UAE's
-    // own V judges by the watched length, which goes wrong for anything wider than a long.
-    auto* emu = Emu();
-    const bool valueInCore = e.valueEnabled && !(emu && emu->HasMemwatchExt());
-    // Access-source token (CPU/COP/BLT/DMA/ALL): which agents trigger the watchpoint.
-    // "CPU" restricts to CPU code accesses, which is what you almost always want — it
-    // gives a meaningful break PC. Widening to Copper/Blitter/DMA catches async hardware
-    // accesses, but then the break surfaces at an unrelated CPU instruction.
-    const char* src = e.source.empty() ? "CPU" : e.source.c_str();
-    char buf[128];
-    if (valueInCore) {
-        // "V <value>": break only when the written value matches. UAE infers the value
-        // width from the digit count, so pad to the access width for an unambiguous
-        // compare. A range watch has no single access width, so clamp to a long.
-        const int valueBytes = (sz == 1 || sz == 2 || sz == 4) ? sz : 4;
-        const int hexDigits = valueBytes * 2;
-        const uint32_t mask = valueBytes == 4 ? 0xFFFFFFFFu : ((1u << (valueBytes * 8)) - 1u);
-        snprintf(buf, sizeof(buf), "w %d %s %X %s %s V %0*X", e.slot, watchAddr.c_str(), sz, src,
-                 flags, hexDigits, e.value & mask);
-    } else {
-        snprintf(buf, sizeof(buf), "w %d %s %X %s %s", e.slot, watchAddr.c_str(), sz, src, flags);
-    }
-    std::string cmd = buf;
-    // UAE memwatch's writer filter: only the instruction at this PC fires it.
-    if (e.cond.pcEnabled)
-        cmd += fmt::format(" PC {:X}", e.cond.pc);
-    return cmd;
-}
-
-std::string BreakpointModel::BuildRemoveCommand(const BreakpointEntry& e) const
-{
-    // "fr <slot>" clears the PC breakpoint's node (core 1.103.0).
-    if (e.type == "PC")
-        return e.bpSlot >= 0 ? fmt::format("fr {}", e.bpSlot) : std::string{};
-    // "w <slot>" with no address removes that memwatch slot.
-    char buf[24];
-    snprintf(buf, sizeof(buf), "w %d", e.slot);
-    return buf;
-}
-
 void BreakpointModel::SetBreakpointOrigin(uint32_t address, const std::string& origin)
 {
     if (origin.empty()) {
@@ -428,78 +479,66 @@ void BreakpointModel::RefreshFromCore()
     if (!IsMachineRunning())
         return;
     auto* emu = Emu();
-    if (!emu || !emu->HasDebugCommand())
+    if (!emu || !emu->HasDebuggerStops())
         return;
 
-    std::string output;
-    if (!emu->ExecuteDebugCommand("fl", output))
-        return;
-
-    // "fl" lists every enabled bpnode as "<slot>: <reg> <op> <value> [<mask> <value2>] ...".
-    // Every PC breakpoint this window holds owns its slot(s), so the core is checked slot by
-    // slot rather than by address: a condition node whose register is PC also reads "PC == ...".
-    std::map<int, std::string> pcNodes; // slot -> address, for "<slot>: PC == <addr>" nodes
-    std::istringstream iss(output);
-    std::string line;
-    while (std::getline(iss, line)) {
-        const size_t colon = line.find(':');
-        if (colon == std::string::npos || colon == 0)
-            continue;
-        int slot = -1;
-        try {
-            slot = std::stoi(line.substr(0, colon));
-        } catch (...) {
-            continue;
-        }
-        size_t pos = line.find_first_not_of(' ', colon + 1);
-        if (pos == std::string::npos || line.compare(pos, 5, "PC ==") != 0)
-            continue;
-        pos = line.find_first_not_of(' ', pos + 5);
-        std::string addrHex;
-        while (pos != std::string::npos && pos < line.size() &&
-               std::isxdigit(static_cast<unsigned char>(line[pos])))
-            addrHex += line[pos++];
-        if (auto v = ParseHexAddress(addrHex))
-            pcNodes[slot] = FormatAddr8(*v);
-    }
+    // Every node and watch slot the core's debugger holds, the console's among them (F19).
+    const auto stops = emu->ListDebuggerStops();
+    const auto live = [&](const BreakpointEntry& e) {
+        return std::any_of(stops.begin(), stops.end(),
+                           [&](const auto& s) { return StopIsEntry(e, s); });
+    };
 
     // This window's list is the truth for what it set. An enabled PC breakpoint whose node the
-    // core has lost - a fresh core the restart re-injection did not reach, or a raw command
-    // typed past this window - is set again; a node nobody here set is adopted as a plain
-    // breakpoint, so the list never hides something that will stop the machine.
+    // core has lost - a fresh core the restart re-injection did not reach, or a console command
+    // that removed or replaced it - is set again; a node nobody here set is adopted as a plain
+    // breakpoint, so the list never hides something that will stop the machine. A feature's own
+    // breakpoints (m_owned) are set again the same way, and are never adopted.
     std::set<int> owned;
-    for (auto& e : m_entries) {
-        if (e.type != "PC")
-            continue;
-        if (e.bpSlot >= 0)
-            owned.insert(e.bpSlot);
-        if (e.condSlot >= 0)
-            owned.insert(e.condSlot);
-    }
-    bool reissued = false;
-    for (auto& e : m_entries) {
-        if (e.type != "PC" || !e.enabled)
-            continue;
-        const auto it = e.bpSlot >= 0 ? pcNodes.find(e.bpSlot) : pcNodes.end();
-        if (it != pcNodes.end() && it->second == e.address)
-            continue;
-        if (e.bpSlot < 0) {
-            e.bpSlot = AllocateBreakpointSlot(owned);
+    for (const auto* table : {&m_entries, &m_owned}) {
+        for (const auto& e : *table) {
+            if (e.type != "PC")
+                continue;
             if (e.bpSlot >= 0)
                 owned.insert(e.bpSlot);
-        }
-        if (e.condEnabled && e.condSlot < 0) {
-            e.condSlot = AllocateBreakpointSlot(owned);
             if (e.condSlot >= 0)
                 owned.insert(e.condSlot);
         }
-        reissued = IssueAdd(e) || reissued;
     }
-    for (const auto& [slot, addr] : pcNodes) {
-        if (owned.count(slot))
+    bool reissued = false;
+    for (auto* table : {&m_entries, &m_owned}) {
+        for (auto& e : *table) {
+            if (e.type != "PC" || !e.enabled || live(e))
+                continue;
+            e.stopId = 0;
+            if (e.bpSlot < 0) {
+                e.bpSlot = AllocateBreakpointSlot(owned);
+                if (e.bpSlot >= 0)
+                    owned.insert(e.bpSlot);
+            }
+            if (e.condEnabled && e.condSlot < 0) {
+                e.condSlot = AllocateBreakpointSlot(owned);
+                if (e.condSlot >= 0)
+                    owned.insert(e.condSlot);
+            }
+            reissued = IssueAdd(e) || reissued;
+        }
+    }
+    std::set<uint32_t> held;
+    for (const auto* table : {&m_entries, &m_owned}) {
+        for (const auto& e : *table) {
+            if (e.stopId != 0)
+                held.insert(e.stopId);
+        }
+    }
+    for (const auto& s : emu->ListDebuggerStops()) {
+        if (s.cond.kind != PKC_COND_PC || (s.cond.flags & PKC_COND_FOREIGN) == 0 ||
+            s.cond.addr == PKC_PC_ANY || held.count(s.id))
             continue;
-        BreakpointEntry adopted{addr, "PC", true};
-        adopted.bpSlot = slot;
+        BreakpointEntry adopted{FormatAddr8(s.cond.addr), "PC", true};
+        adopted.bpSlot = static_cast<int>(s.cond.slot);
+        adopted.stopId = s.id;
+        adopted.stopImage = emu->GetCoreImageGeneration();
         m_entries.push_back(adopted);
     }
     if (reissued && emu->HasArmDebug())
@@ -531,12 +570,19 @@ bool BreakpointModel::ExecuteAdd(const std::string& addr, const std::string& typ
     return InsertEntry(std::move(entry));
 }
 
-bool BreakpointModel::InsertEntry(BreakpointEntry entry)
+bool BreakpointModel::InsertEntryInto(std::vector<BreakpointEntry>& table, BreakpointEntry entry)
 {
+    m_lastAddError.clear();
+    if (CoreLacksStops()) {
+        m_lastAddError = "this core can't stop at an address or a memory access";
+        return false;
+    }
     if (entry.type != "PC") {
         entry.slot = AllocateWatchpointSlot();
-        if (entry.slot < 0)
+        if (entry.slot < 0) {
+            m_lastAddError = "no free watchpoint slot (the core has 20)";
             return false; // all 20 UAE memwatch slots are in use
+        }
     }
     if (entry.needsExplicitNode()) {
         entry.bpSlot = AllocateBreakpointSlot();
@@ -547,11 +593,14 @@ bool BreakpointModel::InsertEntry(BreakpointEntry entry)
     if (IsMachineRunning()) {
         success = IssueAdd(entry);
         if (success)
-            m_entries.push_back(entry); // visible immediately; refresh confirms
+            table.push_back(entry); // visible immediately; refresh confirms
+        else
+            m_lastAddError = "no free breakpoint slot (the core has 20; a conditional "
+                             "breakpoint takes two)";
     } else {
         // If not running, just add it to our local list. It will be injected when the emulator
         // starts.
-        m_entries.push_back(entry);
+        table.push_back(entry);
     }
 
     if (success && IsMachineRunning()) {
@@ -567,7 +616,7 @@ void BreakpointModel::ExecuteRemove(int index)
 {
     if (index < 0 || index >= static_cast<int>(m_entries.size()))
         return;
-    const BreakpointEntry e = m_entries[static_cast<size_t>(index)];
+    BreakpointEntry e = m_entries[static_cast<size_t>(index)];
     if (e.enabled) {
         if (IsMachineRunning()) {
             IssueRemove(e); // removes from core
@@ -583,8 +632,46 @@ void BreakpointModel::ExecuteRemove(int index)
     m_needsRefresh = true; // re-query fl when running to confirm
 }
 
+bool BreakpointModel::HasAnythingToArm() const
+{
+    return !m_entries.empty() || !m_owned.empty() || m_exceptionMask != 0 || m_beamVpos >= 0 ||
+           m_diskBreak.Armed();
+}
+
+bool BreakpointModel::RearmOnNewCoreImage()
+{
+    auto* emu = Emu();
+    if (!emu || !IsMachineRunning())
+        return false;
+    const uint64_t generation = emu->GetCoreImageGeneration();
+    if (generation == m_coreImageGeneration)
+        return false;
+    m_wasRunning = true;
+    // The core refuses PC and memory stops until its machine is built, at its first run: until
+    // then there is nothing to set them in.
+    if (!emu->HasCoreImageRun())
+        return true;
+    // Every stop, watch slot and exception / beam / disk break went with the image they were set
+    // in, and an id from it now names whatever the new one added first: forget them all, and set
+    // everything again under the ids the new core gives (one made in this image is kept).
+    m_coreImageGeneration = generation;
+    for (auto* table : {&m_entries, &m_owned}) {
+        for (auto& e : *table) {
+            if (e.stopImage != generation)
+                e.stopId = 0;
+        }
+    }
+    if (HasAnythingToArm())
+        ReinjectionToCore();
+    return true;
+}
+
 void BreakpointModel::NotifyEmulatorReset()
 {
+    // A new machine on a new core image (a start, or a reset that rebuilt it): set everything
+    // again now, before anyone asks the core for its stops.
+    if (RearmOnNewCoreImage())
+        return;
     // Reset() reloads only the game, so the core's breakpoint nodes survive but lose their armed
     // state. Re-arm the debug trace so they fire again, and re-query "fl" to resync the UI.
     if (auto* emu = Emu()) {
@@ -598,18 +685,37 @@ void BreakpointModel::ReinjectionToCore()
 {
     // Smart breakpoints need valid bpnode slots before injection (a fresh core / imported set
     // clears them). Assign any that are missing.
-    for (auto& e : m_entries) {
-        if (e.needsExplicitNode() && e.bpSlot < 0) {
-            e.bpSlot = AllocateBreakpointSlot();
-            if (e.condEnabled)
-                e.condSlot = AllocateBreakpointSlot({e.bpSlot});
+    for (auto* table : {&m_entries, &m_owned}) {
+        for (auto& e : *table) {
+            if (e.needsExplicitNode() && e.bpSlot < 0) {
+                e.bpSlot = AllocateBreakpointSlot();
+                if (e.condEnabled)
+                    e.condSlot = AllocateBreakpointSlot({e.bpSlot});
+            }
         }
     }
-    // Push all previously-enabled breakpoints into the fresh core instance.
-    // Disabled entries stay disabled (not injected).
-    for (const auto& e : m_entries) {
-        if (e.enabled)
-            IssueAdd(e);
+    // Push all previously-enabled breakpoints into the fresh core instance, unless the core still
+    // holds one (a game reloaded in the same core keeps its nodes). Disabled entries stay
+    // disabled (not injected). The stops features hold for themselves go back with them.
+    const auto stops = Emu() && IsMachineRunning()
+                           ? Emu()->ListDebuggerStops()
+                           : std::vector<adm::AmigaEmulator::DebuggerStop>{};
+    for (auto* table : {&m_entries, &m_owned}) {
+        for (auto& e : *table) {
+            const auto held = std::find_if(stops.begin(), stops.end(),
+                                           [&](const auto& s) { return StopIsEntry(e, s); });
+            if (held != stops.end()) {
+                // The core's id for it now, which an id kept from another image is not.
+                if (e.enabled) {
+                    e.stopId = held->id;
+                    e.stopImage = Emu()->GetCoreImageGeneration(); // non-empty: there is one
+                }
+                continue;
+            }
+            e.stopId = 0;
+            if (e.enabled)
+                IssueAdd(e);
+        }
     }
     // Arm the CPU trace so re-injected breakpoints fire on the next retro_run() frame.
     if (auto* emu = Emu()) {
@@ -736,6 +842,19 @@ nlohmann::json BreakpointModel::ExportEntries() const
     return root;
 }
 
+namespace {
+
+// The sidecar comes from a .peek file, so it is outside JSON (DBG-03): a key that is absent keeps
+// `out`'s default; one that is present must read as T. False when it is present but of the wrong
+// type or out of T's range, so the caller can drop what it belongs to.
+template <class T> bool ReadPresent(const nlohmann::json& j, const char* key, T& out)
+{
+    const auto it = j.find(key);
+    return it == j.end() || jsonread::Get(*it, out);
+}
+
+} // namespace
+
 void BreakpointModel::ImportEntries(const nlohmann::json& j)
 {
     // Drop any existing breakpoints from the core and our caches so the imported set is
@@ -744,78 +863,119 @@ void BreakpointModel::ImportEntries(const nlohmann::json& j)
     m_entries.clear();
     m_disabledEntries.clear();
     NotifyEntriesChanged(EntriesChange::Cleared);
+    // A session saved with no breakpoints has no sidecar, or "null": nothing more to import.
+    if (!j.is_object())
+        return;
 
-    // Exception / beam break state (re-armed by ReinjectionToCore below).
-    m_exceptionMask = j.value("exceptionMask", 0ull);
-    m_beamVpos = j.value("beamVpos", -1);
-    m_beamHpos = j.value("beamHpos", -1);
+    // Exception / beam break state (re-armed by ReinjectionToCore below). Every read below is
+    // non-throwing: a wrongly typed setting is dropped on its own and a wrongly typed entry is
+    // skipped, so a hand-edited or foreign sidecar never takes the session restore down.
+    m_exceptionMask = 0;
+    if (!ReadPresent(j, "exceptionMask", m_exceptionMask)) {
+        Logger::Warn("Breakpoints: ignoring a wrongly typed exceptionMask");
+        m_exceptionMask = 0;
+    }
+    m_beamVpos = -1;
+    m_beamHpos = -1;
+    if (!ReadPresent(j, "beamVpos", m_beamVpos) || !ReadPresent(j, "beamHpos", m_beamHpos)) {
+        Logger::Warn("Breakpoints: ignoring a wrongly typed beam break");
+        m_beamVpos = -1;
+        m_beamHpos = -1;
+    }
     m_diskBreak = DiskBreak{};
-    if (j.contains("diskBreak")) {
-        const auto& d = j["diskBreak"];
-        m_diskBreak.access = d.value("access", -1);
-        m_diskBreak.cyl = d.value("cyl", -1);
-        m_diskBreak.side = d.value("side", -1);
-        m_diskBreak.sector = d.value("sector", -1);
-        m_diskBreak.addrLo = d.value("addrLo", 0u);
-        m_diskBreak.addrHi = d.value("addrHi", 0u);
+    if (const auto d = j.find("diskBreak"); d != j.end()) {
+        DiskBreak db;
+        if (!d->is_object() || !ReadPresent(*d, "access", db.access) ||
+            !ReadPresent(*d, "cyl", db.cyl) || !ReadPresent(*d, "side", db.side) ||
+            !ReadPresent(*d, "sector", db.sector) || !ReadPresent(*d, "addrLo", db.addrLo) ||
+            !ReadPresent(*d, "addrHi", db.addrHi))
+            Logger::Warn("Breakpoints: ignoring a wrongly typed disk break");
+        else
+            m_diskBreak = db;
     }
 
     // KPrintF traps are matched host-side, so they need no re-injection — just replace the store.
     if (auto* kp = GetKprintfBreakpoints()) {
-        if (j.contains("kprintf"))
-            kp->Import(j["kprintf"]);
+        if (const auto k = j.find("kprintf"); k != j.end())
+            kp->Import(*k);
         else
             kp->Clear();
     }
 
-    if (j.contains("entries") && j["entries"].is_array()) {
-        for (const auto& e : j["entries"]) {
+    size_t skipped = 0;
+    size_t badOperators = 0;
+    const auto entries = j.find("entries");
+    if (entries != j.end() && entries->is_array()) {
+        for (const auto& e : *entries) {
+            if (!e.is_object()) {
+                ++skipped;
+                continue;
+            }
             if (!e.contains("address"))
                 continue;
             BreakpointEntry entry;
-            entry.address = NormalizeAddress(e.value("address", std::string{}));
-            entry.type = e.value("type", std::string("PC"));
-            entry.enabled = e.value("enabled", true);
+            std::string address;
+            bool ok = ReadPresent(e, "address", address);
+            entry.address = NormalizeAddress(address);
+            entry.type = "PC";
+            ok = ok && ReadPresent(e, "type", entry.type);
+            ok = ok && ReadPresent(e, "enabled", entry.enabled);
             // Any positive length is valid: watchpoints can cover an arbitrary range, not
             // just byte/word/long.
-            entry.size = e.value("size", 2);
+            ok = ok && ReadPresent(e, "size", entry.size);
             if (entry.size <= 0)
                 entry.size = 2;
-            entry.source = e.value("source", std::string("CPU"));
+            ok = ok && ReadPresent(e, "source", entry.source);
             if (entry.source.empty())
                 entry.source = "CPU";
-            entry.valueEnabled = e.value("valueEnabled", false);
-            entry.value = e.value("value", 0u);
-            entry.regName = e.value("regName", std::string{});
-            entry.logOnly = e.value("logOnly", false);
-            entry.maxHits = e.value("maxHits", 0u);
-            if (e.contains("cond") && e["cond"].is_object()) {
-                const auto& c = e["cond"];
-                entry.cond.changedOnly = c.value("changedOnly", false);
-                entry.cond.oldEnabled = c.contains("oldValue");
-                entry.cond.oldValue = c.value("oldValue", 0u);
-                entry.cond.valueMask = c.value("valueMask", 0xFFFFFFFFu);
-                entry.cond.accessSize = c.value("accessSize", 0);
-                entry.cond.addrMaskEnabled = c.contains("addrMask");
-                entry.cond.addrMask = c.value("addrMask", 0xFFFFFFFFu);
-                if (c.contains("ignore") && c["ignore"].is_array())
-                    entry.cond.ignoreAddrs = c["ignore"].get<std::vector<uint32_t>>();
-                entry.cond.pcEnabled = c.contains("pc");
-                entry.cond.pc = c.value("pc", 0u);
+            ok = ok && ReadPresent(e, "valueEnabled", entry.valueEnabled);
+            ok = ok && ReadPresent(e, "value", entry.value);
+            ok = ok && ReadPresent(e, "regName", entry.regName);
+            ok = ok && ReadPresent(e, "logOnly", entry.logOnly);
+            ok = ok && ReadPresent(e, "maxHits", entry.maxHits);
+            if (const auto c = e.find("cond"); ok && c != e.end() && c->is_object()) {
+                ok = ok && ReadPresent(*c, "changedOnly", entry.cond.changedOnly);
+                entry.cond.oldEnabled = c->contains("oldValue");
+                ok = ok && ReadPresent(*c, "oldValue", entry.cond.oldValue);
+                ok = ok && ReadPresent(*c, "valueMask", entry.cond.valueMask);
+                ok = ok && ReadPresent(*c, "accessSize", entry.cond.accessSize);
+                entry.cond.addrMaskEnabled = c->contains("addrMask");
+                ok = ok && ReadPresent(*c, "addrMask", entry.cond.addrMask);
+                if (const auto ig = c->find("ignore"); ok && ig != c->end() && ig->is_array()) {
+                    for (const auto& a : *ig) {
+                        uint32_t addr = 0;
+                        ok = ok && jsonread::Get(a, addr);
+                        if (ok)
+                            entry.cond.ignoreAddrs.push_back(addr);
+                    }
+                }
+                entry.cond.pcEnabled = c->contains("pc");
+                ok = ok && ReadPresent(*c, "pc", entry.cond.pc);
             }
             entry.slot = -1;
             // Smart PC breakpoint metadata (v2+). Slots are reallocated by ReinjectionToCore.
-            entry.condEnabled = e.value("condEnabled", false);
-            entry.condReg = e.value("condReg", std::string("D0"));
-            entry.condOper = e.value("condOper", std::string("=="));
-            entry.condValue = e.value("condValue", 0u);
-            entry.condMask = e.value("condMask", 0xFFFFFFFFu);
-            entry.ignoreCount = e.value("ignoreCount", 0);
-            entry.oneShot = e.value("oneShot", false);
+            ok = ok && ReadPresent(e, "condEnabled", entry.condEnabled);
+            ok = ok && ReadPresent(e, "condReg", entry.condReg);
+            ok = ok && ReadPresent(e, "condOper", entry.condOper);
+            ok = ok && ReadPresent(e, "condValue", entry.condValue);
+            ok = ok && ReadPresent(e, "condMask", entry.condMask);
+            ok = ok && ReadPresent(e, "ignoreCount", entry.ignoreCount);
+            ok = ok && ReadPresent(e, "oneShot", entry.oneShot);
             entry.bpSlot = -1;
             entry.condSlot = -1;
+            if (!ok) {
+                ++skipped;
+                continue;
+            }
             if (entry.address.empty())
                 continue;
+            // A condition the core cannot take would arm a breakpoint that stops on every
+            // pass while it is listed as conditional (AddSmartBreakpointAt refuses it too).
+            if (entry.type == "PC" && entry.condEnabled &&
+                OperFromToken(entry.condOper) == PKC_OPER_NONE) {
+                ++badOperators;
+                continue;
+            }
             // Skip duplicates of an already-imported (address,type) pair.
             bool dup = false;
             for (const auto& existing : m_entries) {
@@ -835,6 +995,13 @@ void BreakpointModel::ImportEntries(const nlohmann::json& j)
                 m_disabledEntries.insert({entry.address, entry.type});
         }
     }
+    if (skipped > 0)
+        Logger::Warn("Breakpoints: skipped {} entr{} with a wrongly typed field", skipped,
+                     skipped == 1 ? "y" : "ies");
+    if (badOperators > 0)
+        Logger::Warn("Breakpoints: skipped {} breakpoint{} whose condition operator is not one "
+                     "of == != < <= > >=",
+                     badOperators, badOperators == 1 ? "" : "s");
 
     // Inject the enabled entries into the now-running core.
     ReinjectionToCore();
@@ -860,14 +1027,7 @@ void BreakpointModel::ExecuteToggle(int index)
         // any remaining enabled breakpoints from firing. Re-arm if there are still
         // enabled breakpoints so they continue to work after this one is disabled.
         if (IsMachineRunning()) {
-            bool anyStillEnabled = false;
-            for (const auto& entry : m_entries) {
-                if (entry.enabled) {
-                    anyStillEnabled = true;
-                    break;
-                }
-            }
-            if (anyStillEnabled) {
+            if (AnyEnabled()) {
                 auto* emu = Emu();
                 if (emu && emu->HasArmDebug())
                     emu->ArmDebugTrace();
@@ -952,12 +1112,13 @@ int BreakpointModel::AddWatchpoint(const core::WatchpointSpec& spec, std::string
     entry.maxHits = spec.maxHits;
     entry.oneShot = spec.oneShot;
     entry.cond = spec.cond;
+    entry.tag = spec.tag;
 
     if (spec.cond.NeedsCoreExt() && IsMachineRunning()) {
         auto* emu = Emu();
         if (!emu || !emu->HasMemwatchExt()) {
-            outError = "old-value, access-width, address-pattern and value-mask conditions "
-                       "need core 1.108.0 or later";
+            outError = CoreWords("old-value, access-width, address-pattern and value-mask "
+                                 "conditions need core 1.108.0 or later");
             return -1;
         }
     }
@@ -997,6 +1158,7 @@ std::vector<core::WatchpointInfo> BreakpointModel::ListWatchpoints() const
         info.maxHits = e.maxHits;
         info.oneShot = e.oneShot;
         info.cond = e.cond;
+        info.tag = e.tag;
         info.slot = e.slot;
         info.enabled = e.enabled;
         auto hitIt = m_hitCounts.find(e.address);
@@ -1212,10 +1374,18 @@ bool BreakpointModel::AddSmartBreakpointAt(uint32_t address, bool condEnabled,
                                            bool oneShot)
 {
     const std::string norm = FormatAddr8(address);
+    m_lastAddError.clear();
     // One PC breakpoint per address (enabled or disabled).
     for (const auto& e : m_entries) {
         if (e.address == norm && e.type == "PC")
             return false;
+    }
+    // The core's six comparisons (none given is ==). Any other token reaches the core as "no
+    // condition": a breakpoint that stops on every pass while it is listed as conditional.
+    if (condEnabled && !condOper.empty() && OperFromToken(condOper) == PKC_OPER_NONE) {
+        m_lastAddError =
+            fmt::format("'{}' is not a condition operator (== != < <= > >=)", condOper);
+        return false;
     }
 
     BreakpointEntry entry{norm, "PC", true};
@@ -1264,8 +1434,18 @@ bool BreakpointModel::RemoveEntryAt(uint32_t address, const std::string& type)
 
 void BreakpointModel::ClearAllByType(const std::string& type)
 {
+    ClearEntriesWhere([&type](const BreakpointEntry& e) { return type.empty() || e.type == type; });
+}
+
+void BreakpointModel::ClearAllWatchpoints()
+{
+    ClearEntriesWhere([](const BreakpointEntry& e) { return e.type != "PC"; });
+}
+
+void BreakpointModel::ClearEntriesWhere(const std::function<bool(const BreakpointEntry&)>& pick)
+{
     for (auto it = m_entries.begin(); it != m_entries.end();) {
-        if (!type.empty() && it->type != type) {
+        if (!pick(*it)) {
             ++it;
             continue;
         }
@@ -1278,11 +1458,10 @@ void BreakpointModel::ClearAllByType(const std::string& type)
         it = m_entries.erase(it);
     }
     NotifyEntriesChanged(EntriesChange::Cleared);
-    // Removing breakpoints clears SPCFLAG_BRK globally; re-arm if any remain enabled.
+    // Removing breakpoints clears SPCFLAG_BRK globally; re-arm if any remain enabled (a feature's
+    // own among them: clear-all leaves those).
     if (IsMachineRunning()) {
-        bool anyEnabled = std::any_of(m_entries.begin(), m_entries.end(),
-                                      [](const BreakpointEntry& e) { return e.enabled; });
-        if (anyEnabled) {
+        if (AnyEnabled()) {
             auto* emu = Emu();
             if (emu && emu->HasArmDebug())
                 emu->ArmDebugTrace();
@@ -1360,6 +1539,88 @@ void BreakpointModel::OnDebugBreak()
     // Remove a one-shot breakpoint after all hit bookkeeping (keeps indices valid).
     if (oneShotRemoveIdx >= 0)
         ExecuteRemove(oneShotRemoveIdx);
+}
+
+bool BreakpointModel::AnyEnabled() const
+{
+    return !m_owned.empty() || std::any_of(m_entries.begin(), m_entries.end(),
+                                           [](const BreakpointEntry& e) { return e.enabled; });
+}
+
+int BreakpointModel::AddOwnedBreakpoint(uint32_t address, const std::string& owner)
+{
+    BreakpointEntry entry{FormatAddr8(address), "PC", true};
+    entry.owner = owner;
+    entry.handle = m_nextOwnedHandle;
+    if (!InsertEntryInto(m_owned, std::move(entry)))
+        return 0;
+    return m_nextOwnedHandle++;
+}
+
+int BreakpointModel::AddOwnedWatchpoint(const WatchpointSpec& spec, const std::string& owner,
+                                        std::string& outError)
+{
+    if (!spec.read && !spec.write && !spec.exec) {
+        outError = "access must include at least one of read/write/exec";
+        return 0;
+    }
+    if (spec.len == 0) {
+        outError = "len must be >= 1";
+        return 0;
+    }
+    if (spec.cond.NeedsCoreExt() && IsMachineRunning()) {
+        auto* emu = Emu();
+        if (!emu || !emu->HasMemwatchExt()) {
+            outError = CoreWords("old-value, access-width, address-pattern and value-mask "
+                                 "conditions need core 1.108.0 or later");
+            return 0;
+        }
+    }
+    // A feature's watch always stops: its owner's filter decides what the stop meant. Log mode,
+    // a hit limit and one-shot are the user's, kept by PullMemwatchLog and OnDebugBreak.
+    BreakpointEntry entry{FormatAddr8(spec.addr), AccessToType(spec.read, spec.write, spec.exec),
+                          true};
+    entry.size = static_cast<int>(spec.len);
+    entry.source = spec.source.empty() ? "CPU" : spec.source;
+    entry.valueEnabled = spec.valueEnabled;
+    entry.value = spec.value;
+    entry.cond = spec.cond;
+    entry.owner = owner;
+    entry.handle = m_nextOwnedHandle;
+    if (!InsertEntryInto(m_owned, std::move(entry))) {
+        outError = m_lastAddError.empty() ? "the core rejected the watchpoint" : m_lastAddError;
+        return 0;
+    }
+    return m_nextOwnedHandle++;
+}
+
+bool BreakpointModel::RemoveOwnedStop(int handle)
+{
+    const auto it = std::find_if(m_owned.begin(), m_owned.end(), [handle](const auto& e) {
+        return handle != 0 && e.handle == handle;
+    });
+    if (it == m_owned.end())
+        return false;
+    if (IsMachineRunning())
+        IssueRemove(*it);
+    m_owned.erase(it);
+    m_needsRefresh = true;
+    return true;
+}
+
+bool BreakpointModel::UserWatchCovers(uint32_t addr, int size, int rwi) const
+{
+    for (const auto& e : m_entries) {
+        if (e.type == "PC" || !e.enabled || e.logOnly || e.cond.Ignores(addr))
+            continue;
+        if (!EntryCoversAccess(e, addr, size))
+            continue;
+        bool read = false, write = false, exec = false;
+        TypeToAccess(e.type, read, write, exec);
+        if (rwi == 0 || ((rwi & 1) && read) || ((rwi & 2) && write) || ((rwi & 4) && exec))
+            return true;
+    }
+    return false;
 }
 
 core::KprintfBreakpoints* BreakpointModel::GetKprintfBreakpoints() const

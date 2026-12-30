@@ -12,7 +12,7 @@ namespace adm::core {
 
 // The CPU conformance corpus (next-ten #6): single-instruction 68000 tests (SingleStepTests'
 // 680x0 set: registers, the prefetch queue and RAM bytes before; the same after) run through the
-// core's CPU test mode (core 1.133.0, patches/adm_cputest.inc), and a gate that fails a corpus
+// core's CPU test mode (the fork's od-peekaboo/cputest.cpp), and a gate that fails a corpus
 // file passing fewer tests than its stored baseline. Plain data and arithmetic: the runner
 // (tests/cpu/CpuConformanceMain.cpp) does the files and the core.
 

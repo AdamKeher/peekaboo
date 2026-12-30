@@ -68,6 +68,26 @@ TEST(WatchCondition, MaskedSpanCoversEveryMatchingAddress)
     EXPECT_EQ(hi, 0x000101u);
 }
 
+// DBG-04: on a machine with 32 address lines the span is over all of them. TRAIN's "every
+// address" used to stop at $00FFFFFF and so never saw Fast RAM at $07000000 or in Zorro III.
+TEST(WatchCondition, MaskedSpanCoversTheMachinesAddressSpace)
+{
+    WatchCondition c;
+    c.addrMaskEnabled = true;
+    c.addrMask = 0; // TRAIN
+    auto [lo, hi] = c.MaskedSpan(0x07001234, 32);
+    EXPECT_EQ(lo, 0u);
+    EXPECT_EQ(hi, 0xFFFFFFFFu);
+    std::tie(lo, hi) = c.MaskedSpan(0x07001234, 24);
+    EXPECT_EQ(lo, 0u);
+    EXPECT_EQ(hi, 0x00FFFFFFu);
+
+    c.addrMask = 0xFFFFFF00; // a page, wherever it is
+    std::tie(lo, hi) = c.MaskedSpan(0x07001234, 32);
+    EXPECT_EQ(lo, 0x07001200u);
+    EXPECT_EQ(hi, 0x070012FFu);
+}
+
 TEST(WatchCondition, BuildExtCarriesEveryCondition)
 {
     WatchCondition c;

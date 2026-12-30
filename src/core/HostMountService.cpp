@@ -4,6 +4,7 @@
 #include "CdMedia.h"
 #include "HardfileInspector.h"
 #include "Logger.h"
+#include "PathUtf8.h"
 
 #include <fmt/format.h>
 
@@ -26,18 +27,6 @@ constexpr int kMinBootPriority = -128;
 constexpr int kMaxBootPriority = 127;
 constexpr auto kMountConfirmationTimeout = std::chrono::seconds(10);
 constexpr auto kActivityDisplayDuration = std::chrono::milliseconds(180);
-
-std::string PathUtf8(const std::filesystem::path& path)
-{
-    const auto value = path.generic_u8string();
-    return {reinterpret_cast<const char*>(value.data()), value.size()};
-}
-
-std::filesystem::path PathFromUtf8(const std::string& value)
-{
-    return std::filesystem::path(
-        std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
-}
 
 bool HasUnsafeConfigCharacters(const std::string& value, bool mountField)
 {
@@ -91,10 +80,15 @@ std::string MakeAbsoluteConfigPath(const std::string& raw,
     std::string value = quoted ? raw.substr(1, raw.size() - 2) : raw;
     if (value.empty())
         return raw;
-    std::filesystem::path path = PathFromUtf8(value);
+    // Another emulator's configuration can hold ANSI text: a path that is not UTF-8 is passed on
+    // as it was written.
+    const auto parsed = PathFromUtf8(value);
+    if (!parsed)
+        return raw;
+    const std::filesystem::path& path = *parsed;
     if (path.is_absolute())
         return raw;
-    const std::string absolute = PathUtf8((baseDirectory / path).lexically_normal());
+    const std::string absolute = GenericPathToUtf8((baseDirectory / path).lexically_normal());
     return quoted ? '"' + absolute + '"' : absolute;
 }
 
@@ -131,7 +125,7 @@ bool CheckWritableDirectory(const std::filesystem::path& directory, std::string&
     {
         std::ofstream stream(probe, std::ios::binary | std::ios::trunc);
         if (!stream) {
-            outError = "directory is not writable: " + PathUtf8(directory);
+            outError = "directory is not writable: " + GenericPathToUtf8(directory);
             return false;
         }
     }
@@ -170,17 +164,18 @@ void LogMount(const char* prefix, const HostDirectoryMount& mount)
     if (mount.IsHardfile()) {
         Logger::Info("Host mounts: {} {} hardfile='{}' controller={} unit={} geometry={} mode={} "
                      "priority={} source={}",
-                     prefix, HostMountDeviceName(mount.device), PathUtf8(mount.hardfilePath),
-                     HardDriveControllerId(mount.controller), mount.controllerUnit,
-                     HardfileGeometryModeId(mount.geometry.mode),
+                     prefix, HostMountDeviceName(mount.device),
+                     GenericPathToUtf8(mount.hardfilePath), HardDriveControllerId(mount.controller),
+                     mount.controllerUnit, HardfileGeometryModeId(mount.geometry.mode),
                      mount.readOnly ? "read-only" : "read-write", mount.bootPriority,
                      SourceName(mount.source));
         return;
     }
     Logger::Info("Host mounts: {} {} label='{}' path='{}' mode={} priority={} source={}", prefix,
                  HostMountDeviceName(mount.device), mount.volumeLabel,
-                 PathUtf8(mount.hostDirectory), mount.readOnly ? "read-only" : "read-write",
-                 mount.bootPriority, SourceName(mount.source));
+                 GenericPathToUtf8(mount.hostDirectory),
+                 mount.readOnly ? "read-only" : "read-write", mount.bootPriority,
+                 SourceName(mount.source));
 }
 
 bool CheckWritableFile(const std::filesystem::path& file, std::string& outError)
@@ -189,8 +184,8 @@ bool CheckWritableFile(const std::filesystem::path& file, std::string& outError)
     // write to it.
     std::fstream stream(file, std::ios::binary | std::ios::in | std::ios::out);
     if (!stream) {
-        outError =
-            "hardfile is not writable (read-only attribute or no permission): " + PathUtf8(file);
+        outError = "hardfile is not writable (read-only attribute or no permission): " +
+                   GenericPathToUtf8(file);
         return false;
     }
     return true;
@@ -478,7 +473,7 @@ bool UaeConfigBuilder::ValidateControllerRoms(const HostMountList& mounts,
                                    HardDriveControllerName(mount.controller));
             return false;
         }
-        if (HasUnsafeConfigCharacters(PathUtf8(*rom), false)) {
+        if (HasUnsafeConfigCharacters(GenericPathToUtf8(*rom), false)) {
             outError = fmt::format("{}: the {} ROM path contains an unsafe character",
                                    HostMountDeviceName(mount.device),
                                    HardDriveControllerName(mount.controller));
@@ -529,7 +524,7 @@ bool UaeConfigBuilder::ValidateMounts(HostMountList& mounts, std::string& outErr
                 return false;
             }
             mount.hostDirectory = canonical;
-            const std::string path = PathUtf8(canonical);
+            const std::string path = GenericPathToUtf8(canonical);
             if (HasUnsafeConfigCharacters(path, false) || mount.volumeLabel.empty() ||
                 HasUnsafeConfigCharacters(mount.volumeLabel, true)) {
                 outError = std::string(HostMountDeviceName(mount.device)) +
@@ -554,7 +549,7 @@ bool UaeConfigBuilder::ValidateMounts(HostMountList& mounts, std::string& outErr
             mount.hardfilePath = canonical;
             std::string path;
             try {
-                path = PathUtf8(canonical);
+                path = GenericPathToUtf8(canonical);
             } catch (...) {
                 outError = std::string(HostMountDeviceName(mount.device)) +
                            ": hardfile path cannot be encoded as UTF-8";
@@ -595,7 +590,7 @@ bool UaeConfigBuilder::ValidateMounts(HostMountList& mounts, std::string& outErr
 
         std::string path;
         try {
-            path = PathUtf8(canonical);
+            path = GenericPathToUtf8(canonical);
         } catch (...) {
             outError = std::string(HostMountDeviceName(mount.device)) +
                        ": host path cannot be encoded as UTF-8";
@@ -656,7 +651,7 @@ std::optional<std::string> UaeConfigBuilder::SerializeMount(const HostDirectoryM
     if (!mount.enabled)
         return std::string{};
     if (mount.IsHardfile()) {
-        const std::string path = PathUtf8(mount.hardfilePath);
+        const std::string path = GenericPathToUtf8(mount.hardfilePath);
         if (HasUnsafeConfigCharacters(path, false)) {
             outError = std::string(HostMountDeviceName(mount.device)) +
                        ": hardfile path is unsafe for UAE configuration";
@@ -670,7 +665,7 @@ std::optional<std::string> UaeConfigBuilder::SerializeMount(const HostDirectoryM
                            HostMountDeviceName(mount.device), path, *geometry, mount.bootPriority,
                            ControllerToken(mount.controller, mount.controllerUnit));
     }
-    const std::string path = PathUtf8(mount.hostDirectory);
+    const std::string path = GenericPathToUtf8(mount.hostDirectory);
     if (HasUnsafeConfigCharacters(path, false) ||
         HasUnsafeConfigCharacters(mount.volumeLabel, true)) {
         outError = std::string(HostMountDeviceName(mount.device)) +
@@ -725,11 +720,11 @@ std::optional<std::string> UaeConfigBuilder::Build(const EmulatorLaunchProfile& 
     // A card is in the machine because its ROM line is in the config. Emit it only when a drive
     // is attached, so a remembered ROM path never adds a board nobody asked for.
     if (usesController(HardDriveController::ScsiA590A2091))
-        config += "a2091_rom_file=" + PathUtf8(profile.controllerRoms.a590A2091) + "\n";
+        config += "a2091_rom_file=" + GenericPathToUtf8(profile.controllerRoms.a590A2091) + "\n";
     if (usesController(HardDriveController::ScsiA4091))
-        config += "a4091_rom_file=" + PathUtf8(profile.controllerRoms.a4091) + "\n";
+        config += "a4091_rom_file=" + GenericPathToUtf8(profile.controllerRoms.a4091) + "\n";
     const auto serializeExtra = [&](const ExtraVolume& volume) -> bool {
-        const std::string path = PathUtf8(volume.hostDirectory);
+        const std::string path = GenericPathToUtf8(volume.hostDirectory);
         if (volume.device.empty() || HasUnsafeConfigCharacters(volume.device, true) ||
             HasUnsafeConfigCharacters(volume.volumeLabel, true) ||
             HasUnsafeConfigCharacters(path, false) || path.empty()) {
@@ -756,7 +751,7 @@ std::optional<std::string> UaeConfigBuilder::Build(const EmulatorLaunchProfile& 
             return std::nullopt;
     }
     if (!profile.cdImage.empty()) {
-        const std::string image = PathUtf8(profile.cdImage);
+        const std::string image = GenericPathToUtf8(profile.cdImage);
         if (HasUnsafeConfigCharacters(image, false)) {
             outError = "the CD image path contains an unsafe character";
             return std::nullopt;
@@ -766,7 +761,7 @@ std::optional<std::string> UaeConfigBuilder::Build(const EmulatorLaunchProfile& 
         config += "cdimage0=\"" + image + "\",\n";
     }
     if (!profile.cd32FmvRom.empty() && TakesCd32Fmv(profile.modelId)) {
-        const std::string rom = PathUtf8(profile.cd32FmvRom);
+        const std::string rom = GenericPathToUtf8(profile.cd32FmvRom);
         if (HasUnsafeConfigCharacters(rom, false)) {
             outError = "the CD32 FMV ROM path contains an unsafe character";
             return std::nullopt;
@@ -880,7 +875,7 @@ void HostMountService::SetControllerRoms(const HardDriveControllerRoms& roms)
         return;
     m_controllerRoms = roms;
     Logger::Info("Host mounts: controller ROMs set (A590/A2091 '{}', A4091 '{}')",
-                 PathUtf8(roms.a590A2091), PathUtf8(roms.a4091));
+                 GenericPathToUtf8(roms.a590A2091), GenericPathToUtf8(roms.a4091));
 }
 
 bool HostMountService::IsGuestConfirmable(const HostDirectoryMount& mount)
@@ -975,10 +970,12 @@ void HostMountService::MarkEffective(const EmulatorLaunchProfile& profile)
         LogMount("effective", mount);
     for (const auto& volume : profile.volumesBefore)
         Logger::Info("Host mounts: effective {} '{}' path='{}' priority={}", volume.device,
-                     volume.volumeLabel, PathUtf8(volume.hostDirectory), volume.bootPriority);
+                     volume.volumeLabel, GenericPathToUtf8(volume.hostDirectory),
+                     volume.bootPriority);
     for (const auto& volume : profile.volumesAfter)
         Logger::Info("Host mounts: effective {} '{}' path='{}' priority={}", volume.device,
-                     volume.volumeLabel, PathUtf8(volume.hostDirectory), volume.bootPriority);
+                     volume.volumeLabel, GenericPathToUtf8(volume.hostDirectory),
+                     volume.bootPriority);
     if (!wasTransient && m_transientOverride)
         Logger::Info("Host mounts: transient override activated");
     else if (wasTransient && !m_transientOverride)

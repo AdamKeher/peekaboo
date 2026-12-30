@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -19,11 +20,11 @@
 namespace {
 
 #if defined(_WIN32)
-constexpr const char* kCoreName = "puae_libretro.dll";
+constexpr const char* kCoreName = "peekaboo_core.dll";
 #elif defined(__APPLE__)
-constexpr const char* kCoreName = "puae_libretro.dylib";
+constexpr const char* kCoreName = "peekaboo_core.dylib";
 #else
-constexpr const char* kCoreName = "puae_libretro.so";
+constexpr const char* kCoreName = "peekaboo_core.so";
 #endif
 
 void RunFrames(adm::AmigaEmulator& emu, int frames, bool present = false)
@@ -240,19 +241,20 @@ TEST(RtgHardwareBoard, APicassoIiShowsItsOwnPictureWhileItsSwitchIsOn)
     ASSERT_TRUE(emu->CaptureFrameRGBA(rgba, w, h));
     ASSERT_EQ(w, 640);
     ASSERT_EQ(h, 480);
-    // The DAC is 6 bits a gun: 63 comes out as $FC.
+    // The DAC is 6 bits a gun, which WinUAE widens to the full byte: 63 comes out as $FF (PuAE's
+    // shift gave $FC).
     for (int y : {0, 7}) {
         for (int x : {0, 15}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0xfc && p.g == 0 && p.b == 0) << "red at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0xff && p.g == 0 && p.b == 0) << "red at " << x << "," << y;
         }
         for (int x : {16, 31}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0 && p.g == 0xfc && p.b == 0) << "green at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0 && p.g == 0xff && p.b == 0) << "green at " << x << "," << y;
         }
         for (int x : {32, 47}) {
             const Rgb p = PixelAt(rgba, w, x, y);
-            EXPECT_TRUE(p.r == 0 && p.g == 0 && p.b == 0xfc) << "blue at " << x << "," << y;
+            EXPECT_TRUE(p.r == 0 && p.g == 0 && p.b == 0xff) << "blue at " << x << "," << y;
         }
     }
     for (auto [x, y] : {std::pair{48, 0}, std::pair{0, 8}, std::pair{639, 479}}) {
@@ -265,4 +267,50 @@ TEST(RtgHardwareBoard, APicassoIiShowsItsOwnPictureWhileItsSwitchIsOn)
     RunFrames(*emu, 5, true);
     EXPECT_EQ(emu->GetWidth(), chipsetWidth);
     EXPECT_EQ(emu->GetHeight(), chipsetHeight);
+}
+
+// A card's screen has square pixels, and the core announces no picture for it: the last one it
+// announced is the chipset's. That one's shape was put against the card's frame, so a Workbench on
+// the card was drawn at about half its height once anything had made the chipset announce a picture
+// (a laced screen, a demo, a crop). The crop here is only the quickest way to an announcement.
+TEST(RtgHardwareBoard, TheCardsScreenHasSquarePixelsWhateverTheChipsetAnnounced)
+{
+    auto emu = BootWithBoard("PicassoII", "2");
+    if (!emu)
+        GTEST_SKIP() << "core missing or older than 1.136.0";
+    const float chipset = emu->GetAspectRatio();
+    emu->SetUserVariable("puae_crop", "small");
+    RunFrames(*emu, 30, true);
+    ASSERT_GT(std::abs(emu->GetAspectRatio() - chipset), 0.001f)
+        << "the crop announced no picture: nothing would be tested";
+    emu->SetUserVariable("puae_crop", "disabled");
+    RunFrames(*emu, 30, true);
+    ASSERT_NEAR(emu->GetAspectRatio(), chipset, 0.001f);
+
+    // Every frame through both switches: the shape is the chipset's or the card's, never one's
+    // picture against the other's frame.
+    constexpr float kCard = 640.0f / 480.0f;
+    const auto stepUntil = [&](bool active) {
+        for (int i = 0; i < 100; ++i) {
+            emu->StepOneFrame(true);
+            const float aspect = emu->GetAspectRatio();
+            const bool cardsFrame = emu->GetWidth() == 640 && emu->GetHeight() == 480;
+            EXPECT_NEAR(aspect, cardsFrame ? kCard : chipset, 0.001f)
+                << "frame " << i << " of the switch " << (active ? "on" : "off") << ", "
+                << emu->GetWidth() << "x" << emu->GetHeight();
+            if (emu->GetRtgState().active == active && cardsFrame == active)
+                return true;
+        }
+        return false;
+    };
+    ProgramPicassoII(*emu);
+    Poke(*emu, kPicassoSwitchOn, 0);
+    ASSERT_TRUE(stepUntil(true)) << "the switch never handed the card the screen";
+    RunFrames(*emu, 5, true);
+    EXPECT_NEAR(emu->GetAspectRatio(), kCard, 0.001f);
+
+    Poke(*emu, kPicassoSwitchOff, 0);
+    ASSERT_TRUE(stepUntil(false)) << "the switch never gave the screen back";
+    RunFrames(*emu, 5, true);
+    EXPECT_NEAR(emu->GetAspectRatio(), chipset, 0.001f);
 }

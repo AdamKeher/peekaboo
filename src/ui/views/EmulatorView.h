@@ -762,6 +762,11 @@ private:
     // core/RasterFrameMap.h and PATCHES.md.
     bool m_rasterFrameMode = false;
     adm::core::RasterFrameMap m_rasterFrameMap;
+    std::function<ImVec2(bool, ImVec2)> m_rasterLegendMeasure; // RasterLegendMeasure
+    bool m_rasterLegendShown = false;
+    bool m_rasterLegendColumn = false;
+    ImVec2 m_rasterLegendMin;
+    ImVec2 m_rasterLegendMax;
 
     // Invoked after the image with (drawList, rasterMin, rasterMax, imgMin, imgMax). Only fires
     // while raster-frame mode is on and the map is valid.
@@ -816,6 +821,24 @@ public:
 
     // Fed each frame by Application, which owns the DMA record the raster extent comes from.
     void SetRasterFrameMap(const adm::core::RasterFrameMap& map) { m_rasterFrameMap = map; }
+
+    // A legend for the raster: given whether it is laid out as a column and the room there is
+    // (the window's content region), the size it needs. Raster mode puts it beside the raster
+    // when the window's spare width takes the column, else under it, the raster shrinking to
+    // make the room - never on the picture. Null for none.
+    using RasterLegendMeasure = std::function<ImVec2(bool column, ImVec2 avail)>;
+    void SetRasterLegendMeasure(RasterLegendMeasure measure)
+    {
+        m_rasterLegendMeasure = std::move(measure);
+    }
+    // Where the legend went this frame, and whether as a column. False when there is none.
+    bool GetRasterLegendRect(ImVec2& outMin, ImVec2& outMax, bool& outColumn) const
+    {
+        outMin = m_rasterLegendMin;
+        outMax = m_rasterLegendMax;
+        outColumn = m_rasterLegendColumn;
+        return m_rasterLegendShown;
+    }
     const adm::core::RasterFrameMap& GetRasterFrameMap() const { return m_rasterFrameMap; }
 
     // (drawList, rasterMin, rasterMax, imgMin, imgMax)

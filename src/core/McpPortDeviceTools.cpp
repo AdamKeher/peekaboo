@@ -26,8 +26,7 @@ const char* TriggerWiring(PortDevice d)
 {
     return d == PortDevice::LightGun
                ? "the gun's trigger is port 1's left direction: JOY1DAT ($DFF00C) bits 9 and 8 "
-                 "set while it is held. PuAE quirk: the first pull after the gun is plugged in "
-                 "reads as held until the second pull lets go"
+                 "set while it is held"
                : "the pen's switch is port 1's pin 5 (POTX): POTGOR ($DFF016) bit 12, DATRX, "
                  "reads 0 while it is pressed";
 }
@@ -73,10 +72,11 @@ json HandleSetLightpen(const json& args, AmigaEmulator& emu)
            {"device", PortDeviceName(device)},
            {"picture", {{"width", width}, {"height", height}}},
            {"pen", state},
-           {"latch", "VPOSR / VHPOSR ($DFF004 / $DFF006) hold the beam position the pen saw "
-                     "while the program has BPLCON0 bit 3 (LPEN) set; a move shows there two "
-                     "frames later. PuAE's latch is one line below the pixel, at about its lores "
-                     "column / 2 + 30"},
+           {"latch",
+            "VPOSR / VHPOSR ($DFF004 / $DFF006) hold the beam position the pen saw "
+            "while the program has BPLCON0 bit 3 (LPEN) set; a move shows there two "
+            "frames later. The core's latch is one line below the pixel, at about its lores "
+            "column / 2 + 30"},
            {"triggerWiring", TriggerWiring(device)}};
     if (at && *at > emu.GetTotalFrameCount()) {
         j["atFrame"] = *at;
@@ -91,7 +91,7 @@ json HandleSetLightpen(const json& args, AmigaEmulator& emu)
     }
     if (point && !point->inside) {
         j["clamped"] = true;
-        j["note"] = "x, y is off the picture; the pen sits on its nearest edge (PuAE cannot "
+        j["note"] = "x, y is off the picture; the pen sits on its nearest edge (the core cannot "
                     "point a pen away from the screen)";
     }
     return j;
@@ -165,8 +165,7 @@ json HandleSetAnalog(const json& args, AmigaEmulator& emu)
         j["note"] = std::string("only the ") + (leftMouse ? "left stick (x, y)" : "right stick") +
                     " moves the mouse here" +
                     (anyAnalog && !leftMouse && mouse.stick != AnalogMouseStick::Right
-                         ? ": with an analog joystick plugged in, PuAE reads every left stick as "
-                           "pots"
+                         ? ": with an analog joystick plugged in, every left stick reads as pots"
                          : " (configure_input analogMouse)");
     return j;
 }

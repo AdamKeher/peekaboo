@@ -101,6 +101,18 @@ std::optional<std::filesystem::path> FindFloppyImage(const std::filesystem::path
     return best;
 }
 
+bool HoldsFloppy(const std::filesystem::path& archive, const Lister& list)
+{
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(archive, ec);
+    if (ec || size > kMaxFloppyArchiveBytes || !list)
+        return false;
+    std::vector<std::string> paths;
+    if (!list(archive, paths))
+        return false;
+    return std::any_of(paths.begin(), paths.end(), IsFloppyMemberName);
+}
+
 bool ExtractFloppy(const std::filesystem::path& archive, const Extractor& extract, Member& out,
                    std::string& error)
 {
@@ -125,12 +137,24 @@ bool ExtractFloppy(const std::filesystem::path& archive, const Extractor& extrac
     std::filesystem::remove_all(scratch, ec);
     std::filesystem::create_directories(scratch, ec);
     bool ok = false;
+    std::string extractError;
+    std::optional<std::filesystem::path> image;
+    uintmax_t imageBytes = 0;
     if (ec) {
         error = "cannot create a scratch directory";
-    } else if (!extract(archive, scratch)) {
+    } else if (!extract(archive, scratch, kMaxFloppyArchiveUnpackedBytes, extractError)) {
         error = "the archive could not be extracted";
-    } else if (auto image = FindFloppyImage(scratch); !image) {
+        if (!extractError.empty())
+            error += " (" + extractError + ")";
+    } else if (image = FindFloppyImage(scratch); !image) {
         error = "the archive holds no floppy image (.adf, .adz, .ipf, .dms, .scp or .fdi)";
+    } else if (imageBytes = std::filesystem::file_size(*image, ec); ec) {
+        error = "the floppy image in the archive could not be read";
+    } else if (imageBytes > kMaxFloppyImageBytes) {
+        // Read whole into memory, so refused before it is read (December review EMU-05).
+        error = "the floppy image in the archive is too large (" +
+                std::to_string(imageBytes / (1024 * 1024)) + " MB; a floppy image is at most " +
+                std::to_string(kMaxFloppyImageBytes / (1024 * 1024)) + " MB)";
     } else if (!ReadFile(*image, out.bytes)) {
         error = "the floppy image in the archive could not be read";
     } else {

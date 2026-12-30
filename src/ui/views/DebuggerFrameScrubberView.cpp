@@ -11,7 +11,6 @@
 #include "../../core/FileDialogs.h"
 
 #include "../../core/BlitOpPresets.h"
-#include "../../core/BlitScreenMapper.h"
 #include "../../core/Constants.h"
 #include "../../core/DebugInline.h"
 #include "../../core/DebugLines.h"
@@ -2258,8 +2257,9 @@ void DebuggerFrameScrubberView::DrawProfileExportButton()
                                  : adm::core::profile_export::Speedscope(frames, "Peekaboo frame");
     std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
     out << body;
-    m_exportNote = out ? fmt::format("Wrote {} calls to {}", frames.size(), path)
-                       : fmt::format("Could not write {}", path);
+    out.close(); // writes the last of it: a full disk shows up here
+    m_exportNote = !out.fail() ? fmt::format("Wrote {} calls to {}", frames.size(), path)
+                               : fmt::format("Could not write {}", path);
 }
 
 void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitRecord& rec, int index,
@@ -2269,7 +2269,8 @@ void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitReco
 
     static constexpr float kLabelCol = 210.0f;
 
-    // Left-edge availability band: indent the content so text clears the band plus a gap.
+    // Left-edge strip, whether the blit overlay shows this blit's pixels: indent the content so
+    // text clears it plus a gap.
     // The band itself is drawn at the end, once the content height is known.
     constexpr float kBandW = 8.0f, kBandGap = 8.0f;
     const ImVec2 bandWinPos = ImGui::GetWindowPos();
@@ -2470,16 +2471,17 @@ void DebuggerFrameScrubberView::DrawBlitDetailContents(const adm::core::BlitReco
 
     ImGui::Unindent(bandIndent);
 
-    // Draw the band denoting emulator-overlay availability for this blit:
-    // green = on-screen (front) buffer, orange = off-screen (back) buffer, grey = no overlay.
-    core::BlitOverlayBox box = core::MapBlitDestToScreen(rec, m_overlayLayout, m_overlayMap);
+    // The strip: green = the overlay showed this blit's pixels this frame, grey = it wrote
+    // somewhere not on screen this frame (a back buffer shows it later), dark = overlay off.
+    const std::optional<bool> onScreen =
+        m_blitOnScreen ? m_blitOnScreen(rec.blitId) : std::optional<bool>{};
     ImU32 bandCol;
-    if (!box.valid)
-        bandCol = IM_COL32(140, 140, 140, 230);
-    else if (box.kind == core::BlitBufferKind::Front)
+    if (!onScreen)
+        bandCol = IM_COL32(56, 56, 62, 255);
+    else if (*onScreen)
         bandCol = IM_COL32(90, 255, 120, 255);
     else
-        bandCol = IM_COL32(255, 190, 60, 255);
+        bandCol = IM_COL32(140, 140, 140, 230);
 
     // Foreground draw list so the strip flush against the left edge isn't trimmed by the
     // window's padded content clip rect. Span from the window top to just past the last item.

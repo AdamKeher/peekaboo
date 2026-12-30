@@ -14,6 +14,7 @@
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/MemoryHeatmap.h"
+#include "../ShownWindow.h"
 #include "../TextureManager.h"
 #include "AddressActions.h"
 #include "EmulatorView.h"
@@ -63,9 +64,9 @@ public:
     bool IsOpen() const { return m_isOpen; }
     bool* GetOpenStatePtr() { return &m_isOpen; }
 
-    // The blit to highlight in the main view this frame (nullptr = none). Both the destination
-    // and any active source channels are outlined, since the map shows all of chip RAM. Owned by
-    // the caller; valid only for the current Draw().
+    // The blit to highlight in the main view this frame (nullptr = none): its destination and
+    // every source channel it read, since the map shows all of chip RAM. Owned by the caller;
+    // valid only for the current Draw().
     void SetActiveBlit(const core::BlitRecord* rec) { m_activeBlit = rec; }
 
     void Draw();
@@ -235,6 +236,7 @@ private:
     bool m_heatWritesOnly = false;
     int m_heatFade = 32;         // frames a touch takes to fade out
     bool m_heatArmedDma = false; // this view has the DMA record on
+    ShownWindow m_window;        // on screen: open, and not a hidden tab or collapsed
     core::heat::MemoryHeat m_heat;
     uint64_t m_heatFoldedFrame = UINT64_MAX; // last emulator frame folded into m_heat
     bool m_heatDirty = true;                 // the overlay texture needs rebuilding
@@ -253,6 +255,11 @@ private:
     void BuildHeatTexture(int texW, int texH, int down);
     // The heatmap's tooltip line for a chip address.
     void HeatTooltipLine(uint32_t addr) const;
+
+    // The active blit over the main view: the destination filled, each source channel outlined
+    // in its own colour, and a key naming every channel's pointer.
+    void DrawBlitHighlight(const core::BlitRecord& rec, ImVec2 imgPos, ImVec2 imgSize,
+                           float screenPerGrid) const;
 
     uint32_t GetTotalSpan() const;
     // Pixel renderer — runs on the worker thread; no ImGui or GL calls. Renders grid rows

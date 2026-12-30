@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "DapRequestHandler.h"
@@ -67,6 +68,15 @@ public:
     void NotifyStopped(DapRequestHandler::StopCause cause, uint32_t addr = 0);
     /// The stop-on-entry handshake ended. Main thread.
     void NotifyEntry(bool ok, uint32_t pc, const std::string& why);
+
+    /// The Content-Length of one header block (the text before its blank line), or -1 when the
+    /// block is not DAP's. Every line must be `Content-Length: <digits>` or `Content-Type: ...`,
+    /// Content-Length exactly once. Anything else - an HTTP request line, `Host:`, `Origin:` -
+    /// is a browser or a stranger talking, and the connection is closed: a web page can make
+    /// the browser POST to this port, and the old parser took a `content-length:` from anywhere
+    /// in the block, the request line included. A length over the message cap comes back as
+    /// the cap plus one. Exposed for testing.
+    static long long ParseHeaderBlock(std::string_view block);
 
 private:
     void ServerLoop();

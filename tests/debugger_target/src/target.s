@@ -45,6 +45,25 @@
 ;   CPU     $A001-$A003 QuietTiming, $A011-$A013 BusyTiming, $B001 WatchSection,
 ;           $E001/$E002 around the XOR blit, $E003/$E004 around the clear blit
 ;   Copper  $00E5/$00E6 around the copy blit, $00C1-$00C4 the MOVE blocks, $00D1 COP2
+;   Stage 2 $F001/$F002 around the CIA timer's start, $F003 its level-2 handler,
+;           $F011 before the CPU's own level-3 request, $F021 before the disk DMA starts
+;
+; Stage 2 (on request). StageRequest is 0 unless the runner writes it (write_memory); the
+; frame's tail - after BusyTiming, the CPU otherwise idle until line 0 - then runs Stage2 for
+; each bit set, every frame until the runner writes K_REQ_OFF, which turns everything back off
+; and clears the word. So a frame with no request is exactly stage 1's, and each stage 2 check
+; group arms only what it checks:
+;   sprite   sprite 0 at K_SPR_* (lines 60-75, idle CPU lines), sprites 1-7 a null sprite
+;   audio    channel 0: K_AUD_PER, K_AUD_LEN, K_AUD_VOL, started once and left to run; its
+;            level-4 interrupt counted by Level4Handler
+;   cia      CIA-A timer A one-shot of K_CIA_COUNT E clocks, its level-2 interrupt taken by
+;            Level2Handler (CIA accesses wait for the E clock, so this one comes last)
+;   addrerr  a word read at an odd address (AddrErrSite); AddrErrHandler keeps the group 0
+;            frame in AddrErrSeen and resumes at AddrErrResume
+;   irqtime  the CPU itself requests COPER (level 3) at IrqRequestSite, then runs NOPs
+;   disk     DF0's motor on, K_DISK_SPIN frames, then a DSKLEN read of DiskWords words of the
+;            head's track (cylinder 0, where the bootblock left it) to K_DISK_BUF; again
+;            when the runner asks
 
         section text,code
 
@@ -96,9 +115,52 @@ K_MARK_CYCLES   equ     20              ; move.w #imm,abs.l: 68000 cycles
 K_WATCH_WORD_V  equ     $1234           ; what WatchWriteSite writes, every frame
 K_RECURSE_DEPTH equ     4
 
+; Stage 2 (see the header). StageRequest's bits:
+K_REQ_SPRITE    equ     $0001
+K_REQ_AUDIO     equ     $0002
+K_REQ_CIA       equ     $0004
+K_REQ_ADDRERR   equ     $0008
+K_REQ_IRQTIME   equ     $0010
+K_REQ_DISK      equ     $0020
+K_REQ_OFF       equ     $8000
+
+; Sprite 0: K_SPR_H lines from line K_SPR_VSTART, at lores HSTART K_SPR_HSTART. Each line is
+; DATA $F0F0, DATB $FF00: pens 19, 18, 17 (4 pixels each), then 4 transparent pixels. BPLCON2 is
+; 0, which puts playfield 1 in front of every sprite (HRM), so the sprite shows only over the
+; playfield's colour 0: word column 16, lores x $181-$190. HSTART $180 is its left edge (HSTART
+; $80 is a $81 window's).
+K_SPR_VSTART    equ     60
+K_SPR_H         equ     16
+K_SPR_HSTART    equ     $180
+K_SPR_VSTOP     equ     K_SPR_VSTART+K_SPR_H
+K_SPR_POS       equ     ((K_SPR_VSTART&$ff)<<8)|((K_SPR_HSTART>>1)&$ff)
+K_SPR_CTL       equ     ((K_SPR_VSTOP&$ff)<<8)|((K_SPR_VSTART>>8)<<2)|((K_SPR_VSTOP>>8)<<1)|(K_SPR_HSTART&1)
+K_SPR_DATA      equ     $f0f0
+K_SPR_DATB      equ     $ff00
+K_SPR_COLOR17   equ     $0f80           ; not in the playfield's palette
+K_SPR_COLOR18   equ     $08f0
+K_SPR_COLOR19   equ     $008f
+
+; Audio channel 0. A word is two samples, so at a period of 227 the channel wants a word every
+; 454 colour clocks: exactly every second line (a PAL line is 227). One word a line is the most a
+; channel gets (HRM: hence the minimum period of 124); a period under that is an under-run, which
+; an emulator may treat as it likes, so the checks keep to this one.
+K_AUD_PER       equ     227
+K_AUD_LEN       equ     32              ; words: the interrupt comes every K_AUD_LEN words
+K_AUD_VOL       equ     48
+
+K_CIA_COUNT     equ     2000            ; E clocks (5 CCK each): about 44 lines
+
+K_DISK_BUF      equ     $40000
+K_DISK_WORDS    equ     544             ; one sector after the sync: 541 words, and a margin
+K_DISK_SPIN     equ     25              ; frames from motor on to the read
+K_DISK_SYNC     equ     $4489
+
 CUSTOM          equ     $dff000
 DMACONR         equ     $002
 INTREQR         equ     $01e
+DSKPTH          equ     $020
+DSKLEN          equ     $024
 COPCON          equ     $02e
 BLTCON0         equ     $040
 BLTCON1         equ     $042
@@ -115,6 +177,7 @@ COP1LC          equ     $080
 COP2LC          equ     $084
 COPJMP1         equ     $088
 COPJMP2         equ     $08a
+DSKSYNC         equ     $07e
 DIWSTRT         equ     $08e
 DIWSTOP         equ     $090
 DDFSTRT         equ     $092
@@ -122,7 +185,14 @@ DDFSTOP         equ     $094
 DMACON          equ     $096
 INTENA          equ     $09a
 INTREQ          equ     $09c
+ADKCON          equ     $09e
+AUD0LC          equ     $0a0
+AUD0LEN         equ     $0a4
+AUD0PER         equ     $0a6
+AUD0VOL         equ     $0a8
 BPL1PTH         equ     $0e0
+SPR0PTH         equ     $120
+SPR0CTL         equ     $142
 BPLCON0         equ     $100
 BPLCON1         equ     $102
 BPLCON2         equ     $104
@@ -131,7 +201,12 @@ BPL2MOD         equ     $10a
 COLOR00         equ     $180
 NOOP            equ     $1fe
 
+CIAA_PRA        equ     $bfe001
+CIAA_TALO       equ     $bfe401
+CIAA_TAHI       equ     $bfe501
 CIAA_ICR        equ     $bfed01
+CIAA_CRA        equ     $bfee01
+CIAB_PRB        equ     $bfd100
 CIAB_ICR        equ     $bfdd00
 
 ; ENGINE9000's guest debug registers, which Peekaboo answers (src/core/GuestDebug.h)
@@ -212,6 +287,9 @@ FrameTop:
         bsr.w   BusyTiming
         CHECKPOINT 8
         move.w  #0,GD_PRESENT
+        tst.w   StageRequest            ; stage 2's checks only (see the header)
+        beq.w   MainLoop
+        bsr.w   Stage2
         bra.w   MainLoop
 
 MainLoop_End:
@@ -390,6 +468,200 @@ BusyNops2End:
 BusyTiming_End:
 
 ; ---------------------------------------------------------------------------------------
+; Stage 2: what the runner asks for in StageRequest, at the frame's tail. The CIA comes last:
+; its accesses wait for the E clock, which shifts everything after them in the frame.
+; ---------------------------------------------------------------------------------------
+
+Stage2:
+        move.w  StageRequest,d1
+        bmi.w   Stage2Off
+        btst    #0,d1
+        beq.s   .noSprite
+        bsr.w   SpriteRun
+.noSprite:
+        btst    #1,d1
+        beq.s   .noAudio
+        bsr.w   AudioRun
+.noAudio:
+        btst    #3,d1
+        beq.s   .noAddrErr
+        bsr.w   AddrErrRun
+.noAddrErr:
+        btst    #4,d1
+        beq.s   .noIrqTime
+        bsr.w   IrqTimeRun
+.noIrqTime:
+        btst    #5,d1
+        beq.s   .noDisk
+        bsr.w   DiskRun
+.noDisk:
+        btst    #2,d1
+        beq.s   .noCia
+        bsr.w   CiaRun
+.noCia:
+        rts
+
+Stage2_End:
+
+; Everything back as stage 1 has it, then the request is cleared.
+Stage2Off:
+        move.w  #$0031,DMACON(a6)       ; sprites, audio 0 and disk DMA off
+        move.w  #$008a,INTENA(a6)       ; AUD0, PORTS, DSKBLK off
+        move.w  #$008a,INTREQ(a6)
+        move.w  #$008a,INTREQ(a6)
+        move.w  #0,SPR0CTL(a6)          ; disarms sprite 0
+        move.w  #$4000,DSKLEN(a6)
+        move.l  #UnexpectedException,$0c.w
+        move.b  #$7f,CIAA_ICR
+        move.b  #0,CIAA_CRA
+        tst.b   CIAA_ICR
+        tst.w   DiskState
+        beq.s   .motorOff
+        bsr.w   DiskMotorOff
+.motorOff:
+        clr.w   DiskState
+        clr.w   StageRequest
+        rts
+
+Stage2Off_End:
+
+; Sprite 0 at K_SPR_*, sprites 1-7 a null sprite. The pointers are written here, after
+; sprite 0's last line, for the next frame's first sprite fetch.
+SpriteRun:
+        move.l  #TestSprite,SPR0PTH(a6)
+        move.l  #NullSprite,d0
+        move.l  d0,SPR0PTH+1*4(a6)
+        move.l  d0,SPR0PTH+2*4(a6)
+        move.l  d0,SPR0PTH+3*4(a6)
+        move.l  d0,SPR0PTH+4*4(a6)
+        move.l  d0,SPR0PTH+5*4(a6)
+        move.l  d0,SPR0PTH+6*4(a6)
+        move.l  d0,SPR0PTH+7*4(a6)
+        move.w  #K_SPR_COLOR17,COLOR00+17*2(a6)
+        move.w  #K_SPR_COLOR18,COLOR00+18*2(a6)
+        move.w  #K_SPR_COLOR19,COLOR00+19*2(a6)
+        move.w  #$8020,DMACON(a6)       ; SPREN
+        rts
+
+SpriteRun_End:
+
+; Channel 0 started once: the registers, its interrupt, DMA on. Then it runs on its own.
+AudioRun:
+        btst    #0,DMACONR+1(a6)        ; AUD0EN: running already
+        bne.s   AudioRunning
+        move.l  #AudSample,AUD0LC(a6)
+        move.w  #K_AUD_LEN,AUD0LEN(a6)
+        move.w  #K_AUD_PER,AUD0PER(a6)
+        move.w  #K_AUD_VOL,AUD0VOL(a6)
+        move.w  #$8080,INTENA(a6)       ; AUD0: level 4
+AudioStart:
+        move.w  #$8201,DMACON(a6)       ; DMAEN | AUD0EN
+AudioRunning:
+        rts
+
+AudioRun_End:
+
+; A word read at an odd address: a 68000 address error. The handler keeps the frame and
+; resumes at AddrErrResume.
+AddrErrRun:
+        move.l  #AddrErrHandler,$0c.w
+        lea     OddTarget,a0
+        move.w  #$2000,sr               ; supervisor, IPL 0, X clear
+        moveq   #0,d0                   ; CCR: Z set, N V C clear: SR $2004
+AddrErrSite:
+        move.w  (a0),d0
+AddrErrResume:
+        rts
+
+AddrErrRun_End:
+
+; The CPU requests COPER itself, then runs NOPs: the interrupt is taken at one of their
+; boundaries, so its entry time follows from the 68000's times.
+IrqTimeRun:
+        MARK    $f011
+IrqRequestSite:
+        move.w  #$8010,INTREQ(a6)
+IrqSled:
+        rept    16
+        nop
+        endr
+IrqSledEnd:
+        rts
+
+IrqTimeRun_End:
+
+; DF0: state 0 motor on; 1 wait DiskWait frames, then start a read of DiskWords words; 2 wait
+; for DSKBLK, then stop the DMA; 3 done, the motor on. For another read the runner writes
+; DiskWords, DiskWait 1 and DiskState 1.
+DiskRun:
+        move.w  DiskState,d0
+        bne.s   DiskWaitSpin
+        move.b  #$ff,CIAB_PRB           ; deselected, motor line off, side 0
+        move.b  #$7f,CIAB_PRB           ; motor line on
+        move.b  #$77,CIAB_PRB           ; select DF0: its motor latches on
+        move.b  CIAA_PRA,DiskPra        ; RDY and TK0 as the drive answers them now
+        move.w  #K_DISK_SPIN,DiskWait
+        move.w  #1,DiskState
+        rts
+DiskWaitSpin:
+        cmp.w   #1,d0
+        bne.s   DiskWaitRead
+        subq.w  #1,DiskWait
+        bne.s   DiskIdle
+        move.w  #K_DISK_SYNC,DSKSYNC(a6)
+        move.w  #$7f00,ADKCON(a6)
+        move.w  #$9500,ADKCON(a6)       ; MFMPREC | WORDSYNC | FAST: MFM, 2 us cells
+        move.l  #K_DISK_BUF,DSKPTH(a6)
+        move.w  #$0002,INTREQ(a6)       ; DSKBLK
+        move.w  #$8210,DMACON(a6)       ; DMAEN | DSKEN
+        move.w  #$4000,DSKLEN(a6)
+        move.w  DiskWords,d0
+        or.w    #$8000,d0
+        MARK    $f021
+        move.w  d0,DSKLEN(a6)
+DskLenSite:
+        move.w  d0,DSKLEN(a6)
+        move.w  #2,DiskState
+DiskIdle:
+        rts
+DiskWaitRead:
+        cmp.w   #2,d0
+        bne.s   DiskIdle
+        btst    #1,INTREQR+1(a6)        ; DSKBLK: the read finished
+        beq.s   DiskIdle
+        move.w  #$4000,DSKLEN(a6)
+        move.w  #$0002,INTREQ(a6)
+        move.w  #$0010,DMACON(a6)
+        addq.w  #1,DiskDone             ; the motor stays on: Stage2Off turns it off
+        move.w  #3,DiskState
+        rts
+
+DiskRun_End:
+DiskMotorOff:
+        move.b  #$ff,CIAB_PRB
+        move.b  #$f7,CIAB_PRB           ; select DF0 with the motor line off
+        move.b  #$ff,CIAB_PRB
+        rts
+
+DiskMotorOff_End:
+
+; CIA-A timer A, one-shot: counts K_CIA_COUNT E clocks, then interrupts on level 2.
+CiaRun:
+        MARK    $f001
+        tst.b   CIAA_ICR                ; clears anything pending
+        move.b  #$7f,CIAA_ICR
+        move.b  #$81,CIAA_ICR           ; TA only
+        move.b  #$08,CIAA_CRA           ; one-shot, stopped
+        move.b  #K_CIA_COUNT&$ff,CIAA_TALO
+CiaStartSite:
+        move.b  #K_CIA_COUNT>>8,CIAA_TAHI ; one-shot: this write loads the timer and starts it
+        MARK    $f002
+        move.w  #$8008,INTENA(a6)       ; PORTS: level 2
+        rts
+
+CiaRun_End:
+
+; ---------------------------------------------------------------------------------------
 ; Interrupts and exceptions.
 ; ---------------------------------------------------------------------------------------
 
@@ -420,6 +692,39 @@ TrapHandler:
 
 TrapHandler_End:
 
+; Stage 2's handlers. Level 2: the CIA-A timer (CiaRun). Reading the ICR clears it and lets
+; INT2 go, so INTREQ's PORTS bit can be cleared after it.
+Level2Handler:
+        move.w  #$f003,CUSTOM+NOOP      ; a mark, as the first instruction
+        move.b  CIAA_ICR,CiaIcr
+        move.w  #$0008,CUSTOM+INTREQ
+        move.w  #$0008,CUSTOM+INTREQ
+        addq.l  #1,CiaCount
+        rte
+
+Level2Handler_End:
+; Level 4: audio channel 0 (AudioRun).
+Level4Handler:
+        move.w  #$0080,CUSTOM+INTREQ
+        move.w  #$0080,CUSTOM+INTREQ
+        addq.l  #1,AudIntCount
+        rte
+
+Level4Handler_End:
+; Vector 3 while AddrErrRun is armed: keep the 68000's group 0 frame (7 words: access word,
+; access address, instruction register, SR, PC), drop its first 4 words and resume.
+AddrErrHandler:
+        move.l  (sp),AddrErrSeen
+        move.l  4(sp),AddrErrSeen+4
+        move.l  8(sp),AddrErrSeen+8
+        move.w  12(sp),AddrErrSeen+12
+        addq.l  #1,AddrErrCount
+        addq.l  #8,sp                   ; a short frame is left: SR, PC
+        move.l  #AddrErrResume,2(sp)
+        rte
+
+AddrErrHandler_End:
+
 ; Anything else is a failure the checks report: the frame it left is kept in FatalFrame.
 UnexpectedException:
         move.w  #$2700,sr
@@ -447,6 +752,8 @@ InstallVectors:
         dbf     d1,.levels
         move.l  #Level3Handler,$6c.w
         move.l  #TrapHandler,$80.w      ; trap #0
+        move.l  #Level2Handler,$68.w    ; stage 2: reached only once its INTENA bit is on
+        move.l  #Level4Handler,$70.w
         rts
 
 InstallVectors_End:
@@ -513,6 +820,35 @@ CoperFlag:      dc.b    0
 MagicText:      dc.b    "PEEKABOO DEBUGGER TARGET",0
         cnop    0,4
 MagicLong:      dc.l    $deadbeef,$01234567
+
+; Stage 2.
+StageRequest:   dc.w    0               ; K_REQ_* bits, written by the runner
+DiskState:      dc.w    0               ; DiskRun's state, 0-3
+DiskWait:       dc.w    0               ; frames left before the read starts
+DiskDone:       dc.w    0               ; reads finished
+DiskWords:      dc.w    K_DISK_WORDS    ; the next read's length
+DiskPra:        dc.b    0               ; CIA-A PRA when the motor went on
+CiaIcr:         dc.b    0               ; the ICR Level2Handler read
+        cnop    0,4
+CiaCount:       dc.l    0               ; level-2 interrupts taken
+AudIntCount:    dc.l    0               ; level-4 interrupts taken
+AddrErrCount:   dc.l    0               ; address errors taken
+AddrErrSeen:    ds.w    7               ; the last group 0 frame, as stacked
+        cnop    0,4
+AddrErrData:    dc.w    $1234,$5678
+OddTarget       equ     AddrErrData+1
+TestSprite:
+        dc.w    K_SPR_POS,K_SPR_CTL
+        rept    K_SPR_H
+        dc.w    K_SPR_DATA,K_SPR_DATB
+        endr
+        dc.w    0,0                     ; the next POS/CTL: nothing more this frame
+NullSprite:
+        dc.w    0,0
+AudSample:
+        rept    K_AUD_LEN/2
+        dc.w    $4040,$c0c0
+        endr
 
 NameFrame:      dc.b    "frame",0
 NameQuiet1:     dc.b    "quiet16",0

@@ -1076,7 +1076,8 @@ TEST_F(ArCopperStepFixture, BannerSaysWhenTheStepGaveUp)
 TEST_F(ArInterpreterFixture, CopperStepUnavailableWithoutTheCoreExport)
 {
     m_interp->ExecuteLine("CSTEP");
-    EXPECT_NE(AllOutput().find("needs core 1.112.0"), std::string::npos);
+    EXPECT_NE(AllOutput().find("Copper stepping isn't in this core"), std::string::npos)
+        << AllOutput();
 }
 
 // ---------------------------------------------------------------------------
@@ -2973,8 +2974,8 @@ TEST_F(ArInterpreterFixture, StateReportsUnavailableWithoutASnapshotStore)
 // The grammar is the surface the user (and the memory_protect MCP tool) actually types, so
 // what is pinned here is the parsing and the refusals: a bad size, a value that does not fit
 // its width, and — the one that matters — an entry whose anchor cannot be verified never
-// being left enabled. The enforcement itself lives in the core (patches/adm_protect.inc,
-// covered by AdmProtectTest); MemoryLocks' own behaviour is covered by MemoryLocksTest.
+// being left enabled. The enforcement itself lives in the core (the fork's
+// od-peekaboo/stops.cpp); MemoryLocks' own behaviour is covered by MemoryLocksTest.
 
 namespace {
 
@@ -3410,9 +3411,9 @@ TEST_F(ArWatchFixture, MsRejectsUnknownOptionsAndSurfacesHostErrors)
     m_interp->ExecuteLine("MS 4000 FROB");
     m_interp->ExecuteLine("MS 4000 OLD");
     EXPECT_TRUE(m_added.empty());
-    m_failWith = "needs core 1.108.0";
+    m_failWith = "no free watch slot";
     m_interp->ExecuteLine("MS 4000 OLD 3");
-    EXPECT_NE(AllOutput().find("needs core 1.108.0"), std::string::npos);
+    EXPECT_NE(AllOutput().find("no free watch slot"), std::string::npos);
 }
 
 TEST_F(ArWatchFixture, MwListsConditions)
@@ -3487,6 +3488,34 @@ TEST_F(ArWatchFixture, TrainForgetsASlotRemovedElsewhere)
     EXPECT_NE(AllOutput().find("no TRAIN watchpoint"), std::string::npos);
     m_interp->ExecuteLine("TRAIN 3 2");
     EXPECT_TRUE(m_removed.empty()); // nothing stale to remove
+}
+
+// DBG-A3: TRAIN knows its watch by its tag, not by the slot it once had. The user's own
+// every-address watch in that slot since (MS ... AMASK 0) is not TRAIN's to remove, and TRAIN's
+// watch set again in another slot (a new machine) is still TRAIN's.
+TEST_F(ArWatchFixture, TrainKnowsItsWatchByItsTag)
+{
+    m_interp->ExecuteLine("TRAIN 3 2");
+    ASSERT_EQ(m_list.size(), 1u);
+    EXPECT_EQ(m_list[0].tag, "TRAIN");
+    const int slot = m_list[0].slot;
+    WatchpointInfo users = m_list[0];
+    users.tag.clear();
+    m_list = {users}; // removed in the Breakpoints window; the user's in the same slot
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN OFF");
+    EXPECT_NE(AllOutput().find("no TRAIN watchpoint"), std::string::npos) << AllOutput();
+    EXPECT_TRUE(m_removed.empty());
+    ASSERT_EQ(m_list.size(), 1u);
+
+    m_interp->ExecuteLine("TRAIN 3 2");
+    ASSERT_EQ(m_list.size(), 2u);
+    m_list[1].slot = slot + 7; // set again elsewhere
+    m_output.clear();
+    m_interp->ExecuteLine("TRAIN OFF");
+    EXPECT_NE(AllOutput().find("TRAIN watchpoint removed"), std::string::npos) << AllOutput();
+    ASSERT_EQ(m_list.size(), 1u);
+    EXPECT_TRUE(m_list[0].tag.empty()) << "the user's watch stays";
 }
 
 } // namespace
@@ -3712,6 +3741,113 @@ TEST_F(ArSourceFixture, BreakpointByLineSymbolOrNumber)
         << AllOutput();
 }
 
+// BS on a breakpoint list kept here, as the model keeps one: one breakpoint per address, a
+// remove that says whether there was one, and an add that can be told to fail once.
+class ArBreakSetFixture : public ArInterpreterFixture
+{
+protected:
+    void ConfigureHost(ArHost& host) override
+    {
+        host.addBreakpoint = [this](uint32_t addr) {
+            adm::core::PcBreakpointInfo b;
+            b.addr = addr;
+            return Add(b);
+        };
+        host.addSmartBreakpoint = [this](uint32_t addr, bool condEnabled, const std::string& reg,
+                                         const std::string& oper, uint32_t value, uint32_t mask,
+                                         int ignoreCount, bool oneShot) {
+            adm::core::PcBreakpointInfo b;
+            b.addr = addr;
+            b.condEnabled = condEnabled;
+            b.condReg = reg;
+            b.condOper = oper;
+            b.condValue = value;
+            b.condMask = mask;
+            b.ignoreCount = ignoreCount;
+            b.oneShot = oneShot;
+            return Add(b);
+        };
+        host.breakpointAddError = []() { return std::string("no free breakpoint slot"); };
+        host.removeBreakpoint = [this](uint32_t addr) {
+            for (auto it = m_bps.begin(); it != m_bps.end(); ++it)
+                if (it->addr == addr) {
+                    m_bps.erase(it);
+                    m_removed.push_back(addr);
+                    return true;
+                }
+            return false;
+        };
+        host.listBreakpoints = [this]() { return m_bps; };
+    }
+    bool Add(const adm::core::PcBreakpointInfo& b)
+    {
+        if (m_refuseNextAdd) {
+            m_refuseNextAdd = false;
+            return false;
+        }
+        for (const auto& e : m_bps)
+            if (e.addr == b.addr)
+                return false;
+        m_bps.push_back(b);
+        return true;
+    }
+    std::vector<adm::core::PcBreakpointInfo> m_bps;
+    std::vector<uint32_t> m_removed;
+    bool m_refuseNextAdd = false;
+};
+
+// DBG-18: only the core's six comparisons are a condition. `=`, `=>` or `<>` used to set a
+// breakpoint listed as "if D0 = $5" that the core took as unconditional; now it is an error, and
+// the breakpoint already at the address stays as it was.
+TEST_F(ArBreakSetFixture, BreakSetRejectsUnknownOperator)
+{
+    m_interp->ExecuteLine("BS 4000 IF D1 == 2");
+    ASSERT_EQ(m_bps.size(), 1u);
+    for (const char* line : {"BS 4000 IF D0 = 5", "BS 4000 IF D0 => 5", "BS 4000 IF D0 <> 5"}) {
+        m_output.clear();
+        m_interp->ExecuteLine(line);
+        EXPECT_NE(AllOutput().find("bad condition operator"), std::string::npos) << line << "\n"
+                                                                                 << AllOutput();
+    }
+    EXPECT_TRUE(m_removed.empty());
+    ASSERT_EQ(m_bps.size(), 1u);
+    EXPECT_EQ(m_bps[0].condReg, "D1");
+    EXPECT_EQ(m_bps[0].condOper, "==");
+
+    m_interp->ExecuteLine("BS 5000 IF D0 >= 5");
+    ASSERT_EQ(m_bps.size(), 2u);
+    EXPECT_EQ(m_bps[1].condOper, ">=");
+}
+
+// DBG-13, the console's site: BS replacing a breakpoint takes the old one out before the new
+// one goes in. When the new one is refused, the old one is put back as it was.
+TEST_F(ArBreakSetFixture, BreakSetKeepsTheBreakpointThereWhenTheNewOneIsRefused)
+{
+    m_interp->ExecuteLine("BS 4000 IF D0 != 1 N 3");
+    ASSERT_EQ(m_bps.size(), 1u);
+    m_refuseNextAdd = true;
+    m_output.clear();
+    m_interp->ExecuteLine("BS 4000 ONESHOT");
+    EXPECT_NE(AllOutput().find("could not set a breakpoint at $00004000: no free breakpoint slot; "
+                               "the breakpoint there is kept"),
+              std::string::npos)
+        << AllOutput();
+    ASSERT_EQ(m_bps.size(), 1u);
+    EXPECT_TRUE(m_bps[0].condEnabled);
+    EXPECT_EQ(m_bps[0].condOper, "!=");
+    EXPECT_EQ(m_bps[0].condValue, 1u);
+    EXPECT_EQ(m_bps[0].ignoreCount, 3);
+    EXPECT_FALSE(m_bps[0].oneShot);
+
+    // A plain one comes back plain.
+    m_interp->ExecuteLine("BD 4000");
+    m_interp->ExecuteLine("BS 4000");
+    m_refuseNextAdd = true;
+    m_interp->ExecuteLine("BS 4000 IF D2 == 7");
+    ASSERT_EQ(m_bps.size(), 1u);
+    EXPECT_FALSE(m_bps[0].condEnabled);
+}
+
 class ArCheckpointsFixture : public ArInterpreterFixture
 {
 protected:
@@ -3895,6 +4031,40 @@ TEST_F(ArDiskGeometryFixture, DdDiskStopsAtSector1759)
     m_output.clear();
     m_interp->ExecuteLine("RB !901120 1 2000");
     EXPECT_NE(AllOutput().find("0-!901119"), std::string::npos) << AllOutput();
+}
+
+// December review DBG-19: the range checks added the start and the count in uint32, so a count
+// near 2^32 wrapped the sum small and passed: RB 1 FFFFFFFF 1000 copied the disk over guest memory
+// from $1000 until a write failed, and RT and RS did the same. Each is refused before anything is
+// read.
+TEST_F(ArDiskGeometryFixture, DiskReadRejectsWrappingCount)
+{
+    MakeImage(11);
+    m_ram.assign(m_ram.size(), 0x5A);
+    const std::vector<uint8_t> ram = m_ram;
+    for (const char* line : {"RB 1 FFFFFFFF 1000", "RS 1 FFFFFFFF 1000", "RT 1 FFFFFFFF 1000"}) {
+        m_output.clear();
+        m_interp->ExecuteLine(line);
+        const std::string out = AllOutput();
+        EXPECT_NE(out.find("exceeds disk"), std::string::npos) << line << ": " << out;
+        EXPECT_TRUE(m_ram == ram) << line << ": guest memory is unchanged";
+    }
+}
+
+// The write commands wrapped the same way (EMU-08's console sites): the count reached
+// DiskWriteRange, which allocated it - up to 4 GB - before the source read failed. WT's track count
+// times the track size wrapped too.
+TEST_F(ArDiskGeometryFixture, DiskWriteRejectsWrappingCount)
+{
+    MakeImage(11);
+    const std::vector<uint8_t> image = m_image;
+    for (const char* line : {"WDB 1 FFFFFFFF 1000", "WDS 1 FFFFFFFF 1000", "WT 1 FFFFFFFF 1000"}) {
+        m_output.clear();
+        m_interp->ExecuteLine(line);
+        const std::string out = AllOutput();
+        EXPECT_NE(out.find("exceeds disk"), std::string::npos) << line << ": " << out;
+        EXPECT_TRUE(m_image == image) << line << ": the disk is unchanged";
+    }
 }
 
 } // namespace

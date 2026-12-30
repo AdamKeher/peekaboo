@@ -11,6 +11,12 @@ RipToolsService::RipToolsService()
     m_thread = std::thread([this] { WorkerLoop(); });
 }
 
+RipToolsService::RipToolsService(Status status, std::unique_ptr<RipToolRunner> runner)
+    : m_status(std::move(status)), m_runner(std::move(runner))
+{
+    m_thread = std::thread([this] { WorkerLoop(); });
+}
+
 RipToolsService::~RipToolsService()
 {
     {
@@ -30,8 +36,15 @@ void RipToolsService::Configure(const RipToolSettings& settings,
 {
     // Not a Work: it replaces the runner itself, which only the worker touches.
     auto job = [this, settings, exeDir](RipToolRunner&) {
-        auto xfd = LocateRipTool(RipToolKind::Xfd, settings.xfdPath, exeDir);
-        auto prowiz = LocateRipTool(RipToolKind::Prowiz, settings.prowizPath, exeDir);
+        // The destructor ends a look that is waiting on a tool's --version (APP-14)
+        const auto stopping = [this] {
+            std::lock_guard lock(m_mutex);
+            return m_stop;
+        };
+        auto xfd = LocateRipTool(RipToolKind::Xfd, settings.xfdPath, exeDir, stopping);
+        auto prowiz = LocateRipTool(RipToolKind::Prowiz, settings.prowizPath, exeDir, stopping);
+        if (stopping())
+            return; // closing: nobody is waiting for the answer
         for (const auto* info : {&xfd, &prowiz}) {
             if (info->Usable())
                 Logger::Info("{}: {}", RipToolDisplayName(info->kind), Describe(*info));

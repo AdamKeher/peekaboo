@@ -67,6 +67,20 @@ TEST(ProfileExport, ChromeTraceHasCompleteEvents)
     EXPECT_EQ(complete, 3);
 }
 
+// DBG-10: a symbol or DWARF name is the program's bytes, which need not be UTF-8. The strict dump
+// threw, and the Frame Scrubber's Export menu, which catches nothing, terminated the app.
+TEST(ProfileExport, NamesThatAreNotUtf8DoNotThrow)
+{
+    const std::vector<CallFrame> frames = {{0, 100, 0, 0x1000, "gr\xFC\xDF"}};
+    std::string speedscope, chrome;
+    ASSERT_NO_THROW(speedscope = profile_export::Speedscope(frames, "frame \xE9"));
+    ASSERT_NO_THROW(chrome = profile_export::ChromeTrace(frames, "frame \xE9"));
+    // Each byte that is not UTF-8 is U+FFFD, so the file is valid JSON for the tool reading it.
+    const json doc = json::parse(speedscope);
+    EXPECT_EQ(doc["shared"]["frames"][0]["name"], "gr\xEF\xBF\xBD\xEF\xBF\xBD");
+    EXPECT_NO_THROW((void)json::parse(chrome));
+}
+
 TEST(ProfileExport, LcovCountsLinesThatRan)
 {
     DebugLines lines;

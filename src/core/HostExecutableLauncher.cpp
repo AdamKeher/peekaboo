@@ -105,7 +105,7 @@ HostExecutableLauncher::Prepare(const std::filesystem::path& programPath,
     files.profile.bootIntent = EmulatorBootIntent::Directory;
     files.profile.mounts = {
         {HostMountBackingType::Directory, HostMountDevice::DH0, true, files.bootDirectory,
-         "PeekabooBoot", false, 0, HostMountSource::TransientBartman},
+         "PeekabooBoot", false, kDirectoryBootPriority, HostMountSource::TransientBartman},
         {HostMountBackingType::Directory, HostMountDevice::DH1, true, files.programDirectory,
          "PeekabooBuild", true, -128, HostMountSource::TransientBartman}};
 
