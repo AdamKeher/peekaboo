@@ -3898,6 +3898,13 @@ std::string AmigaEmulator::CdImageName(const std::string& uaeText)
         }
         path = value;
     }
+    // A .uae written on Windows names its disc with backslashes, which only Windows' own
+    // std::filesystem takes as separators. Only a drive or UNC path: elsewhere a backslash is
+    // a character a file name can have.
+    const bool windowsPath = (path.size() > 2 && path[1] == ':' && path[2] == '\\') ||
+                             path.rfind("\\\\", 0) == 0;
+    if (windowsPath)
+        std::replace(path.begin(), path.end(), '\\', '/');
     if (path.empty())
         return {};
     const auto stem = std::filesystem::u8path(path).stem().u8string();
