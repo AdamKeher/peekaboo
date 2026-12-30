@@ -250,13 +250,18 @@ void DapServer::Stop()
     {
         std::lock_guard<std::mutex> lock(m_impl->sendMutex);
         dap_socket_t client = m_impl->clientSock.exchange(kDapInvalidSocket);
-        if (client != kDapInvalidSocket)
+        if (client != kDapInvalidSocket) {
+            ::shutdown(client, ADM_DAP_SHUT_BOTH);
             ADM_DAP_CLOSESOCKET(client);
+        }
         m_impl->clientGen = 0;
     }
     dap_socket_t listener = m_impl->listenSock.exchange(kDapInvalidSocket);
-    if (listener != kDapInvalidSocket)
+    if (listener != kDapInvalidSocket) {
+        // On Linux a close does not wake a thread already parked in accept(); a shutdown does.
+        ::shutdown(listener, ADM_DAP_SHUT_BOTH);
         ADM_DAP_CLOSESOCKET(listener);
+    }
     m_impl->queueCv.notify_all();
     if (m_thread.joinable())
         m_thread.join();
