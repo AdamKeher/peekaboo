@@ -57,7 +57,8 @@ public:
      * @brief Run args[0] with args as argv, blocking until the child exits or its output ends.
      * @param args argv vector; args[0] is the program name (looked up on PATH).
      * @param onLine Invoked on the calling thread for each complete, non-empty output line.
-     * @return The child exit code, 1 if it was cancelled/killed, or -1 if it could not be launched.
+     * @return The child exit code, 1 if it was cancelled/killed, or -1 if it could not be launched
+     *         (no such program, no such working folder).
      */
     int Run(const std::vector<std::string>& args,
             const std::function<void(const std::string&)>& onLine);

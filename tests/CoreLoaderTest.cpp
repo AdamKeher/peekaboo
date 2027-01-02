@@ -485,6 +485,7 @@ TEST(NativeMachine, EachDiscHasItsOwnNvram)
     EXPECT_EQ(AmigaEmulator::CdImageName("scsi=true\ncdimage0=\"C:/CDs/Banshee (1994).cue\",\n"),
               "Banshee (1994)");
     EXPECT_EQ(AmigaEmulator::CdImageName("cdimage0=D:\\cd32\\Zool.iso,delay\n"), "Zool");
+    EXPECT_EQ(AmigaEmulator::CdImageName("cdimage0=\\\\nas\\cds\\Zool.iso,\n"), "Zool");
     EXPECT_EQ(AmigaEmulator::CdImageName("cdimage0=a.iso\ncdimage0=\"C:/x/b|c?.cue\",\n"), "b_c_");
     EXPECT_EQ(AmigaEmulator::CdImageName("cpu_model=68020\n"), "");
     const std::filesystem::path dir = "nv";

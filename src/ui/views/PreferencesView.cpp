@@ -10,6 +10,7 @@
 
 #include "../../core/AmigaEmulator.h"
 #include "../../core/EmulatorOptions.h"
+#include "../../core/McpServer.h"
 #include "../../core/PathUtf8.h"
 #include "../../core/UserPreferences.h"
 #include "../FontManager.h"
@@ -720,30 +721,10 @@ void PreferencesView::DrawGeneralTab()
     }
 
     if (ImGui::Button("Copy Claude Desktop config")) {
-        std::string bridgePath;
-        try {
-            bridgePath = std::filesystem::absolute("mcp/peekaboo_mcp_bridge.py").string();
-        } catch (...) {
-            bridgePath = "mcp/peekaboo_mcp_bridge.py";
-        }
-        std::string snippet = "{\n"
-                              "  \"mcpServers\": {\n"
-                              "    \"peekaboo\": {\n"
-                              "      \"command\": \"python3\",\n"
-                              "      \"args\": [\"" +
-                              bridgePath +
-                              "\"],\n"
-                              "      \"env\": {\n"
-                              "        \"PEEKABOO_MCP_URL\": \"http://127.0.0.1:" +
-                              std::to_string(port) +
-                              "\",\n"
-                              "        \"PEEKABOO_MCP_TOKEN\": \"" +
-                              token +
-                              "\"\n"
-                              "      }\n"
-                              "    }\n"
-                              "  }\n"
-                              "}\n";
+        // The program sets its working directory to its own folder at start.
+        std::error_code ec;
+        const auto bridge = core::FindMcpBridge(std::filesystem::current_path(ec));
+        const std::string snippet = core::ClaudeDesktopConfig(bridge, port, token);
         ImGui::SetClipboardText(snippet.c_str());
     }
     HelpMarker("Copies a claude_desktop_config.json snippet to the clipboard. Paste it into your "

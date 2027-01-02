@@ -458,6 +458,14 @@ int Subprocess::Run(const std::vector<std::string>& args,
     int pipeFds[2];
     if (!OpenCloexecPipe(pipeFds))
         return -1;
+    // How the child says that it could not start the program: a byte here, or nothing and the
+    // pipe closes at exec. Its exit code cannot say it, since a program may exit with 127 too.
+    int launchFds[2];
+    if (!OpenCloexecPipe(launchFds)) {
+        close(pipeFds[0]);
+        close(pipeFds[1]);
+        return -1;
+    }
     // Where the child stops closing inherited descriptors, worked out before fork() like
     // everything else the child uses.
     long openMax = sysconf(_SC_OPEN_MAX);
@@ -496,46 +504,57 @@ int Subprocess::Run(const std::vector<std::string>& args,
 
     pid_t pid = fork();
     if (pid < 0) {
-        close(pipeFds[0]);
-        close(pipeFds[1]);
+        for (const int fd : {pipeFds[0], pipeFds[1], launchFds[0], launchFds[1]})
+            close(fd);
         return -1;
     }
 
     if (pid == 0) {
         // Child: become our own process-group leader so the parent can kill the whole group,
         // redirect stdout+stderr into the pipe, then exec the target.
+        int launchFd = launchFds[1];
+        const auto fail = [&launchFd] {
+            const char byte = 1;
+            [[maybe_unused]] const ssize_t n = write(launchFd, &byte, 1);
+            _exit(127);
+        };
         setpgid(0, 0);
         if (dup2(pipeFds[1], STDOUT_FILENO) < 0)
-            _exit(126); // no pipe = the parent would block forever on a silent child
+            fail(); // no pipe = the parent would block forever on a silent child
         if (errFile) {
             // open() and dup2() are async-signal-safe, so this is allowed after fork()
             const int fd = open(errFile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
-                _exit(126);
+                fail();
             close(fd);
         } else if (dup2(pipeFds[1], STDERR_FILENO) < 0) {
-            _exit(126);
+            fail();
         }
         close(pipeFds[0]);
         close(pipeFds[1]);
+        // The launch pipe moves to 3, which the closing below leaves alone; exec closes it.
+        if ((launchFd != 3 && dup2(launchFd, 3) < 0) || fcntl(3, F_SETFD, FD_CLOEXEC) < 0)
+            fail();
+        launchFd = 3;
         // Nothing past stderr goes to the target (EMU-07): a descriptor some library opened
         // without close-on-exec would otherwise stay open for the child's whole life.
 #if defined(__linux__) && defined(SYS_close_range)
-        if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+        if (syscall(SYS_close_range, 4u, ~0u, 0u) != 0)
 #endif
-            for (long fd = 3; fd < openMax; ++fd)
+            for (long fd = 4; fd < openMax; ++fd)
                 close(static_cast<int>(fd));
         if (dir && chdir(dir) != 0)
-            _exit(126);
+            fail();
         if (!envp.empty())
             environ = envp.data(); // execvp searches this environment's PATH
 
         execvp(argv[0], argv.data());
-        _exit(127); // exec failed
+        fail();
     }
 
     // Parent.
     close(pipeFds[1]);
+    close(launchFds[1]);
     // Mirror the child's setpgid to avoid a race where we signal the group before the child has
     // set it; harmless if the child already ran.
     setpgid(pid, pid);
@@ -543,6 +562,18 @@ int Subprocess::Run(const std::vector<std::string>& args,
     // Honor a cancel that arrived between store() above and here.
     if (m_cancelled.load())
         kill(-pid, SIGTERM);
+
+    char byte = 0;
+    ssize_t launchFailed = 0;
+    while ((launchFailed = read(launchFds[0], &byte, 1)) < 0 && errno == EINTR) {
+    }
+    close(launchFds[0]);
+    if (launchFailed > 0) {
+        close(pipeFds[0]);
+        waitpid(pid, nullptr, 0);
+        m_childPid.store(0);
+        return -1;
+    }
 
     FILE* pipe = fdopen(pipeFds[0], "r");
     if (!pipe) {

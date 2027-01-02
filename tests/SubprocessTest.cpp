@@ -47,6 +47,56 @@ TEST(SubprocessTest, RunsAndReturnsTheExitCode)
     EXPECT_NE(out.find("hello"), std::string::npos);
 }
 
+// A program that is not there is -1 on every platform. Off Windows it was the forked child's own
+// exit code, 127, so a missing FFmpeg read as one that had failed.
+TEST(SubprocessTest, AProgramThatIsNotThereIsMinusOne)
+{
+    Subprocess p;
+    std::string out;
+    const auto onLine = [&](const std::string& l) { out += l; };
+    EXPECT_EQ(p.Run({"peekaboo-no-such-program"}, onLine), -1);
+
+    const auto nowhere = std::filesystem::temp_directory_path() / "peekaboo-no-such-folder";
+    EXPECT_EQ(p.Run({(nowhere / "program").string()}, onLine), -1);
+
+    adm::core::SubprocessOptions options;
+    options.workingDir = nowhere.string();
+#ifdef _WIN32
+    const std::vector<std::string> args = {"cmd", "/c", "exit 0"};
+#else
+    const std::vector<std::string> args = {"sh", "-c", "exit 0"};
+#endif
+    EXPECT_EQ(p.Run(args, onLine, options), -1);
+    EXPECT_EQ(out, "");
+    EXPECT_EQ(p.Run(args, onLine), 0) << "the same Subprocess runs the next program";
+}
+
+// 127 from a program that did run is that program's answer, not a failure to launch it.
+TEST(SubprocessTest, AProgramsOwn127IsItsExitCode)
+{
+#ifdef _WIN32
+    const std::vector<std::string> args = {"cmd", "/c", "exit 127"};
+#else
+    const std::vector<std::string> args = {"sh", "-c", "exit 127"};
+#endif
+    Subprocess p;
+    EXPECT_EQ(p.Run(args, [](const std::string&) {}), 127);
+}
+
+#ifdef __linux__
+// The child starts with its three standard descriptors and nothing of Run's own.
+TEST(SubprocessTest, TheChildGetsOnlyTheStandardDescriptors)
+{
+    Subprocess p;
+    std::string out;
+    // ls lists the shell's; the shell's own glob would hold the folder open as one more
+    EXPECT_EQ(
+        p.Run({"sh", "-c", "ls /proc/$$/fd; true"}, [&](const std::string& l) { out += l + " "; }),
+        0);
+    EXPECT_EQ(out, "0 1 2 ");
+}
+#endif
+
 // EXO-08: a cancel ends the child and what it started, so Run returns at once instead of
 // waiting on a grandchild that holds the pipe
 TEST(SubprocessTest, CancelEndsTheChildAndItsChildren)

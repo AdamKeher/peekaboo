@@ -943,9 +943,9 @@ void AmigaEmulator::PushDisplayOptions()
     }
     if (HasKnob(PKC_KNOB_BLITTER_WRITES))
         (void)m_core.KnobSet(PKC_KNOB_BLITTER_WRITES, 0, m_blitterWritesEnabled ? 1 : 0);
-    // The palette ramp is applied in the drawing stage, so re-rendering the buffered frame shows
-    // it straight away. The BPLCON1 override is applied during bitplane fetch, so that one only
-    // takes effect on the next emulated frame — the redraw costs nothing and is harmless.
+    // The palette ramp and the BPLCON1 override act as a line is drawn, so re-rendering the
+    // buffered frame shows them straight away, paused too. The blocks and the blitter's writes
+    // change what the machine does: they show from the next emulated frame.
     RequestRedraw();
 }
 
@@ -3898,6 +3898,13 @@ std::string AmigaEmulator::CdImageName(const std::string& uaeText)
         }
         path = value;
     }
+    // A .uae written on Windows names its disc with backslashes, which only Windows' own
+    // std::filesystem takes as separators. Only a drive or UNC path: elsewhere a backslash is
+    // a character a file name can have.
+    const bool windowsPath =
+        (path.size() > 2 && path[1] == ':' && path[2] == '\\') || path.rfind("\\\\", 0) == 0;
+    if (windowsPath)
+        std::replace(path.begin(), path.end(), '\\', '/');
     if (path.empty())
         return {};
     const auto stem = std::filesystem::u8path(path).stem().u8string();

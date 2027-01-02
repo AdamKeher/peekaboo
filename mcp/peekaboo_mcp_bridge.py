@@ -22,8 +22,8 @@ Environment:
     PEEKABOO_MCP_URL    base URL of a running Peekaboo's MCP API (e.g. http://127.0.0.1:7475).
                         When set, the bridge starts attached to it.
     PEEKABOO_MCP_TOKEN  its token (Peekaboo > Preferences > Claude / MCP)
-    PEEKABOO_HEADLESS   path to peekaboo-headless for launch (default: next to the bridge's
-                        folder, then the build folders of a source checkout, then PATH)
+    PEEKABOO_HEADLESS   path to peekaboo-headless for launch (default: the download the bridge
+                        is in, then the build folders of a source checkout, then PATH)
 """
 
 import asyncio
@@ -153,8 +153,9 @@ SESSION_NAMES = {t.name for t in SESSION_TOOLS}
 def _find_headless(explicit: str | None):
     exe = "peekaboo-headless.exe" if os.name == "nt" else "peekaboo-headless"
     root = Path(__file__).resolve().parent.parent
-    # An install keeps it next to the bridge's folder.
-    for c in (explicit, os.environ.get("PEEKABOO_HEADLESS"), root / exe):
+    # A download has the bridge in extras/mcp and the program at its top.
+    package = root.parent if root.name == "extras" else root
+    for c in (explicit, os.environ.get("PEEKABOO_HEADLESS"), package / exe):
         if c and Path(c).is_file():
             return str(Path(c))
     # A source checkout: the most recently built of its presets, so a stale one is not run.

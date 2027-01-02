@@ -52,7 +52,7 @@ if(NOT ADM_BUILD_GUI)
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 endif()
 
-project(peekaboo VERSION 0.9.6 LANGUAGES CXX C)
+project(peekaboo VERSION 0.9.7 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1040,7 +1040,7 @@ endif()
 # The core is built in its own CMake tree (ExternalProject): Release whatever the host's build
 # type, with the host's compilers and vcpkg's installed tree, and nothing of its CMake (CPack, its
 # options, its writes to the build dir) in the host's.
-set(PEEKABOO_WINUAE_PIN 1cc8c290f74e5c0f21abe46f084b0731a5a25b13)
+set(PEEKABOO_WINUAE_PIN 47df404c6119c525c7a96978a2f889e6d0a250f3)
 if(DEFINED ENV{PEEKABOO_WINUAE_GIT_REPOSITORY})
     set(_winuae_url_default "$ENV{PEEKABOO_WINUAE_GIT_REPOSITORY}")
 else()
@@ -1375,6 +1375,7 @@ add_executable(unit_tests
     tests/ReverseCoreApiLiveTest.cpp
     tests/ServicesLiveTest.cpp
     tests/CoreLoaderTest.cpp
+    tests/FakeMidiInput.cpp
     tests/NativeCoreTest.cpp
     tests/NativeReverseTest.cpp
     tests/AmigaModelConfigurationTest.cpp

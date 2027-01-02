@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -487,6 +488,24 @@ TEST(GdbServerTest, CtrlCPausesOnThePumpThreadThenAnswersTheResume)
     EXPECT_EQ(ranOn, pump.ThreadId());
 
     server.Stop();
+}
+
+// On Linux closing the listener does not wake a thread parked in accept(), so turning the server
+// off with nobody attached used to wait for a client that never came (public PR #5).
+TEST(GdbServerTest, StopReturnsWithNobodyConnected)
+{
+    Fixture fx;
+    GdbServer server;
+    server.SetTargetOps(fx.Ops());
+    ASSERT_TRUE(server.Start(kTestPort + 12)) << server.LastError();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the thread reaches accept()
+    auto stopped = std::async(std::launch::async, [&] { server.Stop(); });
+    const bool prompt = stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!prompt) {
+        RspClient waker; // ends the wait, so a failure here is not also a hung run
+        waker.Connect(kTestPort + 12);
+    }
+    EXPECT_TRUE(prompt) << "Stop() waited on the parked accept()";
 }
 
 TEST(GdbServerTest, StartFailsCleanlyWhenThePortIsTaken)

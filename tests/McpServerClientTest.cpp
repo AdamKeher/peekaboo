@@ -2,6 +2,8 @@
 #include <httplib.h>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include "core/McpServer.h"
@@ -105,4 +107,43 @@ TEST(McpServerClientTest, ACallInFlightIsAClientAndItsAnswerStartsTheIdleSpan)
     EXPECT_FALSE(server.HasClient());
 
     server.Stop();
+}
+
+// Preferences > Copy Claude Desktop config: the bridge is in extras/mcp in a package and in the
+// source's mcp/ for a build; it used to name a mcp/ beside the program, which neither has.
+TEST(ClaudeDesktopConfigTest, TheBridgeIsFoundInAPackageAndFromABuild)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "peekaboo-bridge-test";
+    const char* name = "peekaboo_mcp_bridge.py";
+    fs::remove_all(root);
+    fs::create_directories(root / "package" / "extras" / "mcp");
+    fs::create_directories(root / "source" / "mcp");
+    fs::create_directories(root / "source" / "build" / "release");
+    std::ofstream(root / "package" / "extras" / "mcp" / name) << "#";
+    std::ofstream(root / "source" / "mcp" / name) << "#";
+
+    EXPECT_EQ(adm::core::FindMcpBridge(root / "package"),
+              root / "package" / "extras" / "mcp" / name);
+    EXPECT_EQ(adm::core::FindMcpBridge(root / "source" / "build" / "release"),
+              root / "source" / "mcp" / name);
+    fs::remove_all(root);
+}
+
+// A Windows path's backslashes went in as they were, which is not JSON.
+TEST(ClaudeDesktopConfigTest, AWindowsPathIsValidJson)
+{
+    const std::string path = "C:\\new tools\\extras\\mcp\\bridge.py";
+    const auto config =
+        nlohmann::json::parse(adm::core::ClaudeDesktopConfig(path, 7475, "abc"), nullptr, false);
+    ASSERT_FALSE(config.is_discarded());
+    const auto& server = config["mcpServers"]["peekaboo"];
+    EXPECT_EQ(server["args"], nlohmann::json::array({path}));
+    EXPECT_EQ(server["env"]["PEEKABOO_MCP_URL"], "http://127.0.0.1:7475");
+    EXPECT_EQ(server["env"]["PEEKABOO_MCP_TOKEN"], "abc");
+#ifdef _WIN32
+    EXPECT_EQ(server["command"], "python");
+#else
+    EXPECT_EQ(server["command"], "python3");
+#endif
 }

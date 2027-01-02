@@ -17,6 +17,7 @@
 using socket_t = SOCKET;
 constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #define ADM_CLOSESOCKET closesocket
+#define ADM_SHUT_BOTH   SD_BOTH
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -26,6 +27,7 @@ constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 using socket_t = int;
 constexpr socket_t kInvalidSocket = -1;
 #define ADM_CLOSESOCKET ::close
+#define ADM_SHUT_BOTH   SHUT_RDWR
 #endif
 
 namespace adm::core {
@@ -240,13 +242,18 @@ void GdbServer::Stop()
     m_stopping.store(true);
     m_running.store(false);
 
-    // Closing the sockets is what breaks the accept()/recv() the server thread is parked in.
+    // This is what breaks the accept()/recv() the server thread is parked in. The shutdown
+    // first: on Linux a close alone does not wake a thread already waiting on the socket.
     socket_t client = m_impl->clientSock.exchange(kInvalidSocket);
-    if (client != kInvalidSocket)
+    if (client != kInvalidSocket) {
+        ::shutdown(client, ADM_SHUT_BOTH);
         ADM_CLOSESOCKET(client);
+    }
     socket_t listener = m_impl->listenSock.exchange(kInvalidSocket);
-    if (listener != kInvalidSocket)
+    if (listener != kInvalidSocket) {
+        ::shutdown(listener, ADM_SHUT_BOTH);
         ADM_CLOSESOCKET(listener);
+    }
     if (m_thread.joinable())
         m_thread.join();
 

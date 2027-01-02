@@ -67,8 +67,8 @@ The bridge has three session tools of its own, listed whether or not anything is
 - `launch` starts a `peekaboo-headless` of the bridge's own. It has no window, and uses a fresh
   profile in a temporary folder (or `profile`), a private token and a free port. The bridge then
   sends every call to it. Options: `document` (what `start` boots), `model`, `run`, `turbo` and
-  `exe`. It finds the executable through `exe`, then `PEEKABOO_HEADLESS`, then next to the
-  bridge's folder, then the newest of a source checkout's `build/*` presets, then `PATH`.
+  `exe`. It finds the executable through `exe`, then `PEEKABOO_HEADLESS`, then the download
+  the bridge is in, then the newest of a source checkout's `build/*` presets, then `PATH`.
 - `attach` points the bridge at a Peekaboo that is already running (`url` or `port`, plus
   `token`). It checks the token before switching.
 - `detach` disconnects. A process that `launch` started is shut down by `detach`, by a later

@@ -266,7 +266,14 @@ TEST(FfmpegRecorder, ToolsExplainWhyACodecCannotBeUsed)
 
     const auto nowhere = FfmpegTools::Probe(PathUtf8(OutputDir() / "no-ffmpeg-here.exe"));
     EXPECT_FALSE(nowhere.found);
-    EXPECT_FALSE(nowhere.error.empty());
+    EXPECT_NE(nowhere.error.find("was not found at"), std::string::npos) << nowhere.error;
+
+    // There, but nothing that can run
+    const auto notAProgram = OutputDir() / "not-a-program.exe";
+    std::ofstream(notAProgram) << "not a program";
+    const auto refused = FfmpegTools::Probe(PathUtf8(notAProgram));
+    EXPECT_FALSE(refused.found);
+    EXPECT_NE(refused.error.find("would not start"), std::string::npos) << refused.error;
 }
 
 // APP-11: a "FFmpeg" that never answers (a GUI program, a wrong file) is stopped, and the probe

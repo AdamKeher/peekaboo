@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
@@ -116,6 +117,14 @@ private:
 // APIs, none of which need be UTF-8, and nlohmann's default dump throws on a byte that is not;
 // this one writes U+FFFD for it. Every dump of a tool's data goes through here.
 std::string DumpToolJson(const nlohmann::json& j, int indent = -1);
+
+// Where the Python bridge is, for a program in `programDir`: extras/mcp in a package, mcp/ at the
+// top of the source for a build in build/<preset>. With neither there, the package's place.
+std::filesystem::path FindMcpBridge(const std::filesystem::path& programDir);
+
+// The claude_desktop_config.json that runs `bridge` against the server on `port`.
+std::string ClaudeDesktopConfig(const std::filesystem::path& bridge, int port,
+                                const std::string& token);
 
 } // namespace core
 } // namespace adm

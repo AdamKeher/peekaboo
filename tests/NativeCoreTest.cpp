@@ -3,6 +3,7 @@
 // unless PEEKABOO_TEST_WINUAE_CORE names the fork's peekaboo_core.dll. Run from the worktree
 // root: the ROMs are read from ./emulation.
 
+#include "FakeMidiInput.h"
 #include "core/AmigaEmulator.h"
 #include "core/AmigaMfmDecoder.h"
 #include "core/CdTrace.h"
@@ -5128,6 +5129,10 @@ TEST(NativeCoreHost, TheMidiDevicesAreTried)
                      " baud");
         const Seen s = run(corePath, c.serper, 4000);
         ASSERT_TRUE(s.ran) << "the probe never ran";
+#ifndef _WIN32
+        EXPECT_FALSE(s.midiCap) << "PKC_CAP_MIDI";
+        GTEST_SKIP() << "the core has MIDI on Windows only";
+#endif
         EXPECT_TRUE(s.midiCap) << "PKC_CAP_MIDI";
         ASSERT_TRUE(s.status && s.status->hasMidi);
         EXPECT_EQ(s.status->serialBaud, c.baud);
@@ -5868,6 +5873,190 @@ TEST_F(NativeCore, TheDisplayAndSoundMasksHideWhatTheySay)
     EXPECT_EQ(value, 0x0A);
     ASSERT_EQ(api->knob_set(core, PKC_KNOB_AUDIO_CHANNEL_MASK, 0, 0x0F), PKC_OK);
     RunFrames(1);
+    EXPECT_EQ(FrameHash(api, core), shown);
+}
+
+// core-api.md F41: a switch that acts as a line is drawn (the bitplane and sprite masks, BPLCON1's
+// scroll, the palette chart) shows on the stopped picture with redraw: the picture is the one the
+// machine would have drawn with it, no time passes, and switched back it is the picture that was.
+class NativeCoreRedraw : public NativeCore
+{
+protected:
+    void WriteCustom(uint32_t reg, uint16_t value)
+    {
+        const uint8_t bytes[2] = {uint8_t(value >> 8), uint8_t(value)};
+        ASSERT_EQ(api->write_memory(core, PKC_SPACE_CUSTOM, reg, bytes, 2, 0), PKC_OK)
+            << api->last_error();
+        RunFrames(1); // Denise takes one sprite register write a colour clock
+    }
+
+    // A still screen of one bitplane (picture_probe.s) scrolled by BPLCON1, with a sprite down
+    // it: sprite 0's data written once and never moved on by DMA, so it is on every line.
+    void ShowTheProbe(const std::string& config)
+    {
+        ASSERT_EQ(api->configure(core, config.c_str()), PKC_OK) << api->last_error();
+        RunFrames(600);
+        WriteCustom(0x102, 0x0055); // BPLCON1
+        WriteCustom(0x104, 0x0024); // BPLCON2: the sprites in front
+        WriteCustom(0x1A2, 0x0F00); // COLOR17
+        WriteCustom(0x140, 0x0070); // SPR0POS
+        WriteCustom(0x142, 0x0000); // SPR0CTL
+        WriteCustom(0x144, 0xFFFF); // SPR0DATA
+        RunFrames(4);
+    }
+
+    size_t Pixels(uint32_t rgb)
+    {
+        PkcFrame frame{};
+        frame.size = sizeof(frame);
+        EXPECT_EQ(api->get_frame(core, &frame), PKC_OK) << api->last_error();
+        size_t n = 0;
+        for (uint32_t y = 0; y < frame.height; y++) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(frame.pixels) + size_t(y) * frame.pitch);
+            n += size_t(std::count_if(row, row + frame.width,
+                                      [&](uint32_t p) { return (p & 0xFFFFFF) == rgb; }));
+        }
+        return n;
+    }
+
+    // Where the machine is: the CPU, the beam and the frame shown.
+    std::vector<uint8_t> Machine()
+    {
+        PkcCpuState cpu{};
+        PkcBeam beam{};
+        PkcFrame frame{};
+        frame.size = sizeof(frame);
+        size_t needed = 0;
+        EXPECT_EQ(api->get_snapshot(core, PKC_SNAP_CPU, 0, &cpu, sizeof(cpu), &needed), PKC_OK);
+        EXPECT_EQ(api->get_snapshot(core, PKC_SNAP_BEAM, 0, &beam, sizeof(beam), &needed), PKC_OK);
+        EXPECT_EQ(api->get_frame(core, &frame), PKC_OK);
+        std::vector<uint8_t> all(sizeof(cpu) + sizeof(beam) + sizeof(frame.frame));
+        std::memcpy(all.data(), &cpu, sizeof(cpu));
+        std::memcpy(all.data() + sizeof(cpu), &beam, sizeof(beam));
+        std::memcpy(all.data() + sizeof(cpu) + sizeof(beam), &frame.frame, sizeof(frame.frame));
+        return all;
+    }
+
+    void Set(uint32_t knob, int64_t value)
+    {
+        ASSERT_EQ(api->knob_set(core, knob, 0, value), PKC_OK) << api->last_error();
+    }
+    void Redraw() { ASSERT_EQ(api->redraw(core), PKC_OK) << api->last_error(); }
+
+    // The machine stands at a frame end with a picture that holds still (each field's, laced).
+    void EachSwitchShowsAtOnce(bool hasSprite)
+    {
+        struct Switch
+        {
+            const char* name;
+            uint32_t knob;
+            int64_t value, was;
+            bool changes;
+        };
+        const uint64_t shown = FrameHash(api, core);
+        RunFrames(2);
+        ASSERT_EQ(FrameHash(api, core), shown) << "the picture isn't still";
+        for (const Switch& s :
+             {Switch{"no bitplanes", PKC_KNOB_BITPLANE_MASK, 0, 0xFF, true},
+              Switch{"bitplane 2 off", PKC_KNOB_BITPLANE_MASK, 0xFD, 0xFF, !hasSprite},
+              Switch{"no sprites", PKC_KNOB_SPRITE_MASK, 0, 0xFF, hasSprite},
+              Switch{"sprite 1 off", PKC_KNOB_SPRITE_MASK, 0xFD, 0xFF, false},
+              Switch{"no scroll", PKC_KNOB_BPLCON1_SCROLL, 0, 1, hasSprite},
+              Switch{"the palette chart", PKC_KNOB_PALETTE_VIS, 1, 0, true}}) {
+            SCOPED_TRACE(s.name);
+            const std::vector<uint8_t> machine = Machine();
+            Set(s.knob, s.value);
+            Redraw();
+            const uint64_t stopped = FrameHash(api, core);
+            EXPECT_EQ(stopped != shown, s.changes);
+            EXPECT_EQ(Machine(), machine) << "redraw moved the machine";
+            Set(s.knob, s.was);
+            Redraw();
+            EXPECT_EQ(FrameHash(api, core), shown) << "switched back";
+            Set(s.knob, s.value);
+            RunFrames(4); // even: a laced picture is its two fields' in turn
+            EXPECT_EQ(FrameHash(api, core), stopped) << "not what the machine draws with it";
+            Set(s.knob, s.was);
+            RunFrames(4);
+            EXPECT_EQ(FrameHash(api, core), shown) << "the picture after it";
+        }
+    }
+};
+
+TEST_F(NativeCoreRedraw, ARedrawPutsTheDisplayMasksOnTheStoppedPicture)
+{
+    const fs::path disk =
+        PictureProbeDisk(saveDir / "masks.adf", {0x2c81, 0x2cc1, 0x0038, 0x00d0, 0x1200, 0x0000});
+    ShowTheProbe(A500Text(disk.generic_string()));
+    EXPECT_GT(Pixels(0xFF0000), 1000u) << "no sprite on the picture";
+    EXPECT_GT(Pixels(0xFFEE88), 10000u) << "no bitplane on the picture";
+    EachSwitchShowsAtOnce(true);
+}
+
+// A laced picture is two fields in one buffer: both follow the switch.
+TEST_F(NativeCoreRedraw, ARedrawPutsTheMasksOnBothFieldsOfALacedPicture)
+{
+    const fs::path disk =
+        PictureProbeDisk(saveDir / "laced.adf", {0x2c81, 0x2cc1, 0x003c, 0x00d4, 0x9204, 0x0000});
+    ShowTheProbe(A500Text(disk.generic_string()));
+    EXPECT_GT(Pixels(0xFFEE88), 10000u) << "no bitplane on the picture";
+    EachSwitchShowsAtOnce(true);
+    Set(PKC_KNOB_BITPLANE_MASK, 0);
+    Redraw();
+    EXPECT_EQ(Pixels(0xFFEE88), 0u) << "a field kept its bitplane";
+    Set(PKC_KNOB_BITPLANE_MASK, 0xFF);
+}
+
+// WinUAE's fast line path (a machine that isn't cycle-exact) draws from the line's state and
+// Chip RAM, without Denise's copy, where the masks act.
+TEST_F(NativeCoreRedraw, ARedrawPutsTheMasksOnLinesOfTheFastPath)
+{
+    ASSERT_EQ(api->configure(core, (A500Text() + "cpu_compatible=true\ncpu_cycle_exact=false\n"
+                                                 "cpu_memory_cycle_exact=false\n")
+                                       .c_str()),
+              PKC_OK)
+        << api->last_error();
+    RunFrames(300);
+    EachSwitchShowsAtOnce(false);
+}
+
+// At a stop inside a frame the picture is this frame down to the beam and the one before below
+// it: a mask shows on both, and the frame then ends as if nothing had been drawn twice.
+TEST_F(NativeCoreRedraw, AtAStopInsideAFrameTheWholePictureFollowsTheMask)
+{
+    const fs::path disk =
+        PictureProbeDisk(saveDir / "beam.adf", {0x2c81, 0x2cc1, 0x0038, 0x00d0, 0x1200, 0x0000});
+    ShowTheProbe(A500Text(disk.generic_string()));
+    const uint64_t shown = FrameHash(api, core);
+    PkcStopCond beam{};
+    beam.size = sizeof(beam);
+    beam.kind = PKC_COND_BEAM;
+    beam.flags = PKC_COND_ONE_SHOT;
+    beam.slot = PKC_SLOT_ANY;
+    beam.cond_slot = PKC_SLOT_ANY;
+    beam.vpos = 150;
+    uint32_t id = 0;
+    ASSERT_EQ(api->stop_add(core, &beam, &id), PKC_OK) << api->last_error();
+    ASSERT_EQ(RunFrames(2).cond_kind, uint32_t(PKC_COND_BEAM));
+    Redraw();
+    const uint64_t stopped = FrameHash(api, core);
+    const std::vector<uint8_t> machine = Machine();
+    Set(PKC_KNOB_BITPLANE_MASK, 0);
+    Redraw();
+    EXPECT_EQ(Pixels(0xFFEE88), 0u) << "a part of the picture kept its bitplane";
+    EXPECT_GT(Pixels(0xFF0000), 1000u) << "the sprite isn't masked";
+    Set(PKC_KNOB_SPRITE_MASK, 0);
+    Redraw();
+    EXPECT_EQ(Pixels(0xFF0000), 0u) << "a part of the picture kept its sprite";
+    Set(PKC_KNOB_BITPLANE_MASK, 0xFF);
+    Set(PKC_KNOB_SPRITE_MASK, 0xFF);
+    Redraw();
+    EXPECT_EQ(FrameHash(api, core), stopped);
+    EXPECT_EQ(Machine(), machine);
+    RunFrames(1);
+    EXPECT_EQ(FrameHash(api, core), shown) << "the frame it stopped in";
+    RunFrames(3);
     EXPECT_EQ(FrameHash(api, core), shown);
 }
 
@@ -7697,3 +7886,133 @@ INSTANTIATE_TEST_SUITE_P(
                       ProbeMachine{"A4030Mmu", "A4030", "kick40068.A4000", "full"},
                       ProbeMachine{"A4040Mmu", "A4040", "kick40068.A4000", "full"}),
     [](const ::testing::TestParamInfo<ProbeMachine>& info) { return info.param.name; });
+
+// F79: MIDI in, from a keyboard that is this test's (FakeMidiInput.h). The boot block takes the
+// bytes as Amiga software does, in an exec interrupt handler for RBF: SERDATR, then the request
+// cleared. It logs each with the beam's line, and then works for as long as $308 says: a handler
+// with something to do. Each byte must get there, whatever the handler does within a byte's time.
+class NativeCoreMidiIn : public NativeCore
+{
+protected:
+    void Run(const char* cpu, bool paced)
+    {
+        // clang-format off
+        static const uint8_t code[] = {
+            0x43, 0xFA, 0x00, 0x66, // lea serv(pc),a1
+            0x41, 0xFA, 0x00, 0x3A, // lea handler(pc),a0
+            0x23, 0x48, 0x00, 0x12, // move.l a0,18(a1): is_Code
+            0x41, 0xFA, 0x00, 0x70, // lea buf(pc),a0
+            0x23, 0x48, 0x00, 0x0E, // move.l a0,14(a1): is_Data
+            0x21, 0xC8, 0x03, 0x04, // move.l a0,$304.w
+            0x70, 0x0B, // moveq #11,d0: INTB_RBF
+            0x4E, 0xAE, 0xFF, 0x5E, // jsr -162(a6): SetIntVector
+            0x33, 0xFC, 0x00, 0x71, 0x00, 0xDF, 0xF0, 0x32, // move.w #113,SERPER: 31250 baud
+            0x33, 0xFC, 0x08, 0x00, 0x00, 0xDF, 0xF0, 0x9C, // move.w #$0800,INTREQ
+            0x33, 0xFC, 0x88, 0x00, 0x00, 0xDF, 0xF0, 0x9A, // move.w #$8800,INTENA
+            0x21, 0xFC, 0x50, 0x4B, 0x4D, 0x31, 0x03, 0x00, // move.l #'PKM1',$300.w
+            0x60, 0xFE, // bra.s *
+            0x30, 0x28, 0x00, 0x18, // handler: move.w SERDATR(a0),d0
+            0x31, 0x7C, 0x08, 0x00, 0x00, 0x9C, // move.w #$0800,INTREQ(a0)
+            0x48, 0x40, // swap d0
+            0x30, 0x28, 0x00, 0x06, // move.w VHPOSR(a0),d0
+            0x32, 0x11, // move.w (a1),d1
+            0xB2, 0x7C, 0x00, 0x40, // cmp.w #64,d1
+            0x64, 0x06, // bhs.s full
+            0x58, 0x51, // addq.w #4,(a1)
+            0x23, 0x80, 0x10, 0x02, // move.l d0,2(a1,d1.w)
+            0x32, 0x38, 0x03, 0x08, // full: move.w $308.w,d1
+            0x51, 0xC9, 0xFF, 0xFE, // dbra d1,*
+            0x4E, 0x75, // rts
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // serv: an Interrupt
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // buf: the disk's zeros after it
+        };
+        // clang-format on
+        if (!adm::test::InstallFakeMidiInput(library))
+            GTEST_SKIP() << "this core has no MIDI input";
+        pkc::NativeMachine machine;
+        machine.modelId = "A500";
+        machine.kickstartPath = (romDir / "kick34005.A500").string();
+        machine.chipMemory = "1";
+        machine.slowMemory = "2";
+        machine.fastMemory = "0";
+        machine.cpuCompatibility = cpu;
+        machine.df0 = BootBlockDisk(saveDir / "midi.adf", code, sizeof(code)).generic_string();
+        ASSERT_EQ(api->configure(core, pkc::NativeMachineLines(machine).c_str()), PKC_OK)
+            << api->last_error();
+        ASSERT_EQ(api->apply_config(core, "peekaboo.midi.in=0\n", nullptr), PKC_OK)
+            << api->last_error();
+        const auto peek = [&](uint32_t addr, size_t n) {
+            std::vector<uint8_t> bytes(n);
+            EXPECT_EQ(api->read_memory(core, PKC_SPACE_CPU, addr, bytes.data(), n, PKC_MEM_PEEK),
+                      PKC_OK);
+            return bytes;
+        };
+        const auto poke = [&](uint32_t addr, uint16_t value) {
+            const uint8_t bytes[] = {uint8_t(value >> 8), uint8_t(value)};
+            ASSERT_EQ(api->write_memory(core, PKC_SPACE_CPU, addr, bytes, 2, 0), PKC_OK)
+                << api->last_error();
+        };
+        const std::vector<uint8_t> mark = {'P', 'K', 'M', '1'};
+        RunFrames(1); // there is no memory to read before the first
+        for (int frame = 0; frame < 1000 && peek(0x300, 4) != mark; ++frame)
+            RunFrames(1);
+        ASSERT_EQ(peek(0x300, 4), mark) << "the probe never ran";
+        RunFrames(2);
+        ASSERT_TRUE(adm::test::FakeMidiInputStarted());
+        const auto at = peek(0x304, 4);
+        const uint32_t log =
+            uint32_t(at[0]) << 24 | uint32_t(at[1]) << 16 | uint32_t(at[2]) << 8 | at[3];
+
+        const std::vector<std::vector<uint32_t>> sends = {
+            {0x645190},                     // a note
+            {0x403CB0},                     // a controller
+            {0x643C90, 0x644090, 0x644390}, // a chord
+        };
+        for (const int work : {0, 20, 150}) { // times ten CPU cycles; a byte is 2280 of them
+            poke(0x308, uint16_t(work));
+            for (const int line : {40, 130, 200}) {
+                for (const auto& messages : sends) {
+                    SCOPED_TRACE("work " + std::to_string(work) + ", line " + std::to_string(line) +
+                                 ", " + std::to_string(messages.size()) + " message(s)");
+                    poke(log, 0);
+                    PkcStopCond beam{};
+                    beam.size = sizeof(beam);
+                    beam.kind = PKC_COND_BEAM;
+                    beam.flags = PKC_COND_ONE_SHOT;
+                    beam.slot = beam.cond_slot = PKC_SLOT_ANY;
+                    beam.vpos = line;
+                    beam.hpos = 20;
+                    uint32_t id = 0;
+                    ASSERT_EQ(api->stop_add(core, &beam, &id), PKC_OK) << api->last_error();
+                    ASSERT_NE(RunFrames(3).cond_kind, 0u);
+                    std::vector<int> sent;
+                    for (const uint32_t message : messages) {
+                        adm::test::SendFakeMidi(message);
+                        for (int byte = 0; byte < 3; ++byte)
+                            sent.push_back(int(message >> (8 * byte) & 0xFF));
+                    }
+                    RunFrames(2);
+                    const auto words = peek(log, 2 + 64);
+                    const int count = (words[0] << 8 | words[1]) / 4;
+                    std::vector<int> got, lines;
+                    for (int i = 0; i < count; ++i) {
+                        EXPECT_EQ(words[2 + i * 4] & 0x80, 0) << "an overrun at byte " << i;
+                        got.push_back(words[3 + i * 4]);
+                        lines.push_back(words[4 + i * 4]);
+                    }
+                    EXPECT_EQ(got, sent);
+                    // 1140 colour clocks a byte: five lines, and the handler's latency.
+                    for (size_t i = 1; paced && work == 0 && i < lines.size(); ++i) {
+                        EXPECT_GE(lines[i] - lines[i - 1], 4) << "before byte " << i;
+                        EXPECT_LE(lines[i] - lines[i - 1], 7) << "before byte " << i;
+                    }
+                }
+            }
+        }
+    }
+};
+
+TEST_F(NativeCoreMidiIn, EveryByteReachesACycleExactMachine) { Run("exact", true); }
+
+TEST_F(NativeCoreMidiIn, EveryByteReachesAMachineThatIsNot) { Run("memory", false); }

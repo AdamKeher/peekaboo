@@ -7,6 +7,7 @@
 
 #include "LocalListenerPolicy.h"
 #include "Logger.h"
+#include "PathUtf8.h"
 
 namespace adm {
 namespace core {
@@ -285,6 +286,36 @@ void McpServer::DrainPending(const ToolDispatch& dispatch)
 std::string DumpToolJson(const nlohmann::json& j, int indent)
 {
     return j.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::filesystem::path FindMcpBridge(const std::filesystem::path& programDir)
+{
+    const std::filesystem::path name = "peekaboo_mcp_bridge.py";
+    const auto packaged = programDir / "extras" / "mcp" / name;
+    const auto source = programDir.parent_path().parent_path() / "mcp" / name;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(packaged, ec) &&
+        std::filesystem::is_regular_file(source, ec))
+        return source;
+    return packaged;
+}
+
+std::string ClaudeDesktopConfig(const std::filesystem::path& bridge, int port,
+                                const std::string& token)
+{
+#ifdef _WIN32
+    const char* python = "python"; // python3 is the Microsoft Store's placeholder there
+#else
+    const char* python = "python3";
+#endif
+    nlohmann::ordered_json peekaboo;
+    peekaboo["command"] = python;
+    peekaboo["args"] = nlohmann::ordered_json::array({PathToUtf8(bridge)});
+    peekaboo["env"] = {{"PEEKABOO_MCP_URL", "http://127.0.0.1:" + std::to_string(port)},
+                       {"PEEKABOO_MCP_TOKEN", token}};
+    nlohmann::ordered_json config;
+    config["mcpServers"]["peekaboo"] = peekaboo;
+    return config.dump(2) + "\n";
 }
 
 } // namespace core
